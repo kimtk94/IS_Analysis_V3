@@ -1,0 +1,120 @@
+name: Oral independent Quah donor-level cell coverage
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/oral-quah-donor-composition-20261130.yml'
+permissions:
+  contents: read
+jobs:
+  coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Official sample pairing and author cell annotation coverage
+        run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,os,pathlib,re,statistics,urllib.request
+          root="https://ftp.ncbi.nlm.nih.gov/geo/series/GSE188nnn/GSE188737/"
+          out=pathlib.Path("evidence");out.mkdir(exist_ok=True)
+          report={"task_id":"ORAL-PB-02","accession":"GSE188737","run_id":os.environ["GITHUB_RUN_ID"],"commit":os.environ["GITHUB_SHA"],"sources":{},"scientific_status":"HOLD_OSCC_SUBSITE_AND_RAW_COUNT_PSEUDOBULK"}
+          def get(path,key,cap):
+              url=root+path
+              with urllib.request.urlopen(urllib.request.Request(url,headers={"User-Agent":"oral-donor-coverage/1.0"}),timeout=90) as f: raw=f.read(cap+1)
+              if len(raw)>cap: raise ValueError("compressed source cap")
+              report["sources"][key]={"url":url,"bytes":len(raw),"sha256":hashlib.sha256(raw).hexdigest()}
+              with gzip.GzipFile(fileobj=io.BytesIO(raw)) as f: txt=f.read(150000001)
+              if len(txt)>150000000: raise ValueError("decompressed cap")
+              return txt.decode("utf-8-sig")
+          def soft_samples(s):
+              samples={};cur=None
+              for line in s.splitlines():
+                  if line.startswith("^SAMPLE = "):
+                      cur=line.split(" = ",1)[1];samples[cur]={"chars":{}}
+                  if cur and line.startswith("!Sample_title = "): samples[cur]["title"]=line.split(" = ",1)[1]
+                  if cur and line.startswith("!Sample_characteristics_ch1 = "):
+                      v=line.split(" = ",1)[1]
+                      if ": " in v:
+                          k,val=v.split(": ",1);samples[cur]["chars"].setdefault(k.lower(),set()).add(val)
+              return samples
+          assert soft_samples("^SAMPLE = GSM1\n!Sample_title = A\n!Sample_characteristics_ch1 = patient id: HN1 Pri")["GSM1"]["chars"]["patient id"]=={"HN1 Pri"}
+          def norm(x):return re.sub(r"[^a-z0-9]","",x.lower())
+          try:
+              samples=soft_samples(get("soft/GSE188737_family.soft.gz","geo_family",10000000))
+              if len(samples)!=24: raise ValueError("expected 24 official GSMs")
+              ids={};aliases=C.defaultdict(set);sites=C.defaultdict(set)
+              for gsm,s in samples.items():
+                  patient=s["chars"].get("patient id",set());origin=s["chars"].get("tumor origin",set())
+                  if len(patient)!=1: continue
+                  m=re.fullmatch(r"(HN[0-9]+) (Pri|Met)",next(iter(patient)))
+                  if not m: continue
+                  donor,site=m.groups()
+                  if origin and origin!={"Primary" if site=="Pri" else "Metastatic"} and origin!={"Primary tumor" if site=="Pri" else "Metastatic lymph node"}:
+                      # Keep exact original source vocabulary for manual review rather than silently relabel.
+                      continue
+                  ids[gsm]=(donor,site)
+                  for v in (gsm,s.get("title",""),next(iter(patient))):
+                      if v: aliases[v].add((donor,site))
+                  sites[donor].add(site)
+              report["geo"]={"sample_records":len(samples),"exact_patient_site_samples":len(ids),"paired_donors":sum(v=={"Pri","Met"} for v in sites.values()),"characteristic_keys":sorted({k for s in samples.values() for k in s["chars"]})}
+              raw=get("suppl/GSE188737_metacells.csv.gz","author_cell_metadata",10000000)
+              if report["sources"]["geo_family"]["sha256"]!="1b4193c4d2618ade61126482f68ddd8990e37c8bb4f3b5c6b39305d818aa9efc" or report["sources"]["author_cell_metadata"]["sha256"]!="7e71b6c22d4321df50049e3a89069dd2cdafc3c80d32f74100bce81332d939d6": raise ValueError("source SHA drift")
+              reader=csv.reader(io.StringIO(raw));head=next(reader);rows=list(reader)
+              if not rows or any(len(x)!=len(head) for x in rows): raise ValueError("metadata shape")
+              report["metadata"]={"columns":head,"rows":len(rows),"distinct_values_per_column":[len({x[i] for x in rows}) for i in range(len(head))]}
+              # Select one unique exact donor/site mapping; never infer from barcode fragments.
+              candidates=[]
+              for i,k in enumerate(head):
+                  if norm(k) not in {"sample","sampleid","origident","patient","patientid","patientsite","sampleorigin","library","libraryid","gsm",""}: continue
+                  vals=[aliases.get(x[i],set()) for x in rows]
+                  if all(len(v)==1 for v in vals):candidates.append((i,[next(iter(v)) for v in vals]))
+              if head.count("patientID")==head.count("P_Mid")==1:
+                  pi,si=head.index("patientID"),head.index("P_Mid")
+                  vocab={"P":"Pri","M":"Met","Pri":"Pri","Primary":"Pri","Primary tumor":"Pri","Met":"Met","Metastatic":"Met","Metastatic lymph node":"Met","Metastasis":"Met"}
+                  report["author_site_vocabulary"]=sorted({x[si] for x in rows})
+                  combined=[(x[pi],vocab.get(x[si])) for x in rows]
+                  report["composite_key_diagnostics"]={"matched_rows":sum(site in sites.get(d,set()) for d,site in combined),"matched_donor_ids":len({d for d,site in combined if d in sites}),"unique_groups":len(set(combined))}
+                  if all(site in sites.get(d,set()) for d,site in combined) and len(set(combined))==14 and len({d for d,site in combined})==7:
+                      sample_i=head.index("sampleID"); origin_i=head.index("origin")
+                      for idx in (sample_i,origin_i):
+                          checks=C.defaultdict(set)
+                          for x,key in zip(rows,combined): checks[x[idx]].add(key)
+                          if len(checks)!=14 or any(len(v)!=1 for v in checks.values()) or len({next(iter(v)) for v in checks.values()})!=14: raise ValueError("author sample-group mapping conflict")
+                      candidates.append((-1,combined))
+              report["exact_join_columns"]=[head[i] if i>=0 else "patientID + P_Mid" for i,_ in candidates]
+              if not any(i==-1 for i,_ in candidates) or any(v!=candidates[0][1] for _,v in candidates): raise ValueError("no unique complete author-to-GEO patient/site join")
+              assignments=candidates[0][1]
+              cellcols=[i for i,k in enumerate(head) if norm(k) in {"cell","cellid","barcode","cellbarcode","cellname",""} and len({x[i] for x in rows})==len(rows) and all(x[i] for x in rows)]
+              if not cellcols: raise ValueError("no unique author cell key")
+              labelcols=[i for i,k in enumerate(head) if norm(k) in {"celltype","celltypeclassification","celltypes","celltypemajor","majorcelltype","cellannotation","annotation"}]
+              if len(labelcols)!=1: raise ValueError("no unique author broad cell-type column")
+              j=labelcols[0]
+              if any(not x[j] for x in rows): raise ValueError("missing cell type")
+              counts=C.defaultdict(C.Counter)
+              for x,key in zip(rows,assignments):counts[key][x[j]]+=1
+              paired=[p for p in sites if (p,"Pri") in counts and (p,"Met") in counts]
+              labels=sorted({x[j] for x in rows})
+              coverage={}
+              for label in labels:
+                  eligible=[p for p in paired if min(counts[p,"Pri"][label],counts[p,"Met"][label])>=50]
+                  deltas=[counts[p,"Met"][label]/sum(counts[p,"Met"].values())-counts[p,"Pri"][label]/sum(counts[p,"Pri"].values()) for p in paired]
+                  coverage[label]={"paired_donors_ge50_each_site":len(eligible),"median_paired_fraction_delta":statistics.median(deltas) if deltas else None}
+              report["coverage"]={"paired_donors":len(paired),"cells":len(rows),"cell_type_counts_and_pair_coverage":coverage}
+              report["technical_status"]="TECHNICAL_PASS_CONDITIONAL_AUTHOR_CODE_COVERAGE" if paired else "HOLD_NO_DONOR_PAIRS"
+          except Exception as e:
+              report.update(technical_status="HOLD_SOURCE_OR_EXACT_JOIN",error_type=type(e).__name__)
+              if isinstance(e,ValueError):report["reason"]=str(e)[:160]
+          report["limits"]="New HNSCC cohort; oral-cavity subsite and independent donor provenance require qualification. P/M interpretation is conditional on author code mapping; exact GEO donor/site key and one-to-one sampleID/origin group checks, not independent sample lineage certification. Cell composition is descriptive, no cell-level significance, no SPP1/CXCR4 expression or raw-count pseudobulk claim. Fixed 50-cell per site coverage gate; no patient or cell IDs exported."
+          (out/"coverage.json").write_text(json.dumps(report,indent=2,sort_keys=True))
+          print(json.dumps(report,indent=2,sort_keys=True))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-quah-donor-coverage
+          path: evidence/coverage.json
+          if-no-files-found: error
+          retention-days: 30
