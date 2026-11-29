@@ -1,0 +1,71 @@
+name: IS BBJ LAS cohort role source crosswalk
+on:
+  push:
+    branches: [research/is-bbj-las-role-source-crosswalk-20261130]
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - run: python -m pip install 'openpyxl==3.1.5'
+      - name: Compare pinned methods and workbook role evidence
+        run: |
+          python - <<'PY'
+          import hashlib, io, json, re, urllib.request, zipfile
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          from openpyxl import load_workbook
+          prefix='https://static-content.springer.com/esm/art%3A10.1038%2Fs41586-022-05165-3/MediaObjects/41586_2022_5165_'
+          def sha(b): return hashlib.sha256(b).hexdigest()
+          def get(file,expected,size):
+              with urllib.request.urlopen(prefix+file,timeout=45) as f: raw=f.read(size+1)
+              assert len(raw)==size and sha(raw)==expected, 'source byte drift'
+              return raw
+          def norm(v): return ' '.join(str(v if v is not None else '').split())
+          out={'status':'HOLD','scientific_validation':False,'source_run':46282761757,'effect_scale':'HOLD','sample_overlap':'HOLD','alias':'HOLD_UNCERTIFIED','workbook_version':'HOLD'}
+          try:
+              d=get('MOESM1_ESM.docx','ca2f67323c6ac54c40c150d9027aedeaddd99b35528d98c95cd3b9c98196ad66',429899)
+              w=get('MOESM4_ESM.xlsx','7c688f864c73ec2e9624bde9f53ac48a9880a6a08e59f5e1266690e243618ba4',756910)
+              with zipfile.ZipFile(io.BytesIO(d)) as z:
+                  assert z.getinfo('word/document.xml').file_size<32*1024*1024
+                  doc=ET.fromstring(z.read('word/document.xml'))
+              ns={'w':'http://schemas.openxmlformats.org/wordprocessingml/2006/main'}
+              paras=[' '.join(''.join(t.text or '' for t in e.findall('.//w:t',ns)).split()) for e in doc.findall('.//w:p',ns)]
+              assert len(paras)==1321
+              assert sha(paras[89].encode())=='f17c2e226bdc26a28e1595ca10e809fbe46d70586986fc831540445b99fceb13'
+              wb=load_workbook(io.BytesIO(w),read_only=True,data_only=True)
+              a,b=wb['Suppl.Table1'],wb['Suppl.Table2']
+              assert [norm(a.cell(4,c).value) for c in (2,14,16)]==['Study','LAS','Controls']
+              assert [norm(b.cell(3,c).value) for c in (2,14)]==['Study','Regression (cox/logistic)']
+              t1=[norm(a.cell(62,c).value) for c in range(1,24)]
+              assert t1[1]=='BIOBANK_JAPAN*' and int(t1[13].replace(',',''))==1331 and int(t1[15].replace(',',''))==159610
+              candidates=[]
+              for row in (78,79,80):
+                  vals=[norm(b.cell(row,c).value) for c in range(1,18)]
+                  assert vals[1].startswith('BIOBANK_JAPAN_')
+                  candidates.append({'row':row,'study':vals[1],'regression':vals[13],'explicit_pgs_label':bool(re.search(r'\bPGS\b',vals[1],re.I)),'nonempty_fields':[{'column':c,'header':norm(b.cell(3,c).value),'value':v} for c,v in enumerate(vals,1) if v and c in (1,2,13,14,15,16,17)]})
+              features={'bbj':r'biobank[ _-]*japan|\bBBJ\b','las':r'\bLAS\b|large.artery|large.vessel','discovery':r'discovery','pgs':r'\bPGS\b|polygenic','followup':r'follow.up|replication|validation','logistic':r'logistic|firth|regenie','cox':r'\bcox\b|hazard ratio','first_cohort':r'first cohort|1st cohort|BBJ1|BBJ 1|BIOBANK_JAPAN_1','second_cohort':r'second cohort|2nd cohort|BBJ2|BBJ 2|BIOBANK_JAPAN_2'}
+              evidence=[]
+              for i in range(85,94):
+                  p=paras[i-1]
+                  nums=[int(t.replace(',','')) for t in re.findall(r'(?<![\w.])\d{1,3}(?:,\d{3})+(?![\w.])|(?<![\w.])\d{4,}(?![\w.])',p)]
+                  evidence.append({'paragraph':i,'sha256':sha(p.encode()),'features':[k for k,v in features.items() if re.search(v,p,re.I)],'integer_tokens':nums,'contains_1331':1331 in nums,'contains_159610':159610 in nums})
+              def token_matches(n):
+                  return [e['paragraph'] for e in evidence if n in e['integer_tokens']]
+              out.update({'status':'BBJ_SOURCE_ROLE_EVIDENCE_READ','source_sha256':{'methods':sha(d),'workbook':sha(w)},'table1':{'row':62,'study':t1[1],'las':1331,'controls':159610,'fields':[{'column':c,'header':norm(a.cell(4,c).value),'value':t1[c-1]} for c in range(3,24) if t1[c-1]]},'table2':candidates,'methods_paragraphs':evidence,'count_match_paragraphs':{'LAS':token_matches(1331),'controls':token_matches(159610)},'pgs_label_rows':[x['row'] for x in candidates if x['explicit_pgs_label']],'non_pgs_label_rows':[x['row'] for x in candidates if not x['explicit_pgs_label']],'alias':'HOLD_UNCERTIFIED','limits':['Non-PGS label does not by itself prove LAS discovery inclusion.','Numeric tokens are not automatically phenotype-specific counts; review context.','No model conversion, common estimand, independent replication, or new genetic test.']})
+              wb.close()
+          except Exception as e:
+              out['error']=str(e)[:400]
+          Path('bbj_las_role.json').write_text(json.dumps(out,indent=2)+'\n')
+          print(json.dumps(out,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-bbj-las-role-source
+          path: bbj_las_role.json
+          if-no-files-found: error
+      - name: Require exact source read
+        run: |
+          python -c "import json; assert json.load(open('bbj_las_role.json'))['status']=='BBJ_SOURCE_ROLE_EVIDENCE_READ'"
