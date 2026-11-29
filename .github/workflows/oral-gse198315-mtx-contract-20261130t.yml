@@ -1,0 +1,69 @@
+name: oral-gse198315-mtx-contract-20261130t
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/oral-gse198315-mtx-contract-20261130t.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import hashlib,json,os,pathlib,re,urllib.request,urllib.parse,csv,io,gzip,collections as C,math,statistics
+          out=pathlib.Path('evidence');out.mkdir()
+          def get(url,label,cap):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0'}),timeout=90) as f:b=f.read(cap+1)
+              r['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              if len(b)>cap:raise ValueError('cap')
+              return b
+          r={'task_id':'ORAL-EXT-25','prior_run':46306802549,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          try:
+              base='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE198nnn/GSE198315/suppl/'
+              b=get(base+'GSE198315_barcodes.tsv.gz','barcodes',20000000)
+              if hashlib.sha256(b).hexdigest()!='1ee3b0f85f983524b1b4d49fe04032f212029ecde0038ec96ffd4dfc441cdf44':raise ValueError('barcode drift')
+              bar=gzip.decompress(b).decode().splitlines()
+              b=get(base+'GSE198315_features.tsv.gz','features',20000000)
+              feat=[x.split('\t') for x in gzip.decompress(b).decode().splitlines() if x]
+              r['features']={'rows':len(feat),'width_histogram':dict(C.Counter(len(x) for x in feat)),'unique_first_keys':len({x[0] for x in feat})}
+              r['barcode_rows']=len(bar)
+              # Bounded compressed prefix; never claim whole matrix integrity or integer certification.
+              url=base+'GSE198315_matrix.mtx.gz';cap=8*1024*1024
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'Range':f'bytes=0-{cap-1}','Accept-Encoding':'identity'}),timeout=90) as f:
+                  cr=f.headers.get('Content-Range','');status=f.status;b=f.read(cap+1)
+              if status!=206 or not re.fullmatch(r'bytes 0-'+str(cap-1)+r'/[0-9]+',cr) or len(b)!=cap:raise ValueError('bounded exact range')
+              r['sources']['matrix_prefix']={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest(),'range':cr}
+              with gzip.GzipFile(fileobj=io.BytesIO(b)) as g:
+                  header=g.readline(1000).decode().strip().split()
+                  if len(header)!=5 or header[:3]!=['%%MatrixMarket','matrix','coordinate']:raise ValueError('matrix header')
+                  line=g.readline(1000).decode().strip()
+                  while line.startswith('%'):line=g.readline(1000).decode().strip()
+                  nr,nc,nnz=map(int,line.split())
+                  r['matrix']={'header':header,'rows':nr,'columns':nc,'declared_nnz':nnz,'features_match':nr==len(feat),'barcodes_match':nc==len(bar)}
+                  if nr!=len(feat) or nc!=len(bar):raise ValueError('dimension mismatch')
+                  valid=0;noninteger=0;negative=0;outbounds=0;nonfinite=0;zero=0
+                  for _ in range(100000):
+                      a=g.readline(1000)
+                      if not a:break
+                      i,j,v=a.decode().split();i=int(i);j=int(j);v=float(v);valid+=1
+                      outbounds+=not(1<=i<=nr and 1<=j<=nc);nonfinite+=not math.isfinite(v);noninteger+=not v.is_integer();negative+=v<0;zero+=v==0
+                  r['prefix_values']={'rows_tested':valid,'fractional':noninteger,'negative':negative,'out_of_bounds':outbounds,'nonfinite':nonfinite,'zeros':zero}
+                  if valid!=100000 or outbounds or nonfinite or negative:raise ValueError('prefix contract')
+              r['technical_status']='TECHNICAL_PASS_MTX_DIMENSION_PREFIX'
+              r['limits']='8 MiB compressed prefix and first 100000 values only; not full matrix integrity, count certification or pseudobulk analysis. No barcodes exported.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:160])
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if r['technical_status'].startswith('HOLD'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-gse198315-mtx-contract-20261130t
+          path: evidence/result.json
+          if-no-files-found: error
+          retention-days: 30
