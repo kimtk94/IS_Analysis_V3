@@ -1,0 +1,114 @@
+name: IS brain QTL published file coverage
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/is-brain-qtl-file-coverage.yml'
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Verify fixed public aggregate file blobs and stream inventory
+        run: |
+          python - <<'PY'
+          import collections,gzip,hashlib,json,math,re,urllib.request
+          from pathlib import Path
+          ref="7df0eb9112af0860c2ecb3bf7a5c61aed07bc876"
+          base="https://raw.githubusercontent.com/liusihan/population-compare-pipeline/"+ref+"/eQTL_results/"
+          pins={"EAS":(37606307,"3bec44a1a2d221c51ad415ff855783c346a6b7b4"),
+                "EUR":(82581031,"8e2e64f55b0117b25f18a5b137899f2fa373365f")}
+          genes={"ENSG00000108100":"CCNY","ENSG00000177283":"FZD8","ENSG00000177291":"GJD4",
+                 "ENSG00000226646":"RP11-382K22.1","ENSG00000227313":"RP11-309N24.1",
+                 "ENSG00000227475":"RP11-810B23.1","ENSG00000264780":"MIR4683",
+                 "ENSG00000271335":"RP11-324I22.4","ENSG00000273312":"RP11-425A6.5"}
+          def gene_tokens(line):
+              return set(re.findall(r"(?<![A-Za-z0-9])ENSG[0-9]{11}(?![0-9])",line)) & genes.keys()
+          def anchor_token(line):
+              return bool(re.search(r"(?<![A-Za-z0-9])rs2767060(?![A-Za-z0-9])",line))
+          assert gene_tokens("ENSG00000108100.8\tENSG00000177283")=={"ENSG00000108100","ENSG00000177283"}
+          assert not anchor_token("rs27670601") and anchor_token("rs2767060;")
+          rows={}
+          for pop,(expected,blob) in pins.items():
+              name=pop+"nominal.sig.eQTL.full.txt.gz"
+              row={"status":"HOLD","source_url":base+name,"expected_size":expected,"expected_git_blob":blob}
+              file=Path(name)
+              try:
+                  sha1=hashlib.sha1(b"blob "+str(expected).encode()+b"\0")
+                  sha256=hashlib.sha256()
+                  n=0
+                  with urllib.request.urlopen(base+name,timeout=60) as src,file.open("wb") as out:
+                      while True:
+                          chunk=src.read(1024*1024)
+                          if not chunk:break
+                          n+=len(chunk)
+                          assert n<=expected,"size cap exceeded"
+                          sha1.update(chunk);sha256.update(chunk);out.write(chunk)
+                  assert n==expected and sha1.hexdigest()==blob,"source bytes mismatch"
+                  row.update(bytes=n,git_blob_sha1=sha1.hexdigest(),sha256=sha256.hexdigest())
+                  widths=collections.Counter()
+                  counts={g:0 for g in genes}
+                  anchors={g:0 for g in genes}
+                  total=0;expanded=0;anchor_count=0;preview=[];pcol=None;pcount=0;pmin=None;pmax=None;pabove=0
+                  with gzip.open(file,"rb") as src:
+                      while True:
+                          raw=src.readline(262145)
+                          if not raw:break
+                          assert len(raw)<=262144,"line cap"
+                          expanded+=len(raw)
+                          assert expanded<=3*1024**3,"expanded size cap"
+                          line=raw.decode("utf-8").strip()
+                          if not line:continue
+                          fields=line.split()
+                          if not preview:
+                              preview=fields[:32]
+                              pnames={"p","pvalue","pval","p_value","nominal_p","pval_nominal","nominal_pvalue"}
+                              possible=[i for i,x in enumerate(fields) if x.lower() in pnames]
+                              if len(possible)==1:pcol=possible[0];continue
+                          total+=1
+                          widths[len(fields)]+=1
+                          hits=gene_tokens(line)
+                          anchor=anchor_token(line)
+                          anchor_count+=int(anchor)
+                          for g in hits:
+                              counts[g]+=1
+                              anchors[g]+=int(anchor)
+                          if pcol is not None:
+                              assert pcol<len(fields)
+                              p=float(fields[pcol])
+                              assert math.isfinite(p) and 0<=p<=1
+                              pcount+=1;pabove+=int(p>.05)
+                              pmin=p if pmin is None else min(p,pmin)
+                              pmax=p if pmax is None else max(p,pmax)
+                  assert total>0
+                  row.update(status="VERIFIED_PUBLISHED_FILE_INVENTORY",data_rows=total,
+                             expanded_bytes=expanded,field_widths=dict(widths),
+                             first_line_fields=preview,
+                             exact_gene_token_rows=counts,exact_anchor_token_rows=anchor_count,
+                             exact_gene_and_anchor_token_rows=anchors,
+                             p_header_column=pcol,p_count=pcount,p_min=pmin,p_max=pmax,p_above_005=pabove)
+              except Exception as exc:row["error"]=str(exc)[:300]
+              finally:
+                  if file.exists():file.unlink()
+              rows[pop]=row
+          result={"status":"PUBLISHED_FILE_COVERAGE_ONLY","scientific_validation":False,
+                  "source_commit":ref,"source_run":46295115788,"files":rows,
+                  "fixed_genes":genes,"fixed_region_GRCh38":"10:35333363-36333363",
+                  "original_27_qtl_cells_unchanged":True,"original_fixed192_unchanged":True,
+                  "formal_coloc":0,"full_nominal_coverage":"HOLD","genome_build":"HOLD",
+                  "limits":["Exact gene and rsID token presence only; not allele, coordinate or full cis coverage.",
+                            "No p-value column assumed without explicit recognized header; first line for schema review only.",
+                            "Presence of large p-values cannot establish absence of gene-level or variant-level selection.",
+                            "Only published aggregate summary files streamed; no genotype, sample files or full file artifacts.",
+                            "No posterior, association test, causal claim or scientific promotion."]}
+          Path("brain_qtl_coverage.json").write_text(json.dumps(result,indent=2,allow_nan=False)+"\n")
+          print(json.dumps(result,indent=2,allow_nan=False))
+          if any(r["status"]!="VERIFIED_PUBLISHED_FILE_INVENTORY" for r in rows.values()):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-brain-qtl-file-coverage
+          path: brain_qtl_coverage.json
+          if-no-files-found: error
