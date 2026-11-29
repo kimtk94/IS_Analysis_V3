@@ -1,0 +1,61 @@
+name: HCC original NODE alternative source
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/hcc-node-author-source-20261130.yml']
+permissions:
+  contents: read
+jobs:
+  source:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Inspect public project and explicit linked quantitation files
+        run: |
+          python -u - <<'PY'
+          import hashlib,json,os,pathlib,re,urllib.request,urllib.parse,html.parser
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':'HCC-GCT-JOIN-07','source_run':46286575761,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'sources':{},'scientific_status':'HOLD_EXACT_PDC_ALIQUOT_AND_PAIRED_ANALYSIS'}
+          url='https://www.biosino.org/node/project/detail/OEP000321'
+          def get(url,cap,key):
+              req=urllib.request.Request(url,headers={'User-Agent':'HCC-public-source-audit/1.0'})
+              with urllib.request.urlopen(req,timeout=50) as f:
+                  final=f.geturl();raw=f.read(cap+1);ctype=f.headers.get('Content-Type','')
+              if len(raw)>cap:raise ValueError('byte cap')
+              report['sources'][key]={'url':url,'bytes':len(raw),'sha256':hashlib.sha256(raw).hexdigest(),'content_type':ctype,'final_host':urllib.parse.urlsplit(final).hostname}
+              return raw
+          class Parser(html.parser.HTMLParser):
+              def __init__(self):super().__init__();self.links=[];self.text=[]
+              def handle_starttag(self,tag,attrs):
+                  a=dict(attrs)
+                  if tag=='a' and a.get('href'):self.links.append(a['href'])
+              def handle_data(self,data):self.text.append(data)
+          try:
+              raw=get(url,5000000,'node_project')
+              p=Parser();p.feed(raw.decode('utf-8','replace'));content=' '.join(p.text)
+              report['project_accession_in_content']='OEP000321' in content
+              report['clinical_terms']=len(re.findall(r'clinical|sample information|metadata',content,re.I))
+              report['quantitation_terms']=len(re.findall(r'quantitat|phosphoproteom|proteom',content,re.I))
+              links=sorted(set(urllib.parse.urljoin(url,v) for v in p.links))
+              project_links=[v for v in links if urllib.parse.urlsplit(v).hostname=='www.biosino.org' and not urllib.parse.urlsplit(v).query and re.search(r'OEP000321|OED[0-9]+|OES[0-9]+',v)]
+              files=[v for v in links if urllib.parse.urlsplit(v).hostname=='www.biosino.org' and not urllib.parse.urlsplit(v).query and re.search(r'\.(xlsx|tsv|csv|gct)(\.gz)?$',urllib.parse.urlsplit(v).path,re.I)]
+              report['candidate_link_counts']={'project_dataset':len(project_links),'explicit_data_file':len(files)}
+              report['child_evidence']=[]
+              for i,child in enumerate(project_links[:10]):
+                  if child==url:continue
+                  try:
+                      rr=get(child,5000000,'dataset_'+str(i));pp=Parser();pp.feed(rr.decode('utf-8','replace'))
+                      cc=' '.join(pp.text);report['child_evidence'].append({'accession_present':bool(re.search(r'OED[0-9]+|OES[0-9]+',cc)),'quantitation_terms':len(re.findall(r'quantitat|phosphoproteom|proteom',cc,re.I)),'file_link_count':sum(bool(re.search(r'\.(xlsx|tsv|csv|gct)(\.gz)?$',urllib.parse.urlsplit(v).path,re.I)) for v in pp.links)})
+                  except Exception as e:report['child_evidence'].append({'error_type':type(e).__name__,'http_status':getattr(e,'code',None)})
+              report['technical_status']='HOLD_NO_EXPLICIT_QUANTITATION_FILE' if not files else 'HOLD_FILE_SCHEMA_AND_EXACT_MAPPING'
+          except Exception as e:report.update(technical_status='HOLD_NODE_ACCESS',error_type=type(e).__name__,http_status=getattr(e,'code',None))
+          report['limits']='No inferred mapping, no raw spectra or credentials, no authentication bypass, no public URL containing query tokens, no patient rows. NODE access is alternative to PDC, not automatic equivalence.'
+          (out/'node.json').write_text(json.dumps(report,indent=2,sort_keys=True));print(json.dumps(report,indent=2,sort_keys=True))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hcc-node-source
+          path: evidence/node.json
+          if-no-files-found: error
+          retention-days: 30
