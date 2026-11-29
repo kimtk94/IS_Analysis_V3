@@ -1,0 +1,73 @@
+name: Glaucoma DEX NE shared baseline value comparison
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/glaucoma-shared-baseline-20261130n.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install openpyxl==3.1.5
+      - run: |
+          python -u - <<'PY'
+          import csv,gzip,hashlib,io,json,math,os,pathlib,urllib.request,zipfile,statistics
+          import openpyxl
+          out=pathlib.Path('evidence');out.mkdir()
+          r={'task_id':'GLAU-EXT-14','prior_run':46302967002,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD_DONOR_AND_SCALE','sources':{}}
+          def pin(url,label,sha,cap):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0'}),timeout=90) as f:b=f.read(cap+1)
+              h=hashlib.sha256(b).hexdigest();r['sources'][label]={'bytes':len(b),'sha256':h}
+              if len(b)>cap or h!=sha:raise ValueError(label+' contract')
+              return b
+          try:
+              base='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE336nnn/GSE336386/'
+              b=pin(base+'matrix/GSE336386_series_matrix.txt.gz','geo','426c7c37c6976c2bcbb21bd7fb0e0fbcf43757efc9a4ea2d5ac22a605d2f46c8',1_000_000)
+              meta=[next(csv.reader([l],delimiter='\t')) for l in gzip.decompress(b).decode().splitlines() if l.startswith('!Sample_')]
+              ids=next(x[1:] for x in meta if x[0]=='!Sample_geo_accession')
+              titles=next(x[1:] for x in meta if x[0]=='!Sample_title')
+              if len(ids)!=9 or len(set(titles))!=9:raise ValueError('official sample contract')
+              tables={}
+              for condition,sha in [('DEX','e9a6c56638aa50d7f417c7b0d7813e1165e536a1e6513a0a5ec4cb27174e2cc1'),('NE','920fe1c59d04fb4cb5452902a10115d803d8eee56bddc0603f572c091d3b88fa')]:
+                  b=pin(base+'suppl/GSE336386_Counts_HTMCi_'+condition+'6h.xlsx',condition,sha,25_000_000)
+                  with zipfile.ZipFile(io.BytesIO(b)) as z:
+                      if sum(i.file_size for i in z.infolist())>150_000_000:raise ValueError('expansion')
+                  w=openpyxl.load_workbook(io.BytesIO(b),read_only=True,data_only=True)
+                  if len(w.sheetnames)!=1:raise ValueError('sheet')
+                  s=w.active;s.reset_dimensions();it=iter(s.values);h=[str(x or '').strip() for x in next(it)]
+                  if len(h)!=7 or len(set(h[1:]))!=6 or not all(h[1:]):raise ValueError('header')
+                  d={}
+                  for row in it:
+                      if len(row)!=7 or row[0] is None or not all(isinstance(v,(float,int)) and not isinstance(v,bool) and math.isfinite(v) for v in row[1:]):raise ValueError('row')
+                      k=str(row[0]).strip()
+                      if not k or k in d:raise ValueError('gene key')
+                      d[k]=row[1:]
+                      if len(d)>37247:raise ValueError('row cap')
+                  if len(d)!=37247:raise ValueError('row count')
+                  tables[condition]=(h[1:],d)
+              a,x=tables['DEX'];b,y=tables['NE'];genes=sorted(set(x)&set(y));shared=sorted(set(a)&set(b))
+              if not genes:raise ValueError('gene overlap')
+              r['gene_overlap']=len(genes);r['shared_exact_column_count']=len(shared)
+              r['exact_geo_title_or_accession_links']={c:sum(v in set(titles)|set(ids) for v in h) for c,(h,d) in tables.items()}
+              r['shared_columns']=[]
+              for k in shared:
+                  i=a.index(k);j=b.index(k);diff=[abs(x[g][i]-y[g][j]) for g in genes]
+                  r['shared_columns'].append({'exact_geo_link':k in set(titles)|set(ids),'genes_compared':len(diff),'exact_value_equal':sum(v==0 for v in diff),'median_abs_difference':statistics.median(diff),'maximum_abs_difference':max(diff)})
+              r['technical_status']='TECHNICAL_PASS_SHARED_COLUMN_VALUE_AUDIT'
+              r['limits']='Exact workbook column equality and gene value comparison only; shared labels or identical values do not certify donor identity or normalization. No treatment fit or inferred labels.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:160])
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if r['technical_status'].startswith('HOLD'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glaucoma-shared-baseline-20261130n
+          path: evidence/result.json
+          if-no-files-found: error
+          retention-days: 30
