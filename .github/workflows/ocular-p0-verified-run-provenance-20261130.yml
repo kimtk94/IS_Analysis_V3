@@ -1,0 +1,99 @@
+name: Ocular P0 two verified run sample provenance
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/ocular-p0-verified-run-provenance-20261130.yml']
+permissions:
+  contents: read
+jobs:
+  provenance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import csv,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,time,xml.etree.ElementTree as ET
+          out=pathlib.Path('evidence');out.mkdir()
+          fixed={'SRR32897719':('60dcdba73a58a06e11b588ae5864309c;74fef6364eb0832c79fc57c4f55bcfec','489867574;564583446','29269548'),'SRR32897726':('c7ae68377c3ee3ef487311d5af6bd2e2;3e51196bdb222aa138ce26bf27a160b5','502243037;577821832','28076391')}
+          fields='run_accession,study_accession,sample_accession,experiment_accession,library_layout,fastq_md5,fastq_bytes,read_count,library_strategy,library_source,scientific_name'
+          report={'task_id':'OCU-RAW-03','run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'prior_runs':[46285986893,46289513474],'sources':{},'scientific_status':'HOLD_FULL_COHORT_AND_DONOR_INDEPENDENCE'}
+          def get(url,cap,label):
+              report.setdefault('attempts',{})[label]=[]
+              for attempt in range(3):
+                  try:
+                      with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'ocular-provenance/1.0'}),timeout=30) as f:
+                          if urllib.parse.urlsplit(f.geturl()).hostname!='www.ebi.ac.uk':raise ValueError('unexpected host')
+                          b=f.read(cap+1)
+                      if len(b)>cap:raise ValueError('source cap')
+                      report['sources'][label]={'sha256':hashlib.sha256(b).hexdigest(),'bytes':len(b)}
+                      break
+                  except (OSError,TimeoutError) as e:
+                      report['attempts'][label].append({'attempt':attempt+1,'error':type(e).__name__})
+                      if attempt==2:raise
+                      time.sleep(2**attempt)
+              return b
+          def manifest(acc,label):
+              u='https://www.ebi.ac.uk/ena/portal/api/filereport?'+urllib.parse.urlencode({'accession':acc,'result':'read_run','fields':fields,'format':'tsv','download':'false'})
+              rr=csv.DictReader(io.StringIO(get(u,2_000_000,label).decode()),delimiter='\t')
+              if set(rr.fieldnames or [])!=set(fields.split(',')):raise ValueError('manifest fields')
+              rows=list(rr)
+              if len({x['run_accession'] for x in rows})!=len(rows) or any(None in x or None in x.values() for x in rows):raise ValueError('manifest shape')
+              return rows
+          def norm(x):return re.sub(r'[^a-z0-9]','',x.lower())
+          try:
+              # Direct verified-run records first; project-wide check remains a separate gate.
+              byrun={}
+              for run in fixed:
+                  rr=manifest(run,run+'_direct')
+                  if len(rr)!=1 or rr[0]['run_accession']!=run:raise ValueError('direct run identity')
+                  byrun[run]=rr[0]
+              chosen=[];attr=[]
+              groups={'donor':{'donor','donorid','subjectid','individualid','patientid','participantid','donoridentifier'},'tissue':{'tissue','tissuetype','organ','anatomicalsite','source tissue'.replace(' ','')},'treatment':{'treatment','treatmentgroup','condition','experimentalcondition','drug','disease','diseasestatus'}}
+              for run,expect in fixed.items():
+                  x=byrun[run]
+                  if tuple(x[k] for k in ('fastq_md5','fastq_bytes','read_count'))!=expect or x['library_layout']!='PAIRED':raise ValueError('verified run metadata drift')
+                  if not x['study_accession'] or not x['experiment_accession']:raise ValueError('missing study or experiment')
+                  sa=x['sample_accession']
+                  if not re.fullmatch(r'(?:SAM[NED][A-Z]*[0-9]+|ERS[0-9]+|SRS[0-9]+|DRS[0-9]+)',sa):raise ValueError('sample accession')
+                  xml=get('https://www.ebi.ac.uk/ena/browser/api/xml/'+sa,2_000_000,run+'_sample_xml')
+                  root=ET.fromstring(xml)
+                  samples=[e for e in root.iter() if e.tag.split('}')[-1]=='SAMPLE']
+                  if len(samples)!=1:raise ValueError('unique sample XML')
+                  s=samples[0]
+                  identifiers={s.attrib.get('accession','')}|{e.text or '' for e in s.iter() if e.tag.split('}')[-1] in ('PRIMARY_ID','EXTERNAL_ID','SECONDARY_ID')}
+                  if sa not in identifiers:raise ValueError('sample identity mismatch')
+                  fields0={}
+                  for a in s.iter():
+                      if a.tag.split('}')[-1]!='SAMPLE_ATTRIBUTE':continue
+                      parts={e.tag.split('}')[-1]:e.text or '' for e in a}
+                      if parts.get('TAG') and parts.get('VALUE'):fields0.setdefault(norm(parts['TAG']),set()).add(parts['VALUE'].strip())
+                  values={k:{v for t,vs in fields0.items() if t in names for v in vs if norm(v) not in ('','na','unknown','notprovided','notapplicable','missing')} for k,names in groups.items()}
+                  attr.append(values)
+                  chosen.append({'run':run,'sample':sa,'experiment':x['experiment_accession'],'library_strategy':x['library_strategy'],'library_source':x['library_source'],'scientific_name':x['scientific_name'],'explicit_keys':{k:sorted(set(fields0)&v) for k,v in groups.items()},'value_counts':{k:len(v) for k,v in values.items()}})
+              report['runs']=[{k:v for k,v in x.items() if k not in ('sample','experiment')} for x in chosen]
+              report['distinct_sample_accessions']=len({x['sample'] for x in chosen})
+              report['distinct_experiment_accessions']=len({x['experiment'] for x in chosen})
+              report['explicit_attribute_comparison']={k:('SAME' if attr[0][k]==attr[1][k] else 'DIFFERENT') if all(len(v[k])==1 for v in attr) else 'HOLD_MISSING_OR_AMBIGUOUS' for k in groups}
+              report['technical_status']='TECHNICAL_PASS_DIRECT_RUN_SAMPLE_PROVENANCE'
+              try:
+                  rows=manifest('PRJNA1243143','project')
+                  by={x['run_accession']:x for x in rows}
+                  report['project_parity']=len(rows)==46 and all(by.get(k)==v for k,v in byrun.items())
+              except (OSError,TimeoutError,ValueError) as e:
+                  report['project_parity']=False;report['project_error']=type(e).__name__
+              if not report['project_parity']:report['technical_status']='HOLD_PROJECT_PARITY_DIRECT_EVIDENCE_RETAINED'
+          except Exception as e:report.update(technical_status='HOLD_SOURCE_OR_IDENTITY',error_type=type(e).__name__,reason=str(e)[:160])
+          report['limits']='Public ENA metadata only; distinct accessions or differing explicit labels do not alone establish independent biological donors or batch balance. No sample/donor attribute values exported, no FASTQ retransfers.'
+          (out/'provenance.json').write_text(json.dumps(report,indent=2))
+          print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ocular-p0-run-provenance
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
