@@ -29,8 +29,18 @@ jobs:
           root_url='https://www.ebi.ac.uk/europepmc/webservices/rest/PMC9524349/'
           report={'scientific_validation':False,'source':'PMC9524349','doi':'10.1038/s41586-022-05165-3','status':'HOLD','models':[],'supplements':[],'workbooks':[]}
           try:
-              xml=get(root_url+'fullTextXML',12_000_000)
+              try:
+                  xml=get(root_url+'fullTextXML',12_000_000)
+                  report['xml_endpoint']=root_url+'fullTextXML'
+              except (OSError,ValueError) as first:
+                  report['primary_error']=str(first)[:300]
+                  fallback='https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pmc&id=9524349&retmode=xml'
+                  xml=get(fallback,12_000_000)
+                  report['xml_endpoint']=fallback
               root=ET.fromstring(xml)
+              if root.tag=='pmc-articleset':
+                  assert len(root.findall('article'))==1
+                  root=root.find('article')
               ids={x.get('pub-id-type'):''.join(x.itertext()).strip() for x in root.findall('./front/article-meta/article-id')}
               assert ids.get('doi')==report['doi'],ids
               report['xml_sha256']=digest(xml)
@@ -99,18 +109,18 @@ jobs:
           import json,re,urllib.request,hashlib,time
           from pathlib import Path
           studies={'EUR_AIS':(90104540,1296908),'EUR_CES':(90104541,1245612),'EUR_LAS':(90104542,1241207),'EUR_SVS':(90104543,1241619),'EAS_AIS':(90104545,256274),'EAS_CES':(90104546,238168),'EAS_LAS':(90104547,238977),'EAS_SVS':(90104548,242774)}
-          def parse(text,total):
+          def parse(text,total,ancestry):
               if not isinstance(text,str):return None
-              hits=[(int(n.replace(',','')),role.lower()) for n,role in re.findall(r'(?<![\d,])(\d[\d,]*)\s+(?:East Asian|European)\s+(cases?|controls?)\b',text,re.I)]
-              if len(hits)!=2:
-                  hits=[(int(n.replace(',','')),role.lower()) for n,role in re.findall(r'(?<![\d,])(\d[\d,]*)\s+(cases?|controls?)\b',text,re.I)]
+              m=re.fullmatch(r'([\d,]+)\s+'+re.escape(ancestry)+r'\s+ancestry\s+cases,\s*([\d,]+)\s+'+re.escape(ancestry)+r'\s+ancestry\s+controls',text.strip(),re.I)
+              if not m:return None
+              hits=[(int(m[1].replace(',','')),'cases'),(int(m[2].replace(',','')),'controls')]
               if len(hits)!=2:return None
               d={role.rstrip('s'):n for n,role in hits}
               if set(d)!={'case','control'} or min(d.values())<=0 or sum(d.values())!=total:return None
               return d
-          assert parse('1,000 European cases, 5,000 European controls',6000)=={'case':1000,'control':5000}
-          assert parse('100 cases, 200 controls',301) is None
-          assert parse('100 cases, 200 controls, 50 cases',350) is None
+          assert parse('1,000 European ancestry cases, 5,000 European ancestry controls',6000,'European')=={'case':1000,'control':5000}
+          assert parse('100 European ancestry cases, 200 European ancestry controls',301,'European') is None
+          assert parse('100 European ancestry cases, 200 European ancestry controls, 50 cases',350,'European') is None
           out=[]
           for s,(number,total) in sorted(studies.items()):
               acc='GCST'+str(number)
@@ -124,7 +134,7 @@ jobs:
                   row.update(response_sha256=hashlib.sha256(raw).hexdigest(),keys=sorted(d),pubmed_id=d.get('pubmed_id'),reported_trait=d.get('disease_trait'),initial_sample_size=d.get('initial_sample_size'),discovery_ancestry=d.get('discovery_ancestry'))
                   assert str(d.get('pubmed_id'))=='36180795','publication ID unavailable or mismatch'
                   row['status']='CATALOG_RECORD_VERIFIED'
-                  counts=parse(row['initial_sample_size'],total)
+                  counts=parse(row['initial_sample_size'],total,'East Asian' if s.startswith('EAS_') else 'European')
                   if counts:row.update(status='CATALOG_COUNTS_TOTAL_MATCH',counts=counts)
               except Exception as e:row['reason']=str(e)[:200]
               out.append(row)
@@ -134,7 +144,7 @@ jobs:
           report={'status':'SOURCE_INVENTORY_ONLY','scientific_validation':False,'catalog_verified':verified,'counts_total_match':matched,'studies':out,'limits':['Catalog discovery sample descriptions, not per-marker N, effective N, study-specific regression model, or evidence of disjoint controls. No counts inferred by subtracting assumed shared controls.']}
           Path('case_control_inventory.json').write_text(json.dumps(report,indent=2,ensure_ascii=False)+'\n')
           print(json.dumps(report,indent=2,ensure_ascii=False))
-          if verified!=8:raise SystemExit(1)
+          if verified!=8 or matched!=8:raise SystemExit(1)
           PY
       - uses: actions/upload-artifact@v4
         if: always()
