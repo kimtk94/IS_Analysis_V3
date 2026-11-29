@@ -1,0 +1,149 @@
+name: IS CNBrainQTL EAS bounded download contract
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/is-cnbrainqtl-eas-download-contract.yml'
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    steps:
+      - name: Install bounded browser tooling
+        run: |
+          python -m pip install playwright==1.56.0
+          python -m playwright install chromium --only-shell
+      - name: Render ordinary public download route
+        run: |
+          python - <<'PY'
+          import hashlib,json,re,urllib.request,urllib.error
+          from pathlib import Path
+          from urllib.parse import urlparse
+          from playwright.sync_api import sync_playwright
+          base="http://121.41.22.25:8080/qtl_v1/"
+          result={"status":"PUBLIC_DOWNLOAD_CONTRACT_ONLY","scientific_validation":False,"prior_pr":613,
+                  "prior_run":46325892531,"prior_artifact":15335444061,
+                  "full_nominal":"HOLD","formal_coloc":"HOLD","fixed192_unchanged":True}
+          with sync_playwright() as p:
+              browser=p.chromium.launch(headless=True)
+              context=browser.new_context(accept_downloads=False,service_workers="block")
+              page=context.new_page()
+              blocked=[0]
+              selecting=[False]
+              observed=[]
+              def guard(route):
+                  req=route.request
+                  u=urlparse(req.url)
+                  if selecting[0]:
+                      observed.append({"method":req.method,"url":req.url,"resource_type":req.resource_type})
+                      route.abort()
+                      return
+                  if req.method not in ("GET","HEAD") or u.hostname!="121.41.22.25" or u.port!=8080 or req.resource_type in ("media","font"):
+                      blocked[0]+=1
+                      route.abort()
+                  else:
+                      route.continue_()
+              context.route("**/*",guard)
+              try:
+                  resp=page.goto(base+"#/",wait_until="domcontentloaded",timeout=25000)
+                  page.get_by_text("DOWNLOAD",exact=True).first.wait_for(timeout=12000)
+                  home=page.locator("body").inner_text(timeout=5000)
+                  result["home_http"]=resp.status if resp else None
+                  result["home_text_sha256"]=hashlib.sha256(home.encode()).hexdigest()
+                  page.get_by_text("DOWNLOAD",exact=True).first.click(timeout=8000)
+                  page.wait_for_url(re.compile(r"#/download(?:[/?].*)?$"),timeout=12000)
+                  page.wait_for_timeout(2000)
+                  body=page.locator("body").inner_text(timeout=5000)
+                  result["final_url"]=page.url.split("?")[0]
+                  result["rendered"]=True
+                  result["body_text_sha256"]=hashlib.sha256(body.encode()).hexdigest()
+                  result["visible_text_length"]=len(body)
+                  # Preserve only short public dataset labels, not arbitrary page
+                  # content, request payloads, configuration or private identifiers.
+                  pattern=re.compile(r"download|nominal|significant|eQTL|sQTL|EAS|EUR|Asian|European|African|summary|statistics|genotype|expression|hg19|GRCh|beta|allele|frequency|\.gz|\.zip|\.txt|\.tsv",re.I)
+                  result["visible_dataset_labels"]=[s.strip()[:240] for s in body.splitlines() if pattern.search(s) and 0<len(s.strip())<=240][:100]
+                  links=page.locator("a:visible").evaluate_all("(els)=>els.map(e=>({label:(e.innerText||'').trim(),href:e.getAttribute('href')||''}))")
+                  result["visible_download_link_labels"]=[x["label"][:160] for x in links if pattern.search(x["label"]) and len(x["label"])<=160][:60]
+                  result["visible_link_count"]=len(links)
+                  result["visible_button_labels"]=[s[:120] for s in page.get_by_role("button").all_text_contents() if pattern.search(s) and len(s)<=120][:40]
+                  # Inspect selectors without selecting any population or triggering a file transfer.
+                  controls=page.locator('select:visible, [role="combobox"]:visible, .el-select:visible, .ant-select:visible')
+                  result["selector_count"]=controls.count()
+                  result["native_options"]=[]
+                  for sel in page.locator("select:visible").all()[:6]:
+                      result["native_options"].append([x.strip()[:100] for x in sel.locator("option").all_text_contents()[:30]])
+                  result["custom_control_labels"]=[x.strip()[:120] for x in controls.all_text_contents()[:10] if len(x.strip())<=120]
+                  # Only open a visible non-native selector; never click an option.
+                  custom=page.locator('[role="combobox"]:visible:not(select), .el-select:visible, .ant-select:visible')
+                  result["dropdown_opened"]=False
+                  if custom.count():
+                      try:
+                          custom.first.click(timeout=4000)
+                          page.wait_for_timeout(600)
+                          result["dropdown_opened"]=True
+                          opts=page.locator('[role="option"]:visible, .el-select-dropdown__item:visible, .ant-select-item-option:visible')
+                          result["visible_options"]=[x.strip()[:100] for x in opts.all_text_contents()[:30]]
+                          option=opts.get_by_text("East Asian (EAS)",exact=True)
+                          if option.count()!=1:
+                              raise ValueError("EAS public option not uniquely observed")
+                          selecting[0]=True
+                          result["selection_attempted"]=True
+                          option.click(timeout=5000)
+                          page.wait_for_timeout(1200)
+                      except Exception as exc:
+                          result["selector_error_type"]=type(exc).__name__
+                  result["selection_attempted"]=result.get("selection_attempted",False)
+                  result["browser_transfer_blocked"]=True
+                  result["observed_request_count"]=len(observed)
+                  result["observed_requests"]=[]
+                  candidates=[]
+                  for r in observed[:30]:
+                      u=urlparse(r["url"])
+                      same=u.scheme in ("http","https") and u.hostname=="121.41.22.25" and u.port==8080 and not u.username and not u.password
+                      safe=same and not u.query and not u.fragment and bool(re.search(r"\.(?:gz|zip|tsv|txt|csv|bgz)(?:$)",u.path,re.I))
+                      result["observed_requests"].append({"method":r["method"],"resource_type":r["resource_type"],"same_origin":same,"query_present":bool(u.query),"file_extension_match":safe})
+                      if safe and r["method"]=="GET":
+                          candidates.append(r["url"])
+                  result["candidate_count"]=len(set(candidates))
+                  result["bounded_public_file_probe"]="HOLD"
+                  class NoRedirect(urllib.request.HTTPRedirectHandler):
+                      def redirect_request(self,*args,**kwargs):
+                          return None
+                  if len(set(candidates))==1:
+                      url=candidates[0]
+                      try:
+                          req=urllib.request.Request(url,method="HEAD",headers={"User-Agent":"IS-public-source-audit/1.0"})
+                          with urllib.request.build_opener(NoRedirect).open(req,timeout=15) as resp:
+                              result["file_head"]={"http_status":resp.status,"content_type":resp.headers.get("Content-Type"),"content_length":resp.headers.get("Content-Length"),"accept_ranges":resp.headers.get("Accept-Ranges")}
+                          req=urllib.request.Request(url,headers={"Range":"bytes=0-65535","Accept-Encoding":"identity","User-Agent":"IS-public-source-audit/1.0"})
+                          with urllib.request.build_opener(NoRedirect).open(req,timeout=15) as resp:
+                              if resp.status!=206:
+                                  result["bounded_public_file_probe"]="HOLD_RANGE_NOT_HONORED"
+                              else:
+                                  prefix=resp.read(65537)
+                                  if len(prefix)>65536:
+                                      raise ValueError("prefix cap exceeded")
+                                  result["file_prefix"]={"bytes":len(prefix),"sha256":hashlib.sha256(prefix).hexdigest(),"gzip_magic":prefix[:2]==b"\x1f\x8b","zip_magic":prefix[:4]==b"PK\x03\x04","content_range":resp.headers.get("Content-Range")}
+                                  result["bounded_public_file_probe"]="PREFIX_ONLY"
+                      except (OSError,ValueError) as exc:
+                          result["probe_error_type"]=type(exc).__name__
+                          if isinstance(exc,urllib.error.HTTPError):
+                              result["probe_http_status"]=exc.code
+              except Exception as exc:
+                  result.update(rendered=False,error_type=type(exc).__name__)
+              finally:
+                  result["blocked_request_count"]=blocked[0]
+                  browser.close()
+          result["limits"]=["Ordinary public EAS option selection only; browser requests after selection blocked; at most one HEAD and 64 KiB range probe of an exact observed same-origin static file URL, no query or redirect.",
+                            "Same-origin GET/HEAD only; third-party and non-read requests blocked, which may affect rendering.",
+                            "A prefix or filename does not establish complete nominal coverage; no credentials, guessed endpoints, full files, or individual records.",
+                            "No new statistical result or scientific gate promotion."]
+          Path("cnbrainqtl_eas_download_contract.json").write_text(json.dumps(result,indent=2,allow_nan=False)+"\n")
+          print(json.dumps(result,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-cnbrainqtl-eas-download-contract
+          path: cnbrainqtl_eas_download_contract.json
+          if-no-files-found: error
