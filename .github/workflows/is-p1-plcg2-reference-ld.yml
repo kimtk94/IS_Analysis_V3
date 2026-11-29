@@ -1,0 +1,113 @@
+name: IS P1 rs7203740 PLCG2 allele resolved reference LD
+on:
+  push:
+    branches: [research/is-rs7203740-plcg2-reference-ld-20261130]
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: a1e73db8beda7c34e7311d58559c5d9ce304c678
+          persist-credentials: false
+      - name: Read two exact sites from indexed Phase3 chr16
+        run: |
+          python3 - <<'PY'
+          import ast,textwrap,csv,hashlib,io,json,math,re,urllib.request,urllib.parse,gzip,struct,zlib
+          from pathlib import Path
+          from collections import Counter
+          out={'status':'HOLD_SOURCE_OR_QC','scientific_validation':False,'formal_coloc':False,'source_revision':'a1e73db8beda7c34e7311d58559c5d9ce304c678'}
+          try:
+              source=Path('.github/workflows/is-rs2767060-phase3-regional-ld-20261128.yml').read_text()
+              block=textwrap.dedent(source.split("python3 - <<'PY'\n",1)[1].split('\n          PY',1)[0])
+              names={'get','sha','http_range','bgzf','index_parse','region_chunks','indexed_query'}
+              funcs=[n for n in ast.parse(block).body if isinstance(n,ast.FunctionDef) and n.name in names]
+              assert {n.name for n in funcs}==names
+              exec(compile(ast.Module(body=funcs,type_ignores=[]),'<pinned-reference-helpers>','exec'))
+              expected={'rs7203740':(81775211,'C','T'),'rs11640696':(81878856,'T','G')}
+              sites={}
+              for rs,(pos,ref,alt) in expected.items():
+                  site={}
+                  for build,host in [('GRCh37','grch37.rest.ensembl.org'),('GRCh38','rest.ensembl.org')]:
+                      raw=get('https://'+host+'/variation/human/'+rs+'?content-type=application/json')
+                      j=json.loads(raw); assert j['name']==rs
+                      matches=[m for m in j['mappings'] if m.get('assembly_name')==build and str(m.get('seq_region_name'))=='16' and m.get('start')==m.get('end') and m.get('strand')==1 and m['allele_string'].split('/')[0]==ref and alt in m['allele_string'].split('/')]
+                      assert len(matches)==1,(rs,build,matches)
+                      m=matches[0]
+                      if build=='GRCh38':assert m['start']==pos
+                      site[build]={'pos':m['start'],'alleles':m['allele_string'],'response_sha256':sha(raw)}
+                  sites[rs]=site
+              out['sites']=sites
+              panelraw=get('https://ftp.1000genomes.ebi.ac.uk/vol1/ftp/release/20130502/integrated_call_samples_v3.20130502.ALL.panel')
+              assert sha(panelraw)=='b4023dc6ee2d62ee89c8d4d347db4d348e65518d66d346574cdae7a4bbd76858'
+              panel={r['sample']:r['pop'] for r in csv.DictReader(io.StringIO(panelraw.decode()),delimiter='\t')}
+              url='https://1000genomes.s3.amazonaws.com/release/20130502/ALL.chr16.phase3_shapeit2_mvncall_integrated_v5a.20130502.genotypes.vcf.gz'
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'Range':'bytes=0-65535','Accept-Encoding':'identity'}),timeout=30) as res:
+                  cr=res.headers.get('Content-Range',''); assert res.status==206 and re.fullmatch(r'bytes 0-65535/\d+',cr)
+                  first=res.read(65537)
+              assert len(first)==65536
+              idx=get(url+'.tbi',20000000)
+              index=index_parse(idx)
+              hdr=b''.join(bgzf(first).values())
+              heads=[l for l in hdr.splitlines() if l.startswith(b'#CHROM\t')]
+              assert len(heads)==1
+              samples=heads[0].decode().split('\t')[9:]
+              assert len(samples)==len(set(samples))==len(panel)==2504 and set(samples)==set(panel)
+              out['reference']={'url':url,'header_sha256':sha(first),'index_sha256':sha(idx),'panel_sha256':sha(panelraw)}
+              calls={}
+              for rs,(_,ref,alt) in expected.items():
+                  pos=sites[rs]['GRCh37']['pos']
+                  raw,transferred=indexed_query(index,url,int(cr.rsplit('/',1)[1]),'16',pos,pos)
+                  matches=[]
+                  for line in raw.splitlines():
+                      r=line.decode().split('\t')
+                      if rs in r[2].split(';') and r[3]==ref and alt in r[4].split(',') and r[6]=='PASS':matches.append(r)
+                  assert len(matches)==1,(rs,len(matches))
+                  r=matches[0]; alleles=[r[3]]+r[4].split(',')
+                  assert all(len(a)==1 and a in 'ACGT' for a in alleles) and len(set(alleles))==len(alleles)
+                  assert len(r)==2513 and r[8].split(':')[0]=='GT'
+                  gt=[]
+                  for v in r[9:]:
+                      x=v.split(':')[0];assert re.fullmatch(r'[0-9]+\|[0-9]+',x)
+                      pair=tuple(map(int,x.split('|')));assert all(k<len(alleles) for k in pair)
+                      gt.append(tuple(alleles[k] for k in pair))
+                  calls[rs]=gt
+                  sites[rs].update(vcf_alleles=alleles,range_sha256=sha(raw),range_bytes=transferred)
+              def corr(x,y):
+                  n=len(x)
+                  if not n:return None
+                  sx=sum(x);sy=sum(y);xx=n*sum(v*v for v in x)-sx*sx;yy=n*sum(v*v for v in y)-sy*sy
+                  if not xx or not yy:return None
+                  return max(-1.,min(1.,(n*sum(a*b for a,b in zip(x,y))-sx*sy)/math.sqrt(xx*yy)))
+              def ld(x,y):
+                  r=corr(x,y)
+                  return {'n':len(x),'r':r,'r2':r*r if r is not None else None}
+              assert ld([0,0,1,1],[1,1,0,0])['r2']==1
+              assert ld([0,0,1,1],[0,1,0,1])['r2']==0
+              pops={'EAS':{'CHB','CHS','JPT','CDX','KHV'},'EUR':{'CEU','GBR','FIN','IBS','TSI'},**{p:{p} for p in ('CHB','CHS','JPT','CDX','KHV','CEU','GBR','FIN','IBS','TSI')}}
+              result={}
+              for pop,labels in pops.items():
+                  ix=[i for i,s in enumerate(samples) if panel[s] in labels]
+                  a=[calls['rs7203740'][i] for i in ix]; b=[calls['rs11640696'][i] for i in ix]
+                  h=[(x,y) for aa,bb in zip(a,b) for x,y in zip(aa,bb)]
+                  keep=[(x,y) for x,y in h if x in 'CT' and y in 'TG']
+                  ind=[(x,y) for x,y in zip(a,b) if all(v in 'CT' for v in x) and all(v in 'TG' for v in y)]
+                  result[pop]={'individuals':len(ix),'anchor_counts':dict(Counter(x for x,y in h)),'lead_counts':dict(Counter(y for x,y in h)),'haplotype_T_vs_nonT_G_vs_nonG':ld([int(x=='T') for x,y in h],[int(y=='G') for x,y in h]),'haplotype_restricted_CT_TG':ld([int(x=='T') for x,y in keep],[int(y=='G') for x,y in keep]),'dosage_T_vs_nonT_G_vs_nonG':ld([x.count('T') for x in a],[y.count('G') for y in b]),'dosage_restricted_CT_TG':ld([x.count('T') for x,y in ind],[y.count('G') for x,y in ind])}
+              assert result['EAS']['individuals']==504 and result['EUR']['individuals']==503
+              out.update(status='DESCRIPTIVE_P1_ALLELE_RESOLVED_REFERENCE_LD_READ',population=result,limits=['Exact reported C/T and T/G pairs; alternative alleles separately counted.','GRCh37/38 Ensembl mapping identity verified; independent chain liftover and reference FASTA not performed.','First chr16 source fingerprint recorded, not prior pinned byte parity.','Phased and dosage LD distinct; external reference, no GWAS-matched LD, causal inference or formal colocalization.'])
+          except Exception as e:
+              out['error']=type(e).__name__+': '+str(e)
+              raise
+          finally:
+              Path('p1-ld.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+              print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-p1-allele-resolved-ld
+          path: p1-ld.json
+          if-no-files-found: error
