@@ -1,0 +1,83 @@
+name: "Oral: Europe PMC OA supplementary archive exact clinical tables"
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/oral-quah-oa-supplement-archive-20261130c.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install openpyxl==3.1.5
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET,math,zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':"ORAL-SUBSITE-08",'prior_run':46296001272,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap=8_000_000):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}),timeout=60) as f:b=f.read(cap+1)
+              if len(b)>cap:raise ValueError('transfer cap')
+              report['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return b
+          def norm(v):return re.sub(r'[^a-z0-9]','',str(v or '').lower())
+          
+          try:
+              import openpyxl
+              b=get('https://ftp.ncbi.nlm.nih.gov/geo/series/GSE188nnn/GSE188737/suppl/GSE188737_metacells.csv.gz','metadata')
+              if hashlib.sha256(b).hexdigest()!='7e71b6c22d4321df50049e3a89069dd2cdafc3c80d32f74100bce81332d939d6':raise ValueError('metadata drift')
+              with gzip.GzipFile(fileobj=io.BytesIO(b)) as f:t=f.read(150_000_001)
+              if len(t)>150_000_000:raise ValueError('metadata cap')
+              rr=list(csv.DictReader(io.StringIO(t.decode('utf-8-sig'))));donors={r['patientID'] for r in rr}
+              if len(rr)!=53459 or len(donors)!=7:raise ValueError('fixed cohort')
+              b=get('https://www.ebi.ac.uk/europepmc/webservices/rest/PMC10042873/supplementaryFiles','oa_archive',80_000_000)
+              z=zipfile.ZipFile(io.BytesIO(b))
+              if len(z.infolist())>300 or sum(x.file_size for x in z.infolist())>250_000_000:raise ValueError('archive cap')
+              names=['41467_2023_37379_MOESM4_ESM.xlsx','41467_2023_37379_MOESM5_ESM.xlsx']
+              oral={'oralcavity','oraltongue','floorofmouth','buccalmucosa','gingiva','hardpalate','alveolarridge','retromolartrigone','oralcavityscc'}
+              nonoral={'oropharynx','hypopharynx','larynx','baseoftongue','tonguebase','tonsil','softpalate','nasopharynx'}
+              idh={'patientid','patient','patientidentifier','patientno','patientnumber','caseid','sampleid','subjectid'}
+              siteh={'tumorsite','tumoursite','subsite','anatomicalsubsite','anatomicalsite','primarysite','primarytumorsite','primarytumoursite','site','siteofprimarytumor','siteofprimarytumour','tumorlocation','tumourlocation','location','anatomicalsubsiteofthetumor'}
+              found=C.defaultdict(set);report['tables']=[]
+              for n in names:
+                  matches=[i for i in z.infolist() if pathlib.PurePosixPath(i.filename).name==n]
+                  if len(matches)!=1 or matches[0].file_size>10_000_000:raise ValueError('exact workbook member')
+                  data=z.read(matches[0]);report['sources'][n]={'bytes':len(data),'sha256':hashlib.sha256(data).hexdigest()}
+                  pinned={'41467_2023_37379_MOESM4_ESM.xlsx':'d80fd4a26809b387fa5074a8b1258934938abe23b24ca4619c5158726023df2a','41467_2023_37379_MOESM5_ESM.xlsx':'4f713f17940e2863bc911eb582f4c1e730302e5b78ed77dee9ddd05551f4e6f7'}
+                  if hashlib.sha256(data).hexdigest()!=pinned[n]:raise ValueError('workbook drift')
+                  w=openpyxl.load_workbook(io.BytesIO(data),read_only=True,data_only=True)
+                  for s in w:
+                      if (s.max_row or 0)>10000 or (s.max_column or 0)>200:raise ValueError('sheet cap')
+                      rows=list(s.values);rec={'source':n,'rows':len(rows),'recognized_header':False,'matched':0}
+                      # Only count known donor identifiers and clinical-field vocabulary; never emit data cells.
+                      rec['exact_donor_cells']=sum(str(v or '').strip() in donors for row in rows for v in row)
+                      rec['clinical_header_tokens']=sorted({k for row in rows[:5] for v in row for k in [norm(v)] if k in idh|siteh or k in {'anatomicalregion','tumoursubsite','tumorsubsite','primarytumorlocation','primarytumourlocation','primarytumor','primarytumour','siteoforigin','subsiteofprimarytumor','diagnosis','tumortype','histology'}})
+                      rec['columns']=s.max_column
+                      for j,r in enumerate(rows[:20]):
+                          h=[norm(x) for x in r];di=[i for i,x in enumerate(h) if x in idh];si=[i for i,x in enumerate(h) if x in siteh]
+                          if len(di)!=1 or len(si)!=1:continue
+                          matched=set();rec['recognized_header']=True
+                          for r in rows[j+1:]:
+                              d=str(r[di[0]] or '').strip()
+                              if d not in donors:continue
+                              val=norm(r[si[0]]);found[d].add('ORAL' if val in oral else 'NONORAL' if val in nonoral else 'AMBIGUOUS');matched.add(d)
+                          rec['matched']=len(matched);break
+                      report['tables'].append(rec)
+              report['cohort']={'primary_oral':sum(found.get(d)=={'ORAL'} for d in donors),'primary_nonoral':sum(found.get(d)=={'NONORAL'} for d in donors),'unresolved':sum(found.get(d) not in ({'ORAL'},{'NONORAL'}) for d in donors)}
+              report['technical_status']='TECHNICAL_PASS_PRIMARY_SUBSITE' if report['cohort']['unresolved']==0 else 'HOLD_PRIMARY_SUBSITE'
+              report['limits']='Primary clinical linkage only, no donor identities or independent replication.'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:150])
+          (out/'result.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-quah-oa-supplement-archive-20261130c
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
