@@ -25,7 +25,7 @@ jobs:
           import pydicom, zipfile, struct, openpyxl, nibabel as nib, numpy as np, tempfile
           out = pathlib.Path("evidence")
           out.mkdir()
-          report = {"task_id":"RAD-MASK-16","prior_run":46303572396,"commit":os.environ["GITHUB_SHA"],
+          report = {"task_id":"RAD-MASK-16","prior_run":46304555286,"commit":os.environ["GITHUB_SHA"],
                     "run_id":os.environ["GITHUB_RUN_ID"],"python":sys.version,
                     "scientific_status":"HOLD_DICOM_REFERENCE_GEOMETRY_AND_POWER","sources":{}}
           def read(url, params, label, post=False):
@@ -181,12 +181,23 @@ jobs:
                       a,b=self.pos,self.pos+n-1
                       headers={"Range":f"bytes={a}-{b}","Accept-Encoding":"identity"}
                       if self.etag:headers["If-Match"]=self.etag
-                      with urllib.request.urlopen(urllib.request.Request(archive,headers=headers),timeout=45) as response:
-                          if response.status!=206 or response.headers.get("Content-Range")!=f"bytes {a}-{b}/{self.size}":raise ValueError("unexpected range")
-                          if self.etag and response.headers.get("ETag")!=self.etag:raise ValueError("archive ETag drift")
-                          raw=response.read(n+1)
-                      if len(raw)!=n:raise ValueError("truncated range")
-                      self.total+=n;self.calls+=1;self.pos+=n
+                      import time
+                      from urllib.error import HTTPError
+                      for attempt in range(3):
+                          if self.total+n>cap or self.calls>=400:raise ValueError("range transfer budget exceeded")
+                          self.calls+=1;self.total+=n
+                          try:
+                              with urllib.request.urlopen(urllib.request.Request(archive,headers=headers),timeout=45) as response:
+                                  if response.status!=206 or response.headers.get("Content-Range")!=f"bytes {a}-{b}/{self.size}":raise ValueError("unexpected range")
+                                  if self.etag and response.headers.get("ETag")!=self.etag:raise ValueError("archive ETag drift")
+                                  raw=response.read(n+1)
+                              if len(raw)!=n:raise ValueError("truncated range")
+                              break
+                          except HTTPError as exc:
+                              self.hashes.append({"offset":a,"length":n,"http_status":exc.code,"attempt":attempt+1})
+                              if exc.code not in (500,502,503,504) or attempt==2:raise
+                              time.sleep(2**(attempt+1))
+                      self.pos+=n
                       self.hashes.append({"offset":a,"length":n,"sha256":hashlib.sha256(raw).hexdigest()})
                       return raw
               rf=RangeFile()
@@ -328,7 +339,7 @@ jobs:
               report["unique_whole_volume_match_cases"]=sum(c["whole_volume_match"]==1 and c["volume_group_failure"]==0 for c in per_case.values())
               report["parse_error_types"]=dict(parse_reasons)
               report["range_readback"]={"bytes_transferred":rf.total,"requests":rf.calls,"ranges":rf.hashes}
-              report.update(technical_status="TECHNICAL_PASS_WHOLE_VOLUME_AUDIT" if matched==len(chosen) and not(conflict or missing or errors) and all(c['volume_groups_complete']==1 and c['volume_group_failure']==0 for c in per_case.values()) else "HOLD_PARTIAL_GEOMETRY_INVENTORY",counts={"matched":matched,"conflicts":conflict,"missing_official_uid":missing,"parse_errors":errors},scientific_status="HOLD_ARTERIAL_NIFTI_VOXEL_LINEAGE")
+              report.update(technical_status="TECHNICAL_PASS_WHOLE_VOLUME_AUDIT" if matched==len(chosen) and not(conflict or missing or errors) and all(c['volume_groups_complete']==1 and c['volume_group_failure']==0 and c['whole_volume_match']==1 for c in per_case.values()) else "HOLD_PARTIAL_GEOMETRY_INVENTORY",counts={"matched":matched,"conflicts":conflict,"missing_official_uid":missing,"parse_errors":errors},scientific_status="HOLD_ARTERIAL_NIFTI_VOXEL_LINEAGE")
               report["limitations"]="Only the fixed sixth case, first five already matched in prior runs; MD5-verified arterial NIfTI archive, representative DICOM in-plane shape, spacing and orientation compatibility only. All slices of unique representative-matching candidates within unchanged 128 MB/400 requests cap. Exact raw or consistently rescaled comparison, no phase timing certainty or pixel export. No complete DICOM ZIP MD5. No patient IDs, UIDs, free-text labels or pixels exported."
           except Exception as exc:
               report.update({"technical_status":"HOLD","scientific_status":"HOLD_SOURCE_OR_MAPPING",
