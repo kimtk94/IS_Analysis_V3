@@ -1,0 +1,66 @@
+name: Muscle RT independent replication power scenarios
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/muscle-rt-replication-power-20261130.yml']
+permissions:
+  contents: read
+jobs:
+  design:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install scipy==1.15.3
+      - run: |
+          python -u - <<'PY'
+          import csv,hashlib,json,os,pathlib,math,statistics
+          from scipy.stats import f,ncf
+          out=pathlib.Path('evidence');out.mkdir()
+          src=pathlib.Path('config/muscle/stage1_seed_loci.tsv').read_bytes()
+          blob=hashlib.sha1(b'blob '+str(len(src)).encode()+b'\0'+src).hexdigest()
+          if blob!='8c4ce76d8cbbfd6f12ff3233c0890bc7b148c690':raise ValueError('pinned seed drift')
+          rows=list(csv.DictReader(src.decode().splitlines(),delimiter='\t'))
+          if len(rows)!=20 or len({r['rsid'] for r in rows})!=20:raise ValueError('seed denominator')
+          alpha=.05/20
+          def power(n,r2):
+              # one tested additive predictor, intercept only; independent individuals
+              if not 0<r2<1 or n<3:raise ValueError('invalid design')
+              crit=f.ppf(1-alpha,1,n-2)
+              return float(ncf.sf(crit,1,n-2,n*r2/(1-r2)))
+          def required(r2,target):
+              lo,hi=3,1000000
+              if power(hi,r2)<target:return None
+              while lo<hi:
+                  mid=(lo+hi)//2
+                  if power(mid,r2)>=target:hi=mid
+                  else:lo=mid+1
+              if lo>3 and not power(lo-1,r2)<target<=power(lo,r2):raise ValueError('power inversion')
+              return lo
+          assert power(1000,.01)>power(100,.01)
+          assert required(.01,.9)>required(.01,.8)
+          results=[]
+          for r in rows:
+              p=float(r['p']);maf=float(r['maf']);pve=float(r['pve_pct'])/100
+              if not 5e-8<p<=1e-5 or not 0<maf<=.5 or not 0<pve<1:raise ValueError('source statistics')
+              for a in (.25,.5,.75,1.):
+                  r2=pve*a*a
+                  results.append({'study':r['study_id'],'rsid':r['rsid'],'phenotype':r['phenotype'],'source_maf':maf,'source_pve':pve,'effect_attenuation':a,'assumed_r2':r2,'n80':required(r2,.8),'n90':required(r2,.9),'power_at_n500':power(500,r2),'power_at_n1000':power(1000,r2)})
+          summary={}
+          for a in (.25,.5,.75,1.):
+              z=[x for x in results if x['effect_attenuation']==a]
+              summary[str(a)]={k:{'min':min(x[k] for x in z),'median':statistics.median(x[k] for x in z),'max':max(x[k] for x in z)} for k in ('n80','n90')}
+          report={'task_id':'MUS-POWER-01','run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'input_sha256':hashlib.sha256(src).hexdigest(),'input_git_blob':blob,'alpha':alpha,'scenarios':len(results),'summary':summary,'rows':results,'technical_status':'TECHNICAL_PASS_CONDITIONAL_POWER','scientific_status':'HOLD_INDEPENDENT_SAME_PHENOTYPE_REPLICATION','limits':'Approximate noncentral F under standardized outcome, fixed predictor information and no covariates or attrition. Effect-scale attenuation squares discovery PVE; discovery-selected estimates likely inflated; no allele frequency transport, independent cohort, LD or causal claim.'}
+          (out/'power.json').write_text(json.dumps(report,indent=2))
+          print(json.dumps({k:v for k,v in report.items() if k!='rows'},indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: muscle-rt-replication-power
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
