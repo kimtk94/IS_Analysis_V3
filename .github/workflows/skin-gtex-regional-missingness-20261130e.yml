@@ -1,0 +1,69 @@
+name: Skin regional missingness and cross-tissue concordance
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/skin-gtex-regional-missingness-20261130e.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install scipy==1.15.3
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import collections as C,hashlib,io,json,math,os,pathlib,subprocess,zipfile
+          from scipy.stats import spearmanr
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':'SKIN-QTL-10','prior_run':46297349881,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD_ANCESTRY_AND_COVERAGE'}
+          def read(aid,digest,member):
+              dest=pathlib.Path(str(aid)+'.zip')
+              url='https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/'+str(aid)+'/zip'
+              subprocess.run(['curl','-fLsS','--max-time','90','--max-filesize','4000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],url,'-o',str(dest)],check=True)
+              b=dest.read_bytes()
+              if hashlib.sha256(b).hexdigest()!=digest:raise ValueError('archive digest mismatch')
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  m=[i for i in z.infolist() if pathlib.PurePosixPath(i.filename).name==member]
+                  if len(m)!=1 or m[0].file_size>10_000_000:raise ValueError('member contract')
+                  return json.loads(z.read(m[0]))
+          try:
+              g0=read(15021902034,'3b5dd9125053116d4a07e38f71ea3010df02d6054b9a67556d08a2b275801702','gwas.json')
+              a=read(15324143190,'9fb5c0eeb684ec29f06cd94bf02f2bb449fcb47bf7daa7ed8891f24fb36ffeb2','qtl-rows.json')
+              b=read(15323958575,'4109d9b7f72e266d8c7f7cb280de486d176eba573842e9560a9f48fc5f062403','qtl-rows.json')
+              g=g0['rows'];anchor='2_108872562_C_T'
+              if g0['region']!=['2',108372562,109372562] or len(g)!=1492 or len(a)!=2849 or len(b)!=2849 or len(set(g)&set(a))!=1072 or len(set(g)&set(b))!=1072:raise ValueError('fixed denominators')
+              if a[anchor]['beta_second']!=.212102 or b[anchor]['beta_second']!=.265162:raise ValueError('anchor drift')
+              common=sorted(set(a)&set(b))
+              report['tissue_variant_overlap']=len(common)
+              report['tissue_sign_concordance']=sum(a[k]['beta_second']*b[k]['beta_second']>0 for k in common)
+              report['tissue_beta_spearman']=float(spearmanr([a[k]['beta_second'] for k in common],[b[k]['beta_second'] for k in common]).statistic)
+              report['tissue_p_spearman']=float(spearmanr([-math.log10(max(a[k]['p'],1e-300)) for k in common],[-math.log10(max(b[k]['p'],1e-300)) for k in common]).statistic)
+              report['bins']=[]
+              for lo in range(108372562,109372563,100000):
+                  hi=min(lo+99999,109372562)
+                  sub=lambda d:{k for k in d if lo<=int(k.split('_')[1])<=hi}
+                  gs,aa,bb=sub(g),sub(a),sub(b)
+                  report['bins'].append({'lo':lo,'hi':hi,'gwas':len(gs),'lower_leg_qtl':len(aa),'suprapubic_qtl':len(bb),'gwas_lower_leg_common':len(gs&aa),'gwas_suprapubic_common':len(gs&bb)})
+              report['unmatched']={}
+              for name,q in [('lower_leg',a),('suprapubic',b)]:
+                  gp={k.split('_')[1] for k in g};qp={k.split('_')[1] for k in q}
+                  report['unmatched'][name]={'gwas_only':len(set(g)-set(q)),'qtl_only':len(set(q)-set(g)),'gwas_only_same_position':sum(k.split('_')[1] in qp for k in set(g)-set(q)),'qtl_only_same_position':sum(k.split('_')[1] in gp for k in set(q)-set(g))}
+              report['technical_status']='TECHNICAL_PASS_PINNED_REGIONAL_MISSINGNESS'
+          except Exception as e:report.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:150])
+          report['limits']='No new selection or changed coverage threshold. Same-coordinate nonmatching alleles are not harmonized. Tissue concordance descriptive with shared GTEx donors and LD, no inference or coloc.'
+          (out/'audit.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: skin-regional-missingness
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
