@@ -1,0 +1,72 @@
+name: hcc-gse14520-independent-design-20261130r
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/hcc-gse14520-independent-design-20261130r.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import hashlib,json,os,pathlib,re,urllib.request,urllib.parse,csv,io,gzip,collections as C
+          out=pathlib.Path('evidence');out.mkdir()
+          def get(url,label,cap):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0'}),timeout=90) as f:b=f.read(cap+1)
+              r['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              if len(b)>cap:raise ValueError('cap')
+              return b
+          r={'task_id':'HCC-EXT-18','prior_run':46305654567,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          try:
+              from html.parser import HTMLParser
+              class Links(HTMLParser):
+                  def __init__(self):super().__init__();self.links=[]
+                  def handle_starttag(self,t,a):
+                      if t=='a':self.links.extend(v for k,v in a if k=='href' and v)
+              base='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE14nnn/GSE14520/'
+              p=Links();p.feed(get(base+'matrix/','listing',2000000).decode())
+              files=sorted({urllib.parse.unquote(v.rsplit('/',1)[-1]) for v in p.links if re.fullmatch(r'GSE14520[^/]*_series_matrix\.txt\.gz',urllib.parse.unquote(v.rsplit('/',1)[-1]))})
+              if not files:raise ValueError('no source matrices')
+              r['platforms']={}
+              for file in files:
+                  # Bound large expression files: only source metadata prefix, not a full-file digest.
+                  req=urllib.request.Request(base+'matrix/'+file,headers={'User-Agent':'public-research-audit/1.0'})
+                  with urllib.request.urlopen(req,timeout=90) as response:
+                      with gzip.GzipFile(fileobj=response) as g:
+                          lines=[];total=0
+                          for line in g:
+                              total+=len(line)
+                              if total>12_000_000:raise ValueError('metadata prefix cap')
+                              if line.startswith(b'!series_matrix_table_begin'):break
+                              lines.append(line)
+                          else:raise ValueError('matrix boundary')
+                  prefix=b''.join(lines);r['sources'][file+'_decompressed_metadata_prefix']={'bytes':len(prefix),'sha256':hashlib.sha256(prefix).hexdigest()}
+                  m=[next(csv.reader([l],delimiter='\t')) for l in prefix.decode('utf-8-sig').splitlines() if l.startswith('!Sample_')]
+                  ids=next(x[1:] for x in m if x[0]=='!Sample_geo_accession')
+                  if len(ids)!=len(set(ids)):raise ValueError('duplicate accession')
+                  fields=C.defaultdict(C.Counter)
+                  for a in m:
+                      if a[0]!='!Sample_characteristics_ch1':continue
+                      for v in a[1:]:
+                          k,s,x=v.partition(':')
+                          if s:fields[k.strip().lower()][x.strip().lower()]+=1
+                  r['platforms'][file]={'samples':len(ids),'attribute_keys':{k:{'coverage':sum(v.values()),'distinct':len(v)} for k,v in fields.items()},'tissue_label_counts':{k:dict(v) for k,v in fields.items() if k in {'tissue','tumor','tissue type','sample type','disease state','disease status'}}}
+              r['technical_status']='TECHNICAL_PASS_INDEPENDENT_CANDIDATE_DESIGN'
+              r['limits']='Official matrix metadata prefix only, no whole compressed file digest, donor pairing, independent cohort certification, probe mapping or effect estimate.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:160])
+          (out/'result.json').write_text(json.dumps(r,indent=2));print(json.dumps(r,indent=2))
+          if r['technical_status'].startswith('HOLD'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hcc-gse14520-independent-design-20261130r
+          path: evidence/result.json
+          if-no-files-found: error
+          retention-days: 30
