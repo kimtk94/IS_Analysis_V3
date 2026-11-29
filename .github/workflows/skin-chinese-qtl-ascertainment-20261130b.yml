@@ -1,0 +1,71 @@
+name: "Skin: Chinese QTL ascertainment and identifier namespace"
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/skin-chinese-qtl-ascertainment-20261130b.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':"SKIN-QTL-07",'prior_run':46294738204,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap=8_000_000,payload=None,headers=None):
+              h={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}
+              if payload is not None:h['Content-Type']='application/json'
+              if headers:h.update(headers)
+              req=urllib.request.Request(url,data=json.dumps(payload).encode() if payload is not None else None,headers=h)
+              with urllib.request.urlopen(req,timeout=60) as f:b=f.read(cap+1)
+              if len(b)>cap:raise ValueError('source transfer cap')
+              report['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return b
+          def norm(v):return re.sub(r'[^a-z0-9]','',str(v or '').lower())
+          
+          try:
+              files=[('skin eQTL summary statistics.txt',70906052,'caca80b5a56f3fd9ceeb3b03b9b4cc07','165264e5ef824098f70249261836eb40f08c9e0d99cecde3c257902ee60ca28c'),('skin pQTL summary statistics.txt',8085897,'5ed66ce34705c8aeff36b68162c73b64','03084fb65d91708fbc3588076a4a25b94b19adff36079e87aa72344f11ee8b6a')]
+              report['namespace']={}
+              for name,n,m,h in files:
+                  b=get('https://zenodo.org/records/19638349/files/'+urllib.parse.quote(name)+'?download=1',name,n)
+                  if len(b)!=n or hashlib.md5(b).hexdigest()!=m or hashlib.sha256(b).hexdigest()!=h:raise ValueError('publisher file drift')
+                  reader=csv.DictReader(io.StringIO(b.decode('utf-8-sig')),delimiter='\t')
+                  if not {'gene_id','variant_id','pval_nominal'}<=set(reader.fieldnames or []):raise ValueError('schema')
+                  g=C.Counter();v=C.Counter();genes=set();rows=0;maxp=0.;above=0
+                  for r in reader:
+                      rows+=1;gid=r['gene_id'].strip();vid=r['variant_id'].strip();genes.add(gid)
+                      g['ensembl_versioned' if re.fullmatch(r'ENSG[0-9]+\.[0-9]+',gid) else 'ensembl' if re.fullmatch(r'ENSG[0-9]+',gid) else 'numeric' if gid.isdecimal() else 'symbol_like' if re.fullmatch(r'[A-Za-z][A-Za-z0-9.-]*',gid) else 'other']+=1
+                      v['rsid' if re.fullmatch(r'rs[0-9]+',vid) else 'coordinate_like' if re.match(r'(?:chr)?[0-9XY]+[:_][0-9]+[:_]',vid) else 'other']+=1
+                      p=float(r['pval_nominal'])
+                      if not 0<=p<=1:raise ValueError('p range')
+                      maxp=max(maxp,p);above+=p>.05
+                  report['namespace'][name]={'rows':rows,'distinct_gene_ids':len(genes),'gene_formats':dict(g),'variant_formats':dict(v),'max_nominal_p':maxp,'rows_p_gt_0_05':above,'exact_gcc2_symbol_present':'GCC2' in genes}
+                  del b,reader,genes
+              b=get('https://www.ebi.ac.uk/europepmc/webservices/rest/PMC13578292/fullTextXML','original_paper',20_000_000)
+              if b'19638349' not in b or b'76575-4' not in b:raise ValueError('paper identity')
+              doc=ET.fromstring(b)
+              report['method_section_candidates']=[]
+              for s in doc.iter('sec'):
+                  title=' '.join(s.find('title').itertext()) if s.find('title') is not None else ''
+                  if re.search(r'qtl|data availability',title,re.I):
+                      t=' '.join(' '.join(p.itertext()) for p in s.findall('p')).lower()
+                      report['method_section_candidates'].append({'title':title[:150],'nominal_mentioned':'nominal' in t,'significant_mentioned':'significant' in t,'permutation_mentioned':'permutation' in t,'fdr_mentioned':'fdr' in t or 'false discovery' in t})
+              report['technical_status']='TECHNICAL_PASS_NAMESPACE_AND_ASCERTAINMENT_AUDIT'
+              report['limits']='P-value distributions and source method keyword inventory are descriptive; not proof of complete nominal denominator or genome build.'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:150])
+          (out/'result.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: skin-chinese-qtl-ascertainment-20261130b
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
