@@ -1,0 +1,82 @@
+name: Oral S1 S2 exact donor bridge
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/oral-s1-s2-donor-bridge-20261130p.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install openpyxl==3.1.5
+      - run: |
+          python -u - <<'PY'
+          import csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,zipfile,collections as C
+          import openpyxl
+          out=pathlib.Path('evidence');out.mkdir()
+          r={'task_id':'ORAL-EXT-21','prior_run':46304575034,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD_DONOR_CELL_MAPPING','sources':{}}
+          def get(url,label,cap):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0'}),timeout=90) as f:b=f.read(cap+1)
+              r['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              if len(b)>cap:raise ValueError('cap')
+              return b
+          def norm(x):return re.sub('[^a-z0-9]','',str(x or '').lower())
+          try:
+              b=get('https://ftp.ncbi.nlm.nih.gov/geo/series/GSE198nnn/GSE198315/matrix/GSE198315_series_matrix.txt.gz','geo',1_000_000)
+              if r['sources']['geo']['sha256']!='0c1fc954d1abc4d942a2e1facb8dc0c32f8bfbc5268db377d0b51e6ce1086339':raise ValueError('matrix drift')
+              meta=[next(csv.reader([l],delimiter='\t')) for l in gzip.decompress(b).decode().splitlines() if l.startswith('!Sample_')]
+              gsm=next(x[1:] for x in meta if x[0]=='!Sample_geo_accession');titles=next(x[1:] for x in meta if x[0]=='!Sample_title')
+              if len(gsm)!=36 or len(set(gsm))!=36 or len(set(titles))!=36:raise ValueError('cohort')
+              mapping={v:k for k in gsm for v in [k]}
+              for k,v in zip(gsm,titles):
+                  if v in mapping and mapping[v]!=k:raise ValueError('ambiguous sample key')
+                  mapping[v]=k
+              b=get('https://www.ebi.ac.uk/europepmc/webservices/rest/PMC12496189/supplementaryFiles','author_supplement',60_000_000)
+              tables={}
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  for file,sheet in [('mmc2.xlsx','Table S1'),('mmc3.xlsx','Table S2')]:
+                      matches=[m for m in z.infolist() if pathlib.PurePosixPath(m.filename).name==file and m.file_size<=15_000_000]
+                      if len(matches)!=1:raise ValueError('fixed member')
+                      raw=z.read(matches[0]);r['sources'][file]={'bytes':len(raw),'sha256':hashlib.sha256(raw).hexdigest()}
+                      with zipfile.ZipFile(io.BytesIO(raw)) as w:
+                          if sum(x.file_size for x in w.infolist())>100_000_000:raise ValueError('expansion')
+                      w=openpyxl.load_workbook(io.BytesIO(raw),read_only=True,data_only=True);s=w[sheet];it=iter(s.values);next(it);h=[str(v or '').strip() for v in next(it)];rows=list(it)
+                      if len(rows)>1000 or len(h)>50:raise ValueError('bounds')
+                      tables[file]=(h,rows)
+              h1,a=tables['mmc2.xlsx'];h2,b=tables['mmc3.xlsx']
+              r['headers']={'S1':h1,'S2':h2}
+              d=[i for i,x in enumerate(h1) if norm(x) in {'donor','donorid','patient','patientid','subject','subjectid','participantid'}]
+              s=[i for i,x in enumerate(h2) if norm(x) in {'sample','sampleid','samplename','sampleaccession','gsm','geoaccession','geosample','sampletitle'}]
+              if len(d)!=1 or len(s)!=1:raise ValueError('explicit headers')
+              def val(x):return str(x).strip() if x is not None else ''
+              linked={mapping[val(x[s[0]])]:x for x in b if val(x[s[0]]) in mapping}
+              if len(linked)!=36:raise ValueError('S2 linkage')
+              r['candidate_bridges']=[]
+              # Exact same normalized column label only. No donor inference from substrings or row order.
+              for i,k in enumerate(h1):
+                  for j,l in enumerate(h2):
+                      if not norm(k) or norm(k)!=norm(l):continue
+                      lookup=C.defaultdict(set)
+                      for row in a:
+                          if val(row[i]) and val(row[d[0]]):lookup[val(row[i])].add(val(row[d[0]]))
+                      hits=[lookup.get(val(x[j]),set()) for x in linked.values()]
+                      r['candidate_bridges'].append({'header':k,'matched_unique':sum(len(v)==1 for v in hits),'ambiguous':sum(len(v)>1 for v in hits),'unmatched':sum(not v for v in hits),'distinct_donors':len(set().union(*[v for v in hits if len(v)==1]))})
+              r['complete_candidate_bridges']=sum(x['matched_unique']==36 and not x['ambiguous'] for x in r['candidate_bridges'])
+              r['technical_status']='TECHNICAL_PASS_EXACT_BRIDGE_AUDIT'
+              r['limits']='Same-header exact value bridge candidates only, no identifiers exported, no inferred donor pairing or cell annotation. Complete candidate still requires semantics verification.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:150])
+          (out/'result.json').write_text(json.dumps(r,indent=2));print(json.dumps(r,indent=2))
+          if r['technical_status'].startswith('HOLD'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-s1-s2-donor-bridge-20261130p
+          path: evidence/result.json
+          if-no-files-found: error
+          retention-days: 30
