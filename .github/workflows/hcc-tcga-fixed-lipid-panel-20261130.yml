@@ -19,7 +19,7 @@ jobs:
       - name: Exact GDC paired RNA validation, fixed eight genes
         run: |
           python - <<'PY'
-          import collections, concurrent.futures, csv, hashlib, io, json, math, os, pathlib, statistics, sys, urllib.request
+          import collections, concurrent.futures, csv, hashlib, io, json, math, os, pathlib, statistics, sys, time, http.client, urllib.error, urllib.request
           genes=("SOAT1","HMGCR","SQLE","LDLR","FASN","ACACA","ACLY","SREBF2")
           root=pathlib.Path("evidence");root.mkdir()
           report={"task_id":"HCC-TCGA-LIPID-8-01","commit":os.environ["GITHUB_SHA"],"run_id":os.environ["GITHUB_RUN_ID"],"python":sys.version,"genes":genes,"sources":{},"scientific_status":"HOLD_PROTEIN_ALIQUOT_NOVELTY_AND_INDEPENDENCE"}
@@ -70,7 +70,18 @@ jobs:
               if len(pairs)<20 or unresolved:raise ValueError("predeclared complete mapping and >=20 unique pairs required")
               if total>1_000_000_000 or any(f["file_size"]>15_000_000 for f in selected):raise ValueError("resource cap")
               def read_file(f):
-                  with urllib.request.urlopen("https://api.gdc.cancer.gov/data/"+f["file_id"],timeout=90) as r:raw=r.read(15_000_001)
+                  for attempt in range(3):
+                      try:
+                          with urllib.request.urlopen("https://api.gdc.cancer.gov/data/"+f["file_id"],timeout=90) as r:raw=r.read(15_000_001)
+                          break
+                      except urllib.error.HTTPError as e:
+                          if e.code not in (429,500,502,503,504) or attempt==2:raise
+                          retry=e.headers.get("Retry-After","")
+                          if e.code==429 and (not retry.isdigit() or int(retry)>60):raise
+                          time.sleep(max(5*(2**attempt),int(retry) if retry.isdigit() else 0))
+                      except (http.client.RemoteDisconnected, TimeoutError, ConnectionResetError, urllib.error.URLError):
+                          if attempt==2:raise
+                          time.sleep(5*(2**attempt))
                   if len(raw)!=f["file_size"] or hashlib.md5(raw).hexdigest()!=f["md5sum"]:raise ValueError("GDC file size/MD5 mismatch")
                   lines=[s for s in raw.decode("utf-8").splitlines() if not s.startswith("#")]
                   reader=csv.DictReader(lines,delimiter="\t")
@@ -85,7 +96,7 @@ jobs:
                           values[g]=(row["gene_id"],math.log2(v+1))
                   if set(values)!=set(genes):raise ValueError("missing fixed gene")
                   return values,hashlib.sha256(raw).hexdigest()
-              with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+              with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
                   outputs=list(pool.map(read_file,selected))
               for g in genes:
                   if len({v[g][0] for v,h in outputs})!=1:raise ValueError("gene annotation identity differs")
