@@ -1,0 +1,148 @@
+name: HCC original GCT file-level mapping
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/hcc-original-gct-file-join-20261130.yml'
+permissions:
+  contents: read
+jobs:
+  gct:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        study: [PDC000198, PDC000199]
+    env:
+      STUDY: ${{ matrix.study }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify original public GCT and exact embedded column identities
+        run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,json,os,pathlib,re,tempfile,urllib.request,urllib.error
+          study=os.environ["STUDY"]
+          out=pathlib.Path("evidence");out.mkdir(exist_ok=True)
+          report={"task_id":"HCC-GCT-JOIN-06","study":study,"run_id":os.environ["GITHUB_RUN_ID"],"commit":os.environ["GITHUB_SHA"],"sources":{},"scientific_status":"HOLD_RNA_JOIN_AND_BIOLOGICAL_VALIDATION"}
+          def query(q,key):
+              req=urllib.request.Request("https://pdc.cancer.gov/graphql",data=json.dumps({"query":q}).encode(),headers={"Content-Type":"application/json","User-Agent":"HCC-original-GCT/1.0"})
+              with urllib.request.urlopen(req,timeout=90) as f: raw=f.read(20000001)
+              if len(raw)>20000000: raise ValueError("API cap")
+              report["sources"][key]={"sha256":hashlib.sha256(raw).hexdigest(),"query_sha256":hashlib.sha256(q.encode()).hexdigest(),"bytes":len(raw)}
+              d=json.loads(raw)
+              if d.get("errors"): raise ValueError("GraphQL error "+key)
+              return d["data"]
+          def parse_gct(f):
+              rd=csv.reader(f,delimiter="\t")
+              version=next(rd)[0];dims=list(map(int,next(rd)))
+              if version=="#1.3" and len(dims)==4: nr,nc,rmeta,cmeta=dims
+              elif version=="#1.2" and len(dims)==2: nr,nc=dims;rmeta=1;cmeta=0
+              else: raise ValueError("unsupported GCT version")
+              if not 0<nr<=200000 or not 0<nc<=2000 or not 0<=rmeta<=100 or not 0<=cmeta<=100: raise ValueError("GCT dimensions")
+              head=next(rd);width=1+rmeta+nc
+              if len(head)!=width: raise ValueError("GCT header width")
+              cols=head[1+rmeta:]; meta={}
+              if any(not x for x in cols) or len(set(cols))!=nc: raise ValueError("duplicate GCT column")
+              for _ in range(cmeta):
+                  row=next(rd)
+                  if len(row)!=width or row[0] in meta: raise ValueError("GCT column metadata")
+                  meta[row[0]]=row[1+rmeta:]
+              n=0;seen=set();duplicate_features=0
+              for row in rd:
+                  if len(row)!=width: raise ValueError("GCT row width")
+                  n+=1
+                  if row[0] in seen: duplicate_features+=1
+                  seen.add(row[0])
+                  if n>nr: raise ValueError("GCT excess rows")
+              if n!=nr: raise ValueError("GCT truncated rows")
+              return version,nr,cols,meta,duplicate_features
+          import io
+          assert parse_gct(io.StringIO("#1.3\n1\t1\t0\t1\nid\tA\naliquot_id\tU\ng\t1\n"))[2]==["A"]
+          try:
+              s=query('query { study(pdc_study_id:"'+study+'"){study_id pdc_study_id study_name}}',"study")["study"]
+              if isinstance(s,dict): s=[s]
+              if len(s)!=1 or s[0]["pdc_study_id"]!=study: raise ValueError("study identity")
+              uid=s[0]["study_id"];report["study_uuid"]=uid
+              found={}; inventory=C.Counter(); seen=set(); total=None
+              # The filtered GCT/gct calls in attempt 1 returned empty. Enumerate actual file names regardless of format.
+              for off in range(0,30000,500):
+                  q='query { getPaginatedFiles(study_id:"'+uid+'" offset:'+str(off)+' limit:500){total files{study_id pdc_study_id file_id file_name file_type file_format data_category md5sum}}}'
+                  page=query(q,"manifest_all_"+str(off))["getPaginatedFiles"]
+                  n=int(page["total"])
+                  if total is None: total=n
+                  if n!=total or not 0<n<=30000: raise ValueError("full manifest denominator or cap")
+                  for f in page["files"]:
+                      if f["study_id"]!=uid or f["pdc_study_id"]!=study or f["file_id"] in seen: raise ValueError("cross-study or duplicate manifest")
+                      seen.add(f["file_id"])
+                      inventory[(str(f["file_format"]),str(f["data_category"]))]+=1
+                      if re.search(r"\\.gct(?:\\.gz)?$",f["file_name"],re.I): found[f["file_id"]]=f
+                  if off+500>=total: break
+              if len(seen)!=total: raise ValueError("incomplete full manifest")
+              report["manifest_counts"]={"total":total,"format_category":[{"format":k[0],"category":k[1],"files":v} for k,v in sorted(inventory.items())]}
+              report["candidate_gct_files"]=list(found.values())
+              if not found: raise ValueError("no GCT filename in complete official manifest")
+              if len(found)>8: raise ValueError("too many GCT candidates; explicit selection needed")
+              # Select only a uniquely identified full study matrix; ambiguity remains HOLD.
+              candidates=[f for f in found.values() if not re.search(r"raw|peptide|fraction|plex[0-9]",f["file_name"],re.I)]
+              if len(candidates)!=1: raise ValueError("no unique study GCT candidate")
+              f=candidates[0];fid=f["file_id"];name=f["file_name"]
+              q='query { filesPerStudy(study_id:"'+uid+'" file_name:'+json.dumps(name)+' offset:0 limit:10){study_id pdc_study_id file_id file_name file_size md5sum signedUrl{url}}}'
+              entries=query(q,"download_manifest")["filesPerStudy"]
+              exact=[e for e in entries if e["file_id"]==fid and e["file_name"]==name and e["study_id"]==uid and e["pdc_study_id"]==study]
+              if len(exact)!=1: raise ValueError("download identity")
+              e=exact[0];size=int(e["file_size"]);md5=e["md5sum"]
+              if not 0<size<=500000000 or md5!=f["md5sum"] or not re.fullmatch(r"[0-9a-f]{32}",md5): raise ValueError("file size or checksum gate")
+              urls=e["signedUrl"];urls=[urls] if isinstance(urls,dict) else urls
+              if len(urls)!=1 or not urls[0]["url"].startswith("https://"): raise ValueError("public download URL unavailable")
+              # No signed URL or patient identifiers in logs or artifacts.
+              with tempfile.TemporaryDirectory() as tmp:
+                  p=pathlib.Path(tmp)/"original.gct"
+                  a,b=hashlib.md5(),hashlib.sha256();n=0
+                  with urllib.request.urlopen(urls[0]["url"],timeout=120) as src,p.open("wb") as dst:
+                      while chunk:=src.read(1024*1024):
+                          n+=len(chunk)
+                          if n>size: raise ValueError("file transfer cap")
+                          a.update(chunk);b.update(chunk);dst.write(chunk)
+                  if n!=size or a.hexdigest()!=md5: raise ValueError("original GCT MD5 mismatch")
+                  report["original_file"]={"file_id":fid,"file_name":name,"bytes":n,"md5":md5,"sha256":b.hexdigest()}
+                  opener=gzip.open if name.lower().endswith(".gz") else open
+                  with opener(p,"rt",encoding="utf-8-sig",newline="") as fh: version,nr,cols,meta,dup=parse_gct(fh)
+              report["gct"]={"version":version,"rows":nr,"columns":len(cols),"column_metadata_fields":list(meta),"duplicate_feature_ids":dup,"column_set_sha256":hashlib.sha256(json.dumps(sorted(cols)).encode()).hexdigest()}
+              q='query { fileMetadata(file_id:"'+fid+'"){file_name file_size md5sum aliquots{aliquot_id aliquot_submitter_id sample_id sample_submitter_id case_id case_submitter_id}}}'
+              m=query(q,"file_aliquots")["fileMetadata"]
+              if len(m)!=1 or m[0]["file_name"]!=name or m[0]["md5sum"]!=md5: raise ValueError("file metadata identity")
+              aliases=C.defaultdict(set);parents=C.defaultdict(set)
+              for a in m[0]["aliquots"]:
+                  k=a["aliquot_id"]
+                  for v in (k,a["aliquot_submitter_id"],k+":"+a["aliquot_submitter_id"]):
+                      if v: aliases[v].add(k)
+                  if a.get("case_id") and a.get("sample_id"): parents[k].add((a["case_id"],a["sample_id"]))
+              report["file_aliquots"]=len(parents)
+              fields={k:v for k,v in meta.items() if k.lower() in {"aliquot_id","aliquot_submitter_id"}}
+              matches=[];conflicts=0
+              for i,col in enumerate(cols):
+                  hit=aliases.get(col,set())
+                  if len(hit)!=1 or any(aliases.get(values[i],set())!=hit for values in fields.values()): conflicts+=1;continue
+                  aid=next(iter(hit))
+                  if len(parents.get(aid,set()))!=1: conflicts+=1;continue
+                  matches.append(aid)
+              report["mapping"]={"exact_columns":len(matches),"unresolved":conflicts,"unique_aliquots":len(set(matches))}
+              report["technical_status"]="TECHNICAL_PASS_ORIGINAL_GCT_FILE_JOIN" if len(matches)==len(cols)==len(set(matches)) else "HOLD_ORIGINAL_GCT_COLUMN_MAPPING"
+          except Exception as e:
+              report.update(technical_status="HOLD_SOURCE_OR_GCT",error_type=type(e).__name__,error_code=getattr(e,"code",None))
+              if isinstance(e,ValueError): report["reason"]=str(e)[:180]
+          report["limits"]="File inventory and actual original GCT only, not regenerated quantDataMatrix. Exact file-scoped aliquot/case/sample links only; no biological inference, no signed URLs, no patient identifiers or expression exported."
+          (out/"gct.json").write_text(json.dumps(report,indent=2,sort_keys=True))
+          print(json.dumps(report,indent=2,sort_keys=True))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hcc-original-gct-${{ matrix.study }}
+          path: evidence/gct.json
+          if-no-files-found: error
+          retention-days: 30
