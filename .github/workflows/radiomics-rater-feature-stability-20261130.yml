@@ -1,0 +1,166 @@
+name: Radiomics paired rater feature stability
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/radiomics-rater-feature-stability-20261130.yml'
+permissions:
+  contents: read
+jobs:
+  geometry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - run: python -m pip install numpy==1.26.4 nibabel==5.3.2 openpyxl==3.1.5 scipy==1.13.1 SimpleITK==2.4.1 PyWavelets==1.6.0 pykwalify==1.8.0 six==1.17.0 setuptools==69.5.1 wheel==0.43.0
+      - run: python -m pip install --no-build-isolation pyradiomics==3.0.1
+      - name: Quantify fixed PyRadiomics features between raters
+        run: |
+          python -u - <<'PY'
+          import collections, hashlib, json, os, pathlib, re, sys, tempfile, urllib.request, zipfile
+          import nibabel as nib
+          import numpy as np
+          import openpyxl
+          import radiomics, SimpleITK as sitk
+          from radiomics import featureextractor
+          root=pathlib.Path("evidence")
+          root.mkdir(exist_ok=True)
+          result={"task_id":"RAD-MASK-04","run_id":os.environ["GITHUB_RUN_ID"],"commit":os.environ["GITHUB_SHA"],"sources":{},"scientific_status":"HOLD_DICOM_LINEAGE_AND_CLINICAL_VALIDATION","python":sys.version,"numpy":np.__version__,"nibabel":nib.__version__}
+          def get(name, md5, limit, dest):
+              url="https://zenodo.org/records/8179129/files/"+name+"?download=1"
+              a,b=hashlib.md5(),hashlib.sha256()
+              size=0
+              with urllib.request.urlopen(urllib.request.Request(url,headers={"User-Agent":"research-mask-qc/1.0"}),timeout=90) as response, open(dest,"wb") as f:
+                  while chunk:=response.read(1024*1024):
+                      size+=len(chunk)
+                      if size>limit: raise ValueError("source size cap")
+                      a.update(chunk); b.update(chunk); f.write(chunk)
+              if a.hexdigest()!=md5: raise ValueError("publisher MD5 mismatch")
+              result["sources"][name]={"bytes":size,"md5":a.hexdigest(),"sha256":b.hexdigest(),"url":url}
+          def geom(a,b):
+              return a.shape==b.shape and len(a.shape)==3 and np.isfinite(a.affine).all() and np.isfinite(b.affine).all() and np.allclose(a.affine,b.affine,rtol=0,atol=1e-4)
+          def binary(a):
+              v=np.asarray(a.dataobj)
+              if not np.isfinite(v).all() or not np.all((v==0)|(v==1)) or not np.any(v): return None
+              return v.astype(bool)
+          def dice(a,b):
+              return 2*np.count_nonzero(a & b)/(np.count_nonzero(a)+np.count_nonzero(b))
+          def icc(a):
+              a=np.asarray(a,dtype=float)
+              n,k=a.shape
+              if n<3 or k!=2 or not np.isfinite(a).all(): return None
+              mean=a.mean()
+              msr=k*np.sum((a.mean(1)-mean)**2)/(n-1)
+              msc=n*np.sum((a.mean(0)-mean)**2)/(k-1)
+              mse=np.sum((a-a.mean(1)[:,None]-a.mean(0)[None,:]+mean)**2)/((n-1)*(k-1))
+              den=msr+(k-1)*mse+k*(msc-mse)/n
+              return float((msr-mse)/den) if den>0 else None
+          assert abs(icc([[1,1],[2,2],[3,3]])-1)<1e-12
+          assert icc([[1,1],[1,1],[1,1]]) is None
+          selected={"shape":["VoxelVolume","Sphericity"],"firstorder":["Mean","Median","10Percentile","90Percentile"]}
+          keys=[f"original_{c}_{f}" for c,features in selected.items() for f in features]
+          ex=featureextractor.RadiomicsFeatureExtractor(binWidth=25,normalize=False,geometryTolerance=1e-4,minimumROIDimensions=2)
+          ex.disableAllFeatures()
+          ex.enableFeaturesByName(**selected)
+          result["radiomics_settings"]={"version":radiomics.__version__,"SimpleITK":sitk.Version_VersionString(),"features":keys,"normalize":False,"binWidth":25,"ICC":"two-way random single-measure absolute agreement ICC(A,1)","seed":20261130}
+          a=nib.Nifti1Image(np.zeros((2,2,2),dtype=np.uint8),np.eye(4))
+          assert geom(a,a) and binary(a) is None
+          assert dice(np.array([True,False]),np.array([True,True]))==2/3
+          try:
+              with tempfile.TemporaryDirectory() as tmp:
+                  tmp=pathlib.Path(tmp)
+                  meta=tmp/"meta.xlsx"; archive=tmp/"data.zip"
+                  get("LiverHccSeg_MetaData.xlsx","37806f09955aa198ab8e50e0e2929da7",1000000,meta)
+                  book=openpyxl.load_workbook(meta,read_only=True,data_only=True)
+                  ids={str(row[0]).strip() for row in book.worksheets[0].iter_rows(values_only=True) if row and re.fullmatch(r"TCGA-[A-Z0-9]{2}-[A-Z0-9]{4}",str(row[0]).strip())}
+                  if len(ids)!=17: raise ValueError("previous exact workbook denominator changed")
+                  get("nifti_and_segms.zip","4382ae1301b68ab60c05de306a1e43ec",1100000000,archive)
+                  counts=collections.Counter(); dsc=[]; per_case=collections.defaultdict(list); features=collections.defaultdict(lambda:collections.defaultdict(list))
+                  with zipfile.ZipFile(archive) as z:
+                      files=collections.defaultdict(dict)
+                      if sum(x.file_size for x in z.infolist())>5000000000: raise ValueError("uncompressed archive cap")
+                      for info in z.infolist():
+                          if info.is_dir(): continue
+                          p=pathlib.PurePosixPath(info.filename)
+                          matches=[x for x in p.parts[:-1] if x in ids]
+                          if len(matches)!=1: continue
+                          key=(matches[0],str(p.parent))
+                          if p.name in files[key]: raise ValueError("duplicate archive path")
+                          files[key][p.name]=info
+                      counts["metadata_cases"]=len(ids)
+                      counts["archive_linked_cases"]=len({k[0] for k in files})
+                      counts["arterial_cases"]=len({k[0] for k,v in files.items() if "art.nii.gz" in v})
+                      def load(info, slot):
+                          if info.file_size>250000000: raise ValueError("member cap")
+                          path=tmp/(slot+".nii.gz")
+                          with z.open(info) as src, open(path,"wb") as dst:
+                              while chunk:=src.read(1024*1024): dst.write(chunk)
+                          image=nib.load(path)
+                          if len(image.shape)!=3 or np.prod(image.shape)>80000000: raise ValueError("image dimension cap")
+                          return image
+                      for (case,folder), members in files.items():
+                          if "art.nii.gz" not in members: continue
+                          lesions=collections.defaultdict(dict)
+                          for name,info in members.items():
+                              m=re.fullmatch(r"rater([12])_tumor([0-9]+)\.nii\.gz",name)
+                              if m: lesions[m[2]][m[1]]=info
+                          if not lesions: continue
+                          counts["arterial_folders_with_tumor"]+=1
+                          image=load(members["art.nii.gz"],"image")
+                          for raters in lesions.values():
+                              counts["tumor_roi_candidates"]+=1
+                              if set(raters)!={"1","2"}:
+                                  counts["missing_rater"]+=1
+                                  continue
+                              masks=[load(raters[k],"mask"+k) for k in ("1","2")]
+                              if not all(geom(image,m) for m in masks):
+                                  counts["geometry_mismatch"]+=1
+                                  continue
+                              v=[binary(m) for m in masks]
+                              if any(x is None for x in v):
+                                  counts["nonbinary_empty_or_nonfinite"]+=1
+                                  continue
+                              counts["valid_paired_roi"]+=1
+                              per_case[case].append(dice(*v))
+                              try:
+                                  vals=[ex.execute(str(tmp/"image.nii.gz"),str(tmp/("mask"+k+".nii.gz")),label=1) for k in ("1","2")]
+                                  for key in keys:
+                                      pair=[float(x[key]) for x in vals]
+                                      if np.isfinite(pair).all(): features[key][case].append(pair)
+                                      else: counts["nonfinite_feature_pairs"]+=1
+                                  counts["extracted_roi"]+=1
+                              except Exception as exc:
+                                  counts["extraction_failed_roi"]+=1
+                                  result.setdefault("extraction_error_types",{}).setdefault(type(exc).__name__,0)
+                                  result["extraction_error_types"][type(exc).__name__]+=1
+                      counts["cases_with_valid_paired_roi"]=len(per_case)
+                      dsc=[float(np.mean(v)) for v in per_case.values()]
+                  result["counts"]=dict(counts)
+                  result["case_weighted_dice_summary"]={"n":len(dsc),"median":float(np.median(dsc)) if dsc else None,"min":min(dsc) if dsc else None,"max":max(dsc) if dsc else None}
+                  result["features"]={}
+                  rng=np.random.default_rng(20261130)
+                  for key in keys:
+                      # Equal weight per patient; average each rater's values across that patient's matched lesions.
+                      pairs=np.array([np.mean(features[key][case],axis=0) for case in sorted(features[key])])
+                      val=icc(pairs) if len(pairs)>=3 else None
+                      boots=[] if val is None else [icc(pairs[rng.integers(0,len(pairs),len(pairs))]) for _ in range(2000)]
+                      finite=[x for x in boots if x is not None and np.isfinite(x)]
+                      result["features"][key]={"n_cases":len(pairs),"icc_a1":val,"bootstrap_95_ci":np.quantile(finite,[.025,.975]).tolist() if len(finite)>=1900 else None,"valid_bootstraps":len(finite),"icc_ge_075_descriptive":val>=.75 if val is not None else None}
+                  result["technical_status"]="TECHNICAL_PASS_FEATURE_RELIABILITY" if counts["archive_linked_cases"]==17 and counts["valid_paired_roi"]==16 and counts["extracted_roi"]==16 and all(x["n_cases"]==14 and x["icc_a1"] is not None for x in result["features"].values()) else "HOLD_INCOMPLETE_FEATURE_EXTRACTION"
+          except Exception as exc:
+              result["technical_status"]="HOLD_SOURCE_OR_GEOMETRY_QC"
+              result["error_type"]=type(exc).__name__
+          result["limitations"]="Exact workbook ID to author archive path only; #383 previously linked 17 IDs to MRI/RNA. No DICOM UID lineage, clinical endpoint or predictive model. Fixed six features only, arterial MRI intensity not standardized across subjects, ICC and patient-bootstrap intervals descriptive; no texture claims or selection using outcomes. No patient identifiers, dates, voxel arrays or source images exported."
+          (root/"geometry.json").write_text(json.dumps(result,indent=2,sort_keys=True))
+          print(json.dumps(result,indent=2,sort_keys=True))
+          if not result["technical_status"].startswith("TECHNICAL_PASS"): sys.exit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: radiomics-rater-feature-stability
+          path: evidence/geometry.json
+          if-no-files-found: error
+          retention-days: 30
