@@ -1,0 +1,70 @@
+name: IS LAS model coverage bounds
+on:
+  push:
+    branches: [research/is-las-model-coverage-bounds-20261130]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Read pinned aggregate source jobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api repos/kimtk94/IS_Analysis_V3/actions/jobs/141401102381/logs > reconciliation.log &&
+          gh api repos/kimtk94/IS_Analysis_V3/actions/jobs/141401102156/logs > inventory.log
+      - name: Independently recompute case-weighted label coverage
+        run: |
+          python - <<'PY'
+          import json, re, hashlib
+          from pathlib import Path
+          def read(name, status):
+              raw = Path(name).read_bytes()
+              lines = [re.sub(r'^\S+Z ', '', s) for s in raw.decode().splitlines()]
+              candidates = []
+              for i, line in enumerate(lines):
+                  if line != '{':
+                      continue
+                  try:
+                      obj, _ = json.JSONDecoder().raw_decode('\n'.join(lines[i:]))
+                  except ValueError:
+                      continue
+                  if obj.get('status') == status:
+                      candidates.append(obj)
+              assert len(candidates) == 1, (name, len(candidates))
+              return candidates[0], hashlib.sha256(raw).hexdigest()
+          a, ha = read('reconciliation.log', 'LAS_SOURCE_ROW_RECONCILIATION_PASS')
+          b, hb = read('inventory.log', 'PINNED_MODEL_INVENTORY_PASS')
+          assert a['sha256'] == b['sha256'] == '7c688f864c73ec2e9624bde9f53ac48a9880a6a08e59f5e1266690e243618ba4'
+          assert a['scientific_validation'] is False and b['scientific_validation'] is False
+          coverage = {}
+          for anc, expected in {'EAS':1735,'EUR':6399}.items():
+              rows = [r for r in a['rows'] if r['ancestry']==anc and (r['combined_las'] or 0)>0]
+              assert len({r['table1_row'] for r in rows}) == len(rows)
+              counts = {m:sum(r['combined_las'] for r in rows if r['model']==m) for m in ('LOGISTIC','COX','UNRESOLVED')}
+              assert sum(counts.values()) == expected == a['summary'][anc]['catalog_discovery_cases']
+              assert counts == {m:a['summary'][anc]['literal_case_counts_by_model'].get(m,0) for m in counts}
+              coverage[anc] = {'cases':expected,'case_counts':counts,'resolved_fraction':1-counts['UNRESOLVED']/expected,'logistic_label_fraction_lower':counts['LOGISTIC']/expected,'logistic_label_fraction_upper':(counts['LOGISTIC']+counts['UNRESOLVED'])/expected}
+          inventory = {r['row']:r for r in b['rows']}
+          assert len(inventory) == len(b['rows'])
+          mappings = {22:[21],30:list(range(29,39)),45:[53],62:[78,79,80]}
+          unresolved = [r for r in a['rows'] if (r['combined_las'] or 0)>0 and r['model']=='UNRESOLVED']
+          assert {r['table1_row'] for r in unresolved} == set(mappings)
+          aliases = []
+          for r in unresolved:
+              candidates = [inventory[i] for i in mappings[r['table1_row']]]
+              assert all(c['ancestry']==r['ancestry'] for c in candidates)
+              aliases.append({'table1_row':r['table1_row'],'study':r['study'],'cases':r['combined_las'],'candidates':candidates,'status':'HOLD_UNCERTIFIED_ALIAS'})
+          out = {'status':'AGGREGATE_MODEL_LABEL_COVERAGE_RECOMPUTED','scientific_validation':False,'effect_scale':'HOLD','sample_overlap':'HOLD','workbook_corrected_version':'HOLD','source_workbook_sha256':a['sha256'],'source_job_ids':[141401102381,141401102156],'source_log_sha256':[ha,hb],'coverage':coverage,'candidate_aliases':aliases,'limits':['Literal published case counts, not inverse-variance weights or per-SNP N.','Bounds are descriptive label coverage, not bounds on effect size or estimand bias.','Candidate links are not certified subtype-specific discovery cohort mappings.','No association, replication or causal inference.']}
+          Path('is_las_model_coverage.json').write_text(json.dumps(out,indent=2)+'\n')
+          print(json.dumps(out,indent=2))
+          PY
+      - name: Preserve aggregate audit
+        uses: actions/upload-artifact@v4
+        with:
+          name: is-las-model-coverage
+          path: is_las_model_coverage.json
+          if-no-files-found: error
