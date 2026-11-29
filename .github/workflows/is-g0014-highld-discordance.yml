@@ -1,0 +1,133 @@
+name: IS G0014 high LD discordance source audit
+on:
+  push:
+    branches: [research/is-g0014-highld-discordance-20261130]
+    paths: ['.github/workflows/is-g0014-highld-discordance.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      OPENBLAS_NUM_THREADS: '2'
+      OMP_NUM_THREADS: '2'
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install numpy==2.2.6
+      - name: Audit fixed leads and high LD proxy signed Z discordance
+        run: |
+          python - <<'PY'
+          import csv, hashlib, io, json, math, subprocess, zipfile
+          from pathlib import Path
+          import numpy as np
+          def sha(b): return hashlib.sha256(b).hexdigest()
+          def download(aid,digest,cap):
+              p=Path(str(aid)+'.zip')
+              with p.open('wb') as f:
+                  subprocess.run(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/'+str(aid)+'/zip'],stdout=f,check=True,timeout=90)
+              assert p.stat().st_size<=cap and sha(p.read_bytes())==digest
+              return zipfile.ZipFile(p)
+          out={'status':'HOLD_SOURCE_OR_DIAGNOSTIC','scientific_validation':False,'fine_mapping_executed':False}
+          def save():
+              Path('highld-audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+              print(json.dumps(out,indent=2,allow_nan=False))
+          def diag(e,Q,z,s):
+              d=(1-s)*np.maximum(e,0)+s
+              v=Q.T@z
+              precz=Q@(v/d)
+              precdiag=(Q*Q)@(1/d)
+              residual=precz/np.sqrt(precdiag)
+              return float(np.sum(np.log(d)+v*v/d)),residual,z-precz/precdiag
+          try:
+              # Compare with an independent direct conditional calculation.
+              toy=np.array([[1.,.6,.2],[.6,1.,.1],[.2,.1,1.]])
+              tz=np.array([1.2,-.3,.7]); te,tQ=np.linalg.eigh(toy)
+              _,rr,mu=diag(te,tQ,tz,.1)
+              C=.9*toy+.1*np.eye(3)
+              for j in range(3):
+                  k=[i for i in range(3) if i!=j]
+                  c=C[j,k]; sub=C[np.ix_(k,k)]
+                  expected=c@np.linalg.solve(sub,tz[k])
+                  variance=1-c@np.linalg.solve(sub,c)
+                  assert abs(mu[j]-expected)<1e-12 and abs(rr[j]-(tz[j]-expected)/math.sqrt(variance))<1e-12
+              with download(15319398363,'32e50f457f14c8bf8f799c06938d31c56bc0ce2f0378a9d0a41b91452e1d10af',20000000) as zf:
+                  assert set(zf.namelist())=={'signed-dosage-ld.npz','signed-ld-audit.json','variant-order.tsv'}
+                  assert sum(x.file_size for x in zf.infolist())<30000000
+                  order_bytes=zf.read('variant-order.tsv'); matrix_bytes=zf.read('signed-dosage-ld.npz')
+                  prior=json.loads(zf.read('signed-ld-audit.json'))
+              assert prior['status']=='REFERENCE_SIGNED_LD_MATRIX_QC_PASS'
+              assert sha(order_bytes)==prior['order_sha256']=='2c751f88bede1645891eb97e7e9b55f074a1a0278ace106080e3c4937b00a0df'
+              assert sha(matrix_bytes)==prior['matrix_file_sha256']=='0acc745c79ece590e9277a1770fc0fc78d5718b96ebbd3f9b5d831e554c8ec0a'
+              order=list(csv.DictReader(io.StringIO(order_bytes.decode()),delimiter='\t'))
+              ids=[r['rsid'] for r in order]; assert len(ids)==len(set(ids))==1094
+              assert order==sorted(order,key=lambda r:(int(r['GRCh38_pos']),r['rsid']))
+              with download(14998202102,'6553d594e883a5edc57a8533ff8e6b37432b3df8d6227e7838d22afd90874226',2000000) as zf:
+                  assert zf.namelist()==['las-region.json'] and zf.getinfo('las-region.json').file_size<10000000
+                  g=json.loads(zf.read('las-region.json'))
+              assert g['status']=='DESCRIPTIVE_POST_READOUT_LAS_REGION' and g['region']=='10:35333363-36333363'
+              rows={r['rsid']:r for r in g['rows']}
+              assert len(rows)==len(g['rows'])==1099 and set(rows)-set(ids)==set(prior['excluded_reference_rsids'])
+              for r in order:
+                  x=rows[r['rsid']]
+                  assert int(r['GRCh38_pos'])==int(x['pos']) and r['effect_allele']==x['effect_allele'] and r['other_allele']==x['other_allele']
+              assert len([r for r in order if r['effect_allele']==r['ref37']])==543
+              fixed=['rs1857274','rs495369','rs2767060','rs994544','rs2845914']
+              assert all(rs in ids for rs in fixed)
+              with download(15319828823,'e5c3c0fa0133ba53308ada7f0f1282232830f4f91fa8270c0f1984d3db566e60',2000000) as zf:
+                  assert set(zf.namelist())=={'z-ld-diagnostic.json','EAS-diagnostic.tsv','EUR-diagnostic.tsv'}
+                  assert sum(i.file_size for i in zf.infolist())<4000000
+                  d=json.loads(zf.read('z-ld-diagnostic.json'))
+                  resid={p:list(csv.DictReader(io.StringIO(zf.read(p+'-diagnostic.tsv').decode()),delimiter='\t')) for p in ('EAS','EUR')}
+              assert d['status']=='NULL_RSS_DIAGNOSTICS_READ' and d['family']==1094
+              assert d['matrix_sha256']==sha(matrix_bytes) and d['order_sha256']==sha(order_bytes)
+              assert all([r['rsid'] for r in resid[p]]==ids for p in resid)
+              out.update(status='HIGH_LD_DISCORDANCE_SOURCE_READ',source_artifacts=[15319398363,14998202102,15319828823],family=1094,fixed_targets=fixed,threshold_abs_r=.8,source_row_fields=sorted(set.intersection(*(set(x) for x in rows.values()))),population={},limits=['Five targets selected from prior diagnostic and fixed biological leads; post-readout descriptive audit, not prospective hypothesis tests.','Proxy membership uses absolute reference dosage r, not GWAS p; all 1094 variants retained.','Signed Z differences and source p parity are descriptive; sample overlap, per-SNP N, imputation and GWAS model are not established.','No allele flip, removal, conditional association, or PIP.'])
+              with np.load(io.BytesIO(matrix_bytes),allow_pickle=False) as matrices:
+                  for pop in ('EAS','EUR'):
+                      R=matrices[pop]; z=np.array([rows[rs][pop+'_beta']/rows[rs][pop+'_se'] for rs in ids])
+                      assert R.shape==(1094,1094) and np.isfinite(z).all()
+                      best=d['population'][pop]['grid_best_s']
+                      rk='residual_s_'+str(best)
+                      res=np.array([float(r[rk]) for r in resid[pop]])
+                      assert np.isfinite(res).all()
+                      # Source p vs two-sided normal Wald approximation, not an inferential test.
+                      def pcheck(rs):
+                          x=rows[rs]; zz=x[pop+'_beta']/x[pop+'_se']; pv=x[pop+'_p']; approx=math.erfc(abs(zz)/math.sqrt(2))
+                          return {'beta':x[pop+'_beta'],'se':x[pop+'_se'],'source_p':pv,'wald_p_approx':approx,'z':zz,'abs_log10_p_gap':abs(math.log10(pv)-math.log10(approx)) if pv>0 and approx>0 else None,'available_frequency_fields':{k:x[k] for k in x if k.startswith(pop+'_') and any(t in k.lower() for t in ('eaf','freq','maf'))}}
+                      targets=[]
+                      with Path(pop+'-highld.tsv').open('w') as f:
+                          f.write('target\tproxy\tr\ttarget_z\tproxy_aligned_z\tabs_signed_z_gap\tproxy_se_over_target_se\n')
+                          for rs in fixed:
+                              j=ids.index(rs)
+                              proxy=np.flatnonzero((np.abs(R[j])>=.8)&(np.arange(len(ids))!=j))
+                              pairs=[]
+                              for k in proxy:
+                                  rr=float(R[j,k]); aligned=float(np.sign(rr)*z[k]); gap=abs(float(z[j])-aligned)
+                                  ratio=rows[ids[k]][pop+'_se']/rows[rs][pop+'_se']
+                                  pairs.append({'proxy':ids[k],'r':rr,'proxy_aligned_z':aligned,'abs_signed_z_gap':gap,'se_ratio':ratio})
+                                  f.write('\t'.join(map(str,[rs,ids[k],rr,z[j],aligned,gap,ratio]))+'\n')
+                              exact=[v for v in pairs if abs(v['r'])>=1-1e-10]
+                              targets.append({'rsid':rs,'alleles':{k:order[j][k] for k in ('effect_allele','other_allele','ref37','alt37')},'source':pcheck(rs),'grid_residual':float(res[j]),'high_ld_proxy_n':len(pairs),'exact_ld_proxy_n':len(exact),'max_gap_pair':max(pairs,key=lambda v:v['abs_signed_z_gap']) if pairs else None,'exact_ld_max_gap':max(exact,key=lambda v:v['abs_signed_z_gap']) if exact else None,'fixed_pairs':[v for v in pairs if v['proxy'] in fixed]})
+                      # Exhaustive unordered near-perfect LD pairs, no p-driven selection.
+                      i,j=np.where(np.triu(np.abs(R)>=1-1e-10,k=1))
+                      gaps=np.abs(z[i]-np.sign(R[i,j])*z[j])
+                      largest=int(np.argmax(gaps)) if len(gaps) else None
+                      out['population'][pop]={'targets':targets,'exact_ld_pair_n':int(len(gaps)),'exact_ld_gap_ge_1':int(np.sum(gaps>=1)),'exact_ld_gap_ge_2':int(np.sum(gaps>=2)),'largest_exact_ld_gap':{'rsid1':ids[i[largest]],'rsid2':ids[j[largest]],'r':float(R[i[largest],j[largest]]),'gap':float(gaps[largest])} if largest is not None else None}
+              save()
+          except Exception as e:
+              out['status']='HOLD_SOURCE_OR_DIAGNOSTIC';out['error']=type(e).__name__+': '+str(e)[:500];save();raise
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-g0014-highld-discordance
+          path: |
+            highld-audit.json
+            EAS-highld.tsv
+            EUR-highld.tsv
+          if-no-files-found: warn
