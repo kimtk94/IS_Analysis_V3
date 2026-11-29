@@ -1,0 +1,84 @@
+name: IS GWAS effect-scale metadata qualification
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-effect-scale-source-audit-20261130.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  qualification:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-effect-scale-source-audit-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Install YAML parser
+        run: python3 -m venv .audit-venv && .audit-venv/bin/pip install 'PyYAML==6.0.3'
+      - name: Check exact archived source identity and publisher metadata only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          .audit-venv/bin/python - <<'PY'
+          import json, hashlib, subprocess, zipfile, urllib.request, urllib.parse, re, time, math
+          from pathlib import Path
+          import yaml
+          def sha(x): return hashlib.sha256(x).hexdigest()
+          p=Path('combined.zip')
+          with p.open('wb') as f:
+              subprocess.run(['gh','api','--allow-escape-sequences','repos/kimtk94/IS_Analysis_V3/actions/artifacts/14987743346/zip'],stdout=f,check=True,timeout=60)
+          assert p.stat().st_size<1_000_000 and sha(p.read_bytes())=='41fc1002cf10b3ac7ab94c7af945822b73dbdd4072b04e549a28eba156f09690'
+          with zipfile.ZipFile(p) as z:
+              assert z.namelist()==['contrasts.json'] and z.getinfo('contrasts.json').file_size<10_000_000
+              d=json.loads(z.read('contrasts.json'))
+          studies={a+'_'+t for a in ('EAS','EUR') for t in ('AIS','CES','LAS','SVS')}
+          assert set(d['studies'])==studies
+          def model_fields(x,prefix=''):
+              result={}
+              if isinstance(x,dict):
+                  for k,v in x.items():
+                      path=prefix+str(k)
+                      if re.search(r'model|regression|effect.?size|effect.?scale|effect.?unit|odds.?ratio|hazard.?ratio|covarian|overlap|software|method|statistic.?type',str(k),re.I):
+                          result[path]=v
+                      result.update(model_fields(v,path+'.'))
+              elif isinstance(x,list):
+                  for i,v in enumerate(x):result.update(model_fields(v,prefix+str(i)+'.'))
+              return result
+          assert model_fields({'samples':[{'model':'cox'}]})=={'samples.0.model':'cox'}
+          assert not model_fields({'beta':.3,'standard_error':.1})
+          out=[]
+          traits={'AIS':'Ischemic stroke','CES':'Cardioembolic stroke','LAS':'Large artery stroke','SVS':'Small vessel stroke'}
+          for s in sorted(studies):
+              a,t=s.split('_'); x=d['studies'][s]
+              acc=x['accession'];url=x['source'];u=urllib.parse.urlparse(url)
+              assert re.fullmatch(r'GCST\d+',acc) and u.scheme=='https' and u.hostname=='ftp.ebi.ac.uk' and '/'+acc+'/harmonised/' in u.path and u.path.endswith('.h.tsv.gz')
+              assert x['study']==s and x['trait_description']==[traits[t]]
+              row={'study':s,'accession':acc,'source':url,'archived_metadata_sha256':x['metadata_sha256'],'archived_fields':x['fields'],'status':'HOLD_METADATA_UNVERIFIED','effect_scale':'HOLD_NO_CERTIFIED_COMMON_ESTIMAND','sample_overlap':'HOLD_UNKNOWN'}
+              try:
+                  req=urllib.request.Request(url+'-meta.yaml',headers={'User-Agent':'IS-source-metadata-audit/1.0','Accept-Encoding':'identity'})
+                  with urllib.request.urlopen(req,timeout=20) as response:
+                      assert response.status==200
+                      raw=response.read(200001)
+                  assert 0<len(raw)<=200000
+                  row['observed_metadata_sha256']=sha(raw)
+                  assert sha(raw)==x['metadata_sha256'],'publisher metadata changed'
+                  md=yaml.safe_load(raw)
+                  assert md['gwas_id']==acc and md['data_file_name']==u.path.rsplit('/',1)[1] and md['genome_assembly']=='GRCh38' and md['is_harmonised'] is True
+                  assert md['trait_description']==x['trait_description'] and md['samples']==x['samples']
+                  assert {v for sm in md['samples'] for v in sm['sample_ancestry_category']}=={'East Asian' if a=='EAS' else 'European'}
+                  row.update(status='PUBLISHER_METADATA_EXACT_MATCH',metadata_keys=sorted(md),model_related_fields=model_fields(md),samples=md['samples'])
+              except (OSError,ValueError,AssertionError,KeyError,TypeError,yaml.YAMLError) as e:
+                  row['reason']=str(e)[:240]
+              out.append(row)
+              time.sleep(2)
+          matched=sum(x['status']=='PUBLISHER_METADATA_EXACT_MATCH' for x in out)
+          result={'status':'TECHNICAL_METADATA_AUDIT_PASS' if matched==8 else 'HOLD_METADATA_RETRIEVAL','scientific_validation':False,'metadata_exact_matches':matched,'study_count':8,'effect_scale_certified':0,'overlap_certified':0,'external_replication':'HOLD','studies':out,'limits':['Metadata equality and field inventory do not establish identical regression estimands. Primary publication Methods describes logistic regression and some Cox regression; cohort-specific models and overlap require separate source review. Do not exponentiate reported betas as common ORs or infer covariance from ancestry labels. No new tests or marker selection.']}
+          Path('effect_scale_audit.json').write_text(json.dumps(result,indent=2,allow_nan=False,default=str)+'\n')
+          print(json.dumps(result,indent=2,allow_nan=False,default=str))
+          if matched!=8:raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-effect-scale-source-audit
+          path: effect_scale_audit.json
+          if-no-files-found: error
