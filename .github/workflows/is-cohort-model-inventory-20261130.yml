@@ -1,0 +1,154 @@
+name: IS cohort models and case-control source inventory
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-cohort-model-inventory-20261130.yml']
+permissions:
+  contents: read
+jobs:
+  inventory:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-cohort-model-inventory-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - name: Install workbook reader
+        run: python3 -m venv .audit-venv && .audit-venv/bin/pip install openpyxl==3.1.5
+      - name: Verify publication and discover exact supplement links
+        run: |
+          .audit-venv/bin/python - <<'PY'
+          import urllib.request, urllib.parse, xml.etree.ElementTree as ET, hashlib, json, re, io, zipfile
+          from pathlib import Path
+          import openpyxl
+          def get(url,cap,timeout=30):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'IS-research-source-audit/1.0','Accept-Encoding':'identity'}),timeout=timeout) as res:
+                  if res.status!=200:raise ValueError('HTTP '+str(res.status))
+                  b=res.read(cap+1)
+              if not b or len(b)>cap:raise ValueError('response size outside cap')
+              return b
+          def digest(b):return hashlib.sha256(b).hexdigest()
+          root_url='https://www.ebi.ac.uk/europepmc/webservices/rest/PMC9524349/'
+          report={'scientific_validation':False,'source':'PMC9524349','doi':'10.1038/s41586-022-05165-3','status':'HOLD','models':[],'supplements':[],'workbooks':[]}
+          try:
+              try:
+                  xml=get(root_url+'fullTextXML',12_000_000)
+                  report['xml_endpoint']=root_url+'fullTextXML'
+              except (OSError,ValueError) as first:
+                  report['primary_error']=str(first)[:300]
+                  fallback='https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pmc&id=9524349&retmode=xml'
+                  xml=get(fallback,12_000_000)
+                  report['xml_endpoint']=fallback
+              root=ET.fromstring(xml)
+              if root.tag=='pmc-articleset':
+                  assert len(root.findall('article'))==1
+                  root=root.find('article')
+              ids={x.get('pub-id-type'):''.join(x.itertext()).strip() for x in root.findall('./front/article-meta/article-id')}
+              assert ids.get('doi')==report['doi'],ids
+              report['xml_sha256']=digest(xml)
+              for sec in root.findall('.//body//sec'):
+                  title=sec.find('title')
+                  if title is None or 'genotyping' not in ''.join(title.itertext()).lower():continue
+                  for p in sec.findall('p'):
+                      text=' '.join(''.join(p.itertext()).split())
+                      if re.search(r'logistic regression',text,re.I) and re.search(r'Cox regression',text,re.I):
+                          report['models'].append({'section':''.join(title.itertext()),'logistic':True,'cox':True,'paragraph_sha256':digest(text.encode()),'supplementary_refs':[{ 'rid':x.get('rid'),'label':''.join(x.itertext())} for x in p.findall('.//xref') if x.get('ref-type') in ('supplementary-material','media')]})
+              for node in root.findall('.//supplementary-material'):
+                  label=' '.join(''.join(node.itertext()).split())[:500]
+                  for child in node.iter():
+                      href=child.get('{http://www.w3.org/1999/xlink}href')
+                      if href:report['supplements'].append({'id':node.get('id'),'label':label,'href':href})
+              report['status']='ARTICLE_METHODS_VERIFIED' if report['models'] else 'HOLD_METHODS_NOT_MATCHED'
+          except Exception as e:report['article_error']=str(e)[:300]
+          # Only exact workbook filenames linked in the DOI-verified XML; no guessed names.
+          targets={Path(urllib.parse.urlparse(x['href']).path).name for x in report['supplements'] if x['href'].lower().endswith('.xlsx')}
+          if targets:
+              try:
+                  raw=get(root_url+'supplementaryFiles',32_000_000,60)
+                  report['supplement_archive_sha256']=digest(raw)
+                  with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                      names=[n for n in z.namelist() if Path(n).name in targets]
+                      assert len(names)==len(set(map(lambda n:Path(n).name,names)))<=len(targets)
+                      for n in names:
+                          assert z.getinfo(n).file_size<=16_000_000
+                          data=z.read(n)
+                          with zipfile.ZipFile(io.BytesIO(data)) as inner:
+                              assert sum(x.file_size for x in inner.infolist())<=80_000_000
+                          wb=openpyxl.load_workbook(io.BytesIO(data),read_only=True,data_only=True)
+                          sheets=[]
+                          for ws in wb.worksheets:
+                              if not re.search(r'(?:^|[^0-9])(?:1|2)(?:[^0-9]|$)',ws.title):continue
+                              assert (ws.max_row or 0)<=2000 and (ws.max_column or 0)<=200
+                              rows=[]
+                              for i,row in enumerate(ws.iter_rows(values_only=True),1):
+                                  cells=[(j+1,str(v)) for j,v in enumerate(row) if v is not None]
+                                  matches=[(j,v[:300]) for j,v in cells if re.search(r'\b(?:cox|logistic|saige|regenie|fastgwa|bolt[- ]?lmm)\b',v,re.I)]
+                                  if matches:rows.append({'row':i,'first_nonempty':cells[:2],'model_cells':matches})
+                              sheets.append({'sheet':ws.title,'rows':ws.max_row,'columns':ws.max_column,'model_keyword_rows':rows,'first_five_rows':[[str(v)[:200] if v is not None else None for v in row] for row in ws.iter_rows(min_row=1,max_row=5,max_col=min(ws.max_column or 1,40),values_only=True)]})
+                          wb.close()
+                          report['workbooks'].append({'filename':Path(n).name,'sha256':digest(data),'sheet_names':wb.sheetnames,'candidate_sheets':sheets})
+              except Exception as e:report['supplement_error']=str(e)[:300]
+          report['cohort_model_certified']=False
+          report['limits']=['Keyword inventory does not map each regression model to each phenotype and SNP. No cohort overlap or common estimand certification. No data transfer beyond public article and bounded supplement archive.']
+          Path('publication_inventory.json').write_text(json.dumps(report,indent=2,ensure_ascii=False)+'\n')
+          print(json.dumps(report,indent=2,ensure_ascii=False))
+          if not report['models']:raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-gigastroke-publication-inventory
+          path: publication_inventory.json
+          if-no-files-found: error
+  counts:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-cohort-model-inventory-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify public study records and exact discovery sample descriptions
+        run: |
+          python3 - <<'PY'
+          import json,re,urllib.request,hashlib,time
+          from pathlib import Path
+          studies={'EUR_AIS':(90104540,1296908),'EUR_CES':(90104541,1245612),'EUR_LAS':(90104542,1241207),'EUR_SVS':(90104543,1241619),'EAS_AIS':(90104545,256274),'EAS_CES':(90104546,238168),'EAS_LAS':(90104547,238977),'EAS_SVS':(90104548,242774)}
+          def parse(text,total,ancestry):
+              if not isinstance(text,str):return None
+              m=re.fullmatch(r'([\d,]+)\s+'+re.escape(ancestry)+r'\s+ancestry\s+cases,\s*([\d,]+)\s+'+re.escape(ancestry)+r'\s+ancestry\s+controls',text.strip(),re.I)
+              if not m:return None
+              hits=[(int(m[1].replace(',','')),'cases'),(int(m[2].replace(',','')),'controls')]
+              if len(hits)!=2:return None
+              d={role.rstrip('s'):n for n,role in hits}
+              if set(d)!={'case','control'} or min(d.values())<=0 or sum(d.values())!=total:return None
+              return d
+          assert parse('1,000 European ancestry cases, 5,000 European ancestry controls',6000,'European')=={'case':1000,'control':5000}
+          assert parse('100 European ancestry cases, 200 European ancestry controls',301,'European') is None
+          assert parse('100 European ancestry cases, 200 European ancestry controls, 50 cases',350,'European') is None
+          out=[]
+          for s,(number,total) in sorted(studies.items()):
+              acc='GCST'+str(number)
+              url='https://www.ebi.ac.uk/gwas/rest/api/v2/studies/'+acc
+              row={'study':s,'accession':acc,'archived_total':total,'status':'HOLD'}
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept':'application/json'}),timeout=20) as f:raw=f.read(500001)
+                  assert 0<len(raw)<=500000
+                  d=json.loads(raw)
+                  assert d.get('accession_id')==acc
+                  row.update(response_sha256=hashlib.sha256(raw).hexdigest(),keys=sorted(d),pubmed_id=d.get('pubmed_id'),reported_trait=d.get('disease_trait'),initial_sample_size=d.get('initial_sample_size'),discovery_ancestry=d.get('discovery_ancestry'))
+                  assert str(d.get('pubmed_id'))=='36180795','publication ID unavailable or mismatch'
+                  row['status']='CATALOG_RECORD_VERIFIED'
+                  counts=parse(row['initial_sample_size'],total,'East Asian' if s.startswith('EAS_') else 'European')
+                  if counts:row.update(status='CATALOG_COUNTS_TOTAL_MATCH',counts=counts)
+              except Exception as e:row['reason']=str(e)[:200]
+              out.append(row)
+              time.sleep(1)
+          verified=sum(x['status']!='HOLD' for x in out)
+          matched=sum(x['status']=='CATALOG_COUNTS_TOTAL_MATCH' for x in out)
+          report={'status':'SOURCE_INVENTORY_ONLY','scientific_validation':False,'catalog_verified':verified,'counts_total_match':matched,'studies':out,'limits':['Catalog discovery sample descriptions, not per-marker N, effective N, study-specific regression model, or evidence of disjoint controls. No counts inferred by subtracting assumed shared controls.']}
+          Path('case_control_inventory.json').write_text(json.dumps(report,indent=2,ensure_ascii=False)+'\n')
+          print(json.dumps(report,indent=2,ensure_ascii=False))
+          if verified!=8 or matched!=8:raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-gigastroke-case-control-inventory
+          path: case_control_inventory.json
+          if-no-files-found: error
