@@ -1,0 +1,75 @@
+name: "Ocular: project-linked primary publication and supplementary design source"
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/ocular-p0-publication-lineage-20261130b.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':"OCU-DESIGN-06",'prior_run':46294836842,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap=8_000_000,payload=None,headers=None):
+              h={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}
+              if payload is not None:h['Content-Type']='application/json'
+              if headers:h.update(headers)
+              req=urllib.request.Request(url,data=json.dumps(payload).encode() if payload is not None else None,headers=h)
+              with urllib.request.urlopen(req,timeout=60) as f:b=f.read(cap+1)
+              if len(b)>cap:raise ValueError('source transfer cap')
+              report['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return b
+          def norm(v):return re.sub(r'[^a-z0-9]','',str(v or '').lower())
+          
+          try:
+              base='https://eutils.ncbi.nlm.nih.gov/entrez/eutils/'
+              q=urllib.parse.urlencode({'db':'bioproject','term':'PRJNA1243143[Project Accession]','retmode':'json'})
+              r=json.loads(get(base+'esearch.fcgi?'+q,'bioproject_search',1_000_000))['esearchresult']
+              if len(r['idlist'])!=1 or r['count']!='1':raise ValueError('unique BioProject')
+              uid=r['idlist'][0]
+              x=get(base+'efetch.fcgi?'+urllib.parse.urlencode({'db':'bioproject','id':uid,'retmode':'xml'}),'project_xml',2_000_000)
+              if b'PRJNA1243143' not in x:raise ValueError('project accession')
+              doc=ET.fromstring(x);pm=set()
+              for node in doc.iter():
+                  tag=node.tag.split('}')[-1].lower()
+                  if tag in ('pubmedid','pmid') and (node.text or '').strip().isdigit():pm.add(node.text.strip())
+                  if node.attrib.get('DbType','').lower()=='pubmed' and node.attrib.get('id','').isdigit():pm.add(node.attrib['id'])
+              links=json.loads(get(base+'elink.fcgi?'+urllib.parse.urlencode({'dbfrom':'bioproject','db':'pubmed','id':uid,'retmode':'json'}),'official_pubmed_links',2_000_000))
+              for s in links.get('linksets',[]):
+                  for group in s.get('linksetdbs',[]):
+                      if group.get('dbto')=='pubmed':pm.update(str(i) for i in group.get('links',[]))
+              report['official_linked_pmids']=sorted(pm)
+              ep=json.loads(get('https://www.ebi.ac.uk/europepmc/webservices/rest/search?'+urllib.parse.urlencode({'query':'"PRJNA1243143"','format':'json','resultType':'core','pageSize':10}),'accession_search',3_000_000))
+              report['publication_candidates']=[]
+              for item in ep.get('resultList',{}).get('result',[]):
+                  pc=item.get('pmcid')
+                  if not pc or not re.fullmatch(r'PMC[0-9]+',pc):continue
+                  b=get('https://www.ebi.ac.uk/europepmc/webservices/rest/'+pc+'/fullTextXML',pc,12_000_000)
+                  if b'PRJNA1243143' not in b:continue
+                  x=ET.fromstring(b);supp=[]
+                  for s in x.iter('supplementary-material'):
+                      caption=' '.join(' '.join(c.itertext()) for c in s.iter('caption'))
+                      if re.search(r'donor|sample|time.point|strain|experimental design',caption,re.I):
+                          supp.append({'label':''.join(s.find('label').itertext()) if s.find('label') is not None else None,'design_keywords':sorted(set(re.findall(r'donor|sample|time.point|strain',caption.lower())))})
+                  report['publication_candidates'].append({'pmcid':pc,'pmid':item.get('pmid'),'doi':item.get('doi'),'exact_project_mention':True,'design_supplement_candidates':supp})
+              report['technical_status']='TECHNICAL_PASS_EXACT_PUBLICATION_SOURCE' if report['publication_candidates'] else 'HOLD_NO_EXACT_ACCESSION_PUBLICATION'
+              report['limits']='Publication linkage only; no donor or timepoint inferred from sample names.'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:150])
+          (out/'result.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ocular-p0-publication-lineage-20261130b
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
