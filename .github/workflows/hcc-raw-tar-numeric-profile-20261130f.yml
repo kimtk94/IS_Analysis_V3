@@ -1,0 +1,90 @@
+name: "HCC: pinned 26 RNA files numeric schema and exact GEO linkage"
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/hcc-raw-tar-numeric-profile-20261130f.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET,math,zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':"HCC-EXT-12",'prior_run':46297789652,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap=8_000_000):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}),timeout=60) as f:b=f.read(cap+1)
+              if len(b)>cap:raise ValueError('transfer cap')
+              report['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return b
+          def norm(v):return re.sub(r'[^a-z0-9]','',str(v or '').lower())
+          def ena(project,fields):
+              u='https://www.ebi.ac.uk/ena/portal/api/filereport?'+urllib.parse.urlencode({'accession':project,'result':'read_run','fields':fields,'format':'tsv','download':'false'})
+              r=csv.DictReader(io.StringIO(get(u,'ena_'+project,4_000_000).decode()),delimiter='\t')
+              if not set(fields.split(','))<=set(r.fieldnames or []):raise ValueError('manifest schema')
+              rows=list(r)
+              if not rows or len(rows)>150 or len({x['run_accession'] for x in rows})!=len(rows):raise ValueError('manifest cardinality')
+              return rows
+          
+          try:
+              import tarfile
+              base='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE233nnn/GSE233422/'
+              pins={'GPL11154':'95c978b2f3482a07af124f698fa446d2cd1d54985066dbcb5177eb713887ce26','GPL21290':'ea48e039d96b8be13e03c2a766819edd0a7083e739a36c7698e39b9a54290fbf','GPL24676':'d92ac656ea6fe2800a05828666df0812069e614480dea66d4112978b501d2d7d'}
+              samples={}
+              for plat,h in pins.items():
+                  b=get(base+'matrix/GSE233422-'+plat+'_series_matrix.txt.gz',plat,1_000_000)
+                  if hashlib.sha256(b).hexdigest()!=h:raise ValueError('matrix drift')
+                  t=gzip.decompress(b).decode()
+                  ids=next(next(csv.reader([r],delimiter='\t'))[1:] for r in t.splitlines() if r.startswith('!Sample_geo_accession'))
+                  for sid in ids:
+                      if sid in samples:raise ValueError('duplicate GSM')
+                      samples[sid]=plat
+              if len(samples)!=26:raise ValueError('fixed cohort')
+              b=get(base+'suppl/GSE233422_RAW.tar','raw_tar',64_000_000)
+              if hashlib.sha256(b).hexdigest()!='db62636f5bc251d682138ec1afd1c0de985dfb01d41d2ee4a33ddd6cfde374a8':raise ValueError('TAR drift')
+              seen=set();profiles=[];gene_sets=C.defaultdict(list)
+              with tarfile.open(fileobj=io.BytesIO(b),mode='r:*') as t:
+                  fs=[m for m in t.getmembers() if m.isfile()]
+                  if len(fs)!=26:raise ValueError('member count')
+                  for m in fs:
+                      sid=re.findall(r'GSM[0-9]+',pathlib.PurePosixPath(m.name).name)
+                      if len(sid)!=1 or sid[0] not in samples or sid[0] in seen:raise ValueError('GSM join')
+                      seen.add(sid[0]);p=t.extractfile(m).read()
+                      with gzip.GzipFile(fileobj=io.BytesIO(p)) as z:raw=z.read(30_000_001)
+                      if len(raw)>30_000_000:raise ValueError('decoded cap')
+                      lines=[l for l in raw.decode('utf-8-sig').splitlines() if l.strip()]
+                      if not lines or len(lines)>150000:raise ValueError('row cap')
+                      def split(l):return re.split(r'[\t, ]+',l.strip())
+                      rr=[split(l) for l in lines];width=C.Counter(map(len,rr))
+                      def numeric(v):
+                          try:return math.isfinite(float(v))
+                          except ValueError:return False
+                      header=not(len(rr[0])>=2 and all(numeric(v) for v in rr[0][1:]))
+                      data=rr[int(header):];valid=[r for r in data if len(r)>=2 and all(numeric(v) and float(v)>=0 for v in r[1:])]
+                      genes={r[0] for r in valid};integer=sum(float(v).is_integer() for r in valid for v in r[1:])
+                      total=sum(len(r)-1 for r in valid)
+                      gene_sets[samples[sid[0]]].append(genes)
+                      profiles.append({'platform':samples[sid[0]],'rows':len(data),'valid_numeric_rows':len(valid),'unique_keys':len(genes),'all_integer':integer==total and total>0,'widths':dict(width),'header_candidate':header,'gene_formats':dict(C.Counter('ensembl' if re.fullmatch(r'ENSG[0-9]+(?:\.[0-9]+)?',g) else 'numeric' if g.isdecimal() else 'other' for g in genes))})
+              report['exact_gsm_join']=len(seen);report['platforms']={}
+              for p,sets in gene_sets.items():
+                  pp=[x for x in profiles if x['platform']==p]
+                  report['platforms'][p]={'files':len(pp),'rows_min':min(x['rows'] for x in pp),'rows_max':max(x['rows'] for x in pp),'all_numeric_files':sum(x['rows']==x['valid_numeric_rows'] and x['rows']>0 for x in pp),'integer_files':sum(x['all_integer'] for x in pp),'header_candidates':sum(x['header_candidate'] for x in pp),'common_unique_keys':len(set.intersection(*sets)),'union_unique_keys':len(set.union(*sets)),'width_distributions':[dict(x['widths']) for x in pp[:1]],'key_format_example':pp[0]['gene_formats']}
+              report['technical_status']='TECHNICAL_PASS_EXACT_RNA_FILE_PROFILE'
+              report['limits']='Header inference and numeric profiling only, not certified count units or valid DE design. No identifiers or per-patient values exported.'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:150])
+          (out/'result.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hcc-raw-tar-numeric-profile-20261130f
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
