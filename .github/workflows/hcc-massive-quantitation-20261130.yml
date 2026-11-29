@@ -1,0 +1,77 @@
+name: HCC Hispanic repository quantitation candidate
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/hcc-massive-quantitation-20261130.yml']
+permissions:
+  contents: read
+jobs:
+  source:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import hashlib,html,json,os,pathlib,re,urllib.request,urllib.parse
+          from html.parser import HTMLParser
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':'HCC-EXT-07','prior_run':46294056215,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD_EXACT_PAIRED_QUANTITATION_CROSSWALK','sources':{}}
+          def get(url,cap=3_000_000,payload=None):
+              data=json.dumps(payload).encode() if payload else None
+              req=urllib.request.Request(url,data=data,headers={'Accept':'application/json' if payload else '*/*','Content-Type':'application/json','User-Agent':'HCC-public-source-audit/1.0'})
+              with urllib.request.urlopen(req,timeout=50) as f:
+                  b=f.read(cap+1)
+              if len(b)>cap:raise ValueError('metadata cap')
+              return b
+          def attempt(name,fn):
+              try:report['sources'][name]=fn()
+              except Exception as e:report['sources'][name]={'status':'HOLD_SOURCE','error_type':type(e).__name__,'reason':str(e)[:120]}
+          def massive():
+              url='https://massive.ucsd.edu/ProteoSAFe/dataset.jsp?task=7c3f84c8104d4a5a932de51cc6bb49d5'
+              b=get(url);s=html.unescape(b.decode(errors='replace'))
+              ids={k:k in s for k in ('MSV000092403','PXD043687')}
+              if not all(ids.values()):raise ValueError('MassIVE exact accession pair not rendered')
+              return {'status':'SOURCE_READ','sha256':hashlib.sha256(b).hexdigest(),'bytes':len(b),'exact_accessions':ids}
+          def syn():
+              root='https://repo-prod.prod.sagebase.org/repo/v1'
+              queue=['syn51591313'];seen=set();files=[];folder_count=0;hashes=[]
+              while queue:
+                  pid=queue.pop(0)
+                  if pid in seen:raise ValueError('duplicate folder')
+                  seen.add(pid)
+                  if len(seen)>20:raise ValueError('folder cap')
+                  token=None;tokens=set()
+                  while True:
+                      payload={'parentId':pid,'includeTypes':['folder','file'],'sortBy':'NAME','sortDirection':'ASC'}
+                      if token:payload['nextPageToken']=token
+                      b=get(root+'/entity/children',payload=payload);hashes.append(hashlib.sha256(b).hexdigest())
+                      if len(hashes)>40:raise ValueError('page cap')
+                      d=json.loads(b)
+                      if not isinstance(d.get('page'),list):raise ValueError('children schema')
+                      for item in d['page']:
+                          if item.get('type')=='folder':queue.append(item['id']);folder_count+=1
+                          elif item.get('type')=='file':
+                              n=item['name']
+                              # Export no individual names or IDs; retain only category counts.
+                              files.append((bool(re.search(r'quant|abundance|protein|proteom|expression|rna|count',n,re.I)),bool(re.search(r'map|sample|manifest|clinical|meta|annot|sdrf',n,re.I)),pathlib.Path(n).suffix.lower()))
+                          else:raise ValueError('unexpected entity type')
+                      token=d.get('nextPageToken')
+                      if not token:break
+                      if token in tokens:raise ValueError('repeated page')
+                      tokens.add(token)
+              return {'status':'SOURCE_READ','folders':folder_count,'files':len(files),'quantitation_name_candidates':sum(x[0] for x in files),'mapping_name_candidates':sum(x[1] for x in files),'tabular_candidates':sum(x[2] in ('.csv','.tsv','.txt','.xlsx','.gct') for x in files),'page_sha256':hashes}
+          attempt('MassIVE',massive);attempt('Synapse_public_children',syn)
+          report['technical_status']='TECHNICAL_PASS_PUBLIC_REPOSITORY_ROUTE' if all(v['status']=='SOURCE_READ' for v in report['sources'].values()) else 'HOLD_PARTIAL_PUBLIC_REPOSITORY_ROUTE'
+          report['limits']='Public metadata only. Partial public MassIVE dataset; no login, no raw transfer or restricted access. Name candidates do not certify processed matrices, sample pairs or independent replication.'
+          (out/'source.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hcc-massive-quantitation
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
