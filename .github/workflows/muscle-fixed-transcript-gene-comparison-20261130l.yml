@@ -1,0 +1,95 @@
+name: "Muscle: fixed four genes current transcript annotation comparison"
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/muscle-fixed-transcript-gene-comparison-20261130l.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET,math,zipfile,subprocess,statistics
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':"MUS-RT-EXPR-17",'prior_run':46301624865,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap=8_000_000):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}),timeout=90) as f:b=f.read(cap+1)
+              if len(b)>cap:raise ValueError('transfer cap')
+              report['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return b
+          def pin(url,label,sha,cap=8_000_000):
+              b=get(url,label,cap)
+              if hashlib.sha256(b).hexdigest()!=sha:raise ValueError(label+' drift')
+              return b
+          def artifact(aid,digest):
+              p=pathlib.Path(str(aid)+'.zip')
+              subprocess.run(['curl','-fLsS','--max-time','90','--max-filesize','4000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/'+str(aid)+'/zip','-o',str(p)],check=True)
+              b=p.read_bytes()
+              if hashlib.sha256(b).hexdigest()!=digest:raise ValueError('artifact digest')
+              report['sources'][str(aid)]={'sha256':digest,'bytes':len(b)}
+              return b
+          def norm(v):return re.sub('[^a-z0-9]','',str(v or '').lower())
+          
+          try:
+              base='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE267nnn/GSE267512/'
+              b=pin(base+'matrix/GSE267512_series_matrix.txt.gz','matrix','a46b7bd17903cc3e5dcf205e3f54922622878eb7161c978e51966dc221dc8cbc')
+              rr=[next(csv.reader([l],delimiter='\t')) for l in gzip.decompress(b).decode().splitlines() if l.startswith('!Sample_')]
+              ids=next(r[1:] for r in rr if r[0]=='!Sample_geo_accession');titles=next(r[1:] for r in rr if r[0]=='!Sample_title')
+              if len(ids)!=57 or len(set(v.casefold() for v in titles))!=57:raise ValueError('sample keys')
+              mapping={};genes={};decl=C.Counter()
+              for s in ('SNX17','CCDC15','LIMS1','SV2B'):
+                  d=json.loads(get('https://rest.ensembl.org/lookup/symbol/homo_sapiens/'+s+'?expand=1;content-type=application/json','gene_'+s,2_000_000))
+                  if d.get('display_name')!=s or not re.fullmatch(r'ENSG[0-9]+',d['id']):raise ValueError('gene')
+                  genes[d['id']]=s
+                  for tr in d.get('Transcript',[]):
+                      k=tr['id']
+                      if k in mapping or not re.fullmatch(r'ENST[0-9]+',k):raise ValueError('transcript contract')
+                      mapping[k]=s;decl[s]+=1
+              b=pin(base+'suppl/GSE267512_3col.tsv.gz','transcript','479200d1d213fb1edd7cf4b18bc60b1ad224707e8f33de15431c9f0be4d95403',80_000_000)
+              sums=C.defaultdict(float);seen=set();present=C.defaultdict(set);n=0
+              with gzip.GzipFile(fileobj=io.BytesIO(b)) as g:
+                  for l in g:
+                      n+=1
+                      if n>11848989 or len(l)>4096:raise ValueError('row cap')
+                      sample,tr,val=l.decode().rstrip('\r\n').split('\t');k=tr.split('.')[0]
+                      if k not in mapping:continue
+                      q=(sample.casefold(),k);v=float(val)
+                      if q in seen or not math.isfinite(v) or v<0:raise ValueError('transcript duplicate or numeric')
+                      seen.add(q);s=mapping[k];sums[(sample.casefold(),s)]+=v;present[s].add(k)
+              if n!=11848989:raise ValueError('rows')
+              b=pin(base+'suppl/GSE267512_GeneCounts_RAW_DATA.csv.gz','counts','566fe902a99d24f2b00a8bfc09421dd6f06301701b8f98793859814e939e98ce',64_000_000)
+              r=csv.reader(io.StringIO(gzip.decompress(b).decode('utf-8-sig')));h=next(r)
+              ix=[]
+              for gsm,t in zip(ids,titles):
+                  hits=[i for i,v in enumerate(h) if v in {gsm,t}]
+                  if len(hits)!=1:raise ValueError('gene sample mapping')
+                  ix.append(hits[0])
+              report['genes']={}
+              for row in r:
+                  k=row[0].split('.')[0]
+                  if k not in genes:continue
+                  s=genes[k]
+                  if s in report['genes']:raise ValueError('duplicate gene')
+                  pairs=[(float(row[i]),sums[(t.casefold(),s)]) for i,t in zip(ix,titles) if (t.casefold(),s) in sums]
+                  ds=[b-a for a,b in pairs]
+                  report['genes'][s]={'current_annotation_transcripts':decl[s],'observed_transcripts':len(present[s]),'sample_comparisons':len(ds),'exact_count_agreement':sum(abs(d)<1e-9 for d in ds),'within_half_count':sum(abs(d)<=.5 for d in ds),'median_absolute_difference':statistics.median(map(abs,ds)) if ds else None}
+              if len(report['genes'])!=4:raise ValueError('gene coverage')
+              report['technical_status']='TECHNICAL_PASS_CURRENT_ANNOTATION_COMPARISON'
+              report['limits']='Current Ensembl transcript models may differ from author annotation. Comparison only, no rounding or donor inference, no paired model.'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:150])
+          (out/'result.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: muscle-fixed-transcript-gene-comparison-20261130l
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
