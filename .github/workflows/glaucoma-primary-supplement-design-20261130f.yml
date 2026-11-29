@@ -1,0 +1,74 @@
+name: "Glaucoma: primary shared-study DEX donor supplement inventory"
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/glaucoma-primary-supplement-design-20261130f.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install openpyxl==3.1.5
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET,math,zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':"GLAU-EXT-06",'prior_run':46297779308,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap=8_000_000):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}),timeout=60) as f:b=f.read(cap+1)
+              if len(b)>cap:raise ValueError('transfer cap')
+              report['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return b
+          def norm(v):return re.sub(r'[^a-z0-9]','',str(v or '').lower())
+          def ena(project,fields):
+              u='https://www.ebi.ac.uk/ena/portal/api/filereport?'+urllib.parse.urlencode({'accession':project,'result':'read_run','fields':fields,'format':'tsv','download':'false'})
+              r=csv.DictReader(io.StringIO(get(u,'ena_'+project,4_000_000).decode()),delimiter='\t')
+              if not set(fields.split(','))<=set(r.fieldnames or []):raise ValueError('manifest schema')
+              rows=list(r)
+              if not rows or len(rows)>150 or len({x['run_accession'] for x in rows})!=len(rows):raise ValueError('manifest cardinality')
+              return rows
+          
+          try:
+              import openpyxl
+              b=get('https://www.ebi.ac.uk/europepmc/webservices/rest/PMC9117214/fullTextXML','paper',12_000_000)
+              if hashlib.sha256(b).hexdigest()!='9a8a35b726d85f6ede9fde2e2c7c0e29f48d8d9e6197c005ae2beb220251b55e' or not all(x in b for x in (b'PRJNA781014',b'PRJNA729873')):raise ValueError('paper contract')
+              x=ET.fromstring(b);report['same_publication']=True
+              links=set()
+              for s in x.iter('supplementary-material'):
+                  for e in s.iter():
+                      for k,v in e.attrib.items():
+                          if k.endswith('href'):links.add(pathlib.PurePosixPath(v).name)
+              report['xml_link_count']=len(links)
+              b=get('https://www.ebi.ac.uk/europepmc/webservices/rest/PMC9117214/supplementaryFiles','supp_archive',40_000_000)
+              z=zipfile.ZipFile(io.BytesIO(b))
+              if len(z.infolist())>200 or sum(i.file_size for i in z.infolist())>100_000_000:raise ValueError('archive cap')
+              report['linked_files']=[];report['table_candidates']=[]
+              for i in z.infolist():
+                  n=pathlib.PurePosixPath(i.filename).name
+                  if n not in links:continue
+                  ext=pathlib.Path(n).suffix.lower();report['linked_files'].append({'format':ext,'bytes':i.file_size})
+                  if ext!='.xlsx' or i.file_size>8_000_000:continue
+                  w=openpyxl.load_workbook(io.BytesIO(z.read(i)),read_only=True,data_only=True)
+                  for s in w:
+                      if (s.max_row or 0)>100000 or (s.max_column or 0)>200:raise ValueError('sheet cap')
+                      heads=[{norm(v) for v in row if v is not None} for row in s.iter_rows(min_row=1,max_row=min(10,s.max_row or 1),values_only=True)]
+                      voc={'donor','donorid','sampleid','cellstrain','strain','age','sex','treatment','timepoint','gene','geneid','genesymbol','log2foldchange','logfc','pvalue','padj','fdr'}
+                      report['table_candidates'].append({'rows':s.max_row,'columns':s.max_column,'recognized_fields':sorted(set().union(*heads)&voc)})
+              report['technical_status']='TECHNICAL_PASS_SHARED_STUDY_SUPPLEMENT_INVENTORY'
+              report['limits']='No inferred donor pairing, no independent studies counted from two accessions, no individual data or effect estimates.'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:150])
+          (out/'result.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glaucoma-primary-supplement-design-20261130f
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
