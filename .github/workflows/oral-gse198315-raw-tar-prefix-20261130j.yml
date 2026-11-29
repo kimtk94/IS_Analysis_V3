@@ -1,0 +1,74 @@
+name: "Oral: bounded author RAW.tar sample member and count provenance"
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/oral-gse198315-raw-tar-prefix-20261130j.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET,math,zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':"ORAL-EXT-15",'prior_run':46300246484,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap=8_000_000):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}),timeout=60) as f:b=f.read(cap+1)
+              if len(b)>cap:raise ValueError('transfer cap')
+              report['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return b
+          def pin(url,label,sha,cap=8_000_000):
+              b=get(url,label,cap)
+              if hashlib.sha256(b).hexdigest()!=sha:raise ValueError(label+' drift')
+              return b
+          
+          try:
+              import tarfile
+              base='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE198nnn/GSE198315/'
+              b=pin(base+'matrix/GSE198315_series_matrix.txt.gz','matrix','0c1fc954d1abc4d942a2e1facb8dc0c32f8bfbc5268db377d0b51e6ce1086339')
+              gsm=set(next(next(csv.reader([l],delimiter='\t'))[1:] for l in gzip.decompress(b).decode().splitlines() if l.startswith('!Sample_geo_accession')))
+              if len(gsm)!=36:raise ValueError('cohort')
+              url=base+'suppl/GSE198315_RAW.tar'
+              cap=32*1024*1024
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'Range':f'bytes=0-{cap-1}','Accept-Encoding':'identity'}),timeout=90) as f:
+                  status=f.status;cr=f.headers.get('Content-Range');b=f.read(cap)
+              report['sources']['tar_prefix']={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest(),'status':status,'range':cr}
+              if status!=206 or not re.fullmatch(r'bytes 0-[0-9]+/[0-9]+',cr or ''):raise ValueError('range contract')
+              report['member_headers']=[];matched=set()
+              with tarfile.open(fileobj=io.BytesIO(b),mode='r|*') as z:
+                  try:
+                      for m in z:
+                          if not m.isfile():continue
+                          name=pathlib.PurePosixPath(m.name).name
+                          ids=set(re.findall(r'GSM[0-9]+',name))&gsm;matched.update(ids)
+                          rec={'bytes':m.size,'suffix':''.join(pathlib.Path(name).suffixes[-2:]),'exact_sample_accession':len(ids)==1,'count_file_candidate':bool(re.search(r'matrix|count|umi',name,re.I))}
+                          report['member_headers'].append(rec)
+                          if m.size>len(b) or len(report['member_headers'])>=12:break
+                          if m.size<=8_000_000:
+                              raw=z.extractfile(m).read()
+                              if len(raw)!=m.size:raise ValueError('truncated member')
+                              if raw[:2]==b'\x1f\x8b':
+                                  with gzip.GzipFile(fileobj=io.BytesIO(raw)) as g:head=g.readline(512).decode(errors='replace').strip()
+                                  rec['matrixmarket_integer']=head.lower()=='%%matrixmarket matrix coordinate integer general'
+                                  rec['matrixmarket_real']=head.lower()=='%%matrixmarket matrix coordinate real general'
+                  except (tarfile.ReadError,EOFError) as e:report['prefix_boundary']=type(e).__name__
+              report['matched_sample_headers']=len(matched)
+              report['technical_status']='TECHNICAL_PASS_TAR_PREFIX_INVENTORY' if report['member_headers'] else 'HOLD_NO_MEMBER'
+              report['limits']='Prefix only; no complete TAR inventory or raw UMI proof. No patient identifiers exported.'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:150])
+          (out/'result.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-gse198315-raw-tar-prefix-20261130j
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
