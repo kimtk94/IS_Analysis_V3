@@ -1,0 +1,71 @@
+name: "Muscle: primary linked supplemental PDF participant coding audit"
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/muscle-primary-supplement-pair-coding-20261130i.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pypdf==5.9.0
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET,math,zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':"MUS-RT-EXPR-14",'prior_run':46299742660,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap=8_000_000):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}),timeout=60) as f:b=f.read(cap+1)
+              if len(b)>cap:raise ValueError('transfer cap')
+              report['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return b
+          def pinned(url,label,sha,cap=8_000_000):
+              b=get(url,label,cap)
+              if hashlib.sha256(b).hexdigest()!=sha:raise ValueError(label+' source drift')
+              return b
+          
+          try:
+              from pypdf import PdfReader
+              b=pinned('https://www.ebi.ac.uk/europepmc/webservices/rest/PMC12456396/fullTextXML','paper','6af85cdc62a206d581d30546f4f900d2d7e45ab532d2413d6cff0a0a398de1a3',12_000_000)
+              x=ET.fromstring(b);links={pathlib.PurePosixPath(v).name for s in x.iter('supplementary-material') for e in s.iter() for k,v in e.attrib.items() if k.endswith('href') and v.lower().endswith('.pdf')}
+              report['unique_linked_pdf_names']=sorted(links)
+              if not 1<=len(links)<=2:raise ValueError('unique supplement link contract')
+              base='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE267nnn/GSE267512/'
+              b=pinned(base+'matrix/GSE267512_series_matrix.txt.gz','matrix','a46b7bd17903cc3e5dcf205e3f54922622878eb7161c978e51966dc221dc8cbc')
+              rows=[next(csv.reader([l],delimiter='\t')) for l in gzip.decompress(b).decode().splitlines() if l.startswith('!Sample_title')]
+              titles=rows[0][1:]
+              if len(titles)!=57:raise ValueError('cohort')
+              stems={re.fullmatch(r'([A-Za-z0-9]+?)[ _-]?(PRE|POST)',t,re.I).group(1) for t in titles}
+              b=get('https://www.ebi.ac.uk/europepmc/webservices/rest/PMC12456396/supplementaryFiles','archive',40_000_000);z=zipfile.ZipFile(io.BytesIO(b))
+              if len(z.infolist())>200 or sum(i.file_size for i in z.infolist())>100_000_000:raise ValueError('archive cap')
+              report['pdfs']=[]
+              for i in z.infolist():
+                  if pathlib.PurePosixPath(i.filename).name not in links:continue
+                  if i.file_size>10_000_000:raise ValueError('member cap')
+                  p=z.read(i);pdf=PdfReader(io.BytesIO(p));seen=set();count=0
+                  if len(pdf.pages)>100:raise ValueError('pages cap')
+                  for page in pdf.pages:
+                      t=page.extract_text(extraction_mode='layout') or ''
+                      if len(t)>300000:raise ValueError('text cap')
+                      if re.search(r'participant|subject|sample|biopsy|RNA.seq',t,re.I):
+                          count+=1;seen.update(s for s in stems if re.search(r'(?<![A-Za-z0-9])'+re.escape(s)+r'(?![A-Za-z0-9])',t))
+                  report['pdfs'].append({'bytes':len(p),'sha256':hashlib.sha256(p).hexdigest(),'pages':len(pdf.pages),'design_pages':count,'exact_stem_mentions_in_design_pages':len(seen)})
+              if len(report['pdfs'])!=len(links):raise ValueError('missing linked PDF')
+              report['technical_status']='TECHNICAL_PASS_SUPPLEMENT_CODING_AUDIT'
+              report['limits']='Exact token occurrence is not certified participant pairing; no DE.'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:150])
+          (out/'result.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: muscle-primary-supplement-pair-coding-20261130i
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
