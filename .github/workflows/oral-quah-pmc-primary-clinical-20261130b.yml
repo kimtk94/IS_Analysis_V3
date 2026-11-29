@@ -1,0 +1,88 @@
+name: "Oral: original PMC clinical supplement exact donor linkage"
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/oral-quah-pmc-primary-clinical-20261130b.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install openpyxl==3.1.5
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':"ORAL-SUBSITE-07",'prior_run':46294595288,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap=8_000_000,payload=None,headers=None):
+              h={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}
+              if payload is not None:h['Content-Type']='application/json'
+              if headers:h.update(headers)
+              req=urllib.request.Request(url,data=json.dumps(payload).encode() if payload is not None else None,headers=h)
+              with urllib.request.urlopen(req,timeout=60) as f:b=f.read(cap+1)
+              if len(b)>cap:raise ValueError('source transfer cap')
+              report['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return b
+          def norm(v):return re.sub(r'[^a-z0-9]','',str(v or '').lower())
+          
+          try:
+              import openpyxl
+              b=get('https://ftp.ncbi.nlm.nih.gov/geo/series/GSE188nnn/GSE188737/suppl/GSE188737_metacells.csv.gz','metadata')
+              if hashlib.sha256(b).hexdigest()!='7e71b6c22d4321df50049e3a89069dd2cdafc3c80d32f74100bce81332d939d6':raise ValueError('metadata drift')
+              with gzip.GzipFile(fileobj=io.BytesIO(b)) as f:raw=f.read(150_000_001)
+              if len(raw)>150_000_000:raise ValueError('metadata cap')
+              counts=C.Counter((r['patientID'],r['P_Mid']) for r in csv.DictReader(io.StringIO(raw.decode('utf-8-sig'))))
+              donors={k[0] for k in counts}
+              if len(donors)!=7 or sum(counts.values())!=53459:raise ValueError('fixed cohort')
+              b=get('https://www.ebi.ac.uk/europepmc/webservices/rest/PMC10042873/fullTextXML','primary_xml',15_000_000)
+              doc=ET.fromstring(b)
+              if b'GSE188737' not in b or b'10.1038/s41467-023-37379-y' not in b:raise ValueError('primary source identity')
+              files=set()
+              for n in doc.iter('supplementary-material'):
+                  for e in n.iter():
+                      for k,v in e.attrib.items():
+                          if k.endswith('href') and re.fullmatch(r'41467_2023_37379_MOESM[45]_ESM\.xlsx',v):files.add(v)
+              if len(files)!=2:raise ValueError('exact linked clinical workbook set')
+              oral={'oralcavity','oraltongue','floorofmouth','buccalmucosa','gingiva','hardpalate','alveolarridge','retromolartrigone','oralcavityscc'}
+              nonoral={'oropharynx','hypopharynx','larynx','baseoftongue','tonguebase','tonsil','softpalate','nasopharynx'}
+              idh={'patientid','patient','patientidentifier','patientno','patientnumber','caseid','sampleid','subjectid'}
+              siteh={'tumorsite','tumoursite','subsite','anatomicalsubsite','anatomicalsite','primarysite','primarytumorsite','primarytumoursite','site','siteofprimarytumor','siteofprimarytumour','tumorlocation','tumourlocation','location','anatomicalsubsiteofthetumor'}
+              found=C.defaultdict(set);report['tables']=[]
+              for name in sorted(files):
+                  try:
+                      b=get('https://pmc.ncbi.nlm.nih.gov/articles/instance/10042873/bin/'+name,name,10_000_000)
+                      if not b.startswith(b'PK'):raise ValueError('not XLSX')
+                      w=openpyxl.load_workbook(io.BytesIO(b),read_only=True,data_only=True)
+                      for s in w:
+                          if (s.max_row or 0)>10000 or (s.max_column or 0)>200:raise ValueError('sheet cap')
+                          rows=list(s.values);rec={'rows':len(rows),'matched':0,'recognized_header':False}
+                          for j,row in enumerate(rows[:20]):
+                              h=[norm(v) for v in row];di=[i for i,v in enumerate(h) if v in idh];si=[i for i,v in enumerate(h) if v in siteh]
+                              if len(di)!=1 or len(si)!=1:continue
+                              rec['recognized_header']=True;matched=set()
+                              for r in rows[j+1:]:
+                                  d=str(r[di[0]] or '').strip()
+                                  if d not in donors:continue
+                                  v=norm(r[si[0]]);found[d].add('ORAL' if v in oral else 'NONORAL' if v in nonoral else 'AMBIGUOUS');matched.add(d)
+                              rec['matched']=len(matched);break
+                          report['tables'].append(rec)
+                  except Exception as e:report['tables'].append({'source':name,'status':'HOLD','error_type':type(e).__name__,'reason':str(e)[:100]})
+              report['cohort']={'paired_candidates':7,'primary_oral':sum(found.get(d)=={'ORAL'} for d in donors),'primary_nonoral':sum(found.get(d)=={'NONORAL'} for d in donors),'unresolved':sum(found.get(d) not in ({'ORAL'},{'NONORAL'}) for d in donors)}
+              report['technical_status']='TECHNICAL_PASS_PRIMARY_SUBSITE' if report['cohort']['unresolved']==0 else 'HOLD_PRIMARY_SUBSITE'
+              report['limits']='No clinical values or identifiers exported; primary source subsite only, not independence.'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:150])
+          (out/'result.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-quah-pmc-primary-clinical-20261130b
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
