@@ -1,0 +1,98 @@
+name: IS KEA platform identity metadata audit
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/is-kea-platform-identity.yml'
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Query public GEO platform metadata only
+        run: |
+          python - <<'PY'
+          import hashlib,json,re,time,urllib.parse,urllib.request
+          from pathlib import Path
+          root=Path("kea_platform_audit");root.mkdir()
+          base="https://eutils.ncbi.nlm.nih.gov/entrez/eutils/"
+          def get(endpoint,params):
+              url=base+endpoint+"?"+urllib.parse.urlencode(params)
+              time.sleep(.4)
+              req=urllib.request.Request(url,headers={"Accept":"application/json","User-Agent":"IS-research-metadata-audit/1.0"})
+              with urllib.request.urlopen(req,timeout=40) as f:
+                  raw=f.read(1000001)
+                  if len(raw)>1000000:raise ValueError("response cap")
+              return json.loads(raw),hashlib.sha256(raw).hexdigest()
+          def metadata(acc):
+              row={"accession":acc,"status":"HOLD"}
+              try:
+                  obj,h=get("esearch.fcgi",{"db":"gds","term":acc+"[ACCN]","retmode":"json","retmax":10})
+                  ids=obj["esearchresult"]["idlist"]
+                  row.update(search_sha256=h,search_count=obj["esearchresult"]["count"])
+                  if not ids:raise ValueError("no result")
+                  doc,h=get("esummary.fcgi",{"db":"gds","id":",".join(ids),"retmode":"json","version":"2.0"})
+                  matches=[v for k,v in doc["result"].items() if k!="uids" and isinstance(v,dict) and str(v.get("accession","")).upper()==acc]
+                  assert len(matches)==1,"exact accession not unique"
+                  v=matches[0]
+                  title=str(v.get("title",""))
+                  assert title.strip(),"empty platform title"
+                  row.update(summary_sha256=h,title=title,gdstype=v.get("gdstype"),
+                             status="EXACT_ACCESSION_METADATA_READ")
+              except Exception as e:row["error"]=str(e)[:300]
+              return row
+          def exact_geo(acc):
+              row={"accession":acc,"status":"HOLD"}
+              url="https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?"+urllib.parse.urlencode({"acc":acc,"targ":"self","form":"text","view":"brief"})
+              row["url"]=url
+              try:
+                  req=urllib.request.Request(url,headers={"User-Agent":"IS-research-metadata-audit/1.0"})
+                  with urllib.request.urlopen(req,timeout=40) as f:
+                      raw=f.read(1000001)
+                      assert len(raw)<=1000000,"response cap"
+                  text=raw.decode("utf-8")
+                  ids=re.findall(r"^\^PLATFORM\s*=\s*(GPL[0-9]+)\s*$",text,re.M)
+                  titles=re.findall(r"^!Platform_title\s*=\s*(.+)$",text,re.M)
+                  assert ids==[acc] and len(titles)==1 and titles[0].strip(),"exact SOFT platform identity required"
+                  row.update(status="EXACT_ACCESSION_METADATA_READ",title=titles[0].strip(),
+                             sha256=hashlib.sha256(raw).hexdigest())
+              except Exception as e:row["error"]=str(e)[:300]
+              return row
+          rows={a:metadata(a) for a in ("GPL28271","GPL33106")}
+          direct={a:exact_geo(a) for a in rows}
+          # Prefer exact GEO platform records; retain the original search audit separately.
+          selected={a:direct[a] if direct[a]["status"]=="EXACT_ACCESSION_METADATA_READ" else rows[a] for a in rows}
+          x=selected["GPL28271"].get("title","")
+          y=selected["GPL33106"].get("title","")
+          def title_signals(title):
+              return {"methylation":bool(re.search(r"methylation|methylchip",title,re.I)),
+                      "asian_screening":bool(re.search(r"asian.*screening",title,re.I))}
+          assert title_signals("Illumina HorvathMammalianMethylChip40 BeadChip")=={"methylation":True,"asian_screening":False}
+          assert title_signals("Infinium Asian Screening Array-24 v1.0 BeadChip")=={"methylation":False,"asian_screening":True}
+          assert title_signals("")=={"methylation":False,"asian_screening":False}
+          assert title_signals("DNA methylation array")["methylation"]
+          result={"status":"METADATA_AUDIT_ONLY","scientific_validation":False,
+            "kea_protocol_reported":"Illumina Asian Screening Array v2.0 BeadChip",
+            "kea_registered_label":"GPL28271","kea_sources":["https://kbds.re.kr/KSE102975","https://kbds.re.kr/KSE102978","https://kbds.re.kr/KSE102979"],
+            "kea_provenance":"Manually observed public registry metadata; not patient-level records.",
+            "geo_platforms":selected,"entrez_search_audit":rows,"exact_geo_audit":direct,
+            "geo_title_methylation_signal":title_signals(x)["methylation"],
+            "positive_control_asian_screening_signal":title_signals(y)["asian_screening"],
+            "title_classifier_synthetic_checks":4,
+            "platform_identity":"HOLD_EXACT_VENDOR_PRODUCT_AND_VERSION",
+            "direct_target_genotyping":"HOLD","imputation_quality":"HOLD","replication":"HOLD",
+            "target_variants":["rs2767060","rs7203740","rs2129981"],
+            "limits":["Identical labels across registries do not necessarily share a namespace.",
+                      "Do not infer a sample's actual assay from a conflicting registration label.",
+                      "No substitute v1.0 or methylation manifest accepted as v2.0 evidence.",
+                      "No individual genotype, phenotype or biosample files downloaded.",
+                      "No association test, no change to fixed 192 family."]}
+          (root/"report.json").write_text(json.dumps(result,indent=2)+"\n")
+          print(json.dumps(result,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-kea-platform-identity
+          path: kea_platform_audit/report.json
+          if-no-files-found: error
