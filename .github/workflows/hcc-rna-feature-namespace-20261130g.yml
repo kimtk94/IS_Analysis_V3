@@ -1,0 +1,80 @@
+name: "HCC: exact 26-file feature namespace and cross-platform universe"
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/hcc-rna-feature-namespace-20261130g.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET,math,zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':"HCC-EXT-13",'prior_run':46298395034,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap=8_000_000):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}),timeout=60) as f:b=f.read(cap+1)
+              if len(b)>cap:raise ValueError('transfer cap')
+              report['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return b
+          def norm(v):return re.sub(r'[^a-z0-9]','',str(v or '').lower())
+          def matrix(base,file,pin=None):
+              b=get(base+'matrix/'+file,'matrix',4_000_000)
+              if pin and hashlib.sha256(b).hexdigest()!=pin:raise ValueError('matrix drift')
+              with gzip.GzipFile(fileobj=io.BytesIO(b)) as f:t=f.read(100_000_001)
+              if len(t)>100_000_000:raise ValueError('matrix cap')
+              rows=[next(csv.reader([l],delimiter='\t')) for l in t.decode('utf-8-sig').splitlines() if l.startswith(('!Sample_','!Series_'))]
+              ids=next(r[1:] for r in rows if r[0]=='!Sample_geo_accession')
+              if len(ids)!=len(set(ids)):raise ValueError('duplicate accession')
+              a=[C.defaultdict(set) for _ in ids]
+              for r in rows:
+                  if r[0]!='!Sample_characteristics_ch1':continue
+                  if len(r)!=len(ids)+1:raise ValueError('width')
+                  for d,v in zip(a,r[1:]):
+                      k,sep,val=v.partition(':')
+                      if sep:d[norm(k)].add(val.strip())
+              return rows,ids,a
+          
+          try:
+              import tarfile
+              base='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE233nnn/GSE233422/'
+              b=get(base+'suppl/GSE233422_RAW.tar','raw_tar',64_000_000)
+              if hashlib.sha256(b).hexdigest()!='db62636f5bc251d682138ec1afd1c0de985dfb01d41d2ee4a33ddd6cfde374a8':raise ValueError('TAR drift')
+              sets=[];formats=C.Counter();normalized=[];collision_files=0
+              with tarfile.open(fileobj=io.BytesIO(b)) as z:
+                  fs=[m for m in z.getmembers() if m.isfile()]
+                  if len(fs)!=26:raise ValueError('file count')
+                  for m in fs:
+                      with gzip.GzipFile(fileobj=io.BytesIO(z.extractfile(m).read())) as f:t=f.read(30_000_001)
+                      if len(t)>30_000_000:raise ValueError('decoded cap')
+                      rr=[re.split(r'[\t, ]+',l.strip()) for l in t.decode('utf-8-sig').splitlines() if l.strip()]
+                      if len(rr)!=58322 or any(len(r)!=2 for r in rr):raise ValueError('fixed schema')
+                      ks={r[0] for r in rr};sets.append(ks)
+                      if len(ks)!=58322:raise ValueError('duplicate keys')
+                      nk=[]
+                      for k in ks:
+                          # Accept explicit Ensembl accession inside a versioned/composite key, not approximate symbol mapping.
+                          hits=re.findall(r'(?<![A-Za-z0-9])ENSG[0-9]+(?:\.[0-9]+)?(?![A-Za-z0-9])',k)
+                          if len(hits)==1:nk.append(hits[0].split('.')[0])
+                      normalized.append(set(nk));collision_files+=len(nk)!=len(set(nk))
+                      formats[len(nk)]+=1
+              report.update(exact_common_features=len(set.intersection(*sets)),exact_union_features=len(set.union(*sets)),explicit_ensembl_rows_per_file=dict(formats),normalized_common_ensembl=len(set.intersection(*normalized)),normalization_collision_files=collision_files)
+              report['technical_status']='TECHNICAL_PASS_FEATURE_NAMESPACE_AUDIT'
+              report['limits']='Exact token audit only; no inferred count units, no protein mapping or expression model.'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:150])
+          (out/'result.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hcc-rna-feature-namespace-20261130g
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
