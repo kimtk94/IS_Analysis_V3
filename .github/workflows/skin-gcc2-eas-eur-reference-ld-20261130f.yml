@@ -1,0 +1,72 @@
+name: Skin GCC2 reference LD contrast
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/skin-gcc2-eas-eur-reference-ld-20261130f.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections as C,hashlib,json,math,os,pathlib,re,urllib.request,urllib.parse
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':'SKIN-LD-11','prior_run':46297881263,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD_MATCHED_SKIN_QTL_AND_CAUSAL_VALIDATION','sources':{}}
+          def get(url,label,cap=10_000_000):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept':'application/json','User-Agent':'public-research-audit/1.0'}),timeout=90) as f:b=f.read(cap+1)
+              if len(b)>cap:raise ValueError('cap')
+              report['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return json.loads(b)
+          try:
+              root='https://rest.ensembl.org'
+              d=get(root+'/variation/homo_sapiens/rs4584990?pops=1;content-type=application/json','anchor')
+              if d.get('name')!='rs4584990':raise ValueError('anchor')
+              m=[m for m in d.get('mappings',[]) if m.get('assembly_name')=='GRCh38' and m.get('seq_region_name')=='2' and m.get('start')==108872562 and set(m.get('allele_string','').split('/'))=={'C','T'}]
+              if len(m)!=1:raise ValueError('exact anchor build/alleles')
+              pops=['1000GENOMES:phase_3:EAS','1000GENOMES:phase_3:EUR']
+              report['populations']={};ld={}
+              for pop in pops:
+                  a=[x for x in d.get('populations',[]) if x.get('population')==pop and x.get('allele')=='T']
+                  if len(a)!=1:raise ValueError('population T allele cardinality')
+                  af=float(a[0]['frequency'])
+                  if not 0<=af<=1:raise ValueError('frequency')
+                  report['populations'][pop]={'T_frequency':af}
+                  try:
+                      v=get(root+'/ld/human/rs4584990/'+urllib.parse.quote(pop,safe=':')+'?window_size=100;r2=0.2;content-type=application/json','ld_'+pop)
+                      if not isinstance(v,list) or not v:raise ValueError('empty reference LD')
+                      q={}
+                      for z in v:
+                          if z.get('population_name',pop)!=pop:raise ValueError('population')
+                          a,b=z['variation1'],z['variation2']
+                          if 'rs4584990' not in (a,b):raise ValueError('anchor pair')
+                          k=b if a=='rs4584990' else a
+                          if k=='rs4584990':continue
+                          r=float(z['r2'])
+                          if not 0<=r<=1 or k in q and q[k]!=r:raise ValueError('LD duplicate/range')
+                          q[k]=r
+                      if not q:raise ValueError('no proxy')
+                      ld[pop]=q;report['populations'][pop].update(ld_rows=len(q),r2_ge_08=sum(r>=.8 for r in q.values()))
+                  except Exception as e:report['populations'][pop].update(ld_status='HOLD',error_type=type(e).__name__,reason=str(e)[:120])
+              if len(ld)==2:
+                  a,b=[ld[x] for x in pops];common=set(a)&set(b)
+                  high_a={k for k,v in a.items() if v>=.8};high_b={k for k,v in b.items() if v>=.8}
+                  report['contrast']={'returned_common':len(common),'high_ld_overlap':len(high_a&high_b),'high_ld_eas_only':len(high_a-high_b),'high_ld_eur_only':len(high_b-high_a),'common_abs_r2_difference_ge_02':sum(abs(a[k]-b[k])>=.2 for k in common)}
+                  report['technical_status']='TECHNICAL_PASS_REFERENCE_LD_CONTRAST'
+              else:report['technical_status']='HOLD_REFERENCE_LD'
+          except Exception as e:report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:150])
+          report['limits']='1000 Genomes continental reference, not Korean-specific LD or skin eQTL. Returned proxy sets thresholded r2>=0.2 at 100 kb; no regional completeness or causal inference.'
+          (out/'ld.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: skin-gcc2-reference-ld
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
