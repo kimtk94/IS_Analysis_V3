@@ -1,0 +1,87 @@
+name: "Oral: exact first TAR member gzip count schema"
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/oral-gse198315-member-count-prefix-20261130k.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET,math,zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':"ORAL-EXT-16",'prior_run':46300924147,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap=8_000_000):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}),timeout=90) as f:b=f.read(cap+1)
+              if len(b)>cap:raise ValueError('transfer cap')
+              report['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return b
+          def pin(url,label,sha,cap=8_000_000):
+              b=get(url,label,cap)
+              if hashlib.sha256(b).hexdigest()!=sha:raise ValueError(label+' drift')
+              return b
+          
+          try:
+              import tarfile
+              base='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE198nnn/GSE198315/'
+              b=pin(base+'matrix/GSE198315_series_matrix.txt.gz','matrix','0c1fc954d1abc4d942a2e1facb8dc0c32f8bfbc5268db377d0b51e6ce1086339')
+              r=[next(csv.reader([l],delimiter='\t')) for l in gzip.decompress(b).decode().splitlines() if l.startswith('!Sample_')]
+              ids=next(x[1:] for x in r if x[0]=='!Sample_geo_accession');titles=next(x[1:] for x in r if x[0]=='!Sample_title')
+              if len(ids)!=36 or len(set(titles))!=36:raise ValueError('fixed cohort')
+              bar=pin(base+'suppl/GSE198315_barcodes.tsv.gz','barcodes','1ee3b0f85f983524b1b4d49fe04032f212029ecde0038ec96ffd4dfc441cdf44')
+              bc=set(gzip.decompress(bar).decode().splitlines())
+              url=base+'suppl/GSE198315_RAW.tar';cap=32*1024*1024
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'Range':f'bytes=0-{cap-1}','Accept-Encoding':'identity'}),timeout=90) as f:
+                  st=f.status;cr=f.headers.get('Content-Range');b=f.read(cap)
+              if st!=206 or cr!='bytes 0-33554431/5737717760' or hashlib.sha256(b).hexdigest()!='23fbc63d555d04bf6b6deeebeb49c5b460a5002f97e79feac8e528ce6fe1b29d':raise ValueError('pinned TAR prefix drift')
+              report['sources']['tar_prefix']={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest(),'range':cr}
+              with tarfile.open(fileobj=io.BytesIO(b),mode='r|*') as z:
+                  m=next(x for x in z if x.isfile())
+                  if m.size!=285382826 or not m.name.endswith('.txt.gz'):raise ValueError('member drift')
+                  sid=set(re.findall(r'GSM[0-9]+',pathlib.PurePosixPath(m.name).name))&set(ids)
+                  if len(sid)!=1:raise ValueError('sample key')
+                  title=titles[ids.index(next(iter(sid)))]
+                  off=m.offset_data
+              report['member']={'offset':off,'size':m.size,'available_gzip_prefix':len(b)-off}
+              if b[off:off+2]!=b'\x1f\x8b':raise ValueError('gzip magic')
+              with gzip.GzipFile(fileobj=io.BytesIO(b[off:])) as g:
+                  h=g.readline(10_000_001).decode().rstrip('\r\n').split('\t')
+                  if len(h)<2 or len(h)>300000:raise ValueError('column cap')
+                  expected={x for x in bc if x.startswith(title+'_') or x.endswith('_'+title) or x.startswith(title+':') or x.endswith(':'+title)}
+                  report['header']={'columns':len(h),'unique':len(set(h)),'global_exact':len(set(h)&bc),'expected_sample_barcodes':len(expected),'sample_exact':len(set(h)&expected)}
+                  report['rows_tested']=0;report['nonnegative_integer_rows']=0;report['invalid_width']=0;report['fractional_values']=0;report['invalid_values']=0
+                  for _ in range(100):
+                      try:l=g.readline(10_000_001)
+                      except EOFError:break
+                      if not l or len(l)>10_000_000:break
+                      r=l.decode().rstrip('\r\n').split('\t')
+                      report['rows_tested']+=1
+                      if len(r) not in {len(h),len(h)+1}:report['invalid_width']+=1;continue
+                      bad=0;frac=0
+                      for v in r[1:]:
+                          try:x=float(v)
+                          except ValueError:bad+=1;continue
+                          if not math.isfinite(x) or x<0:bad+=1
+                          elif not x.is_integer():frac+=1
+                      report['invalid_values']+=bad;report['fractional_values']+=frac
+                      report['nonnegative_integer_rows']+=not(bad or frac)
+              report['technical_status']='TECHNICAL_PASS_MEMBER_PREFIX_AUDIT'
+              report['limits']='One pinned member prefix only; no full raw count certification, sample identity or cell type extrapolation. No IDs exported.'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:150])
+          (out/'result.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-gse198315-member-count-prefix-20261130k
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
