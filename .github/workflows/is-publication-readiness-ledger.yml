@@ -1,0 +1,63 @@
+name: IS publication readiness snapshot verification
+on:
+  push:
+    branches: [research/is-publication-readiness-ledger-20261130]
+    paths: ['.github/workflows/is-publication-readiness-ledger.yml']
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify frozen PR inventory and earlier evidence
+        run: |
+          python3 - <<'PY'
+          import csv,json,subprocess,hashlib,io,zipfile
+          from pathlib import Path
+          repo='repos/kimtk94/IS_Analysis_V3'
+          pins={421:46289888904,418:46289631266,415:46289336148,413:46289030647,412:46288756224,411:46288385127,410:46288138110,408:46287879265,404:46287522687,402:46287185409,400:46286676965,398:46286433514,396:46286167014,395:46285925002,392:46285610311,389:46285330494,387:46285102628,384:46283697185,382:46283134601,379:46282761757,377:46282453585,374:46280421828,373:46279446371,372:46279189853,371:46278673865,368:46278255217,367:46270206230,366:46269856394,365:46269585174,364:46267468875,363:None,349:None,348:45534541863,347:45534256192,345:45531659777,342:45415646441}
+          assert len(pins)==36
+          def get(path):return json.loads(subprocess.check_output(['gh','api',repo+'/'+path],timeout=45))
+          rows=[]
+          for pr,run in pins.items():
+              p=get('pulls/'+str(pr))
+              assert p['title'].startswith('IS:')
+              sha=p['head']['sha']
+              if run:
+                  r=get('actions/runs/'+str(run))
+                  exact=r['head_sha']==sha and r['status']=='completed' and r['conclusion']=='success'
+              else:
+                  r=None
+                  runs=get('actions/runs?head_sha='+sha+'&per_page=100')['workflow_runs']
+                  exact=any(x['head_sha']==sha and x['status']=='completed' and x['conclusion']=='success' for x in runs)
+              rows.append(dict(pr=pr,head=sha,state=p['state'],draft=p['draft'],pinned_run=run,exact_head_success=exact))
+          evidence={15261284616:'09ed9e920a89fd8dd4449449edcba6ff6b47aa7cacf8108c5886574d9d4e7520',15317251439:'5dc017a470bdd7c8bbb8e4fd84da084945e2bc5ade7f84f5c9485c1b9eea6302',15318508553:'62a72e8b993811172183a88eed536630136a2eea458ede6959d9264e029c6282',15321483009:'87b7a883857057d30d80ef85cbd5bbfb65fe1e6f85cd67b23636f84713ca9179',15321417654:'599594c06eb8aef945ba2dcac669d8e052d47d2fa72e66fc800f28b0bb58dc2f'}
+          verified={}
+          for aid,digest in evidence.items():
+              b=subprocess.check_output(['gh','api',repo+'/actions/artifacts/'+str(aid)+'/zip'],timeout=90)
+              assert hashlib.sha256(b).hexdigest()==digest
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  assert sum(x.file_size for x in z.infolist())<30000000
+                  verified[str(aid)]={'sha256':digest,'members':z.namelist()}
+          with Path('pr-inventory.tsv').open('w') as f:
+              w=csv.DictWriter(f,fieldnames=list(rows[0]),delimiter='\t');w.writeheader();w.writerows(rows)
+          out={'status':'SCOPED_READINESS_INVENTORY_VERIFIED','scientific_validation':False,'frozen_pr_count':36,'current_open':sum(x['state']=='open' for x in rows),'draft_count':sum(x['draft'] for x in rows),'exact_head_success_count':sum(x['exact_head_success'] for x in rows),'not_confirmed':[x['pr'] for x in rows if not x['exact_head_success']],'verified_evidence_archives':verified,'proposed_checklist':{'bounded_pass':2,'hold':6,'total':8,'not_projectwide_completion':True},'limits':['Frozen PR snapshot only; not full CI regression or merge approval.','Five archive digests verified, no new raw data or scientific promotion.','Checklist is a scoped decision aid; human acceptance of scope and outstanding scientific gates required.']}
+          Path('readiness-audit.json').write_text(json.dumps(out,indent=2)+'\n')
+          print(json.dumps(out,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-publication-readiness-ledger
+          path: |
+            pr-inventory.tsv
+            readiness-audit.json
+            docs/is/IS_PUBLICATION_READINESS_LEDGER_20261130.md
+          if-no-files-found: error
