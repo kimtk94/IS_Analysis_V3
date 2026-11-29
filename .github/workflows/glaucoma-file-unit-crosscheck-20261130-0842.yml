@@ -1,0 +1,56 @@
+name: glaucoma-file-unit-crosscheck-20261130-0842
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/glaucoma-file-unit-crosscheck-20261130-0842.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,math,os,pathlib,re,statistics,urllib.request,urllib.parse,zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          r={'task_id':'GLAU-EXT-24','prior_run':46308817933,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap,sha=None):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0'}),timeout=90) as f:b=f.read(cap+1)
+              h=hashlib.sha256(b).hexdigest();r['sources'][label]={'bytes':len(b),'sha256':h}
+              if len(b)>cap or (sha and h!=sha):raise ValueError(label+' source contract')
+              return b
+          try:
+              base='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE269nnn/GSE269489/'
+              m=gzip.decompress(get(base+'matrix/GSE269489_series_matrix.txt.gz','matrix',1000000,'1fc76ba497430707e3e7670b2da1bb8b99f260e78f0086351ce122c0ab41723e')).decode()
+              rows=[next(csv.reader([l],delimiter='\t')) for l in m.splitlines() if l.startswith('!Sample_')]
+              ids=next(x[1:] for x in rows if x[0]=='!Sample_geo_accession');titles=next(x[1:] for x in rows if x[0]=='!Sample_title')
+              if len(ids)!=6:raise ValueError('six source samples required')
+              h=next(csv.reader(io.StringIO(gzip.decompress(get(base+'suppl/GSE269489_All.ReadsCount.txt.gz','table',30000000,'370f35b5b00f993c2f33550153ec85e1081a20b5b4a2655ce9f041ba4c6359cd')).decode('utf-8-sig')),delimiter='\t'))
+              r['file_unit_evidence']=[]
+              for sid,title in zip(ids,titles):
+                  u='https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc='+sid+'&targ=self&form=text&view=full'
+                  s=get(u,sid,2000000).decode(errors='replace')
+                  fields=[x for x in s.splitlines() if x.startswith(('!Sample_supplementary_file','!Sample_data_processing','!Sample_platform_id'))]
+                  mt=re.fullmatch(r'HTMCs, (DMSO|DEX)-([123])',title)
+                  if not mt or h.count(mt[1]+'_'+mt[2])!=1:raise ValueError('sample table mismatch')
+                  supp=[x.split(' = ',1)[-1] for x in fields if x.startswith('!Sample_supplementary_file')]
+                  explicit=[x for x in fields if re.search(r'All\.ReadsCount\.txt',x,re.I) and re.search(r'raw|TPM|read.?count',x,re.I)]
+                  r['file_unit_evidence'].append({'sample_accession':sid,'supplementary_file_count':len([x for x in supp if x!='NONE']),'file_specific_unit_clauses':len(explicit),'mentions_tpm':any(re.search(r'\bTPM\b',x,re.I) for x in fields),'mentions_read_count':any(re.search(r'read.?count',x,re.I) for x in fields)})
+              r['explicit_file_unit_sample_count']=sum(x['file_specific_unit_clauses']>0 for x in r['file_unit_evidence'])
+              r['technical_status']='TECHNICAL_PASS_INDIVIDUAL_SOURCE_UNIT_CROSSCHECK'
+              r['limits']='GSM-specific record crosscheck against frozen six-column table; not raw count or donor certification; no DE.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:160])
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glaucoma-file-unit-crosscheck-20261130-0842
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
