@@ -1,0 +1,81 @@
+name: HCC fixed lipid candidate paired effect reconstruction
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/hcc-fixed-lipid-paired-effect-ci-20261130n.yml'
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Reconstruct paired summary statistics
+        run: |
+          python -m pip install scipy==1.15.3
+          python -u - <<'PY'
+          import csv,gzip,hashlib,io,json,math,os,pathlib,urllib.request,zipfile
+          from scipy.stats import t as student_t
+          out=pathlib.Path("evidence");out.mkdir()
+          r={"task_id":"HCC-GCT-JOIN-14","prior_run":46302901220,"run_id":os.environ["GITHUB_RUN_ID"],"commit":os.environ["GITHUB_SHA"],"scientific_status":"HOLD_OFFICIAL_MAPPING_AND_INDEPENDENT_REPLICATION","sources":{}}
+          def pinned(url,name,sha,cap):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={"User-Agent":"public-research-audit/1.0","Accept-Encoding":"identity"}),timeout=120) as f:
+                  b=f.read(cap+1)
+              actual=hashlib.sha256(b).hexdigest()
+              r["sources"][name]={"sha256":actual,"bytes":len(b)}
+              if len(b)>cap or actual!=sha: raise ValueError(name+" source contract")
+              return b
+          try:
+              b=pinned("https://zenodo.org/api/records/22897452","record","ff98145f6e7e3a8c0046658dc25184fdd61c38cc21d4156fe7d7db3f17059691",2_000_000)
+              f=[v for v in json.loads(b)["files"] if v["key"]=="minimal_data_addendum.zip"]
+              if len(f)!=1: raise ValueError("archive contract")
+              b=pinned(f[0]["links"]["self"],"archive","58623d261104507a2419446c12c0bc194a9a03bd91d57389e7a407d6cf111e9d",80_000_000)
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  m=[i for i in z.infolist() if pathlib.PurePosixPath(i.filename).name=="08_global_paired_differential_proteins.tsv.gz" and i.file_size==449036]
+                  if len(m)!=1: raise ValueError("member")
+                  with gzip.GzipFile(fileobj=io.BytesIO(z.read(m[0]))) as g: raw=g.read(40_000_001)
+              if len(raw)>40_000_000: raise ValueError("expanded cap")
+              rows=list(csv.DictReader(io.StringIO(raw.decode("utf-8-sig")),delimiter="\t"))
+              if len(rows)!=10249 or len({x["gene_symbol"] for x in rows})!=10249: raise ValueError("fixed rows")
+              allp=[]; targets={}; unmatched=0; maxlog=0.; nonfinite=0
+              for x in rows:
+                  try: n=int(x["n_complete_pairs"]); beta,stat,p,q=[float(x[k]) for k in ("mean_tumor_minus_paratumor","paired_t_stat","paired_t_p","fdr")]
+                  except (ValueError,TypeError): nonfinite+=1;continue
+                  if n<2 or not all(math.isfinite(v) for v in (beta,stat,p,q)) or not (0<=p<=1 and 0<=q<=1): nonfinite+=1;continue
+                  calc=float(2*student_t.sf(abs(stat),n-1))
+                  if not math.isclose(p,calc,rel_tol=1e-5,abs_tol=1e-12): unmatched+=1
+                  if p>0 and calc>0: maxlog=max(maxlog,abs(math.log10(p)-math.log10(calc)))
+                  sym=x["gene_symbol"]; allp.append((calc,sym,q))
+                  if sym in {"SQLE","ACACA"}:
+                      se=beta/stat if stat!=0 else None
+                      ci=None
+                      if se is not None and se>0 and math.isfinite(se):
+                          d=float(student_t.ppf(.975,n-1))*se
+                          ci=[beta-d,beta+d]
+                      targets[sym]={"pairs":n,"author_mean_difference":beta,"author_t":stat,"author_p":p,"author_fdr":q,"recomputed_two_sided_p":calc,"paired_standardized_effect_dz":stat/math.sqrt(n),"reconstructed_se":se if ci else None,"reconstructed_95ci":ci}
+              if len(allp)!=10210: raise ValueError("finite row count changed")
+              if set(targets)!={"SQLE","ACACA"}: raise ValueError("fixed candidate absent")
+              allp.sort(); m=len(allp); running=1.; qcalc={}
+              for i in range(m-1,-1,-1):
+                  p,sym,q=allp[i];running=min(running,p*m/(i+1));qcalc[sym]=running
+              for sym,x in targets.items(): x["recomputed_bh_finite_universe"]=qcalc[sym]
+              r.update(finite_rows=m,excluded_rows=nonfinite,p_mismatches=unmatched,max_abs_log10_p_difference=maxlog,bh_universe=m,author_fdr_vs_recomputed_bh_mismatch=sum(not math.isclose(q,qcalc[s],rel_tol=1e-5,abs_tol=1e-12) for p,s,q in allp),fixed_candidates=targets)
+              r["technical_status"]="TECHNICAL_PASS_SUMMARY_EFFECT_RECONSTRUCTION"
+              r["summary_consistency_gate"]="PASS" if unmatched==0 else "FAIL"
+              r["limits"]="Derived author summary, not independently fit; CI assumes reported paired t statistic, no official sample mapping, no cross-omic or causal claim. BH recomputed on finite rows only; author universe may differ. Fixed candidates not selected by observed p."
+          except Exception as e:
+              r.update(technical_status="HOLD_SOURCE_OR_CONTRACT",error_type=type(e).__name__,reason=str(e)[:180])
+          (out/"result.json").write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if r["technical_status"].startswith("HOLD"): raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hcc-fixed-lipid-paired-effect-ci-20261130n
+          path: evidence/result.json
+          if-no-files-found: error
+          retention-days: 30
