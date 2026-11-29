@@ -1,0 +1,73 @@
+name: "Glaucoma: source-defined DEX and NE workbook numeric schema"
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/glaucoma-gse336386-count-workbooks-20261130m.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install openpyxl==3.1.5
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET,math,zipfile,statistics
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':"GLAU-EXT-13",'prior_run':46302291132,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap=8_000_000):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}),timeout=90) as f:b=f.read(cap+1)
+              if len(b)>cap:raise ValueError('transfer cap')
+              report['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return b
+          def pin(url,label,sha,cap=8_000_000):
+              b=get(url,label,cap)
+              if hashlib.sha256(b).hexdigest()!=sha:raise ValueError(label+' drift')
+              return b
+          def norm(v):return re.sub('[^a-z0-9]','',str(v or '').lower())
+          
+          try:
+              import openpyxl
+              base='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE336nnn/GSE336386/suppl/'
+              report['workbooks']={}
+              for condition in ('DEX','NE'):
+                  name='GSE336386_Counts_HTMCi_'+condition+'6h.xlsx'
+                  b=pin(base+name,condition,{'DEX':'e9a6c56638aa50d7f417c7b0d7813e1165e536a1e6513a0a5ec4cb27174e2cc1','NE':'920fe1c59d04fb4cb5452902a10115d803d8eee56bddc0603f572c091d3b88fa'}[condition],25_000_000)
+                  with zipfile.ZipFile(io.BytesIO(b)) as z:
+                      if len(z.infolist())>300 or sum(i.file_size for i in z.infolist())>150_000_000:raise ValueError('workbook expansion')
+                  w=openpyxl.load_workbook(io.BytesIO(b),read_only=True,data_only=True)
+                  if len(w.sheetnames)>30:raise ValueError('sheets')
+                  ss=[]
+                  for s in w:
+                      if (s.max_row or 0)>100000 or (s.max_column or 0)>200:raise ValueError('sheet bound')
+                      s.reset_dimensions()
+                      r=iter(s.values);h=next(r,());heads=[str(x or '') for x in h]
+                      if not 2<=len(h)<=200:raise ValueError('actual header width')
+                      # Identify numeric columns by actual nonempty finite values, not assumed replicates.
+                      numeric=C.Counter();fractional=C.Counter();negative=C.Counter();n=0
+                      for row in r:
+                          n+=1
+                          if n>100000 or len(row)>200:raise ValueError('actual row bound')
+                          for i,v in enumerate(row):
+                              if isinstance(v,(int,float)) and not isinstance(v,bool) and math.isfinite(v):
+                                  numeric[i]+=1;fractional[i]+=not float(v).is_integer();negative[i]+=v<0
+                      if n==0 or not numeric:raise ValueError('empty worksheet')
+                      ss.append({'rows':n,'columns':len(h),'control_label_columns':sum(bool(re.search(r'control|vehicle|untreated|dmso',v,re.I)) for v in heads),'dex_label_columns':sum(bool(re.search(r'\bdex|dexamethasone',v,re.I)) for v in heads),'ne_label_columns':sum(bool(re.search(r'\bne\b|norepinephrine',v,re.I)) for v in heads),'all_numeric_columns':sum(v==n and n>0 for v in numeric.values()),'all_nonnegative_integer_columns':sum(v==n and n>0 and not fractional[i] and not negative[i] for i,v in numeric.items())})
+                  report['workbooks'][condition]=ss
+              report['technical_status']='TECHNICAL_PASS_WORKBOOK_SCHEMA'
+              report['limits']='Workbook column labels not certified donor identities, no expression fit.'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:150])
+          (out/'result.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glaucoma-gse336386-count-workbooks-20261130m
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
