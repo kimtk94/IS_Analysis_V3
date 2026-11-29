@@ -1,0 +1,96 @@
+name: IS rs2129981 prior evidence and subtype profile
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-rs2129981-prior-context-20261129.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  prior:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-rs2129981-prior-context-20261129'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Install explicit PDF text extraction dependency
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends poppler-utils && pdftotext -v
+      - name: Verify exact published CES and mQTL rows
+        run: |
+          python3 - <<'PY'
+          import urllib.request,hashlib,subprocess,re,json
+          from pathlib import Path
+          url='https://pure.royalholloway.ac.uk/ws/files/26939231/THELANCETNEUROLOGY_D_15_00871_supplement1.pdf'
+          with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'IS-public-source-audit/1.0'}),timeout=45) as res:
+              raw=res.read(20_000_001)
+          assert raw.startswith(b'%PDF-') and len(raw)<=20_000_000
+          Path('appendix.pdf').write_bytes(raw)
+          def page(n):
+              return subprocess.check_output(['pdftotext','-f',str(n),'-l',str(n),'-layout','appendix.pdf','-'],text=True)
+          header=page(48);section=page(49);ces=page(52);mqtl=page(66)
+          assert 'Combined all Meta-analysis' in header and 'Cardioembolic stroke' in section
+          a=[x.split() for x in ces.splitlines() if re.match(r'^\s*rs2129981\s',x)]
+          b=[x.split() for x in mqtl.splitlines() if re.match(r'^\s*rs2129981\s',x)]
+          assert len(a)==len(b)==1
+          assert a[0][1]=='PITX2' and a[0][-3:]==['1.37','[1.29-1.46]','6.50E-24']
+          assert b[0]==['rs2129981','4','111704199','PITX2','cg03587884','4q25','111642146','62053','8.97E-12']
+          out={'status':'PRIOR_EXACT_SNP_REPORT_VERIFIED','scientific_validation':False,'url':url,'pdf_sha256':hashlib.sha256(raw).hexdigest(),'pdf_bytes':len(raw),'ces_page':52,'combined_reported_ratio':1.37,'reported_ci':[1.29,1.46],'p':6.50e-24,'mqtl_page':66,'probe':'cg03587884','mqtl_p':8.97e-12,'limits':['Prior publication, not new independent replication; discovery Cox HR and follow-up OR mixed in original combined table. Effect allele not established by this row. No mQTL effect estimate or coloc.']}
+          Path('prior.json').write_text(json.dumps(out,indent=2)+'\n')
+          print(json.dumps(out,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rs2129981-prior-publication
+          path: prior.json
+          if-no-files-found: error
+  profile:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-rs2129981-prior-context-20261129'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dea5733170cebab70946721e4d599ddff91c13bd
+          persist-credentials: false
+      - name: Extract fixed anchor from previously verified aggregate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json,hashlib,subprocess,zipfile,math,csv
+          from pathlib import Path
+          marker=Path('docs/publication/external_validation_20261125/marker_request.tsv')
+          assert subprocess.check_output(['git','hash-object',str(marker)],text=True).strip()=='3035e008ddc29133c5f72008977c0dfe8a07551e'
+          m=[r for r in csv.DictReader(marker.open(),delimiter='\t') if r['rsid']=='rs2129981']
+          assert len(m)==1
+          m=m[0];assert (m['marker_id'],m['chromosome'],m['position'],m['requested_effect_allele'],m['requested_other_allele'])==('IS_XDATA_G0008','4','110783043','T','G')
+          p=Path('combined.zip')
+          with p.open('wb') as f:subprocess.run(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/14987743346/zip'],stdout=f,check=True,timeout=60)
+          assert p.stat().st_size<1000000 and hashlib.sha256(p.read_bytes()).hexdigest()=='41fc1002cf10b3ac7ab94c7af945822b73dbdd4072b04e549a28eba156f09690'
+          with zipfile.ZipFile(p) as z:
+              assert z.namelist()==['contrasts.json'] and z.getinfo('contrasts.json').file_size<10000000
+              d=json.loads(z.read('contrasts.json'))
+          studies=[a+'_'+t for a in ('EAS','EUR') for t in ('AIS','CES','LAS','SVS')]
+          assert set(d['studies'])==set(studies)
+          out=[]
+          for s in studies:
+              x=d['studies'][s]['rows'][m['marker_id']]
+              r={'study':s,'status':x['status']}
+              if x['status']=='MATCHED_HARMONISED_ROW':
+                  assert x['rsid']==m['rsid'] and str(x['GRCh38_chr'])==m['chromosome'] and str(x['GRCh38_pos'])==m['position'] and x['historical_ALT']=='T' and x['historical_REF']=='G'
+                  beta,se,pval,eaf=[x[k] for k in ('beta_alt','se','p','alt_eaf')]
+                  assert all(math.isfinite(v) for v in (beta,se,pval,eaf)) and se>0 and 0<=pval<=1 and 0<eaf<1
+                  r.update(beta=beta,se=se,source_p=pval,alt_eaf=eaf,ci95_beta=[beta-1.95996398454*se,beta+1.95996398454*se])
+              out.append(r)
+          profile={r['study']:r for r in out}
+          for a,delta in [('EAS',-.3118),('EUR',-.2983)]:
+              assert math.isclose(profile[a+'_SVS']['beta']-profile[a+'_CES']['beta'],delta,abs_tol=1e-12)
+          result={'status':'DESCRIPTIVE_SUBTYPE_PROFILE_ONLY','scientific_validation':False,'marker':m,'source_artifact':14987743346,'rows':out,'limits':['Same discovery release, not independent replication. Pointwise CI descriptive; no new significance testing or selection. Reported beta scales require qualification before interpretation as logOR. No causal gene claim.']}
+          Path('profile.json').write_text(json.dumps(result,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(result,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rs2129981-subtype-profile
+          path: profile.json
+          if-no-files-found: error
