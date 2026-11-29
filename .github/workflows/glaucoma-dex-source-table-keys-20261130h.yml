@@ -1,0 +1,62 @@
+name: "Glaucoma: exact original sample table key audit"
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/glaucoma-dex-source-table-keys-20261130h.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET,math,zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':"GLAU-EXT-08",'prior_run':46299086513,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap=8_000_000):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}),timeout=60) as f:b=f.read(cap+1)
+              if len(b)>cap:raise ValueError('transfer cap')
+              report['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return b
+          def norm(v):return re.sub(r'[^a-z0-9]','',str(v or '').lower())
+          def pinned(url,label,sha,cap=8_000_000):
+              b=get(url,label,cap)
+              if hashlib.sha256(b).hexdigest()!=sha:raise ValueError(label+' source drift')
+              return b
+          
+          try:
+              b=pinned('https://www.ebi.ac.uk/europepmc/webservices/rest/PMC9117214/fullTextXML','paper','9a8a35b726d85f6ede9fde2e2c7c0e29f48d8d9e6197c005ae2beb220251b55e',12_000_000);x=ET.fromstring(b)
+              report['tables']=[]
+              for w in x.iter('table-wrap'):
+                  rs=[[' '.join(' '.join(c.itertext()).split()) for c in row if c.tag in ('th','td')] for row in w.iter('tr')]
+                  for i,row in enumerate(rs[:5]):
+                      head=[norm(v) for v in row]
+                      cols=[j for j,k in enumerate(head) if k in {'donor','donorid','sampleid','cellstrain','strain','cellline','celllineid','sample'}]
+                      if len(cols)!=1:continue
+                      j=cols[0];keys={r[j] for r in rs[i+1:] if len(r)>j and r[j]}
+                      report['tables'].append({'rows':len(rs)-i-1,'explicit_keys':len(keys),'recognized_fields':sorted(set(head)&{'donor','donorid','sampleid','cellstrain','strain','cellline','celllineid','sample','treatment','timepoint','age','sex'})})
+              report['project_manifest']={}
+              for p in ('PRJNA781014','PRJNA729873'):
+                  fields='run_accession,sample_accession,experiment_accession,sample_alias,sample_title,experiment_alias'
+                  u='https://www.ebi.ac.uk/ena/portal/api/filereport?'+urllib.parse.urlencode({'accession':p,'result':'read_run','fields':fields,'format':'tsv','download':'false'})
+                  r=list(csv.DictReader(io.StringIO(get(u,p,1_000_000).decode()),delimiter='\t'))
+                  if not r or len({v['run_accession'] for v in r})!=len(r):raise ValueError('manifest')
+                  report['project_manifest'][p]={'runs':len(r),'nonempty_fields':{k:sum(bool(z.get(k)) for z in r) for k in fields.split(',')}}
+              report['technical_status']='TECHNICAL_PASS_ORIGINAL_TABLE_KEY_INVENTORY'
+              report['limits']='No inferred pairing, no cross-project independent donor assertion; exact source-table key availability only.'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:150])
+          (out/'result.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glaucoma-dex-source-table-keys-20261130h
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
