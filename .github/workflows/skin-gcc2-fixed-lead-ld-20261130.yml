@@ -1,0 +1,82 @@
+name: Skin GCC2 fixed lead reference LD
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/skin-gcc2-fixed-lead-ld-20261130.yml'
+permissions:
+  contents: read
+jobs:
+  ld:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Resolve exact alleles and compute fixed pair LD
+        run: |
+          python -u - <<'PY'
+          import hashlib,json,math,os,pathlib,re,urllib.parse,urllib.request
+          out=pathlib.Path("evidence");out.mkdir(exist_ok=True)
+          report={"task_id":"SKIN-LD-01","run_id":os.environ["GITHUB_RUN_ID"],"commit":os.environ["GITHUB_SHA"],"source_run":45613505767,"source_job":139206323250,"scientific_status":"HOLD_REGIONAL_CONDITIONAL_AND_INDEPENDENT_GWAS","sources":{},"variants":{},"pairs":[]}
+          # Frozen shared regional maxima and original point lead, not newly selected variants.
+          fixed={"gwas_top":(108922974,"A","G"),"qtl_top":(108483409,"A","G"),"anchor":(108872562,None,None)}
+          def get(path,params,key):
+              url="https://rest.ensembl.org"+path+"?"+urllib.parse.urlencode({"content-type":"application/json",**params})
+              with urllib.request.urlopen(urllib.request.Request(url,headers={"Accept":"application/json","User-Agent":"skin-gcc2-reference/1.0"}),timeout=45) as response:
+                  raw=response.read(4000001)
+              if len(raw)>4000000: raise ValueError("size cap")
+              report["sources"][key]={"url":url,"sha256":hashlib.sha256(raw).hexdigest(),"bytes":len(raw)}
+              return json.loads(raw)
+          def matches(row,pos,ref,alt):
+              return row.get("assembly_name")=="GRCh38" and str(row.get("seq_region_name"))=="2" and row.get("start")==pos and row.get("end")==pos and row.get("strand")==1 and row.get("allele_string")==ref+"/"+alt
+          assert matches({"assembly_name":"GRCh38","seq_region_name":"2","start":1,"end":1,"strand":1,"allele_string":"A/G"},1,"A","G")
+          for name,(pos,ref,alt) in fixed.items():
+              try:
+                  if name=="anchor": candidates=["rs4584990"]
+                  else:
+                      data=get(f"/overlap/region/human/2:{pos}-{pos}",{"feature":"variation"},name+"_overlap")
+                      candidates=sorted({x["id"] for x in data if re.fullmatch(r"rs[0-9]+",x.get("id","")) and x.get("start")==pos and x.get("end")==pos})
+                  if len(candidates)>20: raise ValueError("too many candidates")
+                  valid=[]
+                  for rs in candidates:
+                      v=get("/variation/human/"+rs,{},name+"_"+rs)
+                      for m in v.get("mappings",[]):
+                          if name=="anchor":
+                              if m.get("assembly_name")=="GRCh38" and str(m.get("seq_region_name"))=="2" and m.get("start")==pos and m.get("end")==pos and m.get("strand")==1 and m.get("allele_string") in ("C/T","T/C","A/T","G/T"): valid.append((rs,m["allele_string"]))
+                          elif matches(m,pos,ref,alt): valid.append((rs,m["allele_string"]))
+                  valid=sorted(set(valid))
+                  report["variants"][name]={"position":pos,"status":"EXACT_GRCH38" if len(valid)==1 else "HOLD_UNRESOLVED","matches":valid}
+              except Exception as e:
+                  report["variants"][name]={"position":pos,"status":"HOLD_SOURCE","error_type":type(e).__name__}
+          for a,b in [("gwas_top","qtl_top"),("anchor","gwas_top"),("anchor","qtl_top")]:
+              for ancestry in ["EAS","EUR"]:
+                  item={"pair":[a,b],"ancestry":ancestry,"status":"HOLD_VARIANT"}
+                  try:
+                      if any(report["variants"][x]["status"]!="EXACT_GRCH38" for x in (a,b)):
+                          report["pairs"].append(item);continue
+                      x,y=[report["variants"][k]["matches"][0][0] for k in (a,b)]
+                      pop="1000GENOMES:phase_3:"+ancestry
+                      d=get(f"/ld/human/pairwise/{x}/{y}",{"population_name":pop},a+"_"+b+"_"+ancestry)
+                      if not isinstance(d,list): raise ValueError("LD schema")
+                      exact=[z for z in d if z.get("population_name")==pop and {z.get("variation1"),z.get("variation2")}=={x,y}]
+                      if len(exact)==1:
+                          r=float(exact[0]["r2"]);dp=float(exact[0]["d_prime"])
+                          if not (math.isfinite(r) and 0<=r<=1 and math.isfinite(dp) and -1<=dp<=1): raise ValueError("LD range")
+                          item.update(status="REFERENCE_LD_READ",r2=r,d_prime=dp)
+                      else: item.update(status="HOLD_NO_UNIQUE_LD_RESPONSE",rows=len(d))
+                  except Exception as e: item.update(status="HOLD_SOURCE",error_type=type(e).__name__)
+                  report["pairs"].append(item)
+          report["technical_status"]="TECHNICAL_PASS_FIXED_PAIR_LD" if all(x["status"]=="REFERENCE_LD_READ" for x in report["pairs"]) else "HOLD_INCOMPLETE_FIXED_PAIR_LD"
+          report["limitations"]="Three frozen points only, not regional LD matrix or conditional association; EAS is not Korean cohort LD. No colocalization or MR. No LD missing-as-zero."
+          (out/"ld.json").write_text(json.dumps(report,indent=2,sort_keys=True))
+          print(json.dumps(report,indent=2,sort_keys=True))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: skin-gcc2-fixed-lead-ld
+          path: evidence/ld.json
+          if-no-files-found: error
+          retention-days: 30
