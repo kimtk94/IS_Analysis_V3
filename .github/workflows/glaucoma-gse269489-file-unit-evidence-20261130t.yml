@@ -1,0 +1,103 @@
+name: glaucoma-gse269489-file-unit-evidence-20261130t
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/glaucoma-gse269489-file-unit-evidence-20261130t.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,statistics,math,collections as C,tarfile
+          out=pathlib.Path('evidence');out.mkdir()
+          def get(url,label,cap=20_000_000,sha=None):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0'}),timeout=90) as f:b=f.read(cap+1)
+              h=hashlib.sha256(b).hexdigest();r['sources'][label]={'bytes':len(b),'sha256':h}
+              if len(b)>cap or (sha and h!=sha):raise ValueError(label+' contract')
+              return b
+          def geo(acc,sha=None):
+              base='https://ftp.ncbi.nlm.nih.gov/geo/series/'+acc[:-3]+'nnn/'+acc+'/'
+              b=get(base+'matrix/'+acc+'_series_matrix.txt.gz',acc,20_000_000,sha)
+              raw=gzip.decompress(b).decode('utf-8-sig')
+              m=[next(csv.reader([l],delimiter='\t')) for l in raw.splitlines() if l.startswith('!Sample_')]
+              ids=next(x[1:] for x in m if x[0]=='!Sample_geo_accession')
+              titles=next(x[1:] for x in m if x[0]=='!Sample_title')
+              if len(set(ids))!=len(ids) or len(titles)!=len(ids):raise ValueError('sample keys')
+              attrs=[C.defaultdict(set) for x in ids]
+              for x in m:
+                  if x[0]!='!Sample_characteristics_ch1':continue
+                  if len(x)!=len(ids)+1:raise ValueError('metadata width')
+                  for d,v in zip(attrs,x[1:]):
+                      k,s,v=v.partition(':')
+                      if s:d[k.strip().lower()].add(v.strip())
+              return base,raw,m,ids,titles,attrs
+          r={'task_id':'GLAU-EXT-20','prior_run':46306798411,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          try:
+              base,raw,m,ids,titles,attrs=geo('GSE269489','1fc76ba497430707e3e7670b2da1bb8b99f260e78f0086351ce122c0ab41723e')
+              if len(ids)!=6:raise ValueError('cohort')
+              group=[next(iter(a['treatment'])) if len(a['treatment'])==1 else None for a in attrs]
+              r['source_treatment_counts']=dict(C.Counter(group))
+              b=get(base+'suppl/GSE269489_All.ReadsCount.txt.gz','count_table',30_000_000,'370f35b5b00f993c2f33550153ec85e1081a20b5b4a2655ce9f041ba4c6359cd')
+              it=csv.reader(io.StringIO(gzip.decompress(b).decode('utf-8-sig')),delimiter='\t');h=next(it)
+              # Explicit format documented by preceding source audit, full bijection required.
+              ix=[]
+              for t,g in zip(titles,group):
+                  mt=re.fullmatch(r'HTMCs, (DMSO|DEX)-([123])',t)
+                  if not mt or mt[1]!=g:raise ValueError('source title contract')
+                  col=mt[1]+'_'+mt[2]
+                  hit=[i for i,x in enumerate(h) if x==col]
+                  if len(hit)!=1:raise ValueError('header link')
+                  ix.append(hit[0])
+              if len(set(ix))!=6 or sorted(group)!=['DEX']*3+['DMSO']*3:raise ValueError('bijection')
+              # AccID may be a symbol or accession; use explicit stable Ensembl identifiers from source.
+              gi=h.index('EnsemblID');counts=C.Counter();ens=C.Counter();both=C.Counter();invalid=0;missing=0;nonstable=0;rows_by_ens=C.defaultdict(list);n=0
+              for row in it:
+                  n+=1
+                  if n>100000 or len(row)!=len(h):raise ValueError('row contract')
+                  acc=row[0].strip();g=row[gi].strip().split('.')[0];counts[acc]+=1;ens[g]+=1;both[(acc,g)]+=1
+                  if not g:missing+=1
+                  elif not re.fullmatch(r'ENSG[0-9]+',g):nonstable+=1
+                  try:vv=tuple(float(row[i]) for i in ix)
+                  except ValueError:vv=()
+                  if len(vv)!=6 or not all(math.isfinite(v) and v>=0 for v in vv):invalid+=1;continue
+                  if re.fullmatch(r'ENSG[0-9]+',g):rows_by_ens[g].append(vv)
+              r['row_inventory']={'rows':n,'duplicate_accession_extra_rows':sum(v-1 for v in counts.values()),'duplicate_ensembl_extra_rows':sum(v-1 for k,v in ens.items() if re.fullmatch(r'ENSG[0-9]+',k)),'missing_ensembl_rows':missing,'nonstable_ensembl_rows':nonstable,'invalid_numeric_rows':invalid,'duplicate_acc_ensembl_pairs_extra_rows':sum(v-1 for v in both.values()),'stable_unique_genes':sum(len(v)==1 for v in rows_by_ens.values()),'stable_multimapped_genes':sum(len(v)>1 for v in rows_by_ens.values()),'stable_duplicate_identical_values':sum(len(v)>1 and len(set(v))==1 for v in rows_by_ens.values()),'stable_duplicate_conflicting_values':sum(len(v)>1 and len(set(v))>1 for v in rows_by_ens.values())}
+              # Source protocol text; only data processing / series description, no contacts or sample-level values.
+              lines=[l for l in raw.splitlines() if l.startswith(('!Sample_data_processing','!Series_summary','!Series_overall_design'))]
+              fields=[]
+              for l in lines:
+                  a=next(csv.reader([l],delimiter='\t'))
+                  fields.extend(a[1:])
+              texts=sorted(set(x for x in fields if x))
+              patterns={'featurecounts':r'featureCounts','htseq':r'HTSeq','rsem':r'RSEM','kallisto':r'kallisto','salmon':r'Salmon','raw_count':r'raw (?:read )?counts?','read_count':r'reads? counts?','fpkm':r'FPKM','tpm':r'\bTPM\b','deseq2':r'DESeq2','normaliz':r'normaliz','hisat':r'HISAT','star':r'\bSTAR\b','stringtie':r'StringTie'}
+              r['processing_evidence']={k:sum(bool(re.search(v,t,re.I)) for t in texts) for k,v in patterns.items()}
+              r['processing_text_count']=len(texts)
+              r['stable_gene_values']={'noninteger_values':sum(not x.is_integer() for v in rows_by_ens.values() for vv in v for x in vv),'zero_values':sum(x==0 for v in rows_by_ens.values() for vv in v for x in vv),'stable_gene_rows':sum(len(v) for v in rows_by_ens.values())}
+              # File-specific protocol evidence; export short matched clauses only, no contacts.
+              r['file_specific_processing']=[]
+              for t in texts:
+                  for sentence in re.split(r'(?<=[.!?])\s+|;\s+',t):
+                      if re.search(r'read.?count|TPM|HISAT|featureCounts|HTSeq|ReadsCount',sentence,re.I):
+                          r['file_specific_processing'].append(sentence[:500])
+              r['explicit_file_unit']=any(re.search(r'All\.ReadsCount\.txt',t,re.I) and re.search(r'raw|read.?count',t,re.I) for t in texts)
+              r['normalization_gate']='HOLD_SOURCE_COUNT_CONTRACT'
+              r['technical_status']='TECHNICAL_PASS_FILE_UNIT_EVIDENCE'
+              r['limits']='File-specific source clauses and integer profile only; no normalization or DE unless unit is independently adjudicated.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:160])
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if r['technical_status'].startswith('HOLD'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glaucoma-gse269489-file-unit-evidence-20261130t
+          path: evidence/result.json
+          if-no-files-found: error
+          retention-days: 30
