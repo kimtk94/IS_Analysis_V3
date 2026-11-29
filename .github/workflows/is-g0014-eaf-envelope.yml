@@ -1,0 +1,80 @@
+name: IS G0014 EAS reference frequency envelope
+on:
+  push:
+    branches: [research/is-g0014-eaf-envelope-20261130]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Verify fixed subgroup artifact and describe frequency envelope
+        run: |
+          python3 - <<'PY'
+          import csv, io, json, hashlib, zipfile, subprocess, math, statistics
+          from pathlib import Path
+          aid=15320986852
+          digest='6bfa07ba614968a81b39ca9e858763d77f7e232d1685ae0b7e775e5420ffc28d'
+          def sha(b): return hashlib.sha256(b).hexdigest()
+          out={'status':'HOLD_SOURCE_OR_QC','scientific_validation':False,'source_artifact':aid,'source_sha256':digest}
+          try:
+              b=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/'+str(aid)+'/zip'],timeout=90)
+              assert sha(b)==digest
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  assert sum(x.file_size for x in z.infolist())<20000000
+                  order=z.read('variant-order.tsv')
+                  raw=z.read('subpopulation.tsv')
+                  prev=json.loads(z.read('subpopulation-audit.json'))
+              assert sha(order)=='2c751f88bede1645891eb97e7e9b55f074a1a0278ace106080e3c4937b00a0df'
+              assert sha(raw)==prev['table_sha256']=='94cfc15e9ecae6a877a7a0af527c76ef5e5516946a6b088d026b39bb9cb40076'
+              assert prev['status']=='FIXED_SUBPOPULATION_REFERENCE_SENSITIVITY_READ'
+              ids=[r['rsid'] for r in csv.DictReader(io.StringIO(order.decode()),delimiter='\t')]
+              assert len(ids)==len(set(ids))==1094
+              pops=['CHB','CHS','JPT','CDX','KHV']
+              n={'CHB':103,'CHS':105,'JPT':104,'CDX':93,'KHV':99}
+              rows=list(csv.DictReader(io.StringIO(raw.decode()),delimiter='\t'))
+              assert len(rows)==6564
+              index={(r['population'],r['rsid']):r for r in rows}
+              assert len(index)==len(rows) and set(index)=={(p,rs) for p in ['EAS']+pops for rs in ids}
+              result=[]
+              for rs in ids:
+                  rr=[index[p,rs] for p in pops]
+                  pool=index['EAS',rs]
+                  g=float(pool['gwas_eas_eaf'])
+                  f=[float(r['reference_eaf']) for r in rr]
+                  assert all(0<=x<=1 and math.isfinite(x) for x in [g]+f)
+                  assert all(float(r['gwas_eas_eaf'])==g and r['effect_allele']==pool['effect_allele'] for r in rr)
+                  pooled=sum(n[p]*v for p,v in zip(pops,f))/504
+                  assert abs(pooled-float(pool['reference_eaf']))<1e-12
+                  low,high=min(f),max(f)
+                  gap=max(low-g,g-high,0)
+                  # Observed min/max is descriptive, not a population confidence interval.
+                  direction='BELOW' if g<low-1e-12 else 'ABOVE' if g>high+1e-12 else 'WITHIN'
+                  result.append({'rsid':rs,'effect_allele':pool['effect_allele'],'gwas_eaf':g,'pooled_eaf':pooled,'subgroup_min':low,'subgroup_max':high,'envelope_width':high-low,'outside_gap':gap,'direction':direction,'pooled_gap':abs(g-pooled),'pooled_proxy':int(pool['pooled_proxy'])})
+              assert len(result)==1094
+              def summarize(rr):
+                  return {'n':len(rr),'within':sum(r['direction']=='WITHIN' for r in rr),'below':sum(r['direction']=='BELOW' for r in rr),'above':sum(r['direction']=='ABOVE' for r in rr),'outside_gap_ge':{str(t):sum(r['outside_gap']>=t for r in rr) for t in (.02,.05,.1)},'mean_outside_gap':statistics.mean(r['outside_gap'] for r in rr),'mean_envelope_width':statistics.mean(r['envelope_width'] for r in rr),'mean_pooled_gap':statistics.mean(r['pooled_gap'] for r in rr)}
+              fixed=['rs2767060','rs994544','rs2845914','rs2845915','rs495369','rs1857274','rs5001994','rs708414']
+              proxy=[r for r in result if r['pooled_proxy']==1]
+              assert len(proxy)==20
+              with Path('eaf-envelope.tsv').open('w') as f:
+                  w=csv.DictWriter(f,fieldnames=list(result[0]),delimiter='\t');w.writeheader();w.writerows(result)
+              out.update(status='DESCRIPTIVE_EAF_ENVELOPE_READ',all_variants=summarize(result),fixed_pooled_proxies=summarize(proxy),fixed_targets=[r for r in result if r['rsid'] in fixed],fixed_targets_absent=[rs for rs in fixed if rs not in ids],table_sha256=sha(Path('eaf-envelope.tsv').read_bytes()),limits=['Observed reference sample frequency envelope is not a confidence interval.','Inside envelope does not imply a single common mixture fits all variants.','Outside envelope does not prove allele error, cohort ancestry, or LD mismatch; sampling, imputation and ascertainment may contribute.','No fitted mixture, preferred panel, SNP exclusions, or association tests.'])
+          except Exception as e:
+              out['error']=type(e).__name__+': '+str(e)
+              raise
+          finally:
+              Path('eaf-envelope.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+              print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-g0014-eaf-envelope
+          path: |
+            eaf-envelope.json
+            eaf-envelope.tsv
