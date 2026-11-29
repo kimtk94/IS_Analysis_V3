@@ -1,0 +1,52 @@
+name: glaucoma-external-sra-library-bridge-20261130-0842b
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/glaucoma-external-sra-library-bridge-20261130-0842b.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,math,os,pathlib,re,statistics,urllib.request,urllib.parse,xml.etree.ElementTree as ET
+          out=pathlib.Path('evidence');out.mkdir()
+          r={'task_id':'GLAU-EXT-25','prior_run':46325196836,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap,sha=None):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0'}),timeout=90) as f:b=f.read(cap+1)
+              h=hashlib.sha256(b).hexdigest();r['sources'][label]={'bytes':len(b),'sha256':h}
+              if len(b)>cap or (sha and h!=sha):raise ValueError(label+' source contract')
+              return b
+          try:
+              ids=['GSM'+str(x) for x in range(8316427,8316433)]
+              r['records']=[]
+              for sid in ids:
+                  text=get('https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc='+sid+'&targ=self&form=text&view=full',sid,2000000).decode(errors='replace')
+                  links=sorted(set(re.findall(r'\b(?:SRX|ERX|DRX)[0-9]+\b','\n'.join(x for x in text.splitlines() if x.startswith('!Sample_relation')))))
+                  a={'gsm':sid,'experiments':len(links)};r['records'].append(a)
+                  if len(links)!=1:continue
+                  query=urllib.parse.urlencode({'accession':links[0],'result':'read_run','fields':'experiment_accession,run_accession,sample_accession,secondary_sample_accession,library_strategy,library_source,library_selection,library_layout,read_count,base_count','format':'tsv'})
+                  b=get('https://www.ebi.ac.uk/ena/portal/api/filereport?'+query,sid+'_ena',2000000)
+                  rows=list(csv.DictReader(io.StringIO(b.decode()),delimiter='\t'))
+                  if not rows or any(x['experiment_accession']!=links[0] for x in rows):continue
+                  a.update(experiment=links[0],runs=len({x['run_accession'] for x in rows}),biosamples=sorted({x['sample_accession'] for x in rows}),strategy=sorted({x['library_strategy'] for x in rows}),layout=sorted({x['library_layout'] for x in rows}),reads=sum(int(x['read_count']) for x in rows))
+              r['qualified']=sum('runs' in x for x in r['records']);r['unique_biosamples']=len({b for x in r['records'] for b in x.get('biosamples',[])})
+              r['technical_status']='TECHNICAL_PASS_EXPERIMENT_LIBRARY_BRIDGE' if r['qualified']==6 else 'HOLD_INCOMPLETE_EXPERIMENT_BRIDGE'
+              r['limits']='Unique sequencing accessions do not certify independent donors or raw count units; no FASTQ or DE.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:160])
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glaucoma-external-sra-library-bridge-20261130-0842b
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
