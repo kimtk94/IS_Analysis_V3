@@ -1,0 +1,80 @@
+name: "Muscle: fixed four genes in independent resistance-training expression"
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/muscle-resistance-transcriptome-fixed4-20261130c.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET,math,zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':"MUS-RT-EXPR-08",'prior_run':46296158637,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap=8_000_000):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}),timeout=60) as f:b=f.read(cap+1)
+              if len(b)>cap:raise ValueError('transfer cap')
+              report['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return b
+          def norm(v):return re.sub(r'[^a-z0-9]','',str(v or '').lower())
+          
+          try:
+              base='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE137nnn/GSE137832/suppl/GSE137832_DEG_RES_Post_vs_Pre.txt.gz'
+              b=get(base,'published_RES_contrast',3_000_000)
+              with gzip.GzipFile(fileobj=io.BytesIO(b)) as f:t=f.read(30_000_001)
+              if len(t)>30_000_000:raise ValueError('decompression cap')
+              txt=t.decode('utf-8-sig');dial=csv.Sniffer().sniff(txt[:8192],delimiters='\t,')
+              rows=list(csv.reader(io.StringIO(txt),dial));header=rows[0];h=[norm(v) for v in header]
+              report['header']=header;report['total_rows']=len(rows)-1
+              if not rows or len(rows)>100000 or len(set(h))!=len(h):raise ValueError('header or row cap')
+              targets=['SNX17','CCDC15','LIMS1','SV2B'];gids={}
+              for symbol in targets:
+                  d=json.loads(get('https://rest.ensembl.org/lookup/symbol/homo_sapiens/'+symbol+'?content-type=application/json','gene_'+symbol,1_000_000))
+                  if d.get('display_name')!=symbol or d.get('object_type')!='Gene':raise ValueError('gene identity')
+                  gids[symbol]=d['id']
+              def one(allowed):
+                  ix=[i for i,k in enumerate(h) if k in allowed]
+                  if len(ix)!=1:raise ValueError('column ambiguity '+str(sorted(allowed)))
+                  return ix[0]
+              ixfc=one({'logfc','log2fc','log2foldchange','logfoldchange'})
+              ixp=one({'pvalue','pval','p','pvalueunadjusted'})
+              ixq=[i for i,k in enumerate(h) if k in {'fdr','padj','adjpval','adjustedpvalue','qvalue'}]
+              ixg=[i for i,k in enumerate(h) if k in {'','gene','geneid','genesymbol','symbol','ensemblgeneid','id','externalgenename','genename','entrezgeneid'}]
+              if not ixg:raise ValueError('gene column')
+              report['targets']={}
+              for gene in targets:
+                  found=[]
+                  for r in rows[1:]:
+                      if len(r)!=len(h):raise ValueError('row width')
+                      if any(r[i].strip()==gene or r[i].strip().split('.')[0]==gids[gene] for i in ixg):
+                          fc,p=float(r[ixfc]),float(r[ixp])
+                          if not math.isfinite(fc) or not 0<=p<=1:raise ValueError('statistic range')
+                          rec={'author_logfc':fc,'author_nominal_p':p}
+                          if len(ixq)==1:rec['author_adjusted_p']=float(r[ixq[0]])
+                          found.append(rec)
+                  report['targets'][gene]={'matched_rows':len(found),'result':found[0] if len(found)==1 else None}
+              if all(v['matched_rows']==1 for v in report['targets'].values()):
+                  order=sorted(targets,key=lambda g:report['targets'][g]['result']['author_nominal_p']);prev=0
+                  for i,g in enumerate(order):
+                      rec=report['targets'][g]['result'];prev=max(prev,min(1,(4-i)*rec['author_nominal_p']));rec['fixed4_holm_p']=prev
+                  report['technical_status']='TECHNICAL_PASS_FIXED4_PUBLISHED_EXPRESSION'
+              else:report['technical_status']='HOLD_INCOMPLETE_FIXED4'
+              report['limits']='Author processed contrast, not independent reanalysis or genotype replication; different phenotype/ancestry; sign of exercise response not compared with genetic effect.'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:150])
+          (out/'result.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: muscle-resistance-transcriptome-fixed4-20261130c
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
