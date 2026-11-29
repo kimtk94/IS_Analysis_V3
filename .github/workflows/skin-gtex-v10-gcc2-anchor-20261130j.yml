@@ -1,0 +1,77 @@
+name: Skin GTEx v10 two fixed GCC2 anchor sources
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/skin-gtex-v10-gcc2-anchor-20261130j.yml']
+permissions:
+  contents: read
+jobs:
+  anchor:
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        tissue: [QTD000311, QTD000316]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 040eee7a16e3a1079e4ab5e2bcbd74ac3bea9bc7
+          path: indexed
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install PyYAML==6.0.2
+      - env:
+          PYTHONPATH: indexed/scripts:is-unused:indexed/scripts/is
+          TISSUE: ${{ matrix.tissue }}
+        run: |
+          python -u - <<'PY'
+          import csv,hashlib,json,math,os,pathlib
+          import fixed_subtype_indexed as idx
+          out=pathlib.Path('evidence');out.mkdir()
+          tissue=os.environ['TISSUE'];url='https://ftp.ebi.ac.uk/pub/databases/spot/eQTL/sumstats/QTS000015/'+tissue+'/'+tissue+'.all.tsv.gz'
+          report={'task_id':'SKIN-QTL-15','prior_run':46300291085,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'dataset':'GTEx_v10','tissue':tissue,'source_url':url,'fixed_variant':'2_108872562_C_T','gene':'ENSG00000135968','scientific_status':'HOLD_MATCHED_ANCESTRY_REGIONAL_VALIDATION'}
+          try:
+              ir,_=idx.get(url+'.tbi',12_000_000);tbi=idx.parse_index(ir)
+              first,cr=idx.get(url,65536,(0,65535));total=int(cr.rsplit('/',1)[1])
+              pins={'QTD000311':('866f7df836428002f06355a8440ecd3fbea3416eb29b9b7b0885e405f3a4672c',3804771825),'QTD000316':('6129db25d3f97851a7e149855fa1262dd9d2cd2443765dc3b296637cb179adfe',3804427952)}
+              if (idx.sha(first),total)!=pins[tissue]:raise ValueError('pinned v10 prefix or length drift')
+              h=idx.parse_bgzf_range(first,0,0)['data_lines'].readline().lstrip('#').rstrip('\r\n').split('\t')
+              report.update(index_sha256=idx.sha(ir),header_sha256=idx.sha(first),header=h,remote_bytes=total)
+              req={'variant','chromosome','position','ref','alt','molecular_trait_id','gene_id','beta','se','pvalue','maf','an'}
+              if not req<=set(h) or len(h)!=len(set(h)) or h[tbi['seq']-1]!='chromosome' or h[tbi['begin']-1]!='position' or tbi['format']&0x10000:raise ValueError('nominal schema or coordinate index')
+              span=idx.indexed_span(tbi,'2',108872562,108872562,total)
+              if span is None:raise ValueError('no indexed span')
+              a,b,x,y=span
+              if b-a+1>12_000_000:raise ValueError('range cap')
+              raw,rc=idx.get(url,b-a+1,(a,b));report.update(range=rc,range_sha256=idx.sha(raw))
+              coord=0;exact=[];gene_rows=0
+              for row in csv.reader(idx.parse_bgzf_range(raw,x,y)['data_lines'],delimiter='\t'):
+                  if len(row)!=len(h):continue
+                  d=dict(zip(h,row))
+                  if d['chromosome'].removeprefix('chr')!='2' or d['position']!='108872562':continue
+                  coord+=1
+                  if d['gene_id'].split('.')[0]!='ENSG00000135968':continue
+                  gene_rows+=1
+                  if d['ref']!='C' or d['alt']!='T' or d['variant'] not in ('chr2_108872562_C_T','2_108872562_C_T') or d['molecular_trait_id'].split('.')[0]!='ENSG00000135968':continue
+                  beta,se,p,maf,an=[float(d[k]) for k in ('beta','se','pvalue','maf','an')]
+                  if not all(math.isfinite(v) for v in (beta,se,p,maf,an)) or se<=0 or not 0<=p<=1 or not 0<maf<=.5 or an<2 or not an.is_integer():raise ValueError('invalid nominal statistics')
+                  exact.append({'beta_alt_T':beta,'se':se,'p':p,'maf':maf,'allele_number':int(an)})
+              report.update(coordinate_rows=coord,gcc2_coordinate_rows=gene_rows,exact_rows=len(exact))
+              if len(exact)==1:report.update(technical_status='TECHNICAL_PASS_NOMINAL_ANCHOR',nominal=exact[0])
+              else:report['technical_status']='HOLD_MISSING_OR_DUPLICATE_ANCHOR'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:180])
+          report['limits']='Single fixed anchor; GTEx v10 is not Korean matched; v8/v10 and the two sites may share donors and are not independent cohorts. No colocalization, MR, causal or independent outcome replication. Nominal p only, no full regional coverage.'
+          (out/'anchor.json').write_text(json.dumps(report,indent=2))
+          print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: skin-gtex-v10-gcc2-anchor-${{ matrix.tissue }}
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
