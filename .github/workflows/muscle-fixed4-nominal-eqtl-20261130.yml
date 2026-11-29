@@ -1,0 +1,92 @@
+name: Muscle fixed four published skeletal muscle eQTL anchors
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/muscle-fixed4-nominal-eqtl-20261130.yml']
+permissions:
+  contents: read
+jobs:
+  anchors:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: 040eee7a16e3a1079e4ab5e2bcbd74ac3bea9bc7
+          path: indexed
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install PyYAML==6.0.2
+      - env:
+          PYTHONPATH: indexed/scripts:indexed/scripts/is
+        run: |
+          python -u - <<'PY'
+          import csv,hashlib,json,math,os,pathlib,re,time
+          import fixed_subtype_indexed as idx
+          out=pathlib.Path('evidence');out.mkdir()
+          src=pathlib.Path('config/muscle/stage1_seed_loci.tsv').read_bytes()
+          fixed={'rs4665972':'SNX17','rs7924637':'CCDC15','rs62149957':'LIMS1','rs74038095':'SV2B'}
+          report={'task_id':'MUS-QTL-03','run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'source_sha256':idx.sha(src),'scientific_status':'HOLD_INDEPENDENT_RT_PHENOTYPE_AND_COLOCALIZATION','results':{}}
+          url='https://ftp.ebi.ac.uk/pub/databases/spot/eQTL/imported/GTEx_V8/ge/Muscle_Skeletal.tsv.gz'
+          try:
+              if idx.sha(src)!='ad9178195a78d9bb971084b17bee45e67e1625254d1bc81175a3737251d9d46d':raise ValueError('seed drift')
+              rows=list(csv.DictReader(src.decode().splitlines(),delimiter='\t'))
+              target={r['rsid']:r for r in rows if r['skeletal_muscle_eqtl_reported']=='1'}
+              if len(rows)!=20 or set(target)!=set(fixed) or any(target[k]['gene']!=v for k,v in fixed.items()):raise ValueError('fixed four family drift')
+              ir,_=idx.get(url+'.tbi',12_000_000);tbi=idx.parse_index(ir)
+              first,cr=idx.get(url,65536,(0,65535));total=int(cr.rsplit('/',1)[1])
+              h=idx.parse_bgzf_range(first,0,0)['data_lines'].readline().lstrip('#').rstrip('\r\n').split('\t')
+              req={'variant','chromosome','position','ref','alt','molecular_trait_id','gene_id','beta','se','pvalue','maf','an'}
+              if not req<=set(h) or len(h)!=len(set(h)) or h[tbi['seq']-1]!='chromosome' or h[tbi['begin']-1]!='position' or tbi['format']&0x10000:raise ValueError('nominal schema')
+              report['qtl_source']={'url':url,'index_sha256':idx.sha(ir),'header_sha256':idx.sha(first),'remote_bytes':total}
+              for rs,symbol in fixed.items():
+                  rec={'symbol':symbol,'status':'HOLD'}
+                  try:
+                      u='https://rest.ensembl.org/variation/human/'+rs+'?content-type=application/json'
+                      raw,_=idx.get(u,2_000_000);v=json.loads(raw)
+                      if v['name']!=rs:raise ValueError('variant identity')
+                      maps=[x for x in v['mappings'] if x.get('assembly_name')=='GRCh38' and str(x.get('seq_region_name'))==target[rs]['chr'] and x.get('strand')==1 and x.get('start')==x.get('end')]
+                      if len(maps)!=1:raise ValueError('nonunique GRCh38 mapping')
+                      m=maps[0];ch=str(m['seq_region_name']);pos=m['start'];alleles=m['allele_string'].split('/')
+                      if len(alleles)!=2 or any(not re.fullmatch('[ACGT]',a) for a in alleles) or set(alleles) in ({'A','T'},{'C','G'}) or alleles[0]==alleles[1]:raise ValueError('ambiguous allele')
+                      ref,alt=alleles
+                      gene_raw,_=idx.get('https://rest.ensembl.org/lookup/symbol/homo_sapiens/'+symbol+'?content-type=application/json',2_000_000);gd=json.loads(gene_raw)
+                      gid=gd['id']
+                      if gd.get('display_name')!=symbol or gd.get('object_type')!='Gene' or not re.fullmatch(r'ENSG[0-9]+',gid) or str(gd.get('seq_region_name'))!=ch:raise ValueError('gene identity')
+                      rec.update(chr=ch,pos=pos,ref=ref,alt=alt,gene=gid,variant_sha256=idx.sha(raw),gene_sha256=idx.sha(gene_raw),published_effect_allele=target[rs]['ea'])
+                      span=idx.indexed_span(tbi,ch,pos,pos,total)
+                      if span is None:raise ValueError('no indexed span')
+                      a,b,x,y=span
+                      rr,rc=idx.get(url,b-a+1,(a,b));rec.update(range=rc,range_sha256=idx.sha(rr))
+                      hits=[];coord=0
+                      for row in csv.reader(idx.parse_bgzf_range(rr,x,y)['data_lines'],delimiter='\t'):
+                          if len(row)!=len(h):continue
+                          d=dict(zip(h,row))
+                          if d['chromosome'].removeprefix('chr')!=ch or d['position']!=str(pos):continue
+                          coord+=1
+                          if d['ref']!=ref or d['alt']!=alt or d['variant'] not in (f'chr{ch}_{pos}_{ref}_{alt}',f'{ch}_{pos}_{ref}_{alt}') or d['gene_id'].split('.')[0]!=gid or d['molecular_trait_id'].split('.')[0]!=gid:continue
+                          beta,se,p,maf,an=[float(d[k]) for k in ('beta','se','pvalue','maf','an')]
+                          if not all(math.isfinite(w) for w in (beta,se,p,maf,an)) or se<=0 or not 0<=p<=1 or not 0<maf<=.5 or an<2 or not an.is_integer():raise ValueError('nominal statistics')
+                          hits.append({'beta_alt':beta,'se':se,'nominal_p':p,'maf':maf,'an':int(an),'fixed_four_bonferroni_p':min(1,4*p)})
+                      rec.update(coordinate_rows=coord,exact_rows=len(hits))
+                      if len(hits)==1:rec.update(status='TECHNICAL_PASS_EXACT_NOMINAL',qtl=hits[0])
+                      else:rec['status']='HOLD_MISSING_OR_DUPLICATE'
+                  except Exception as e:rec.update(error_type=type(e).__name__,reason=str(e)[:160])
+                  report['results'][rs]=rec
+                  time.sleep(1)
+              report['technical_status']='TECHNICAL_PASS_FIXED_FAMILY_QUERY' if all(x['status']=='TECHNICAL_PASS_EXACT_NOMINAL' for x in report['results'].values()) else 'HOLD_PARTIAL_FIXED_FAMILY'
+          except Exception as e:report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:160])
+          report['limits']='Four source-reported skeletal muscle eQTL pairs only, chosen by published annotation; GTEx v8 nominal data may be the same source used by original papers. No independent replication, no harmonized RT effect orientation (discovery other allele may be missing), no coloc, no phenotype claim.'
+          (out/'anchors.json').write_text(json.dumps(report,indent=2))
+          print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: muscle-fixed4-nominal-eqtl
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
