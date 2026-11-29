@@ -1,0 +1,77 @@
+name: "Glaucoma: platform-specific GSE65240 design bound"
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/glaucoma-gse65240-platform-design-20261130b.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':"GLAU-EXT-DESIGN-02R",'prior_run':46295349265,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap=8_000_000,payload=None,headers=None):
+              h={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}
+              if payload is not None:h['Content-Type']='application/json'
+              if headers:h.update(headers)
+              req=urllib.request.Request(url,data=json.dumps(payload).encode() if payload is not None else None,headers=h)
+              with urllib.request.urlopen(req,timeout=60) as f:b=f.read(cap+1)
+              if len(b)>cap:raise ValueError('source transfer cap')
+              report['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return b
+          def norm(v):return re.sub(r'[^a-z0-9]','',str(v or '').lower())
+          
+          try:
+              from html.parser import HTMLParser
+              class Links(HTMLParser):
+                  def __init__(self):super().__init__();self.links=[]
+                  def handle_starttag(self,t,a):
+                      if t=='a':self.links.extend(v for k,v in a if k=='href' and v)
+              base='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE65nnn/GSE65240/matrix/'
+              p=Links();p.feed(get(base,'official_directory',1_000_000).decode())
+              names=sorted({x for x in p.links if re.fullmatch(r'GSE65240(?:-GPL[0-9]+)?_series_matrix\.txt\.gz',x)})
+              if not names or len(names)>4:raise ValueError('official matrix inventory')
+              report['platforms']={};allkeys=set()
+              for name in names:
+                  b=get(base+name,name,20_000_000)
+                  with gzip.GzipFile(fileobj=io.BytesIO(b)) as f:t=f.read(100_000_001)
+                  if len(t)>100_000_000:raise ValueError('decode cap')
+                  rows=[next(csv.reader([x],delimiter='\t')) for x in t.decode('utf-8-sig').splitlines() if x.startswith(('!Sample_','!Series_geo_accession'))]
+                  ids=[r for r in rows if r[0]=='!Series_geo_accession']
+                  if ids!=[['!Series_geo_accession','GSE65240']]:raise ValueError('series ID')
+                  keys=[r[1:] for r in rows if r[0]=='!Sample_geo_accession']
+                  if len(keys)!=1 or len(set(keys[0]))!=len(keys[0]) or any(not re.fullmatch(r'GSM[0-9]+',x) for x in keys[0]):raise ValueError('sample keys')
+                  keys=keys[0];n=len(keys)
+                  attrs=[C.defaultdict(set) for _ in keys]
+                  for r in rows:
+                      if r[0]!='!Sample_characteristics_ch1':continue
+                      if len(r)!=n+1:raise ValueError('width')
+                      for a,v in zip(attrs,r[1:]):
+                          k,sep,val=v.partition(':')
+                          if sep:a[norm(k)].add(val.strip())
+                  groups={'donor':{'donor','donorid','patientid','subjectid','individualid'},'treatment':{'treatment','condition','drug','treatmentgroup'}}
+                  counts={k:sum(len({v for q,vs in a.items() if q in names for v in vs if norm(v) not in ('','unknown','na')})==1 for a in attrs) for k,names in groups.items()}
+                  report['platforms'][name]={'samples':n,'explicit_attributes':counts,'attribute_keys':sorted({k for a in attrs for k in a}),'optimistic_max_pairs':n//2,'minimum_attainable_two_sided_sign_p':min(1,2**(1-n//2)),'sample_overlap_previous_platforms':len(allkeys&set(keys))}
+                  allkeys.update(keys)
+              report['unique_sample_accessions']=len(allkeys)
+              report['technical_status']='TECHNICAL_PASS_PLATFORM_DESIGN'
+              report['limits']='Optimistic bounds only; no pooling platforms, no biological donor independence or expression inference.'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:150])
+          (out/'result.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glaucoma-gse65240-platform-design-20261130b
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
