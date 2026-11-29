@@ -67,19 +67,24 @@ jobs:
               if isinstance(s,dict): s=[s]
               if len(s)!=1 or s[0]["pdc_study_id"]!=study: raise ValueError("study identity")
               uid=s[0]["study_id"];report["study_uuid"]=uid
-              found={}
-              for fmt in ("GCT","gct"):
-                  for off in range(0,2000,100):
-                      q='query { getPaginatedFiles(study_id:"'+uid+'" file_format:"'+fmt+'" offset:'+str(off)+' limit:100){total files{study_id pdc_study_id file_id file_name file_type file_format data_category md5sum}}}'
-                      page=query(q,"manifest_"+fmt+"_"+str(off))["getPaginatedFiles"]
-                      total=int(page["total"])
-                      if total>2000: raise ValueError("filtered manifest cap")
-                      for f in page["files"]:
-                          if f["study_id"]!=uid or f["pdc_study_id"]!=study: raise ValueError("cross-study manifest")
-                          if re.search(r"\.gct(?:\.gz)?$",f["file_name"],re.I): found[f["file_id"]]=f
-                      if off+100>=total: break
+              found={}; inventory=C.Counter(); seen=set(); total=None
+              # The filtered GCT/gct calls in attempt 1 returned empty. Enumerate actual file names regardless of format.
+              for off in range(0,30000,500):
+                  q='query { getPaginatedFiles(study_id:"'+uid+'" offset:'+str(off)+' limit:500){total files{study_id pdc_study_id file_id file_name file_type file_format data_category md5sum}}}'
+                  page=query(q,"manifest_all_"+str(off))["getPaginatedFiles"]
+                  n=int(page["total"])
+                  if total is None: total=n
+                  if n!=total or not 0<n<=30000: raise ValueError("full manifest denominator or cap")
+                  for f in page["files"]:
+                      if f["study_id"]!=uid or f["pdc_study_id"]!=study or f["file_id"] in seen: raise ValueError("cross-study or duplicate manifest")
+                      seen.add(f["file_id"])
+                      inventory[(str(f["file_format"]),str(f["data_category"]))]+=1
+                      if re.search(r"\\.gct(?:\\.gz)?$",f["file_name"],re.I): found[f["file_id"]]=f
+                  if off+500>=total: break
+              if len(seen)!=total: raise ValueError("incomplete full manifest")
+              report["manifest_counts"]={"total":total,"format_category":[{"format":k[0],"category":k[1],"files":v} for k,v in sorted(inventory.items())]}
               report["candidate_gct_files"]=list(found.values())
-              if not found: raise ValueError("no official GCT file in filtered inventory")
+              if not found: raise ValueError("no GCT filename in complete official manifest")
               if len(found)>8: raise ValueError("too many GCT candidates; explicit selection needed")
               # Select only a uniquely identified full study matrix; ambiguity remains HOLD.
               candidates=[f for f in found.values() if not re.search(r"raw|peptide|fraction|plex[0-9]",f["file_name"],re.I)]
