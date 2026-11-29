@@ -25,7 +25,7 @@ jobs:
           import pydicom, zipfile, struct, openpyxl, nibabel as nib, numpy as np, tempfile
           out = pathlib.Path("evidence")
           out.mkdir()
-          report = {"task_id":"RAD-MASK-17","prior_run":46305567866,"commit":os.environ["GITHUB_SHA"],
+          report = {"task_id":"RAD-MASK-17","prior_run":46307749018,"commit":os.environ["GITHUB_SHA"],
                     "run_id":os.environ["GITHUB_RUN_ID"],"python":sys.version,
                     "scientific_status":"HOLD_DICOM_REFERENCE_GEOMETRY_AND_POWER","sources":{}}
           def read(url, params, label, post=False):
@@ -156,7 +156,7 @@ jobs:
               cap=128_000_000
               class RangeFile(io.RawIOBase):
                   def __init__(self):
-                      self.pos=0;self.total=0;self.calls=0;self.hashes=[]
+                      self.pos=0;self.total=0;self.calls=0;self.hashes=[];self.cache_start=-1;self.cache=b"";self.prefetch_end=None
                       req=urllib.request.Request(archive,headers={"Range":"bytes=0-0","Accept-Encoding":"identity"})
                       with urllib.request.urlopen(req,timeout=45) as response:
                           cr=response.headers.get("Content-Range","")
@@ -177,6 +177,11 @@ jobs:
                       if n<0:n=self.size-self.pos
                       n=min(n,self.size-self.pos)
                       if n<=0:return b""
+                      if self.cache_start<=self.pos and self.pos+n<=self.cache_start+len(self.cache):
+                          off=self.pos-self.cache_start;self.pos+=n;return self.cache[off:off+n]
+                      requested=n
+                      if self.prefetch_end is not None and self.prefetch_end>self.pos+n:
+                          n=min(self.prefetch_end-self.pos,self.size-self.pos)
                       if self.total+n>cap or self.calls>=400:raise ValueError("range transfer budget exceeded")
                       a,b=self.pos,self.pos+n-1
                       headers={"Range":f"bytes={a}-{b}","Accept-Encoding":"identity"}
@@ -197,9 +202,15 @@ jobs:
                               self.hashes.append({"offset":a,"length":n,"http_status":exc.code,"attempt":attempt+1})
                               if exc.code not in (500,502,503,504) or attempt==2:raise
                               time.sleep(2**(attempt+1))
-                      self.pos+=n
+                      self.cache_start=a;self.cache=raw;self.pos+=requested
                       self.hashes.append({"offset":a,"length":n,"sha256":hashlib.sha256(raw).hexdigest()})
-                      return raw
+                      return raw[:requested]
+                  def read_member(self,z,item):
+                      # One bounded local member read, retaining zipfile CRC verification.
+                      # ZIP local header 30 bytes; extra/name lengths each <=65535.
+                      self.prefetch_end=min(self.size,item.header_offset+30+131070+item.compress_size)
+                      try:return z.read(item)
+                      finally:self.prefetch_end=None
               rf=RangeFile()
               report["sources"]["publisher_dicom_archive"]={"url":archive,"advertised_md5":"1ff9f35e77d2892909dd2c67eea196b3","whole_archive_md5_verified":False,"bytes":rf.size,"etag":rf.etag}
               matched=0;conflict=0;missing=0;errors=0;parse_reasons=collections.Counter()
@@ -226,7 +237,7 @@ jobs:
                   for key in chosen:
                       member=min(groups[key],key=lambda x:(pathlib.PurePosixPath(x.filename).suffix.lower() not in ('.dcm','.ima'),x.filename))
                       try:
-                          raw=z.read(member)
+                          raw=rf.read_member(z,member)
                           ds=pydicom.dcmread(io.BytesIO(raw),stop_before_pixels=True,specific_tags=["PatientID","StudyInstanceUID","SeriesInstanceUID","SOPInstanceUID","Modality","SeriesDescription","ProtocolName","Rows","Columns","ImageOrientationPatient","ImagePositionPatient","PixelSpacing"])
                           uid=str(ds.SeriesInstanceUID);pid=str(ds.PatientID);study=str(ds.StudyInstanceUID)
                           if str(ds.Modality)!="MR" or pid!=key[0] or (uid in official and official[uid]!=(pid,study)):
@@ -298,7 +309,7 @@ jobs:
                               indices=set();sops=set();raw_ok=True;scaled_ok=True
                               try:
                                   for item in sorted(groups[key],key=lambda x:x.filename):
-                                      dd=pydicom.dcmread(io.BytesIO(raw if item.filename==member.filename else z.read(item)))
+                                      dd=pydicom.dcmread(io.BytesIO(raw if item.filename==member.filename else rf.read_member(z,item)))
                                       if str(dd.PatientID)!=pid or str(dd.SeriesInstanceUID)!=uid or str(dd.StudyInstanceUID)!=study or str(dd.Modality)!="MR":raise ValueError("volume identity")
                                       sop=str(dd.SOPInstanceUID)
                                       if sop in sops:raise ValueError("duplicate SOP")
@@ -327,6 +338,7 @@ jobs:
                               except Exception as exc:
                                   c["volume_group_failure"]+=1
                                   parse_reasons["volume_"+type(exc).__name__]+=1
+                                  if str(exc)=="range transfer budget exceeded":parse_reasons["volume_range_budget_exceeded"]+=1
                           except Exception as exc:
                               c["pixel_decode_or_contract_failure"]+=1
                       except Exception as exc:
