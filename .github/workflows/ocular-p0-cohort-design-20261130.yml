@@ -1,0 +1,73 @@
+name: Ocular P0 full cohort design audit
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/ocular-p0-cohort-design-20261130.yml']
+permissions:
+  contents: read
+jobs:
+  design:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import csv,collections as C,hashlib,io,json,os,pathlib,re,time,urllib.request,urllib.parse,xml.etree.ElementTree as ET
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':'OCU-RAW-05','prior_run':46292935859,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD_FULL_RAW_INTEGRITY_AND_BIOLOGICAL_DESIGN'}
+          def get(url,cap=2_000_000):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'ocular-design-audit/1.0'}),timeout=30) as f:
+                  if urllib.parse.urlsplit(f.geturl()).hostname!='www.ebi.ac.uk':raise ValueError('host')
+                  b=f.read(cap+1)
+              if len(b)>cap:raise ValueError('source cap')
+              return b
+          def norm(v):return re.sub(r'[^a-z0-9]','',v.lower())
+          groups={'donor':{'donor','donorid','subjectid','individualid','patientid','participantid','donoridentifier'},'tissue':{'tissue','tissuetype','organ','anatomicalsite','sourcetissue'},'treatment':{'treatment','treatmentgroup','condition','experimentalcondition','drug'},'disease':{'disease','diseasestatus','diagnosis'},'strain':{'strain','cellstrain','cellline','celllineid'},'timepoint':{'timepoint','time','duration','treatmentduration','exposuretime'},'batch':{'batch','librarybatch','sequencingbatch','processingbatch'}}
+          try:
+              fields='run_accession,sample_accession,experiment_accession,library_layout,library_strategy'
+              url='https://www.ebi.ac.uk/ena/portal/api/filereport?'+urllib.parse.urlencode({'accession':'PRJNA1243143','result':'read_run','fields':fields,'format':'tsv','download':'false'})
+              b=get(url);r=csv.DictReader(io.StringIO(b.decode()),delimiter='\t');rows=list(r)
+              if set(r.fieldnames or [])!=set(fields.split(',')) or len(rows)!=46 or len({x['run_accession'] for x in rows})!=46:raise ValueError('46-run cohort contract')
+              samples=sorted({x['sample_accession'] for x in rows})
+              if not 1<=len(samples)<=46:raise ValueError('sample cap')
+              report.update(manifest_sha256=hashlib.sha256(b).hexdigest(),runs=46,unique_samples=len(samples),unique_experiments=len({x['experiment_accession'] for x in rows}),layout_counts=dict(C.Counter(x['library_layout'] for x in rows)))
+              data=[];failures=C.Counter();digests=[]
+              for sa in samples:
+                  try:
+                      if not re.fullmatch(r'(?:SAM[NED][A-Z]*[0-9]+|ERS[0-9]+|SRS[0-9]+|DRS[0-9]+)',sa):raise ValueError('sample accession')
+                      b=get('https://www.ebi.ac.uk/ena/browser/api/xml/'+sa)
+                      root=ET.fromstring(b);ss=[e for e in root.iter() if e.tag.split('}')[-1]=='SAMPLE']
+                      if len(ss)!=1:raise ValueError('sample XML cardinality')
+                      s=ss[0];ids={s.attrib.get('accession','')}|{e.text or '' for e in s.iter() if e.tag.split('}')[-1] in ('PRIMARY_ID','EXTERNAL_ID','SECONDARY_ID')}
+                      if sa not in ids:raise ValueError('sample XML identity')
+                      attrs={}
+                      for a in s.iter():
+                          if a.tag.split('}')[-1]!='SAMPLE_ATTRIBUTE':continue
+                          p={e.tag.split('}')[-1]:e.text or '' for e in a}
+                          if p.get('TAG') and p.get('VALUE'):attrs.setdefault(norm(p['TAG']),set()).add(p['VALUE'].strip())
+                      data.append({k:{v for t,vs in attrs.items() if t in names for v in vs if norm(v) not in ('','na','unknown','notprovided','notapplicable','missing')} for k,names in groups.items()})
+                      digests.append(hashlib.sha256(b).hexdigest())
+                  except Exception as e:failures[type(e).__name__]+=1
+                  time.sleep(.35)
+              report.update(xml_read=len(data),xml_failures=dict(failures),source_hashes=sorted(digests))
+              report['coverage']={k:{'single_explicit':sum(len(x[k])==1 for x in data),'missing':sum(not x[k] for x in data),'ambiguous':sum(len(x[k])>1 for x in data),'distinct_single_values':len({next(iter(x[k])) for x in data if len(x[k])==1})} for k in groups}
+              for a,b in [('donor','treatment'),('strain','treatment'),('batch','treatment'),('timepoint','treatment')]:
+                  v=C.defaultdict(set)
+                  for x in data:
+                      if len(x[a])==len(x[b])==1:v[next(iter(x[a]))].add(next(iter(x[b])))
+                  report[a+'_by_'+b]={'groups':len(v),'multiple_treatment_values':sum(len(y)>1 for y in v.values()),'single_treatment_values':sum(len(y)==1 for y in v.values())}
+              report['technical_status']='TECHNICAL_PASS_FULL_SAMPLE_ATTRIBUTE_COVERAGE' if len(data)==len(samples) else 'HOLD_PARTIAL_SAMPLE_XML'
+          except Exception as e:report.update(technical_status='HOLD_SOURCE_OR_DESIGN',error_type=type(e).__name__,reason=str(e)[:120])
+          report['limits']='Full cohort aggregate design identifiability only, explicit attribute values not exported; missing is not negative. Donor labels do not independently certify donors, and no model fit, FASTQ transfer or raw integrity promotion.'
+          (out/'design.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ocular-p0-cohort-design
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
