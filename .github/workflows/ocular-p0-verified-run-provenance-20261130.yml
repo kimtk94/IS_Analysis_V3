@@ -8,24 +8,32 @@ permissions:
 jobs:
   provenance:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 12
     steps:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - run: |
           python -u - <<'PY'
-          import csv,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET
+          import csv,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,time,xml.etree.ElementTree as ET
           out=pathlib.Path('evidence');out.mkdir()
           fixed={'SRR32897719':('60dcdba73a58a06e11b588ae5864309c;74fef6364eb0832c79fc57c4f55bcfec','489867574;564583446','29269548'),'SRR32897726':('c7ae68377c3ee3ef487311d5af6bd2e2;3e51196bdb222aa138ce26bf27a160b5','502243037;577821832','28076391')}
           fields='run_accession,study_accession,sample_accession,experiment_accession,library_layout,fastq_md5,fastq_bytes,read_count,library_strategy,library_source,scientific_name'
           report={'task_id':'OCU-RAW-03','run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'prior_runs':[46285986893,46289513474],'sources':{},'scientific_status':'HOLD_FULL_COHORT_AND_DONOR_INDEPENDENCE'}
           def get(url,cap,label):
-              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'ocular-provenance/1.0'}),timeout=45) as f:
-                  if urllib.parse.urlsplit(f.geturl()).hostname!='www.ebi.ac.uk':raise ValueError('unexpected host')
-                  b=f.read(cap+1)
-              if len(b)>cap:raise ValueError('source cap')
-              report['sources'][label]={'sha256':hashlib.sha256(b).hexdigest(),'bytes':len(b)}
+              report.setdefault('attempts',{})[label]=[]
+              for attempt in range(3):
+                  try:
+                      with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'ocular-provenance/1.0'}),timeout=30) as f:
+                          if urllib.parse.urlsplit(f.geturl()).hostname!='www.ebi.ac.uk':raise ValueError('unexpected host')
+                          b=f.read(cap+1)
+                      if len(b)>cap:raise ValueError('source cap')
+                      report['sources'][label]={'sha256':hashlib.sha256(b).hexdigest(),'bytes':len(b)}
+                      break
+                  except (OSError,TimeoutError) as e:
+                      report['attempts'][label].append({'attempt':attempt+1,'error':type(e).__name__})
+                      if attempt==2:raise
+                      time.sleep(2**attempt)
               return b
           def manifest(acc,label):
               u='https://www.ebi.ac.uk/ena/portal/api/filereport?'+urllib.parse.urlencode({'accession':acc,'result':'read_run','fields':fields,'format':'tsv','download':'false'})
@@ -36,16 +44,18 @@ jobs:
               return rows
           def norm(x):return re.sub(r'[^a-z0-9]','',x.lower())
           try:
-              rows=manifest('PRJNA1243143','project')
-              if len(rows)!=46:raise ValueError('project denominator drift')
-              byrun={x['run_accession']:x for x in rows}
+              # Direct verified-run records first; project-wide check remains a separate gate.
+              byrun={}
+              for run in fixed:
+                  rr=manifest(run,run+'_direct')
+                  if len(rr)!=1 or rr[0]['run_accession']!=run:raise ValueError('direct run identity')
+                  byrun[run]=rr[0]
               chosen=[];attr=[]
               groups={'donor':{'donor','donorid','subjectid','individualid','patientid','participantid','donoridentifier'},'tissue':{'tissue','tissuetype','organ','anatomicalsite','source tissue'.replace(' ','')},'treatment':{'treatment','treatmentgroup','condition','experimentalcondition','drug','disease','diseasestatus'}}
               for run,expect in fixed.items():
                   x=byrun[run]
                   if tuple(x[k] for k in ('fastq_md5','fastq_bytes','read_count'))!=expect or x['library_layout']!='PAIRED':raise ValueError('verified run metadata drift')
-                  direct=manifest(run,run+'_direct')
-                  if direct!=[x]:raise ValueError('run record mismatch')
+                  if not x['study_accession'] or not x['experiment_accession']:raise ValueError('missing study or experiment')
                   sa=x['sample_accession']
                   if not re.fullmatch(r'(?:SAM[NED][A-Z]*[0-9]+|ERS[0-9]+|SRS[0-9]+|DRS[0-9]+)',sa):raise ValueError('sample accession')
                   xml=get('https://www.ebi.ac.uk/ena/browser/api/xml/'+sa,2_000_000,run+'_sample_xml')
@@ -67,7 +77,14 @@ jobs:
               report['distinct_sample_accessions']=len({x['sample'] for x in chosen})
               report['distinct_experiment_accessions']=len({x['experiment'] for x in chosen})
               report['explicit_attribute_comparison']={k:('SAME' if attr[0][k]==attr[1][k] else 'DIFFERENT') if all(len(v[k])==1 for v in attr) else 'HOLD_MISSING_OR_AMBIGUOUS' for k in groups}
-              report['technical_status']='TECHNICAL_PASS_RUN_SAMPLE_PROVENANCE'
+              report['technical_status']='TECHNICAL_PASS_DIRECT_RUN_SAMPLE_PROVENANCE'
+              try:
+                  rows=manifest('PRJNA1243143','project')
+                  by={x['run_accession']:x for x in rows}
+                  report['project_parity']=len(rows)==46 and all(by.get(k)==v for k,v in byrun.items())
+              except (OSError,TimeoutError,ValueError) as e:
+                  report['project_parity']=False;report['project_error']=type(e).__name__
+              if not report['project_parity']:report['technical_status']='HOLD_PROJECT_PARITY_DIRECT_EVIDENCE_RETAINED'
           except Exception as e:report.update(technical_status='HOLD_SOURCE_OR_IDENTITY',error_type=type(e).__name__,reason=str(e)[:160])
           report['limits']='Public ENA metadata only; distinct accessions or differing explicit labels do not alone establish independent biological donors or batch balance. No sample/donor attribute values exported, no FASTQ retransfers.'
           (out/'provenance.json').write_text(json.dumps(report,indent=2))
