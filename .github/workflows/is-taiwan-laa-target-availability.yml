@@ -1,0 +1,89 @@
+name: IS Taiwan LAA target availability
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/is-taiwan-laa-target-availability.yml'
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Query publication metadata and bounded source XML with positive controls
+        run: |
+          python - <<'PY'
+          import hashlib,json,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET
+          from pathlib import Path
+          root=Path("taiwan_audit");root.mkdir()
+          base="https://www.ebi.ac.uk/gwas/rest/api/v2/"
+          tasks=[("target_studies", "studies", {"pubmed_id":"27025970"}),
+                 ("target_publications","publications",{"pubmed_id":"27025970"}),
+                 ("target_associations","associations",{"pubmed_id":"27025970"}),
+                 ("target_snp_associations","associations",{"pubmed_id":"27025970","rs_id":"rs2767060"}),
+                 ("control_studies","studies",{"pubmed_id":"36180795"}),
+                 ("control_publications","publications",{"pubmed_id":"36180795"}),
+                 ("control_associations","associations",{"pubmed_id":"36180795"})]
+          def get(url,cap,accept):
+              req=urllib.request.Request(url,headers={"Accept":accept,"User-Agent":"IS-research-source-audit/1.0"})
+              with urllib.request.urlopen(req,timeout=35) as r:
+                  data=r.read(cap+1)
+                  if len(data)>cap:raise ValueError("response exceeds cap")
+                  return data,r.status
+          result={"status":"SOURCE_AUDIT_ONLY","scientific_validation":False,"replication":"HOLD","queries":{}}
+          for name,path,params in tasks:
+              url=base+path+"?"+urllib.parse.urlencode({**params,"page":0,"size":20})
+              row={"url":url}
+              try:
+                  raw,code=get(url,2000000,"application/json")
+                  obj=json.loads(raw)
+                  (root/(name+".json")).write_bytes(raw)
+                  assert isinstance(obj,dict)
+                  page=obj.get("page",{})
+                  total=page.get("totalElements",page.get("total_elements"))
+                  if not isinstance(total,int) or isinstance(total,bool) or total<0:total=None
+                  embedded=obj.get("_embedded",{})
+                  row.update(http=code,sha256=hashlib.sha256(raw).hexdigest(),total_elements=total,
+                             page=page,embedded_keys=list(embedded) if isinstance(embedded,dict) else [],
+                             accession_ids=sorted(set(re.findall(r'GCST[0-9]+',json.dumps(embedded)))),
+                             status="RESPONSE_RETAINED")
+              except Exception as exc:row.update(status="HOLD_FETCH_OR_SCHEMA",error=str(exc)[:300])
+              result["queries"][name]=row
+          url="https://www.ebi.ac.uk/europepmc/webservices/rest/MED/27025970/fullTextXML"
+          # Europe PMC fullTextXML accepts a PMCID; use the verified article identifier.
+          url="https://www.ebi.ac.uk/europepmc/webservices/rest/PMC4943273/fullTextXML"
+          source={"url":url}
+          try:
+              raw,code=get(url,3000000,"application/xml")
+              tree=ET.fromstring(raw)
+              ids=[(e.get("pub-id-type"),"".join(e.itertext()).strip()) for e in tree.findall(".//article-id")]
+              assert ("pmid","27025970") in ids or ("doi","10.1161/JAHA.115.003003") in ids
+              tables=[]
+              for t in tree.findall(".//table-wrap"):
+                  txt=" ".join(t.itertext())
+                  rs=sorted(set(re.findall(r'\brs[0-9]+\b',txt,re.I)))
+                  tables.append({"id":t.get("id"),"rsids":rs,"target_present":"rs2767060" in [v.lower() for v in rs]})
+              full=" ".join(tree.itertext())
+              source.update(status="ARTICLE_XML_READ",http=code,sha256=hashlib.sha256(raw).hexdigest(),
+                            ids=ids,tables=tables,target_mentioned=bool(re.search(r'\brs2767060\b',full,re.I)))
+              # Preserve identifiers and hashes rather than redistributing full text.
+          except Exception as exc:source.update(status="HOLD_XML",error=str(exc)[:300])
+          result["article"]=source
+          q=result["queries"]
+          comparisons={}
+          for kind in ("studies","publications","associations"):
+              a,c=q["target_"+kind].get("total_elements"),q["control_"+kind].get("total_elements")
+              comparisons[kind]="CATALOG_QUERY_ZERO_WITH_POSITIVE_CONTROL" if a==0 and isinstance(c,int) and c>0 else "REVIEW_REQUIRED"
+          result["comparisons"]=comparisons
+          result["limits"]=["Positive controls validate endpoint behavior only, not universal Catalog completeness.",
+            "No match in published tables does not establish absence in unpublished genotypes or genome-wide summary statistics.",
+            "Target SNP, phenotype alignment, overlap and external data rights remain HOLD.",
+            "No association test or change to fixed 192 contrasts."]
+          (root/"report.json").write_text(json.dumps(result,indent=2)+"\n")
+          print(json.dumps(result,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-taiwan-laa-target-availability
+          path: taiwan_audit/
+          if-no-files-found: error
