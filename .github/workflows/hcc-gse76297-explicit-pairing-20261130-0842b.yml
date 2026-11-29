@@ -1,0 +1,84 @@
+name: hcc-gse76297-explicit-pairing-20261130-0842b
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/hcc-gse76297-explicit-pairing-20261130-0842b.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,math,os,pathlib,re,statistics,urllib.request,urllib.parse,xml.etree.ElementTree as ET
+          out=pathlib.Path('evidence');out.mkdir()
+          r={'task_id':'HCC-EXT-25','prior_run':46325400086,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap,sha=None):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0'}),timeout=90) as f:b=f.read(cap+1)
+              h=hashlib.sha256(b).hexdigest();r['sources'][label]={'bytes':len(b),'sha256':h}
+              if len(b)>cap or (sha and h!=sha):raise ValueError(label+' source contract')
+              return b
+          try:
+              acc='GSE76297';base='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE76nnn/'+acc+'/matrix/'
+              from html.parser import HTMLParser
+              class P(HTMLParser):
+                  def __init__(self):super().__init__();self.links=[]
+                  def handle_starttag(self,t,a):
+                      if t=='a':self.links.extend(v for k,v in a if k=='href' and v)
+              p=P();p.feed(get(base,'listing',2000000).decode())
+              files=sorted(set(x for x in p.links if re.fullmatch(acc+r'(?:-GPL[0-9]+)?_series_matrix\.txt\.gz',x)))
+              if not files:raise ValueError('matrix listing')
+              r['platforms']=[]
+              for f in files[:4]:
+                  # bounded metadata only, stop before expression table
+                  req=urllib.request.Request(base+f,headers={'User-Agent':'public-research-audit/1.0'})
+                  with urllib.request.urlopen(req,timeout=90) as resp,gzip.GzipFile(fileobj=resp) as g:
+                      buf=[];n=0
+                      for l in g:
+                          n+=len(l)
+                          if n>8000000:raise ValueError('metadata cap')
+                          if l.startswith(b'!series_matrix_table_begin'):break
+                          buf.append(l)
+                      else:raise ValueError('metadata boundary')
+                  raw=b''.join(buf);r['sources'][f]={'metadata_bytes':len(raw),'sha256':hashlib.sha256(raw).hexdigest()}
+                  rows=[next(csv.reader([l],delimiter='\t')) for l in raw.decode().splitlines() if l.startswith('!Sample_')]
+                  ids=next(x[1:] for x in rows if x[0]=='!Sample_geo_accession')
+                  attrs=[C.defaultdict(set) for _ in ids]
+                  for row in rows:
+                      if row[0]!='!Sample_characteristics_ch1':continue
+                      if len(row)!=len(ids)+1:raise ValueError('width')
+                      for a,v in zip(attrs,row[1:]):
+                          k,sep,x=v.partition(':')
+                          if sep:a[k.strip().casefold()].add(x.strip())
+                  keys=sorted(set().union(*(set(a) for a in attrs)));summary={'file':f,'samples':len(ids),'attribute_keys':keys,'explicit_key_pair_counts':[]}
+                  for dk in keys:
+                      if not re.fullmatch(r'(?:patient|donor|individual|subject)(?:[ _-]?(?:id|identifier|number|code))?',dk):continue
+                      for tk in keys:
+                          if not re.fullmatch(r'(?:tissue|sample type|tissue type|disease status|tumor status)',tk):continue
+                          groups=C.defaultdict(C.Counter);missing=0
+                          for a in attrs:
+                              if len(a[dk])!=1 or len(a[tk])!=1:missing+=1;continue
+                              groups[next(iter(a[dk]))][next(iter(a[tk]))]+=1
+                          pairs=C.Counter()
+                          for v in groups.values():
+                              if len(v)==2 and all(n==1 for n in v.values()):pairs[' | '.join(sorted(v))]+=1
+                          summary['explicit_key_pair_counts'].append({'donor_key':dk,'tissue_key':tk,'missing':missing,'unique_donors':len(groups),'one_each_pairs':dict(pairs)})
+                  r['platforms'].append(summary)
+              r['technical_status']='TECHNICAL_PASS_ALTERNATE_COHORT_DESIGN_AUDIT'
+              r['limits']='Only explicit author attributes; no suffix pairing, no expression analysis, no proven independence from other cohorts.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:160])
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hcc-gse76297-explicit-pairing-20261130-0842b
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
