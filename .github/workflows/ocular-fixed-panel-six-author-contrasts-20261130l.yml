@@ -1,0 +1,120 @@
+name: "Ocular: frozen 241 and ECM16 panel in six author contrasts"
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/ocular-fixed-panel-six-author-contrasts-20261130l.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install openpyxl==3.1.5
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET,math,zipfile,subprocess,statistics
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':"OCU-DESIGN-15",'prior_run':46301648208,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap=8_000_000):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}),timeout=90) as f:b=f.read(cap+1)
+              if len(b)>cap:raise ValueError('transfer cap')
+              report['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return b
+          def pin(url,label,sha,cap=8_000_000):
+              b=get(url,label,cap)
+              if hashlib.sha256(b).hexdigest()!=sha:raise ValueError(label+' drift')
+              return b
+          def artifact(aid,digest):
+              p=pathlib.Path(str(aid)+'.zip')
+              subprocess.run(['curl','-fLsS','--max-time','90','--max-filesize','4000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/'+str(aid)+'/zip','-o',str(p)],check=True)
+              b=p.read_bytes()
+              if hashlib.sha256(b).hexdigest()!=digest:raise ValueError('artifact digest')
+              report['sources'][str(aid)]={'sha256':digest,'bytes':len(b)}
+              return b
+          def norm(v):return re.sub('[^a-z0-9]','',str(v or '').lower())
+          
+          try:
+              import openpyxl
+              p=artifact(14912728421,'5ad39d6fb293130492e66c713ff7d155d03d752f31cac84c98f78c42671bd606')
+              with zipfile.ZipFile(io.BytesIO(p)) as z:
+                  def table(n):
+                      m=[i for i in z.infolist() if pathlib.PurePosixPath(i.filename).name==n]
+                      if len(m)!=1 or m[0].file_size>4_000_000:raise ValueError('panel member')
+                      return list(csv.DictReader(io.StringIO(z.read(m[0]).decode()),delimiter='\t'))
+                  panel=table('strong_241.tsv');paths=table('reactome_all_terms.tsv')
+              P={}
+              for r in panel:
+                  k=r['gene_id'];bs=[float(r[f]) for f in ('donor_log2fc','pool_log2fc','external_log2fc')];fs=[float(r[f]) for f in ('donor_fdr','pool_fdr','external_fdr')]
+                  if not re.fullmatch(r'ENSG[0-9]+',k) or k in P or not all(math.isfinite(v) for v in bs+fs) or not all(0<=v<.05 for v in fs) or min(abs(bs[0]),abs(bs[1]))<1 or bs[0]*bs[1]<=0 or bs[0]*bs[2]<=0:raise ValueError('panel contract')
+                  P[k]=(r['donor_symbol'],bs[0])
+              ec=[r for r in paths if r['pathway_id']=='R-HSA-1474244']
+              if len(ec)!=1 or len(P)!=241:raise ValueError('panel size')
+              ecm={k for k,v in P.items() if v[0].strip().upper() in set(ec[0]['overlap_symbols'].split(';'))}
+              if len(ecm)!=16:raise ValueError('ECM size')
+              b=get('https://www.ebi.ac.uk/europepmc/webservices/rest/PMC12882097/supplementaryFiles','archive',60_000_000)
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  m=[i for i in z.infolist() if i.filename.lower().endswith('.xlsx') and i.file_size==16686303]
+                  if len(m)!=1:raise ValueError('workbook member')
+                  raw=z.read(m[0])
+              if hashlib.sha256(raw).hexdigest()!='3c30e93461812d05f42a1978b8e446235709f2283e11f620c212beb26478698d':raise ValueError('workbook drift')
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  if sum(i.file_size for i in z.infolist())>100_000_000:raise ValueError('expansion')
+              w=openpyxl.load_workbook(io.BytesIO(raw),read_only=True,data_only=True)
+              fixed=['SuppTable4_TM2Days_All_DEGs','SuppTable7_SC2Days_All_DEGs','SuppTable41_TM6Hrs_All_DEGs','SuppTable55_SC6Hrs_AllDEGs','SuppTable64_TM1Hr_All_DEGs','SuppTable66_SC1Hr_All_DEGs']
+              report['contrasts']=[]
+              for name in fixed:
+                  s=w[name];r=iter(s.values);h=next(r);hn=[norm(x) for x in h]
+                  ix=hn.index('log2foldchange');ip=hn.index('pvalue');ia=hn.index('padj') if 'padj' in hn else hn.index('adjpadj') if 'adjpadj' in hn else None
+                  # Only a column with actual stable ENSG tokens is eligible, not gene symbol aliasing.
+                  preview=[];rows=[]
+                  for a in r:
+                      if len(rows)>=30000:raise ValueError('row cap')
+                      rows.append(a)
+                  candidates=[i for i in range(len(h)) if sum(bool(re.fullmatch(r'ENSG[0-9]+(?:\.[0-9]+)?',str(a[i] or ''))) for a in rows)>len(rows)*.8]
+                  rec={'sheet':name,'rows':len(rows),'header':list(map(str,h)),'ensembl_columns':candidates}
+                  if not candidates or hn.count('id')!=1 or hn.index('id') not in candidates:rec['status']='HOLD_GENE_KEY';report['contrasts'].append(rec);continue
+                  j=hn.index('id')
+                  conflict=0;paired=0;missing_annotation=0
+                  for a in rows:
+                      main=str(a[j] or '').split('.')[0]
+                      for i in candidates:
+                          if i==j:continue
+                          other=str(a[i] or '').split('.')[0]
+                          if not other:missing_annotation+=1;continue
+                          if not re.fullmatch(r'ENSG[0-9]+',main) or not re.fullmatch(r'ENSG[0-9]+',other) or main!=other:conflict+=1
+                          else:paired+=1
+                  rec['redundant_key_audit']={'agree':paired,'conflict':conflict,'missing_annotation':missing_annotation,'primary':'ID'}
+                  if conflict:rec['status']='HOLD_GENE_KEY_CONFLICT';report['contrasts'].append(rec);continue
+                  hits=C.defaultdict(list)
+                  for a in rows:
+                      k=str(a[j] or '').split('.')[0]
+                      if k not in P:continue
+                      try:b=float(a[ix]);p=float(a[ip]);q=float(a[ia]) if ia is not None and a[ia] is not None else None
+                      except (ValueError,TypeError):continue
+                      if math.isfinite(b) and 0<=p<=1 and (q is None or 0<=q<=1):hits[k].append((b,p,q))
+                  hits={k:v[0] for k,v in hits.items() if len(v)==1}
+                  rec['panels']={}
+                  for label,ks in [('frozen241',set(P)),('ecm16',ecm)]:
+                      ds=[hits[k][0]*(1 if P[k][1]>0 else -1) for k in ks&set(hits)]
+                      rec['panels'][label]={'eligible':len(ds),'total':len(ks),'same_direction':sum(v>0 for v in ds),'opposite':sum(v<0 for v in ds),'ties':sum(v==0 for v in ds),'median_aligned_log2fc':statistics.median(ds) if ds else None,'coverage_gate':len(ds)/len(ks)>=.75}
+                  rec['status']='PROFILED';report['contrasts'].append(rec)
+              report['technical_status']='TECHNICAL_PASS_AUTHOR_FIXED_PANEL_PROFILE' if all(r['status']=='PROFILED' for r in report['contrasts']) else 'HOLD_CONTRAST_GENE_KEY'
+              report['limits']='Descriptive author summary effects, gene correlation and selection overlap (published 48h contributed to panel) prohibit independent replication or gene-level sign p-values. No refit.'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:150])
+          (out/'result.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ocular-fixed-panel-six-author-contrasts-20261130l
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
