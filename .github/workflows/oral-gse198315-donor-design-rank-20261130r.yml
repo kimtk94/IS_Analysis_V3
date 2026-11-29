@@ -1,0 +1,92 @@
+name: oral-gse198315-donor-design-rank-20261130r
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/oral-gse198315-donor-design-rank-20261130r.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import hashlib,json,os,pathlib,re,urllib.request,urllib.parse
+          out=pathlib.Path('evidence');out.mkdir()
+          def get(url,label,cap):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0'}),timeout=90) as f:b=f.read(cap+1)
+              r['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              if len(b)>cap:raise ValueError('cap')
+              return b
+          r={'task_id':'ORAL-EXT-23','prior_run':46305942180,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          try:
+              import gzip,csv,io,xml.etree.ElementTree as ET
+              base='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE198nnn/GSE198315/'
+              b=get(base+'matrix/GSE198315_series_matrix.txt.gz','geo',1_000_000)
+              if r['sources']['geo']['sha256']!='0c1fc954d1abc4d942a2e1facb8dc0c32f8bfbc5268db377d0b51e6ce1086339':raise ValueError('matrix drift')
+              m=[next(csv.reader([x],delimiter='\t')) for x in gzip.decompress(b).decode().splitlines() if x.startswith('!Sample_')]
+              ids=next(x[1:] for x in m if x[0]=='!Sample_geo_accession')
+              if len(ids)!=36:raise ValueError('cohort')
+              attrs=[{} for x in ids]
+              for row in m:
+                  if row[0]!='!Sample_characteristics_ch1':continue
+                  for a,v in zip(attrs,row[1:]):
+                      k,s,x=v.partition(':')
+                      if s:a.setdefault(k.strip().lower(),set()).add(x.strip())
+              keys=sorted({k for a in attrs for k in a})
+              r['geo_fields']={k:{'coverage':sum(len(a.get(k,set()))==1 for a in attrs),'distinct':len({v for a in attrs for v in a.get(k,set())})} for k in keys}
+              b=get('https://www.ebi.ac.uk/europepmc/webservices/rest/PMC12496189/fullTextXML','article',16_000_000)
+              x=ET.fromstring(b)
+              r['source_sections']=[]
+              for sec in x.findall('.//sec'):
+                  title=sec.findtext('title') or '';p=' '.join(''.join(v.itertext()) for v in sec.findall('p'))
+                  if not p:continue
+                  patterns={'patient_id':r'patient (?:ID|identifier|number|code)','sample_id':r'sample (?:ID|identifier|number|code)','table_s1':r'Table S1\b','table_s2':r'Table S2\b','multiregional':r'multi.?regional','matched':r'\bmatched\b','lymph_node':r'lymph node'}
+                  hits={k:len(re.findall(v,p,re.I)) for k,v in patterns.items()}
+                  if any(hits.values()):r['source_sections'].append({'title':title[:160],'terms':hits})
+              # Explicit source-level patient ID and tissue, no parsing of sample names.
+              from collections import Counter,defaultdict
+              if any(len(a.get('patient id',set()))!=1 or len(a.get('tissue',set()))!=1 for a in attrs):raise ValueError('source patient/tissue coverage')
+              ds=defaultdict(Counter)
+              for a in attrs:ds[next(iter(a['patient id']))][next(iter(a['tissue']))]+=1
+              r['donor_tissue_design']={'samples':len(ids),'donors':len(ds),'tissue_counts':dict(sum(ds.values(),Counter())),'donors_by_tissue':dict(Counter(k for d in ds.values() for k in d)),'sample_count_per_donor_histogram':dict(Counter(sum(d.values()) for d in ds.values())),'donor_tissue_pair_counts':[{'tissue_a':a,'tissue_b':b,'donors_with_both':sum(a in d and b in d for d in ds.values())} for i,a in enumerate(sorted(set().union(*(set(d) for d in ds.values())))) for b in sorted(set().union(*(set(d) for d in ds.values())))[i+1:]]}
+              from fractions import Fraction
+              def rank(A):
+                  A=[list(map(Fraction,x)) for x in A];i=0
+                  for j in range(len(A[0])):
+                      k=next((k for k in range(i,len(A)) if A[k][j]),None)
+                      if k is None:continue
+                      A[i],A[k]=A[k],A[i];v=A[i][j];A[i]=[z/v for z in A[i]]
+                      for k in range(i+1,len(A)):
+                          if A[k][j]:v=A[k][j];A[k]=[x-v*y for x,y in zip(A[k],A[i])]
+                      i+=1
+                      if i==len(A):break
+                  return i
+              obs=[(next(iter(a['patient id'])),next(iter(a['tissue']))) for a in attrs]
+              dd=sorted(ds);tt=sorted({t for _,t in obs})
+              X=[[1]+[int(d==x) for x in dd[1:]]+[int(t==x) for x in tt[1:]] for d,t in obs]
+              r['design_rank']={'rows':len(X),'columns':len(X[0]),'rank':rank(X),'residual_df':len(X)-rank(X),'duplicate_donor_tissue':len(obs)-len(set(obs))}
+              r['pairwise_complete_designs']=[]
+              for i,a in enumerate(tt):
+                  for b in tt[i+1:]:
+                      donors={d for d in ds if a in ds[d] and b in ds[d]}
+                      pair=[(d,t) for d,t in obs if d in donors and t in {a,b}]
+                      dc=sorted(donors);Y=[[1]+[int(d==x) for x in dc[1:]]+[int(t==b)] for d,t in pair]
+                      r['pairwise_complete_designs'].append({'tissue_a':a,'tissue_b':b,'donors':len(dc),'rows':len(Y),'columns':len(Y[0]),'rank':rank(Y),'residual_df':len(Y)-rank(Y)})
+              r['technical_status']='TECHNICAL_PASS_DONOR_DESIGN_RANK'
+              r['limits']='Metadata design only; full rank does not establish cell-type coverage, integer count availability, model assumptions or power. No patient IDs exported.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:160])
+          (out/'result.json').write_text(json.dumps(r,indent=2));print(json.dumps(r,indent=2))
+          if r['technical_status'].startswith('HOLD'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-gse198315-donor-design-rank-20261130r
+          path: evidence/result.json
+          if-no-files-found: error
+          retention-days: 30
