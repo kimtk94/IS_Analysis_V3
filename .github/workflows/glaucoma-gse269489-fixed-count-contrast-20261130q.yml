@@ -57,25 +57,37 @@ jobs:
                   ix.append(hit[0])
               if len(set(ix))!=6 or sorted(group)!=['DEX']*3+['DMSO']*3:raise ValueError('bijection')
               # AccID may be a symbol or accession; use explicit stable Ensembl identifiers from source.
-              fixed={'MYOC':'ENSG00000034971','FKBP5':'ENSG00000096060','ANGPTL7':'ENSG00000142798','TSC22D3':'ENSG00000157514'}
-              gi=h.index('EnsemblID');lib=[0.]*6;targets=C.defaultdict(list);seen=set();n=0
+              fixed={}
+              for g in ('MYOC','FKBP5','ANGPTL7','TSC22D3'):
+                  d=json.loads(get('https://rest.ensembl.org/lookup/symbol/homo_sapiens/'+g+'?content-type=application/json','gene_'+g,1000000))
+                  if d.get('display_name')!=g or not re.fullmatch(r'ENSG[0-9]+',d.get('id','')):raise ValueError('official gene key')
+                  fixed[g]=d['id']
+              gi=h.index('EnsemblID');lib=[0.]*6;targets=C.defaultdict(list);seen=set();n=0;dup=0;invalid=0;missing_key=0
               for row in it:
-                  if len(row)!=len(h):raise ValueError('width')
-                  k=row[0];vv=[float(row[i]) for i in ix]
-                  if k in seen or not all(math.isfinite(v) and v>=0 for v in vv):raise ValueError('numeric key')
-                  seen.add(k);n+=1
+                  n+=1
                   if n>100000:raise ValueError('row cap')
-                  for i,v in enumerate(vv):lib[i]+=v
-                  for gene,gid in fixed.items():
-                      if gid==row[gi].split('.')[0] or k==gene:targets[gene].append(vv)
-              if min(lib)<=0:raise ValueError('library')
-              r['exact_format_links']=6;r['rows']=n;r['fixed_gene_profiles']={}
-              for g,v in targets.items():
-                  if len(v)!=1:continue
-                  d={k:[1e6*v[0][i]/lib[i] for i in range(6) if group[i]==k] for k in ('DEX','DMSO')}
-                  r['fixed_gene_profiles'][g]={'median_scaled':{k:statistics.median(x) for k,x in d.items()},'exploratory_log2_scaled_mean_difference':statistics.mean(math.log2(x+.5) for x in d['DEX'])-statistics.mean(math.log2(x+.5) for x in d['DMSO'])}
-              r['technical_status']='TECHNICAL_PASS_FIXED_UNPAIRED_PROFILE'
-              r['limits']='Source-label bijection, descriptive one-cell-line response only. No replicate-number donor pairing, certified raw count units or independent donor inference.'
+                  if len(row)!=len(h):invalid+=1;continue
+                  k=row[0];dup+=k in seen;missing_key+=not bool(k);seen.add(k)
+                  matches=[g for g,gid in fixed.items() if gid==row[gi].strip().split('.')[0]]
+                  try:vv=[float(row[i]) for i in ix]
+                  except ValueError:vv=[]
+                  good=len(vv)==6 and all(math.isfinite(v) and v>=0 for v in vv)
+                  if not good:invalid+=1
+                  for g in matches:targets[g].append(vv if good else None)
+                  if good:
+                      for i,v in enumerate(vv):lib[i]+=v
+              r.update(exact_format_links=6,rows=n,duplicate_accession_rows=dup,invalid_numeric_rows=invalid,missing_accession_rows=missing_key,official_gene_ids=fixed)
+              scalable=not (dup or invalid or missing_key) and min(lib)>0
+              r['library_scaling_eligible']=scalable;r['fixed_gene_profiles']={}
+              for g in fixed:
+                  v=targets[g]
+                  if len(v)!=1 or v[0] is None:
+                      r['fixed_gene_profiles'][g]={'source_rows':len(v),'status':'HOLD_MISSING_AMBIGUOUS_OR_INVALID'};continue
+                  d={k:[(1e6*v[0][i]/lib[i] if scalable else v[0][i]) for i in range(6) if group[i]==k] for k in ('DEX','DMSO')}
+                  r['fixed_gene_profiles'][g]={'source_rows':1,'status':'PROFILED','median':{k:statistics.median(x) for k,x in d.items()},'descriptive_log2_mean_difference':statistics.mean(math.log2(x+.5) for x in d['DEX'])-statistics.mean(math.log2(x+.5) for x in d['DMSO'])}
+              r['value_scale']='library_scaled' if scalable else 'author_table_unscaled'
+              r['technical_status']='TECHNICAL_PASS_FIXED_SOURCE_ROW_PROFILE' if any(v['status']=='PROFILED' for v in r['fixed_gene_profiles'].values()) else 'HOLD_NO_UNAMBIGUOUS_FIXED_GENE'
+              r['limits']='Source-label bijection and unique exact Ensembl row only; if duplicate or invalid global rows, do not compute library scaling. Unscaled values are descriptive author-table values, not DE, certified count units or donor-independent evidence.'
           except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:160])
           (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
           if r['technical_status'].startswith('HOLD'):raise SystemExit(1)
