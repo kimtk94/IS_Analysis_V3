@@ -1,0 +1,81 @@
+name: "Muscle: explicit treatment and conservative PRE POST title-key design"
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/muscle-gse267512-title-pair-design-20261130f.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy==2.2.6
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET,math,zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':"MUS-RT-EXPR-11",'prior_run':46297812103,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap=8_000_000):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}),timeout=60) as f:b=f.read(cap+1)
+              if len(b)>cap:raise ValueError('transfer cap')
+              report['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return b
+          def norm(v):return re.sub(r'[^a-z0-9]','',str(v or '').lower())
+          def ena(project,fields):
+              u='https://www.ebi.ac.uk/ena/portal/api/filereport?'+urllib.parse.urlencode({'accession':project,'result':'read_run','fields':fields,'format':'tsv','download':'false'})
+              r=csv.DictReader(io.StringIO(get(u,'ena_'+project,4_000_000).decode()),delimiter='\t')
+              if not set(fields.split(','))<=set(r.fieldnames or []):raise ValueError('manifest schema')
+              rows=list(r)
+              if not rows or len(rows)>150 or len({x['run_accession'] for x in rows})!=len(rows):raise ValueError('manifest cardinality')
+              return rows
+          
+          try:
+              import numpy as np
+              base='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE267nnn/GSE267512/'
+              b=get(base+'matrix/GSE267512_series_matrix.txt.gz','matrix',1_000_000)
+              if hashlib.sha256(b).hexdigest()!='a46b7bd17903cc3e5dcf205e3f54922622878eb7161c978e51966dc221dc8cbc':raise ValueError('matrix drift')
+              meta=[next(csv.reader([x],delimiter='\t')) for x in gzip.decompress(b).decode().splitlines() if x.startswith('!Sample_')]
+              gsm=next(r[1:] for r in meta if r[0]=='!Sample_geo_accession');titles=next(r[1:] for r in meta if r[0]=='!Sample_title')
+              if len(gsm)!=57 or len(set(titles))!=57:raise ValueError('cohort')
+              attrs=[C.defaultdict(set) for _ in gsm]
+              for r in meta:
+                  if r[0]!='!Sample_characteristics_ch1':continue
+                  if len(r)!=58:raise ValueError('width')
+                  for a,v in zip(attrs,r[1:]):
+                      k,sep,val=v.partition(':')
+                      if sep:a[norm(k)].add(val.strip())
+              groups=C.defaultdict(C.Counter);unclassified=0;contradiction=0;timecounts=C.Counter()
+              for title,a in zip(titles,attrs):
+                  m=re.fullmatch(r'([A-Za-z0-9]+?)[ _-]?(PRE|POST)',title,re.I)
+                  v=a.get('treatment',set())
+                  if len(v)!=1 or not m:unclassified+=1;continue
+                  t=norm(next(iter(v)));s=m.group(2).upper()
+                  label='PRE' if t in {'pre','pretraining','beforetraining','preresistancetraining','preexercise','beforeexercise'} else 'POST' if t in {'post','posttraining','aftertraining','postresistancetraining','postexercise','afterexercise'} else None
+                  timecounts[t if len(t)<50 and re.fullmatch(r'[a-z]+',t) else 'other']+=1
+                  if label is None or s!=label:contradiction+=1;continue
+                  groups[m.group(1).upper()][s]+=1
+              pairs=sorted(k for k,v in groups.items() if v=={'PRE':1,'POST':1})
+              report.update(title_treatment_unclassified=unclassified,title_treatment_mismatch_or_unknown=contradiction,treatment_label_counts=dict(timecounts),conditional_key_groups=len(groups),complete_pairs=len(pairs),incomplete_groups=len(groups)-len(pairs))
+              if pairs:
+                  X=[]
+                  for i,k in enumerate(pairs):
+                      for t in (0,1):X.append([int(i==j) for j in range(len(pairs))]+[t])
+                  x=np.asarray(X,dtype=float);rank=int(np.linalg.matrix_rank(x))
+                  report['conditional_design']={'rows':x.shape[0],'columns':x.shape[1],'rank':rank,'residual_df':x.shape[0]-rank,'full_rank':rank==x.shape[1]}
+              report['technical_status']='TECHNICAL_PASS_CONDITIONAL_PAIR_DESIGN'
+              report['limits']='Exact title stem is provisional subject key, not independently certified donor identity. No count-model fit or p values until scientific design approval.'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:150])
+          (out/'result.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: muscle-gse267512-title-pair-design-20261130f
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
