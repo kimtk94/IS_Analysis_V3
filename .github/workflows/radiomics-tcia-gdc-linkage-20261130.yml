@@ -1,0 +1,122 @@
+name: Radiomics public MRI RNA linkage
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/radiomics-tcia-gdc-linkage-20261130.yml'
+permissions:
+  contents: read
+concurrency:
+  group: radiomics-tcia-gdc-${{ github.head_ref }}
+  cancel-in-progress: false
+jobs:
+  linkage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Query official APIs and compute exact case-level linkage
+        run: |
+          python - <<'PY'
+          import collections, hashlib, json, os, pathlib, re, sys, urllib.parse, urllib.request
+          out = pathlib.Path("evidence")
+          out.mkdir()
+          report = {"task_id":"RAD-TCIA-GDC-MR-01","commit":os.environ["GITHUB_SHA"],
+                    "run_id":os.environ["GITHUB_RUN_ID"],"python":sys.version,
+                    "scientific_status":"HOLD_MASK_TIMING_ENDPOINT_VALIDATION","sources":{}}
+          def read(url, params, label, post=False):
+              if post:
+                  req = urllib.request.Request(url, data=json.dumps(params).encode(),
+                         headers={"Content-Type":"application/json","Accept":"application/json"})
+              else:
+                  req = urllib.request.Request(url+"?"+urllib.parse.urlencode(params),
+                         headers={"Accept":"application/json"})
+              with urllib.request.urlopen(req,timeout=90) as r:
+                  raw=r.read(20_000_001)
+              if len(raw)>20_000_000: raise ValueError("bounded API response exceeded")
+              report["sources"][label]={"url":url,"params":params,
+                  "bytes":len(raw),"sha256":hashlib.sha256(raw).hexdigest()}
+              return json.loads(raw)
+          def ids(rows):
+              found=set()
+              for row in rows:
+                  x=row.get("PatientId",row.get("PatientID"))
+                  if not isinstance(x,str) or not re.fullmatch(r"TCGA-[A-Z0-9]{2}-[A-Z0-9]{4}",x):
+                      raise ValueError("unexpected TCIA identifier; no fuzzy mapping")
+                  found.add(x)
+              return found
+          assert ids([{"PatientId":"TCGA-AA-1234"},{"PatientID":"TCGA-AA-1234"}])=={"TCGA-AA-1234"}
+          try:
+              base="https://services.cancerimagingarchive.net/nbia-api/services/v1/"
+              all_ids=ids(read(base+"getPatient",{"Collection":"TCGA-LIHC"},"tcia_all"))
+              mr=ids(read(base+"getPatientByCollectionAndModality",
+                     {"Collection":"TCGA-LIHC","Modality":"MR"},"tcia_mr"))
+              if not mr or not mr <= all_ids: raise ValueError("TCIA modality membership inconsistent")
+              def term(field,value): return {"op":"in","content":{"field":field,"value":value}}
+              filt={"op":"and","content":[term("cases.project.project_id",["TCGA-LIHC"]),
+                      term("data_type",["Gene Expression Quantification"]),
+                      term("analysis.workflow_type",["STAR - Counts"]),term("access",["open"])]}
+              res=read("https://api.gdc.cancer.gov/files",
+                   {"filters":filt,"format":"JSON","size":2000,
+                    "fields":"file_id,cases.submitter_id,cases.project.project_id,associated_entities.entity_submitter_id,associated_entities.entity_type"},
+                   "gdc_rna",True)["data"]
+              hits=res["hits"]
+              if not hits or len(hits)!=res["pagination"]["total"]: raise ValueError("incomplete GDC inventory")
+              case_res=read("https://api.gdc.cancer.gov/cases",
+                    {"filters":term("project.project_id",["TCGA-LIHC"]),"format":"JSON","size":2000,
+                     "fields":"submitter_id,samples.submitter_id,samples.sample_type,samples.portions.analytes.aliquots.submitter_id"},
+                     "gdc_samples",True)["data"]
+              if len(case_res["hits"])!=case_res["pagination"]["total"]: raise ValueError("incomplete case inventory")
+              entities={}
+              for c in case_res["hits"]:
+                  for s in c.get("samples",[]):
+                      keys=[s["submitter_id"]]
+                      for p in s.get("portions",[]):
+                          for a in p.get("analytes",[]):
+                              keys.extend(q["submitter_id"] for q in a.get("aliquots",[]))
+                      for k in keys:
+                          v=(c["submitter_id"],s["sample_type"])
+                          if k in entities and entities[k]!=v: raise ValueError("ambiguous GDC entity")
+                          entities[k]=v
+              file_ids=set()
+              linked=collections.defaultdict(set)
+              unresolved=0
+              for f in hits:
+                  fid=f["file_id"]
+                  if fid in file_ids: raise ValueError("duplicate file ID")
+                  file_ids.add(fid)
+                  cases={c["submitter_id"] for c in f.get("cases",[])}
+                  mappings={entities[e["entity_submitter_id"]] for e in f.get("associated_entities",[])
+                            if e.get("entity_submitter_id") in entities}
+                  if len(cases)!=1 or len(mappings)!=1 or {c for c,t in mappings}!=cases:
+                      unresolved+=1
+                      continue
+                  c,t=next(iter(mappings))
+                  linked[c,t].add(fid)
+              primary={c for c,t in linked if t=="Primary Tumor"}
+              normal={c for c,t in linked if t=="Solid Tissue Normal"}
+              report.update({"technical_status":"TECHNICAL_PASS",
+                  "counts":{"tcia_all":len(all_ids),"tcia_mri":len(mr),"gdc_rna_files":len(hits),
+                  "unresolved_rna_files":unresolved,"mri_primary_rna_cases":len(mr&primary),
+                  "mri_paired_tumor_normal_rna_cases":len(mr&primary&normal),
+                  "mri_without_confirmed_primary_rna":len(mr-primary),
+                  "mri_primary_rna_multiple_files":sum(len(linked[c,"Primary Tumor"])>1 for c in mr&primary)},
+                  "limitations":"Public exact case/entity linkage only; not a link to the historical 59 feature rows, not matched lesion or acquisition time, no segmentation or treatment response confirmation. No individual identifiers exported."})
+              if not (mr&primary):
+                  report["scientific_status"]="HOLD_NO_CONFIRMED_MRI_RNA_LINK"
+          except Exception as exc:
+              report.update({"technical_status":"HOLD","scientific_status":"HOLD_SOURCE_OR_MAPPING",
+                             "error_type":type(exc).__name__,"error":str(exc)[:500]})
+          finally:
+              (out/"radiomics_linkage.json").write_text(json.dumps(report,indent=2,sort_keys=True))
+              print(json.dumps(report,indent=2,sort_keys=True))
+          if report["technical_status"]!="TECHNICAL_PASS": sys.exit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: radiomics-tcia-gdc-linkage
+          path: evidence/radiomics_linkage.json
+          if-no-files-found: error
+          retention-days: 30
