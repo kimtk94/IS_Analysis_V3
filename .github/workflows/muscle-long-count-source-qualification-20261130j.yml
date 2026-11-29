@@ -1,0 +1,68 @@
+name: "Muscle: long format source and sample key qualification"
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/muscle-long-count-source-qualification-20261130j.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET,math,zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':"MUS-RT-EXPR-15",'prior_run':46300532302,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap=8_000_000):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}),timeout=60) as f:b=f.read(cap+1)
+              if len(b)>cap:raise ValueError('transfer cap')
+              report['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return b
+          def pin(url,label,sha,cap=8_000_000):
+              b=get(url,label,cap)
+              if hashlib.sha256(b).hexdigest()!=sha:raise ValueError(label+' drift')
+              return b
+          
+          try:
+              base='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE267nnn/GSE267512/'
+              b=pin(base+'matrix/GSE267512_series_matrix.txt.gz','matrix','a46b7bd17903cc3e5dcf205e3f54922622878eb7161c978e51966dc221dc8cbc')
+              rows=[next(csv.reader([l],delimiter='\t')) for l in gzip.decompress(b).decode().splitlines() if l.startswith('!Sample_')]
+              ids=next(r[1:] for r in rows if r[0]=='!Sample_geo_accession');titles=next(r[1:] for r in rows if r[0]=='!Sample_title')
+              if len(ids)!=57 or len(set(titles))!=57:raise ValueError('cohort')
+              u=base+'suppl/GSE267512_3col.tsv.gz';cap=8*1024*1024
+              with urllib.request.urlopen(urllib.request.Request(u,headers={'Range':f'bytes=0-{cap-1}','Accept-Encoding':'identity'}),timeout=90) as f:
+                  st=f.status;cr=f.headers.get('Content-Range');b=f.read(cap)
+              report['sources']['long_prefix']={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest(),'status':st,'range':cr}
+              if st!=206 or not re.fullmatch(r'bytes 0-[0-9]+/[0-9]+',cr or ''):raise ValueError('range contract')
+              with gzip.GzipFile(fileobj=io.BytesIO(b)) as f:
+                  h=f.readline(4096).decode().rstrip().split('\t')
+                  report['header']=[v if re.fullmatch(r'[A-Za-z0-9_.-]{1,60}',v) else 'other' for v in h]
+                  n=0;bad=0;match=[set() for _ in h];ints=[0]*len(h)
+                  for _ in range(100000):
+                      l=f.readline(4096)
+                      if not l:break
+                      r=l.decode().rstrip().split('\t');n+=1
+                      if len(r)!=len(h):bad+=1;continue
+                      for i,v in enumerate(r):
+                          if v in set(ids)|set(titles):match[i].add(v)
+                          try:x=float(v);ints[i]+=math.isfinite(x) and x>=0 and x.is_integer()
+                          except ValueError:pass
+              report.update(prefix_rows=n,width_errors=bad,exact_sample_keys_per_column=[len(v) for v in match],nonnegative_integer_cells_per_column=ints)
+              report['technical_status']='TECHNICAL_PASS_LONG_SOURCE_PREFIX'
+              report['limits']='Prefix and sample key qualification only; no biological donor mapping or fit.'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:150])
+          (out/'result.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: muscle-long-count-source-qualification-20261130j
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
