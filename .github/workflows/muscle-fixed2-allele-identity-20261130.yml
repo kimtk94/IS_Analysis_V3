@@ -1,0 +1,68 @@
+name: Muscle unresolved two variant allele identity
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/muscle-fixed2-allele-identity-20261130.yml']
+permissions:
+  contents: read
+jobs:
+  identity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import csv,hashlib,json,os,pathlib,re,urllib.request,urllib.parse
+          out=pathlib.Path('evidence');out.mkdir()
+          src=pathlib.Path('config/muscle/stage1_seed_loci.tsv').read_bytes()
+          report={'task_id':'MUS-QTL-04','run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD_INDEPENDENT_RT_AND_EFFECT_HARMONIZATION','results':{}}
+          def get(url):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept':'application/json','User-Agent':'muscle-allele-audit/1.0'}),timeout=45) as f:
+                  if urllib.parse.urlsplit(f.geturl()).hostname not in ('rest.ensembl.org','grch37.rest.ensembl.org'):raise ValueError('host')
+                  b=f.read(2_000_001)
+              if len(b)>2_000_000:raise ValueError('byte limit')
+              return json.loads(b),hashlib.sha256(b).hexdigest()
+          try:
+              if hashlib.sha256(src).hexdigest()!='ad9178195a78d9bb971084b17bee45e67e1625254d1bc81175a3737251d9d46d':raise ValueError('seed drift')
+              rows={x['rsid']:x for x in csv.DictReader(src.decode().splitlines(),delimiter='\t')}
+              for rs,symbol in [('rs7924637','CCDC15'),('rs74038095','SV2B')]:
+                  rec={'gene':symbol,'status':'HOLD','sources':{}}
+                  try:
+                      row=rows[rs]
+                      if row['gene']!=symbol:raise ValueError('gene drift')
+                      rec['published']={k:row[k] for k in ('chr','pos','ea','nea','maf')}
+                      for assembly,host in [('GRCh37','grch37.rest.ensembl.org'),('GRCh38','rest.ensembl.org')]:
+                          d,h=get('https://'+host+'/variation/human/'+rs+'?content-type=application/json')
+                          if d['name']!=rs:raise ValueError('rs identity')
+                          matches=[x for x in d['mappings'] if x.get('assembly_name')==assembly and str(x.get('seq_region_name'))==row['chr'] and x.get('strand')==1 and x.get('start')==x.get('end')]
+                          rec['sources'][assembly]={'sha256':h,'mapping_count':len(matches)}
+                          if len(matches)!=1:raise ValueError('unique mapping')
+                          m=matches[0];alleles=m['allele_string'].split('/')
+                          rec['sources'][assembly].update(pos=m['start'],alleles=alleles,published_coordinate_match=str(m['start'])==row['pos'])
+                          if not all(re.fullmatch('[ACGT]',a) for a in alleles):rec['sources'][assembly]['classification']='NON_SNV_ALLELE'
+                          elif len(set(alleles))>2:rec['sources'][assembly]['classification']='MULTIALLELIC'
+                          elif len(set(alleles))!=2:rec['sources'][assembly]['classification']='NON_BIALLELIC'
+                          elif set(alleles) in ({'A','T'},{'C','G'}):rec['sources'][assembly]['classification']='PALINDROMIC'
+                          else:rec['sources'][assembly]['classification']='NONPALINDROMIC_BIALLELIC'
+                          rec['sources'][assembly]['published_ea_present']=row['ea'] in alleles
+                          rec['sources'][assembly]['published_nea_present']=None if row['nea']=='NA' else row['nea'] in alleles
+                      rec['status']='TECHNICAL_PASS_REFERENCE_CLASSIFICATION'
+                  except Exception as e:rec.update(error_type=type(e).__name__,reason=str(e)[:160])
+                  report['results'][rs]=rec
+              report['technical_status']='TECHNICAL_PASS_CLASSIFICATION_ONLY' if all(x['status']=='TECHNICAL_PASS_REFERENCE_CLASSIFICATION' for x in report['results'].values()) else 'HOLD_PARTIAL_REFERENCE'
+          except Exception as e:report.update(technical_status='HOLD_SOURCE',error_type=type(e).__name__,reason=str(e)[:160])
+          report['limits']='Reference classification only, no removal of prior allele gate, no effect alignment from rsID or allele frequency alone, no new nominal QTL result or phenotype replication.'
+          (out/'identity.json').write_text(json.dumps(report,indent=2))
+          print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: muscle-fixed2-allele-identity
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
