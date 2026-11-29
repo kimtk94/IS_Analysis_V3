@@ -1,0 +1,107 @@
+name: IS LAS cohort sample and regression reconciliation
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/is-las-cohort-reconciliation.yml'
+permissions:
+  contents: read
+jobs:
+  reconcile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: python -m pip install 'openpyxl==3.1.5'
+      - name: Match pinned study rows within ancestry and reconcile LAS counts
+        run: |
+          python - <<'PY'
+          import collections, hashlib, io, json, re, urllib.request
+          from pathlib import Path
+          from openpyxl import load_workbook
+          url="https://static-content.springer.com/esm/art%3A10.1038%2Fs41586-022-05165-3/MediaObjects/41586_2022_5165_MOESM4_ESM.xlsx"
+          expected="7c688f864c73ec2e9624bde9f53ac48a9880a6a08e59f5e1266690e243618ba4"
+          report={"status":"HOLD","scientific_validation":False,"source_run":46280214063,
+            "effect_scale":"HOLD_NO_CERTIFIED_COMMON_ESTIMAND","sample_overlap":"HOLD_UNKNOWN","workbook_corrected_version":"HOLD"}
+          groups={"EUR","EAS","AFR","HIS","SAS"}
+          def norm(v):return " ".join(str(v if v is not None else "").split())
+          def key(v):return re.sub(r'\s*\*+$','',norm(v)).casefold()
+          def count(v):
+              if isinstance(v,bool):raise ValueError("boolean count")
+              if isinstance(v,(int,float)) and v>=0 and v==int(v):return int(v)
+              s=norm(v)
+              if re.fullmatch(r'[0-9]+(?:,[0-9]{3})*',s):return int(s.replace(',',''))
+              return None
+          def model(v):
+              s=norm(v).lower()
+              c=bool(re.search(r'\bcox\b',s)); l=bool(re.search(r'\blogistic\b',s))
+              return "MIXED" if c and l else "COX" if c else "LOGISTIC" if l else "UNCLASSIFIED"
+          assert key("ARIC_EA**")==key("ARIC_EA")
+          assert key("Study (follow-up)")!=key("Study")
+          assert key("A-B")!=key("AB")
+          assert count(0)==0 and count("NA") is None and count("1,234")==1234
+          try:
+              with urllib.request.urlopen(url,timeout=40) as r:data=r.read(2*1024*1024+1)
+              assert len(data)==756910 and hashlib.sha256(data).hexdigest()==expected
+              report["sha256"]=expected
+              wb=load_workbook(io.BytesIO(data),read_only=True,data_only=True)
+              a=wb["Suppl.Table1"]; b=wb["Suppl.Table2"]
+              assert (a.max_row,a.max_column,b.max_row,b.max_column)==(118,23,114,17)
+              assert [norm(a.cell(3,c).value) for c in (3,10,17)]==["Incident only","Incident & prevalent combined","Follow-up"]
+              assert [norm(a.cell(4,c).value) for c in (1,2,7,9,14,16)]==["Ancestry","Study","LAS","Controls","LAS","Controls"]
+              assert [norm(b.cell(3,c).value) for c in (1,2,14)]==["Ancestry","Study","Regression (cox/logistic)"]
+              def enumerate_rows(sheet,start):
+                  ancestry=None; rows=[]; excluded=[]
+                  for i,row in enumerate(sheet.iter_rows(min_row=start,values_only=True),start):
+                      g,s=norm(row[0]),norm(row[1])
+                      if g in groups:ancestry=g
+                      if not s or ancestry not in groups or re.search(r'^(?:total|subtotal|overall|all ancestries)(?:\b|$)',s,re.I):
+                          excluded.append({"row":i,"ancestry_cell":g,"study":s});continue
+                      rows.append((i,ancestry,s,row))
+                  return rows,excluded
+              ar,ae=enumerate_rows(a,5); br,be=enumerate_rows(b,4)
+              ai=collections.defaultdict(list); bi=collections.defaultdict(list)
+              for t in ar:ai[(t[1],key(t[2]))].append(t)
+              for t in br:bi[(t[1],key(t[2]))].append(t)
+              rows=[]
+              for i,g,s,row in ar:
+                  if g not in ("EUR","EAS"):continue
+                  k=(g,key(s)); hits=bi.get(k,[])
+                  unique=len(ai[k])==len(hits)==1
+                  j,_,name,other=hits[0] if unique else (None,None,None,None)
+                  rows.append({"table1_row":i,"ancestry":g,"study":s,
+                      "incident_las":count(row[6]),"combined_las":count(row[13]),
+                      "combined_las_raw":norm(row[13]),"incident_controls":count(row[8]),
+                      "combined_controls":count(row[15]),"population_type":norm(row[19]),
+                      "table2_row":j,"table2_study":name,"candidate_table2_rows":[t[0] for t in hits],
+                      "match":"EXACT" if unique and norm(s).casefold()==norm(name).casefold() else "TRAILING_ASTERISK_ONLY" if unique else "AMBIGUOUS" if hits else "UNMATCHED",
+                      "regression":norm(other[13]) if unique else None,"model":model(other[13]) if unique else "UNRESOLVED"})
+              summary={}
+              for g,target in (("EUR",6399),("EAS",1735)):
+                  rr=[r for r in rows if r["ancestry"]==g]
+                  positive=[r for r in rr if r["combined_las"] is not None and r["combined_las"]>0]
+                  totals=collections.Counter(); rowcounts=collections.Counter()
+                  for r in positive:totals[r["model"]]+=r["combined_las"];rowcounts[r["model"]]+=1
+                  total=sum(totals.values())
+                  summary[g]={"positive_combined_las_rows":len(positive),"literal_sum_combined_las":total,
+                      "catalog_discovery_cases":target,"literal_sum_minus_catalog":total-target,
+                      "literal_case_counts_by_model":dict(totals),"positive_rows_by_model":dict(rowcounts),
+                      "matched_positive_rows":sum(r["table2_row"] is not None for r in positive),
+                      "missing_combined_las_rows":sum(r["combined_las"] is None for r in rr),
+                      "unmatched_positive_rows":[r for r in positive if r["table2_row"] is None]}
+              report.update({"status":"LAS_SOURCE_ROW_RECONCILIATION_PASS","summary":summary,
+                "rows":rows,"excluded_table1_rows":ae,"excluded_table2_rows":be,
+                "limits":["Literal Table 1 combined counts only; incident counts are not added. Follow-up columns are not added.",
+                "Only unique same-ancestry exact or trailing-asterisk-normalized labels linked. Asterisks are retained in source labels and may carry inclusion information.",
+                "Literal sums are not certified discovery counts, effective N, meta-analysis weights, or proof of a common estimand. Unresolved/summary rows require source review. Table 2 model is study-level, not LAS-specific.",
+                "No new association tests, no scientific promotion, no raw GWAS or individual records."]})
+              wb.close()
+          except Exception as e:report["error"]=str(e)[:400]
+          Path("las_cohort_reconciliation.json").write_text(json.dumps(report,indent=2,ensure_ascii=False)+"\n")
+          print(json.dumps(report,indent=2,ensure_ascii=False))
+          if report["status"]!="LAS_SOURCE_ROW_RECONCILIATION_PASS":raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-las-cohort-reconciliation
+          path: las_cohort_reconciliation.json
+          if-no-files-found: error
