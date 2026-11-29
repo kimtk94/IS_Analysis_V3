@@ -29,12 +29,34 @@ jobs:
                   a={'pmc':pmc,'tables':[]};r['supplement_audits'].append(a)
                   try:
                       b=get('https://www.ebi.ac.uk/europepmc/webservices/rest/'+pmc+'/supplementaryFiles',pmc,60000000)
+                      if not zipfile.is_zipfile(io.BytesIO(b)):
+                          import xml.etree.ElementTree as ET,tarfile
+                          a['europe_pmc_nonzip']=True
+                          oa=ET.fromstring(get('https://www.ncbi.nlm.nih.gov/pmc/utils/oa/oa.fcgi?id='+pmc,pmc+'_oa_metadata',1000000))
+                          links=[x.get('href','') for x in oa.findall('.//link') if x.get('format')=='tgz']
+                          a['oa_tgz_links']=len(links)
+                          if len(links)!=1:raise ValueError('No unique public NCBI OA package; access HOLD')
+                          u=links[0].replace('ftp://ftp.ncbi.nlm.nih.gov/','https://ftp.ncbi.nlm.nih.gov/',1)
+                          if not u.startswith('https://ftp.ncbi.nlm.nih.gov/pub/pmc/'):raise ValueError('unexpected OA host or path')
+                          raw=get(u,pmc+'_oa_package',60000000)
+                          buf=io.BytesIO();total=0
+                          with tarfile.open(fileobj=io.BytesIO(raw),mode='r:gz') as tar,zipfile.ZipFile(buf,'w',compression=zipfile.ZIP_DEFLATED) as dest:
+                              for member in tar:
+                                  if not member.isfile() or member.size>15000000:continue
+                                  ext=pathlib.PurePosixPath(member.name).suffix.lower()
+                                  if ext not in ('.txt','.tsv','.csv','.xml','.xlsx','.nxml'):continue
+                                  total+=member.size
+                                  if total>60000000:raise ValueError('OA decompressed selection cap')
+                                  stream=tar.extractfile(member)
+                                  if stream is not None:dest.writestr(member.name,stream.read())
+                          b=buf.getvalue()
+                          a['fallback']='NCBI_OA_PUBLIC_PACKAGE'
                       with zipfile.ZipFile(io.BytesIO(b)) as z:
                           members=[x for x in z.infolist() if not x.is_dir() and x.file_size<=15000000]
                           a['member_count']=len(members)
                           for f in members:
                               ext=pathlib.PurePosixPath(f.filename).suffix.lower()
-                              if ext not in ('.txt','.tsv','.csv','.xml','.xlsx'):continue
+                              if ext not in ('.txt','.tsv','.csv','.xml','.xlsx','.nxml'):continue
                               raw=z.read(f);text=raw.decode(errors='replace') if ext!='.xlsx' else ''
                               if ext=='.xlsx':
                                   with zipfile.ZipFile(io.BytesIO(raw)) as x:
