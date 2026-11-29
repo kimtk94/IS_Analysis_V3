@@ -1,0 +1,62 @@
+name: "HCC: official MassIVE processed file inventory"
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/hcc-massive-public-file-route-20261130c.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET,math,zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':"HCC-EXT-09",'prior_run':46295965833,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap=8_000_000):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}),timeout=60) as f:b=f.read(cap+1)
+              if len(b)>cap:raise ValueError('transfer cap')
+              report['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return b
+          def norm(v):return re.sub(r'[^a-z0-9]','',str(v or '').lower())
+          
+          try:
+              from html.parser import HTMLParser
+              class Links(HTMLParser):
+                  def __init__(self):super().__init__();self.links=[]
+                  def handle_starttag(self,t,a):
+                      if t=='a':self.links.extend(v for k,v in a if k=='href' and v)
+              base='https://massive.ucsd.edu/ProteoSAFe/dataset.jsp?task=7c3f84c8104d4a5a932de51cc6bb49d5'
+              b=get(base,'official_dataset',2_000_000)
+              if b'MSV000092403' not in b or b'PXD043687' not in b:raise ValueError('accessions')
+              p=Links();p.feed(b.decode(errors='replace'))
+              report['public_dataset_directory_links']=sum('MSV000092403' in x and ('ftp' in x.lower() or 'download' in x.lower()) for x in p.links)
+              roots=['https://massive.ucsd.edu/MSV000092403/','https://massive.ucsd.edu/ProteoSAFe/DownloadResultFile?task=7c3f84c8104d4a5a932de51cc6bb49d5&file=']
+              # Only directory-listing URL; no guessed file access, no restricted link follows.
+              url=roots[0];b=get(url,'public_directory',2_000_000);p=Links();p.feed(b.decode(errors='replace'))
+              dirs=sorted({urllib.parse.unquote(x).rstrip('/') for x in p.links if re.fullmatch(r'(?:result|quant|other|metadata|search|processed|supplementary)/',urllib.parse.unquote(x),re.I)})
+              report['directories']=dirs;report['files']={}
+              for d in dirs:
+                  if d.lower()=='search':continue
+                  url=roots[0]+urllib.parse.quote(d)+'/'
+                  b=get(url,'directory_'+d,3_000_000);p=Links();p.feed(b.decode(errors='replace'))
+                  fs=[urllib.parse.unquote(x) for x in p.links if not x.endswith('/') and re.search(r'\.(?:csv|tsv|txt|xlsx|gct|zip|gz)$',x,re.I)]
+                  report['files'][d]={'tabular_or_archive':len(fs),'quantitation_candidates':sum(bool(re.search(r'quant|abundance|protein|expression',x,re.I)) for x in fs),'mapping_candidates':sum(bool(re.search(r'map|sample|annot|manifest|clinical|sdrf',x,re.I)) for x in fs)}
+              report['technical_status']='TECHNICAL_PASS_PUBLIC_DIRECTORY' if dirs else 'HOLD_NO_DIRECTORY'
+              report['limits']='Inventory only; no sample equivalence or restricted download.'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:150])
+          (out/'result.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hcc-massive-public-file-route-20261130c
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
