@@ -1,0 +1,62 @@
+name: "Muscle: exact discovery DOI and regional summary availability"
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/muscle-rt-discovery-catalog-source-20261130b.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':"MUS-RT-SOURCE-07",'prior_run':46295068915,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap=8_000_000,payload=None,headers=None):
+              h={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}
+              if payload is not None:h['Content-Type']='application/json'
+              if headers:h.update(headers)
+              req=urllib.request.Request(url,data=json.dumps(payload).encode() if payload is not None else None,headers=h)
+              with urllib.request.urlopen(req,timeout=60) as f:b=f.read(cap+1)
+              if len(b)>cap:raise ValueError('source transfer cap')
+              report['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return b
+          def norm(v):return re.sub(r'[^a-z0-9]','',str(v or '').lower())
+          
+          try:
+              doi='10.1152/physiolgenomics.00019.2024'
+              report['discovery_doi']=doi
+              base='https://www.ebi.ac.uk/europepmc/webservices/rest/search?'
+              r=json.loads(get(base+urllib.parse.urlencode({'query':'DOI:'+doi,'format':'json','resultType':'core','pageSize':10}),'literature',2_000_000))
+              matches=[x for x in r.get('resultList',{}).get('result',[]) if str(x.get('doi','')).lower()==doi]
+              if len(matches)!=1:raise ValueError('exact discovery publication')
+              m=matches[0];pmid=m.get('pmid');report['pmid']=pmid
+              if not pmid or not str(pmid).isdigit():raise ValueError('PMID')
+              cr=json.loads(get('https://api.crossref.org/works/'+doi,'crossref',2_000_000))['message']
+              if cr['DOI'].lower()!=doi:raise ValueError('Crossref DOI')
+              report['crossref_links']=[{'content_type':x.get('content-type'),'intended_application':x.get('intended-application')} for x in cr.get('link',[])]
+              report['catalog']={}
+              try:
+                  u='https://www.ebi.ac.uk/gwas/rest/api/studies/search/findByPublicationIdPubmedId?'+urllib.parse.urlencode({'pubmedId':pmid,'size':100})
+                  d=json.loads(get(u,'gwas_catalog',5_000_000));s=d.get('_embedded',{}).get('studies',[])
+                  report['catalog']={'study_count':len(s),'studies':[{'accession':x.get('accessionId'),'trait':x.get('diseaseTrait',{}).get('trait'),'full_summary_link_present':bool(x.get('fullPvalueSet') or x.get('summaryStatistics'))} for x in s],'page':d.get('page',{})}
+              except Exception as e:report['catalog']={'status':'HOLD','error_type':type(e).__name__,'reason':str(e)[:100]}
+              report['technical_status']='TECHNICAL_PASS_DISCOVERY_PUBLICATION' if 'study_count' in report['catalog'] else 'HOLD_CATALOG'
+              report['limits']='Catalog coverage is not proof of absent data or allele. No genotype coding inferred, no phenotype replication or coloc.'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:150])
+          (out/'result.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: muscle-rt-discovery-catalog-source-20261130b
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
