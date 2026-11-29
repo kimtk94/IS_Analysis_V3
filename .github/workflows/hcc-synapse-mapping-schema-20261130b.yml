@@ -1,0 +1,81 @@
+name: "HCC: public Synapse mapping candidate actual schema"
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/hcc-synapse-mapping-schema-20261130b.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install openpyxl==3.1.5
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':"HCC-EXT-08",'prior_run':46295344601,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap=8_000_000,payload=None,headers=None):
+              h={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}
+              if payload is not None:h['Content-Type']='application/json'
+              if headers:h.update(headers)
+              req=urllib.request.Request(url,data=json.dumps(payload).encode() if payload is not None else None,headers=h)
+              with urllib.request.urlopen(req,timeout=60) as f:b=f.read(cap+1)
+              if len(b)>cap:raise ValueError('source transfer cap')
+              report['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return b
+          def norm(v):return re.sub(r'[^a-z0-9]','',str(v or '').lower())
+          
+          try:
+              root='https://repo-prod.prod.sagebase.org/repo/v1'
+              d=json.loads(get(root+'/entity/children','children',2_000_000,{'parentId':'syn51591313','includeTypes':['folder','file'],'sortBy':'NAME','sortDirection':'ASC'}))
+              if d.get('nextPageToken') or len(d['page'])!=2:raise ValueError('fixed public children contract')
+              cand=[x for x in d['page'] if re.search(r'map|sample|manifest|clinical|meta|annot|sdrf',x['name'],re.I)]
+              if len(cand)!=1:raise ValueError('fixed mapping candidate')
+              e=json.loads(get(root+'/entity/'+cand[0]['id'],'entity_metadata'))
+              if e.get('id')!=cand[0]['id']:raise ValueError('entity identity')
+              report['candidate_extension']=pathlib.Path(cand[0]['name']).suffix.lower()
+              report['entity_type']=e.get('concreteType')
+              report['has_file_handle']=bool(e.get('dataFileHandleId'))
+              # File retrieval uses public API; no credentials or access-control bypass.
+              u=root+'/entity/'+cand[0]['id']+'/file?redirect=true'
+              b=get(u,'mapping_candidate',10_000_000)
+              ext=report['candidate_extension']
+              if ext=='.xlsx':
+                  import openpyxl
+                  w=openpyxl.load_workbook(io.BytesIO(b),read_only=True,data_only=True)
+                  tables=[]
+                  for s in w:
+                      if (s.max_row or 0)>10000 or (s.max_column or 0)>200:raise ValueError('sheet cap')
+                      tables.append(list(s.values))
+              elif ext in ('.csv','.tsv','.txt'):
+                  t=b.decode('utf-8-sig');tables=[list(csv.reader(io.StringIO(t),delimiter=',' if ext=='.csv' else '\t'))]
+              else:raise ValueError('unsupported table')
+              report['tables']=[]
+              for rows in tables:
+                  if not rows or len(rows)>10000:raise ValueError('row cap')
+                  h=[norm(v) for v in rows[0]]
+                  rec={'rows':len(rows)-1,'columns':len(h),'recognized_schema_fields':sorted(set(h)&{'patientid','caseid','sampleid','aliquotid','rnaid','proteinid','tumor','tissue','sampletype','condition','tmtchannel','channel','subjectid','donorid'})}
+                  for k in rec['recognized_schema_fields']:
+                      if h.count(k)!=1:continue
+                      ix=h.index(k);v=[str(r[ix]).strip() for r in rows[1:] if len(r)>ix and r[ix] is not None and str(r[ix]).strip()]
+                      rec[k]={'nonempty':len(v),'unique':len(set(v))}
+                  report['tables'].append(rec)
+              report['sha256_verified_capture']=hashlib.sha256(b).hexdigest()
+              report['technical_status']='TECHNICAL_PASS_PUBLIC_MAPPING_SCHEMA'
+              report['limits']='No patient rows exported; no cross-omics equivalence from field names alone; public access only.'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:150])
+          (out/'result.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hcc-synapse-mapping-schema-20261130b
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
