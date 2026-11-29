@@ -1,0 +1,98 @@
+name: IS GIGASTROKE publisher supplement direct recovery
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/is-gigastroke-supplement-direct.yml'
+permissions:
+  contents: read
+jobs:
+  supplement:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Install workbook parser
+        run: python -m pip install 'openpyxl==3.1.5'
+      - name: Recover exact published supplement and inspect model inventory
+        run: |
+          python - <<'PY'
+          import hashlib, io, json, re, urllib.request, zipfile
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+          from openpyxl import load_workbook
+          filename = "41586_2022_5165_MOESM4_ESM.xlsx"
+          xml_url = "https://www.ebi.ac.uk/europepmc/webservices/rest/PMC9524349/fullTextXML"
+          urls = [
+              "https://static-content.springer.com/esm/art%3A10.1038%2Fs41586-022-05165-3/MediaObjects/" + filename,
+              "https://media.springernature.com/original/springer-static/esm/art%3A10.1038%2Fs41586-022-05165-3/MediaObjects/" + filename,
+          ]
+          def fetch(url, cap, timeout=25):
+              req = urllib.request.Request(url, headers={"User-Agent":"IS-research-source-audit/1.0"})
+              with urllib.request.urlopen(req, timeout=timeout) as res:
+                  data = res.read(cap+1)
+                  if len(data)>cap: raise ValueError("response exceeds byte cap")
+                  return data, res.geturl()
+          def sha(data): return hashlib.sha256(data).hexdigest()
+          report = {"scientific_validation":False,"cohort_model_certified":False,
+                    "sample_overlap":"HOLD_UNKNOWN","effect_scale":"HOLD_NO_CERTIFIED_COMMON_ESTIMAND",
+                    "status":"HOLD","attempts":[]}
+          try:
+              xml, _ = fetch(xml_url, 8*1024*1024)
+              root = ET.fromstring(xml)
+              assert any(x.attrib.get("pub-id-type")=="doi" and x.text=="10.1038/s41586-022-05165-3" for x in root.iter("article-id"))
+              supp = [e for e in root.iter("supplementary-material") if e.attrib.get("id")=="MOESM4"]
+              assert len(supp)==1 and filename in ET.tostring(supp[0], encoding="unicode")
+              report["article_xml_sha256"]=sha(xml)
+              correction_url = "https://www.ebi.ac.uk/europepmc/webservices/rest/PMC9712088/fullTextXML"
+              try:
+                  correction, _ = fetch(correction_url, 4*1024*1024)
+                  croot = ET.fromstring(correction)
+                  assert any(x.attrib.get("pub-id-type")=="doi" and x.text=="10.1038/s41586-022-05492-5" for x in croot.iter("article-id"))
+                  ctext = " ".join(" ".join(croot.itertext()).split())
+                  report["correction"] = {"sha256":sha(correction),"doi":"10.1038/s41586-022-05492-5",
+                      "original_doi_present":"10.1038/s41586-022-05165-3" in ctext,
+                      "table55_mentioned":bool(re.search(r"Supplementary Table\s*55",ctext,re.I)),
+                      "version_certified":False}
+              except Exception as e:
+                  report["correction"]={"status":"HOLD","error":str(e)[:300]}
+              for url in urls:
+                  try:
+                      data, final_url = fetch(url, 24*1024*1024)
+                      with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                          assert sum(x.file_size for x in archive.infolist()) <= 150*1024*1024
+                          assert "xl/workbook.xml" in archive.namelist()
+                      wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+                      sheets = []
+                      for ws in wb:
+                          if not re.search(r'(?:^|[^0-9])(?:1|2)(?:[^0-9]|$)', ws.title): continue
+                          if (ws.max_row or 0)>2500 or (ws.max_column or 0)>200:
+                              raise ValueError("candidate sheet exceeds bounds")
+                          matched=[]
+                          for i,row in enumerate(ws.iter_rows(values_only=True),1):
+                              if i>2500: raise ValueError("row limit")
+                              cells=[(j+1,str(v)[:250]) for j,v in enumerate(row) if v is not None]
+                              hits=[(j,v) for j,v in cells if re.search(r'\b(?:cox|logistic|saige|regenie|fastgwa|bolt[- ]?lmm)\b',v,re.I)]
+                              if hits: matched.append({"row":i,"first_nonempty":cells[:2],"model_cells":hits})
+                          sheets.append({"name":ws.title,"rows":ws.max_row,"columns":ws.max_column,"model_keyword_rows":matched})
+                      report.update({"status":"WORKBOOK_SOURCE_READ" if sheets else "HOLD_NO_TABLE_1_2_MATCH",
+                          "source":final_url,"sha256":sha(data),"bytes":len(data),"sheet_names":wb.sheetnames,"candidate_sheets":sheets})
+                      wb.close()
+                      break
+                  except Exception as e:
+                      report["attempts"].append({"url":url,"error":str(e)[:300]})
+          except Exception as e:
+              report["article_error"]=str(e)[:300]
+          report["limits"]=["Publisher/PMC exact filename confirmed via article XML; no publisher checksum asserted.",
+                            "Publisher correction separately identified; fetched workbook version is not certified as corrected without explicit provenance.",
+                            "Keyword inventory is not cohort-specific estimand certification or evidence of independent cohorts.",
+                            "No new association testing, no changes to frozen family, no raw GWAS transfer."]
+          Path("supplement_recovery.json").write_text(json.dumps(report,indent=2,ensure_ascii=False)+"\n")
+          print(json.dumps(report,indent=2,ensure_ascii=False))
+          if report["status"]!="WORKBOOK_SOURCE_READ": raise SystemExit(1)
+          PY
+      - name: Preserve actual recovery status
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: is-gigastroke-supplement-recovery
+          path: supplement_recovery.json
+          if-no-files-found: error

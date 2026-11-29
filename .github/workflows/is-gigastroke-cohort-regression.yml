@@ -1,0 +1,78 @@
+name: IS GIGASTROKE cohort regression inventory
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/is-gigastroke-cohort-regression.yml'
+permissions:
+  contents: read
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: python -m pip install 'openpyxl==3.1.5'
+      - name: Read exact pinned workbook and enumerate cohort regression metadata
+        run: |
+          python - <<'PY'
+          import collections, hashlib, io, json, re, urllib.request
+          from pathlib import Path
+          from openpyxl import load_workbook
+          url="https://static-content.springer.com/esm/art%3A10.1038%2Fs41586-022-05165-3/MediaObjects/41586_2022_5165_MOESM4_ESM.xlsx"
+          expected="7c688f864c73ec2e9624bde9f53ac48a9880a6a08e59f5e1266690e243618ba4"
+          report={"source_run":46279962195,"scientific_validation":False,
+              "effect_scale":"HOLD_NO_CERTIFIED_COMMON_ESTIMAND","sample_overlap":"HOLD_UNKNOWN",
+              "workbook_corrected_version":"HOLD","status":"HOLD"}
+          def norm(x):return " ".join(str(x or "").split())
+          def classify(x):
+              x=x.lower()
+              c=bool(re.search(r'\bcox\b',x)); l=bool(re.search(r'\blogistic\b',x))
+              return "MIXED_COX_LOGISTIC" if c and l else "COX" if c else "LOGISTIC" if l else "MISSING" if not x or x in ("na","n/a","-") else "OTHER"
+          try:
+              with urllib.request.urlopen(url,timeout=40) as r:data=r.read(2*1024*1024+1)
+              assert len(data)==756910 and hashlib.sha256(data).hexdigest()==expected
+              report["sha256"]=expected
+              wb=load_workbook(io.BytesIO(data),read_only=True,data_only=True)
+              a=wb["Suppl.Table1"]; b=wb["Suppl.Table2"]
+              assert (a.max_row,a.max_column,b.max_row,b.max_column)==(118,23,114,17)
+              assert norm(b.cell(3,1).value)=="Ancestry" and norm(b.cell(3,2).value)=="Study"
+              assert norm(b.cell(3,14).value)=="Regression (cox/logistic)"
+              ancestry=None; rows=[]; skipped=[]
+              for i,row in enumerate(b.iter_rows(min_row=4,values_only=True),4):
+                  g,study=norm(row[0]),norm(row[1])
+                  if g in ("EUR","EAS","AFR","HIS","SAS"):ancestry=g
+                  if not study:
+                      skipped.append(i); continue
+                  if ancestry is None:raise ValueError("missing ancestry")
+                  model=norm(row[13])
+                  role="FOLLOW_UP_LABEL" if "follow-up" in study.lower() else "SPECIAL_USE_LABEL" if re.search(r'\bfor (?:GRS|MR)\b|incident analysis only',study,re.I) else "NOT_EXPLICITLY_LABELED"
+                  rows.append({"row":i,"ancestry":ancestry,"study":study,"regression":model,"class":classify(model),"role_label":role,"software":norm(row[12])})
+              assert len(rows)+len(skipped)==111
+              assert any(r["class"]=="COX" and r["ancestry"]=="EAS" for r in rows)
+              assert any(r["class"]=="COX" and r["ancestry"]=="EUR" for r in rows)
+              counts=collections.defaultdict(collections.Counter)
+              for r in rows:counts[r["ancestry"]][r["class"]]+=1
+              # Preserve headers and exact matching study-label candidates; never infer phenotype participation from a name match.
+              arows=list(a.iter_rows(values_only=True))
+              header_candidates=[]
+              for i,row in enumerate(arows[:12],1):
+                  header_candidates.append({"row":i,"cells":[[j+1,norm(v)[:300]] for j,v in enumerate(row) if norm(v)]})
+              matches=[]
+              for r in rows:
+                  hits=[[i,j] for i,row in enumerate(arows,1) for j,v in enumerate(row,1) if norm(v).casefold()==r["study"].casefold()]
+                  matches.append({"table2_row":r["row"],"table1_exact_label_cells":hits})
+              report.update({"status":"PINNED_MODEL_INVENTORY_PASS","rows":rows,"skipped_empty_study_rows":skipped,"counts_by_ancestry":dict(counts),
+                "table1_header_candidates":header_candidates,"exact_label_matches":matches,
+                "limits":["Counts are table rows, not unique cohorts or discovery-only counts.","Study-label matching does not establish subtype participation, model-specific weights, per-SNP N or overlap.","Follow-up and special-use labels are descriptive. No common OR/HR estimand or external independence certified."]})
+              wb.close()
+          except Exception as e:
+              report["error"]=str(e)[:400]
+          Path("cohort_regression_inventory.json").write_text(json.dumps(report,indent=2,ensure_ascii=False)+"\n")
+          print(json.dumps(report,indent=2,ensure_ascii=False))
+          if report["status"]!="PINNED_MODEL_INVENTORY_PASS":raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-cohort-regression-inventory
+          path: cohort_regression_inventory.json
+          if-no-files-found: error
