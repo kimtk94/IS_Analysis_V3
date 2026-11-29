@@ -1,0 +1,74 @@
+name: "Glaucoma: exact original supplement donor design audit"
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/glaucoma-primary-supplement-pdf-20261130g.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pypdf==5.9.0
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET,math,zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':"GLAU-EXT-07",'prior_run':46298381983,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap=8_000_000):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}),timeout=60) as f:b=f.read(cap+1)
+              if len(b)>cap:raise ValueError('transfer cap')
+              report['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return b
+          def norm(v):return re.sub(r'[^a-z0-9]','',str(v or '').lower())
+          def matrix(base,file,pin=None):
+              b=get(base+'matrix/'+file,'matrix',4_000_000)
+              if pin and hashlib.sha256(b).hexdigest()!=pin:raise ValueError('matrix drift')
+              with gzip.GzipFile(fileobj=io.BytesIO(b)) as f:t=f.read(100_000_001)
+              if len(t)>100_000_000:raise ValueError('matrix cap')
+              rows=[next(csv.reader([l],delimiter='\t')) for l in t.decode('utf-8-sig').splitlines() if l.startswith(('!Sample_','!Series_'))]
+              ids=next(r[1:] for r in rows if r[0]=='!Sample_geo_accession')
+              if len(ids)!=len(set(ids)):raise ValueError('duplicate accession')
+              a=[C.defaultdict(set) for _ in ids]
+              for r in rows:
+                  if r[0]!='!Sample_characteristics_ch1':continue
+                  if len(r)!=len(ids)+1:raise ValueError('width')
+                  for d,v in zip(a,r[1:]):
+                      k,sep,val=v.partition(':')
+                      if sep:d[norm(k)].add(val.strip())
+              return rows,ids,a
+          
+          try:
+              from pypdf import PdfReader
+              b=get('https://www.ebi.ac.uk/europepmc/webservices/rest/PMC9117214/fullTextXML','paper',12_000_000)
+              if hashlib.sha256(b).hexdigest()!='9a8a35b726d85f6ede9fde2e2c7c0e29f48d8d9e6197c005ae2beb220251b55e':raise ValueError('paper drift')
+              x=ET.fromstring(b);links={pathlib.PurePosixPath(v).name for s in x.iter('supplementary-material') for e in s.iter() for k,v in e.attrib.items() if k.endswith('href')}
+              b=get('https://www.ebi.ac.uk/europepmc/webservices/rest/PMC9117214/supplementaryFiles','archive',40_000_000);z=zipfile.ZipFile(io.BytesIO(b))
+              m=[i for i in z.infolist() if pathlib.PurePosixPath(i.filename).name in links and i.file_size==111957 and i.filename.lower().endswith('.pdf')]
+              if len(m)!=1:raise ValueError('supplement contract')
+              p=z.read(m[0]);report['sources']['pdf']={'bytes':len(p),'sha256':hashlib.sha256(p).hexdigest()};pdf=PdfReader(io.BytesIO(p))
+              if len(pdf.pages)>100:raise ValueError('page cap')
+              report['pages']=len(pdf.pages);report['donor_design_pages']=0;report['timepoint_pages']=0;report['explicit_both_timepoint_design_pages']=0
+              for page in pdf.pages:
+                  t=page.extract_text(extraction_mode='layout') or ''
+                  if len(t)>300000:raise ValueError('text cap')
+                  donor=bool(re.search(r'\bdonor\b|\bcell strain\b|\bcell line\b',t,re.I))
+                  a=bool(re.search(r'\b16\s*(?:h|hr|hours?)\b',t,re.I));b=bool(re.search(r'\b7\s*(?:d|days?)\b',t,re.I))
+                  report['donor_design_pages']+=donor;report['timepoint_pages']+=a or b;report['explicit_both_timepoint_design_pages']+=donor and a and b
+              report['technical_status']='TECHNICAL_PASS_PRIMARY_PDF_DESIGN_AUDIT'
+              report['limits']='Page-level mention inventory, not exact donor pairing or independent cohort. No IDs exported.'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:150])
+          (out/'result.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glaucoma-primary-supplement-pdf-20261130g
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
