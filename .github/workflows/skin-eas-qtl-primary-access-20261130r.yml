@@ -1,0 +1,59 @@
+name: skin-eas-qtl-primary-access-20261130r
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/skin-eas-qtl-primary-access-20261130r.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import hashlib,json,os,pathlib,re,urllib.request,urllib.parse,csv,io,gzip,collections as C
+          out=pathlib.Path('evidence');out.mkdir()
+          def get(url,label,cap):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0'}),timeout=90) as f:b=f.read(cap+1)
+              r['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              if len(b)>cap:raise ValueError('cap')
+              return b
+          r={'task_id':'SKIN-QTL-23','prior_run':46305759378,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          try:
+              import xml.etree.ElementTree as ET
+              r['papers']=[]
+              for pmid in ('41764564','39598151','37551986'):
+                  q=urllib.parse.urlencode({'query':'EXT_ID:'+pmid+' AND SRC:MED','format':'json','resultType':'core'})
+                  d=json.loads(get('https://www.ebi.ac.uk/europepmc/webservices/rest/search?'+q,'record_'+pmid,3000000))
+                  hits=[x for x in d['resultList']['result'] if str(x.get('pmid'))==pmid]
+                  if len(hits)!=1:raise ValueError('exact PMID')
+                  x=hits[0];p={'pmid':pmid,'title':x.get('title'),'pmcid':x.get('pmcid'),'data_sections':[]};r['papers'].append(p)
+                  if not x.get('pmcid'):continue
+                  try:
+                      b=get('https://www.ebi.ac.uk/europepmc/webservices/rest/'+x['pmcid']+'/fullTextXML','fulltext_'+pmid,16000000)
+                      root=ET.fromstring(b)
+                      for sec in root.findall('.//sec'):
+                          title=sec.findtext('title') or ''
+                          if not re.search(r'data availability|data access|availability of data|eQTL|quantitative trait',title,re.I):continue
+                          t=' '.join(''.join(y.itertext()) for y in sec.findall('p'))
+                          ids=sorted(set(re.findall(r'\b(?:GSE[0-9]+|EGAS[0-9]+|PRJNA[0-9]+|GCST[0-9]+|HRA[0-9]+|HUM[0-9]+|JGAS[0-9]+)\b',t,re.I)))
+                          links=sorted({v for y in sec.iter() for k,v in y.attrib.items() if k.endswith('href') and v.startswith(('https://','http://'))})
+                          p['data_sections'].append({'title':title,'accessions':ids,'links':links[:30],'mentions_GCC2':bool(re.search(r'\bGCC2\b',t)),'mentions_qtl':bool(re.search(r'eQTL|pQTL',t,re.I))})
+                  except Exception as e:p['fulltext_error']=str(e)[:140]
+              r['technical_status']='TECHNICAL_PASS_PRIMARY_ACCESS_INVENTORY'
+              r['limits']='Fixed primary-paper availability sections, not proof of ancestry-matched skin QTL, locus coverage or effect. No MR.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:160])
+          (out/'result.json').write_text(json.dumps(r,indent=2));print(json.dumps(r,indent=2))
+          if r['technical_status'].startswith('HOLD'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: skin-eas-qtl-primary-access-20261130r
+          path: evidence/result.json
+          if-no-files-found: error
+          retention-days: 30
