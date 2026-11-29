@@ -1,0 +1,111 @@
+name: HCC study-scoped PDC plex design
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/hcc-pdc-plex-design-20261130.yml'
+permissions:
+  contents: read
+jobs:
+  design:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Resolve official study-scoped plex channels and parent coverage
+        run: |
+          python -u - <<'PY'
+          import collections as C, hashlib, json, os, pathlib, sys, urllib.request
+          endpoint = "https://pdc.cancer.gov/graphql"
+          studies = ("PDC000198", "PDC000199")
+          labels = ("126","127n","127c","128n","128c","129n","129c","130n","130c","131","131c","132n","132c","133n","133c","134n","134c","135n")
+          fields = ["tmt_"+x for x in labels]
+          def request(query, provenance):
+              req = urllib.request.Request(endpoint, data=json.dumps({"query":query}).encode(), headers={"Content-Type":"application/json","User-Agent":"HCC-plex-design-audit/1.0"})
+              with urllib.request.urlopen(req, timeout=40) as r:
+                  raw = r.read(20_000_001)
+              if len(raw)>20_000_000: raise ValueError("response exceeds limit")
+              provenance.append({"query_sha256":hashlib.sha256(query.encode()).hexdigest(),"response_sha256":hashlib.sha256(raw).hexdigest(),"bytes":len(raw)})
+              obj=json.loads(raw)
+              if obj.get("errors"): raise ValueError("GraphQL error")
+              return obj["data"]
+          def channels(rows, study):
+              if not rows or any(r.get("pdc_study_id")!=study for r in rows): raise ValueError("study scope absent or inconsistent")
+              keys=C.defaultdict(set)
+              run_ids=C.defaultdict(set)
+              missing=0
+              plexes=set()
+              for r in rows:
+                  plex=r.get("plex_dataset_name")
+                  exp=r.get("experiment_number")
+                  if not plex or exp is None: raise ValueError("missing official plex key")
+                  plexes.add((plex,str(exp)))
+                  for field in fields:
+                      for a in r.get(field) or []:
+                          aid=a.get("aliquot_id")
+                          rid=a.get("aliquot_run_metadata_id")
+                          if not aid or not rid:
+                              missing+=1
+                              continue
+                          key=(plex,str(exp),field)
+                          keys[key].add(aid)
+                          run_ids[rid].add((key,aid))
+              return keys, run_ids, missing, plexes
+          toy={"pdc_study_id":"S","plex_dataset_name":"P","experiment_number":1,"tmt_126":[{"aliquot_id":"A","aliquot_run_metadata_id":"R"}]}
+          keys,rids,missing,plexes=channels([toy,toy],"S")
+          assert len(keys)==1 and len(next(iter(keys.values())))==1 and missing==0
+          toy2=dict(toy,tmt_126=[{"aliquot_id":"B","aliquot_run_metadata_id":"R2"}])
+          assert len(next(iter(channels([toy,toy2],"S")[0].values())))==2
+          report={"task_id":"HCC-PDC-PLEX-DESIGN-02","run_id":os.environ["GITHUB_RUN_ID"],"commit":os.environ["GITHUB_SHA"],"python":sys.version,"source":endpoint,"scientific_status":"HOLD_GCT_COLUMN_AND_RNA_JOIN","studies":{}}
+          signatures={}
+          for study in studies:
+              evidence={"sources":[]}
+              report["studies"][study]=evidence
+              try:
+                  design_fields=" ".join(f+"{aliquot_id aliquot_run_metadata_id aliquot_submitter_id}" for f in fields)
+                  query='query { studyExperimentalDesign(pdc_study_id:"'+study+'"){ pdc_study_id study_id study_submitter_id study_run_metadata_id analyte experiment_type plex_dataset_name experiment_number '+design_fields+' } }'
+                  rows=request(query,evidence["sources"])["studyExperimentalDesign"]
+                  keys,rids,missing,plexes=channels(rows,study)
+                  all_aliquots=set().union(*keys.values()) if keys else set()
+                  signatures[study]=hashlib.sha256(json.dumps(sorted((list(k),sorted(v)) for k,v in keys.items())).encode()).hexdigest()
+                  parents=C.defaultdict(set)
+                  case_ids=set()
+                  total=None
+                  for offset in range(0,1000,50):
+                      q='query { paginatedCasesSamplesAliquots(pdc_study_id:"'+study+'" offset:'+str(offset)+' limit:50){ total casesSamplesAliquots { case_id samples { sample_id sample_type aliquots { aliquot_id } } } } }'
+                      page=request(q,evidence["sources"])["paginatedCasesSamplesAliquots"]
+                      n=int(page["total"])
+                      if total is None: total=n
+                      if not 0<n<=1000 or n!=total: raise ValueError("parent pagination drift or limit")
+                      for c in page["casesSamplesAliquots"]:
+                          cid=c["case_id"]
+                          if not cid or cid in case_ids: raise ValueError("duplicate or blank case")
+                          case_ids.add(cid)
+                          for s in c.get("samples") or []:
+                              for a in s.get("aliquots") or []:
+                                  if not s.get("sample_id") or not a.get("aliquot_id"): raise ValueError("missing parent key")
+                                  parents[a["aliquot_id"]].add((cid,s["sample_id"],s.get("sample_type")))
+                      if offset+50>=total: break
+                  if len(case_ids)!=total: raise ValueError("incomplete parent pagination")
+                  unique_parent={a for a in all_aliquots if len(parents.get(a,set()))==1}
+                  conflicts=sum(len(v)!=1 for v in keys.values())
+                  run_conflicts=sum(len(v)!=1 for v in rids.values())
+                  evidence.update({"analytes":sorted({str(r.get("analyte")) for r in rows}),"experiment_types":sorted({str(r.get("experiment_type")) for r in rows}),"design_rows":len(rows),"plexes":len(plexes),"occupied_channel_keys":len(keys),"ambiguous_channel_keys":conflicts,"run_metadata_conflicts":run_conflicts,"missing_channel_ids":missing,"design_aliquots":len(all_aliquots),"aliquots_with_unique_parent":len(unique_parent),"aliquots_missing_parent":sum(a not in parents for a in all_aliquots),"aliquots_ambiguous_parent":sum(len(parents.get(a,set()))>1 for a in all_aliquots),"design_key_sha256":signatures[study]})
+                  evidence["technical_status"]="TECHNICAL_PASS_DESIGN_ONLY" if keys and not any((conflicts,run_conflicts,missing)) and all_aliquots==unique_parent else "HOLD_INCOMPLETE_OR_AMBIGUOUS_DESIGN_PARENT_JOIN"
+              except Exception as exc:
+                  evidence.update(technical_status="HOLD_SOURCE_OR_SCHEMA",error_type=type(exc).__name__,error=str(exc)[:250])
+          report["distinct_study_channel_maps"]=signatures[studies[0]]!=signatures[studies[1]] if len(signatures)==2 else None
+          report["limitations"]="Study-specific official design, exact plex name + experiment + TMT channel; unmatched aliquots not assumed reference. No GCT header or RNA mapping, no protein effect inference, no individual identifiers exported."
+          pathlib.Path("evidence").mkdir(exist_ok=True)
+          pathlib.Path("evidence/plex.json").write_text(json.dumps(report,indent=2,sort_keys=True))
+          print(json.dumps(report,indent=2,sort_keys=True))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hcc-pdc-plex-design
+          path: evidence/plex.json
+          if-no-files-found: error
+          retention-days: 30
