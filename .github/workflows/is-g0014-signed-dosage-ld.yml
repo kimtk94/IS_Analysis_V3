@@ -1,0 +1,206 @@
+name: IS G0014 signed effect-allele dosage LD matrix
+on:
+  push:
+    branches: [research/is-g0014-signed-dosage-ld-20261130]
+    paths: ['.github/workflows/is-g0014-signed-dosage-ld.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 243d2c7ae2ba412f6d9a94a8d59334f01b94f59f
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: a1e73db8beda7c34e7311d58559c5d9ce304c678
+          path: prior
+          persist-credentials: false
+      - name: Install previously used coordinate converter
+        run: python -m pip install pyliftover==0.4.1 numpy==2.2.6
+      - name: Build and validate effect-allele dosage LD on fixed matched subset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import ast, hashlib, json, math, re, csv, io, gzip, struct, zlib, urllib.request, urllib.parse, subprocess, zipfile
+          from pathlib import Path
+          from collections import Counter
+          import numpy as np
+          from pyliftover import LiftOver
+          from importlib import import_module
+          fetch_checked=import_module('scripts.is.audit_p3a_chr10_ucsc_liftover_fasta').fetch_checked
+          out={'status':'HOLD_LD_INPUT_OR_MATRIX','scientific_validation':False,'fine_mapping_executed':False}
+          def save():
+              Path('signed-ld-audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+              print(json.dumps(out,indent=2,allow_nan=False))
+          try:
+              # Reuse only exact named helper definitions from immutable prior reviewed workflow.
+              source=Path('prior/.github/workflows/is-rs2767060-phase3-regional-ld-20261128.yml').read_text()
+              import textwrap
+              block=textwrap.dedent(source.split("python3 - <<'PY'\n",1)[1].split('\n          PY',1)[0])
+              tree=ast.parse(block)
+              names={'get','sha','http_range','bgzf','index_parse','region_chunks','indexed_query'}
+              funcs=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in names]
+              assert {n.name for n in funcs}==names
+              exec(compile(ast.Module(body=funcs,type_ignores=[]),'<pinned-reference-helpers>','exec'))
+              assert region_chunks({'2':({4681:[(1,5),(4,8)]},[0])},'2',1)==[(1,8)]
+              p=Path('las.zip')
+              with p.open('wb') as f:
+                  subprocess.run(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/14998202102/zip'],stdout=f,check=True,timeout=60)
+              assert p.stat().st_size<2000000 and sha(p.read_bytes())=='6553d594e883a5edc57a8533ff8e6b37432b3df8d6227e7838d22afd90874226'
+              with zipfile.ZipFile(p) as z:
+                  assert z.namelist()==['las-region.json'] and z.getinfo('las-region.json').file_size<10000000
+                  g=json.loads(z.read('las-region.json'))
+              assert g['status']=='DESCRIPTIVE_POST_READOUT_LAS_REGION' and g['region']=='10:35333363-36333363' and len(g['rows'])==g['exact_matched']==1099
+              gw={}
+              for x in g['rows']:
+                  a,b=x['effect_allele'],x['other_allele']; pos=int(x['pos'])
+                  assert 35333363<=pos<=36333363 and len(a)==len(b)==1 and a in 'ACGT' and b in 'ACGT' and a!=b and {a,b} not in ({'A','T'},{'C','G'})
+                  assert re.fullmatch(r'rs[0-9]+',x['rsid']) and x['rsid'] not in gw
+                  for pop in ('EAS','EUR'):
+                      assert all(math.isfinite(x[pop+'_'+k]) for k in ('beta','se','p')) and x[pop+'_se']>0 and 0<=x[pop+'_p']<=1
+                  gw[x['rsid']]=x
+              assert int(gw['rs2767060']['pos'])==35833363 and (gw['rs2767060']['effect_allele'],gw['rs2767060']['other_allele'])==('T','C')
+              out['gwas_common_denominator']=len(gw)
+              out['gwas_zip_sha256']=sha(p.read_bytes())
+              out['chain']=fetch_checked('chain',Path('chain.gz'))
+              with gzip.open('chain.gz','rb') as f: Path('chain').write_bytes(f.read())
+              lift=LiftOver('chain')
+              base='https://1000genomes.s3.amazonaws.com/release/20130502/'
+              url=base+'ALL.chr10.phase3_shapeit2_mvncall_integrated_v5a.20130502.genotypes.vcf.gz'
+              panelraw=get('https://ftp.1000genomes.ebi.ac.uk/vol1/ftp/release/20130502/integrated_call_samples_v3.20130502.ALL.panel')
+              assert sha(panelraw)=='b4023dc6ee2d62ee89c8d4d347db4d348e65518d66d346574cdae7a4bbd76858'
+              panel={r['sample']:r['pop'] for r in csv.DictReader(io.StringIO(panelraw.decode()),delimiter='\t')}
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'Range':'bytes=0-65535','Accept-Encoding':'identity'}),timeout=30) as res:
+                  cr=res.headers.get('Content-Range',''); assert res.status==206 and re.fullmatch(r'bytes 0-65535/\d+',cr)
+                  first=res.read(65537)
+              assert len(first)==65536 and sha(first)=='67992f7d02a936121f9928067d115f005cf7e7fff369203596f687074197d8e6'
+              idx=get(url+'.tbi',20000000)
+              assert sha(idx)=='0c3d42abd86cb059c778add85a2d1affa9e6aff54c0118d5beebdb0858f91ed8'
+              hdr=b''.join(bgzf(first).values())
+              heads=[l for l in hdr.splitlines() if l.startswith(b'#CHROM\t')]
+              assert len(heads)==1
+              samples=heads[0].decode().split('\t')[9:]
+              assert len(samples)==len(set(samples))==len(panel)==2504 and set(samples)==set(panel)
+              pops={'EAS':{'CHB','CHS','JPT','CDX','KHV'},'EUR':{'CEU','GBR','FIN','IBS','TSI'}}
+              ix={p:[i for i,s in enumerate(samples) if panel[s] in ps] for p,ps in pops.items()}
+              assert {p:len(v) for p,v in ix.items()}=={'EAS':504,'EUR':503}
+              raw,transferred=indexed_query(index_parse(idx),url,int(cr.rsplit('/',1)[1]),'10',35622291,36622291)
+              assert sha(raw)=='fe8eebbdf045a6122d81a5ae5418021ae23f6f71206e164c9cd7335ca77129eb'
+              out['reference']={'header_sha256':sha(first),'index_sha256':sha(idx),'panel_sha256':sha(panelraw),'region_sha256':sha(raw),'range_bytes':transferred,'region37':[35622291,36622291]}
+              rows=raw.splitlines(); assert len(rows)==29844
+              byid={}
+              for line in rows:
+                  r=line.split(b'\t',9)
+                  ids=r[2].decode().split(';')
+                  for rs in ids:
+                      if rs in gw: byid.setdefault(rs,[]).append(line)
+              counts=Counter(); matched=Counter(); flip=Counter(); mono=Counter(); lowmac=Counter(); anchor_matched=False
+              dosage={p:[] for p in pops}; order=[]; excluded=[]
+              for rs,x in sorted(gw.items(),key=lambda item:(int(item[1]['pos']),item[0])):
+                  rr=byid.get(rs,[])
+                  if len(rr)!=1:
+                      counts['absent_reference_rsid' if not rr else 'duplicate_reference_rsid']+=1;excluded.append(rs);continue
+                  r=rr[0].split(b'\t')
+                  ref,alt=r[3].decode(),r[4].decode()
+                  if r[6]!=b'PASS' or len(ref)!=1 or len(alt)!=1 or ref not in 'ACGT' or alt not in 'ACGT' or ref==alt:
+                      counts['non_pass_or_non_biallelic']+=1;continue
+                  mapped=lift.convert_coordinate('chr10',int(r[1])-1) or []
+                  if len(mapped)!=1 or mapped[0][:3]!=('chr10',int(x['pos'])-1,'+'):
+                      counts['coordinate_or_strand_mismatch']+=1;continue
+                  if {ref,alt}!={x['effect_allele'],x['other_allele']}:
+                      counts['allele_mismatch']+=1;continue
+                  if len(r)!=2509+4 or r[8].split(b':')[0]!=b'GT':
+                      counts['invalid_GT']+=1;continue
+                  calls=[v.split(b':')[0] for v in r[9:]]
+                  if not all(re.fullmatch(rb'[01]\|[01]',v) for v in calls):
+                      counts['invalid_GT']+=1;continue
+                  counts['matched']+=1
+                  order.append((rs,int(x['pos']),int(r[1]),x['effect_allele'],x['other_allele'],ref,alt))
+                  if rs=='rs2767060':
+                      assert (ref,alt)==('C','T')
+                      anchor_matched=True
+                  for pop,inds in ix.items():
+                      n=2*len(inds); d=np.array([calls[i].count(b'1') for i in inds],dtype=np.float64); ac=int(d.sum())
+                      dosage[pop].append(d)
+                      if not 0<ac<n: mono[pop]+=1;continue
+                      matched[pop]+=1
+                      flip[pop]+=int(x['effect_allele']==ref)
+                      lowmac[pop]+=int(min(ac,n-ac)<5)
+              assert sum(counts.values())==1099 and counts['matched']>0 and anchor_matched
+              assert all(matched[p]+mono[p]==counts['matched'] for p in pops)
+              out.update(status='REFERENCE_INPUT_COVERAGE_READ',counts=dict(counts),population={p:{'n_reference_individuals':len(ix[p]),'polymorphic_matched':matched[p],'monomorphic':mono[p],'effect_is_reference':flip[p],'minor_allele_count_lt5':lowmac[p],'centered_dosage_rank_upper_bound':min(matched[p],len(ix[p])-1),'coverage_of_common_gwas':matched[p]/1099} for p in pops},limits=['Frozen common nonpalindromic GWAS subset only; ancestry-specific missing variants not assessed.','Forward liftOver and VCF allele pair match, no FASTA REF check or reciprocal mapping. Reference window not proven exact equivalent of GRCh38 window.','Reference panel not matched to GWAS, no signed LD matrix calculated, no PIP or conditional association. MAC <5 is descriptive only.'])
+              assert dict(counts)=={'matched':1094,'absent_reference_rsid':5}
+              assert all(matched[p]==1094 and mono[p]==0 and flip[p]==543 for p in pops)
+              # Fixed deterministic order; reference ALT dosage versus GWAS effect dosage.
+              signs=np.array([1. if row[3]==row[6] else -1. for row in order])
+              assert (signs==-1).sum()==543
+              assert len(order)==len(set(row[0] for row in order))==1094
+              order_text='rsid\tGRCh38_pos\tGRCh37_pos\teffect_allele\tother_allele\tref37\talt37\n'+''.join('\t'.join(map(str,row))+'\n' for row in order)
+              Path('variant-order.tsv').write_text(order_text)
+              out['order_sha256']=sha(Path('variant-order.tsv').read_bytes())
+              out['excluded_reference_rsids']=excluded
+              out['matrix_qc']={}
+              matrices={}
+              # Synthetic sign reversal control, independent of observed data.
+              toy=np.array([[0.,2.],[1.,1.],[2.,0.]])
+              assert np.isclose(np.corrcoef(toy.T)[0,1],-1)
+              assert np.isclose(np.corrcoef(np.column_stack((toy[:,0],2-toy[:,1])).T)[0,1],1)
+              for pop in pops:
+                  alt=np.column_stack(dosage[pop])
+                  assert alt.shape==(len(ix[pop]),1094)
+                  effect=np.where(signs[None,:]>0,alt,2-alt)
+                  centered=effect-effect.mean(axis=0)
+                  norms=np.linalg.norm(centered,axis=0)
+                  assert (norms>0).all()
+                  u=centered/norms
+                  R=u.T@u
+                  alternate=np.corrcoef(alt,rowvar=False)*np.outer(signs,signs)
+                  err=float(np.max(np.abs(R-alternate)))
+                  sym=float(np.max(np.abs(R-R.T)))
+                  diag=float(np.max(np.abs(R.diagonal()-1)))
+                  eigen=np.linalg.eigvalsh(R)
+                  sv=np.linalg.svd(u,compute_uv=False)
+                  tol=float(eigen[-1]*1e-10)
+                  rank=int(np.sum(eigen>tol)); srank=int(np.sum(sv**2>tol))
+                  assert rank==srank and rank<=len(ix[pop])-1
+                  assert err<1e-10 and sym<1e-12 and diag<1e-12 and eigen[0]>=-1e-9 and np.isfinite(R).all() and np.max(np.abs(R))<=1+1e-12
+                  # Direct Pearson for all pairs involving the anchor, using Python arithmetic.
+                  anchor=next(i for i,row in enumerate(order) if row[0]=='rs2767060')
+                  a=effect[:,anchor].tolist(); am=sum(a)/len(a); da=[v-am for v in a]
+                  errors=[]
+                  for k in range(len(order)):
+                      b=effect[:,k].tolist(); bm=sum(b)/len(b); db=[v-bm for v in b]
+                      rr=sum(x*y for x,y in zip(da,db))/math.sqrt(sum(x*x for x in da)*sum(y*y for y in db))
+                      errors.append(abs(rr-R[anchor,k]))
+                  assert max(errors)<1e-10
+                  leads={}
+                  for rs in ('rs994544','rs2845914','rs2845915'):
+                      if rs in {row[0] for row in order}:
+                          k=next(i for i,row in enumerate(order) if row[0]==rs)
+                          leads[rs]={'signed_r':float(R[anchor,k]),'r2':float(R[anchor,k]**2)}
+                      else: leads[rs]={'status':'NOT_IN_FIXED_MATCHED_NONPALINDROMIC_SET'}
+                  matrices[pop]=R
+                  out['matrix_qc'][pop]={'shape':list(R.shape),'n_reference_individuals':len(ix[pop]),'eigenvalue_min':float(eigen[0]),'eigenvalue_max':float(eigen[-1]),'rank_tolerance':tol,'rank':rank,'nullity':1094-rank,'svd_rank_crosscheck':srank,'psd_within_tolerance':True,'max_symmetry_error':sym,'max_diagonal_error':diag,'max_independent_alt_sign_correlation_error':err,'max_direct_anchor_pearson_error':max(errors),'anchor_lead_pairs':leads}
+              np.savez_compressed('signed-dosage-ld.npz',EAS=matrices['EAS'],EUR=matrices['EUR'])
+              out['matrix_file_sha256']=sha(Path('signed-dosage-ld.npz').read_bytes())
+              out['status']='REFERENCE_SIGNED_LD_MATRIX_QC_PASS'
+              out['limits']=['Same 1094 nonpalindromic matched variants, no new hypothesis or fixed192 change.','Pooled 1000 Genomes reference is not GWAS-matched; singular correlation matrices are expected.','Forward liftOver and allele pair match only; no FASTA REF or reciprocal mapping.','No Z-LD consistency, regularization, conditional association, fine-mapping or PIP. No individual genotypes exported.']
+              save()
+          except Exception as e:
+              out['error']=type(e).__name__+': '+str(e)[:500];save();raise
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-g0014-signed-dosage-ld
+          path: |
+            signed-ld-audit.json
+            variant-order.tsv
+            signed-dosage-ld.npz
+          if-no-files-found: warn
