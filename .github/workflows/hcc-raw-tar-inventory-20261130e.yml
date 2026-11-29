@@ -1,0 +1,75 @@
+name: "HCC: bounded official RNA supplementary TAR inventory"
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/hcc-raw-tar-inventory-20261130e.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET,math,zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':"HCC-EXT-11",'prior_run':46297397146,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap=8_000_000):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}),timeout=60) as f:b=f.read(cap+1)
+              if len(b)>cap:raise ValueError('transfer cap')
+              report['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return b
+          def norm(v):return re.sub(r'[^a-z0-9]','',str(v or '').lower())
+          def ena(project,fields):
+              url='https://www.ebi.ac.uk/ena/portal/api/filereport?'+urllib.parse.urlencode({'accession':project,'result':'read_run','fields':fields,'format':'tsv','download':'false'})
+              r=csv.DictReader(io.StringIO(get(url,'ena_'+project,4_000_000).decode()),delimiter='\t')
+              if not set(fields.split(','))<=set(r.fieldnames or []):raise ValueError('manifest schema')
+              rows=list(r)
+              if not rows or len(rows)>150 or len({x['run_accession'] for x in rows})!=len(rows):raise ValueError('manifest cardinality')
+              return rows
+          
+          try:
+              import tarfile
+              u='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE233nnn/GSE233422/suppl/GSE233422_RAW.tar'
+              with urllib.request.urlopen(urllib.request.Request(u,method='HEAD'),timeout=45) as f:
+                  n=int(f.headers.get('Content-Length','0'))
+              report['advertised_bytes']=n
+              if not 0<n<=64_000_000:raise ValueError('archive transfer cap')
+              b=get(u,'raw_tar',64_000_000)
+              if len(b)!=n:raise ValueError('length mismatch')
+              with tarfile.open(fileobj=io.BytesIO(b),mode='r:*') as t:
+                  members=t.getmembers()
+                  if len(members)>150 or sum(x.size for x in members)>180_000_000:raise ValueError('member cap')
+                  fs=[x for x in members if x.isfile()]
+                  if any('..' in pathlib.PurePosixPath(x.name).parts or x.name.startswith('/') for x in fs):raise ValueError('unsafe member')
+                  report['members']={'files':len(fs),'unique_names':len({x.name for x in fs}),'format_counts':dict(C.Counter(''.join(pathlib.PurePosixPath(x.name).suffixes[-2:]) for x in fs)),'explicit_gsm_accessions':len({m.group() for x in fs for m in re.finditer(r'GSM[0-9]+',pathlib.PurePosixPath(x.name).name)}),'quantitation_name_candidates':sum(bool(re.search(r'count|rsem|fpkm|tpm|expression|quant',x.name,re.I)) for x in fs)}
+                  report['schema_counts']=C.Counter()
+                  for m in fs:
+                      if m.size>8_000_000:continue
+                      p=t.extractfile(m).read()
+                      if p[:2]==b'\x1f\x8b':
+                          with gzip.GzipFile(fileobj=io.BytesIO(p)) as z:line=z.readline(8193)
+                      else:line=p.splitlines()[0] if p else b''
+                      if len(line)>8192:continue
+                      try:s=line.decode('utf-8-sig')
+                      except UnicodeError:continue
+                      h=[norm(v) for v in re.split(r'[\t,]',s)]
+                      for k in {'geneid','gene','genename','expectedcount','count','counts','tpm','fpkm','length','effectivelength'}&set(h):report['schema_counts'][k]+=1
+                  report['schema_counts']=dict(report['schema_counts'])
+              report['technical_status']='TECHNICAL_PASS_RAW_TAR_INVENTORY'
+              report['limits']='No raw member exported or patient-level mapping; headers only, no validated numeric quantitation.'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:150])
+          (out/'result.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hcc-raw-tar-inventory-20261130e
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
