@@ -1,0 +1,87 @@
+name: IS GIGASTROKE estimand and supplement methods audit
+on:
+  push:
+    branches: [research/is-methods-estimand-source-20261130]
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - name: Verify public article, correction and supplementary methods
+        run: |
+          python - <<'PY'
+          import hashlib, io, json, re, urllib.request, zipfile
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          def sha(b): return hashlib.sha256(b).hexdigest()
+          def get(url, cap):
+              req=urllib.request.Request(url,headers={'User-Agent':'IS-research-source-audit/1.0'})
+              with urllib.request.urlopen(req,timeout=40) as f:
+                  b=f.read(cap+1)
+                  if len(b)>cap: raise ValueError('response cap exceeded')
+                  return b
+          def txt(e): return ' '.join(''.join(e.itertext()).split())
+          def article(pmc,doi):
+              url='https://www.ebi.ac.uk/europepmc/webservices/rest/'+pmc+'/fullTextXML'
+              raw=get(url,12*1024*1024)
+              root=ET.fromstring(raw)
+              assert any(txt(e)==doi for e in root.iter('article-id') if e.get('pub-id-type')=='doi')
+              return root,sha(raw),url
+          report={'scientific_validation':False,'effect_scale':'HOLD','cohort_aliases':'HOLD','sample_overlap':'HOLD','workbook_version':'HOLD'}
+          try:
+              a, h, u=article('PMC9524349','10.1038/s41586-022-05165-3')
+              pp=[txt(e) for e in a.iter('p')]
+              model=[p for p in pp if 'logistic regression' in p.lower() and 'cox regression' in p.lower() and 'additive' in p.lower()]
+              meta=[p for p in pp if 'fixed-effect' in p.lower() and 'ivw' in p.lower() and 'metal' in p.lower()]
+              assert model and meta, 'expected original methods paragraphs not found'
+              report['article']={'url':u,'sha256':h,'model_paragraph_sha256':[sha(p.encode()) for p in model],'meta_paragraph_sha256':[sha(p.encode()) for p in meta],'additive_logistic_cox_verified':True,'fixed_effect_ivw_metal_verified':True}
+              c,hc,uc=article('PMC9712088','10.1038/s41586-022-05492-5')
+              cp=[txt(e) for e in c.iter('p')]
+              hit=[p for p in cp if 'supplementary table 55' in p.lower() and 'precise4q' in p.lower()]
+              assert hit, 'expected correction scope paragraph absent'
+              report['correction']={'url':uc,'sha256':hc,'scope_paragraph_sha256':[sha(p.encode()) for p in hit],'table55_and_consortium_name_explicit':True,'table1_2_change_explicit_in_scope_paragraph':any(re.search(r'supplementary tables?\s*(?:1|2)(?!\d)',p,re.I) for p in hit)}
+              name='41586_2022_5165_MOESM1_ESM.docx'
+              supp=[e for e in a.iter('supplementary-material') if e.get('id')=='MOESM1']
+              assert len(supp)==1 and name in ET.tostring(supp[0],encoding='unicode')
+              urls=['https://static-content.springer.com/esm/art%3A10.1038%2Fs41586-022-05165-3/MediaObjects/'+name,'https://media.springernature.com/original/springer-static/esm/art%3A10.1038%2Fs41586-022-05165-3/MediaObjects/'+name]
+              attempts=[]
+              doc=None
+              for url in urls:
+                  try:
+                      raw=get(url,24*1024*1024)
+                      with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                          info=z.getinfo('word/document.xml')
+                          assert info.file_size<=32*1024*1024
+                          doc=ET.fromstring(z.read(info))
+                      report['supplement']={'url':url,'sha256':sha(raw),'bytes':len(raw)}
+                      break
+                  except Exception as e: attempts.append({'url':url,'error':str(e)[:250]})
+              report['supplement_attempts']=attempts
+              if doc is None: raise RuntimeError('supplementary methods not retrieved')
+              ns={'w':'http://schemas.openxmlformats.org/wordprocessingml/2006/main'}
+              paras=[' '.join(''.join(t.text or '' for t in e.findall('.//w:t',ns)).split()) for e in doc.findall('.//w:p',ns)]
+              patterns={'BBJ':r'biobank[ _-]*japan|\bBBJ\b','METASTROKE':r'metastroke','EstBB':r'estbb|estonian biobank','NL_EA':r'\bNL_EA\b|odyssey|parelsnoer|\bFUTURE\b','model_scale':r'logistic regression|cox regression|hazard ratio|odds ratio|inverse.variance|fixed.effect|\bMETAL\b'}
+              features={'LAS':r'\bLAS\b|large.artery','discovery':r'discovery','followup':r'follow.up|replication','logistic':r'logistic|firth|regenie','cox':r'\bcox\b|hazard ratio','meta':r'meta.analysis|inverse.variance|\bMETAL\b','conversion':r'convert|transform|harmoni[sz]'}
+              hits={}
+              for label,pat in patterns.items():
+                  hits[label]=[{'paragraph':i+1,'sha256':sha(p.encode()),'matched_features':[k for k,v in features.items() if re.search(v,p,re.I)]} for i,p in enumerate(paras) if re.search(pat,p,re.I)]
+              report['supplement'].update({'paragraph_count':len(paras),'hits':hits,'hit_counts':{k:len(v) for k,v in hits.items()}})
+              report['status']='SOURCE_METHODS_INVENTORY_PASS'
+          except Exception as e:
+              report['status']='HOLD_SOURCE_INCOMPLETE'
+              report['error']=str(e)[:500]
+          report['limits']=['Paragraph feature matches are not certified cohort aliases or model conversions.','Correction scope does not establish exact workbook version.','No common estimand, per-SNP weights, overlap, replication or causal claim.']
+          Path('is_methods_estimand.json').write_text(json.dumps(report,indent=2)+'\n')
+          print(json.dumps(report,indent=2))
+          PY
+      - name: Preserve source audit
+        uses: actions/upload-artifact@v4
+        with:
+          name: is-methods-estimand-source
+          path: is_methods_estimand.json
+          if-no-files-found: error
+      - name: Require source inventory
+        run: |
+          python -c "import json; assert json.load(open('is_methods_estimand.json'))['status']=='SOURCE_METHODS_INVENTORY_PASS'"
