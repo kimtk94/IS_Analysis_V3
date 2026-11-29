@@ -1,0 +1,113 @@
+name: Skin GTEx GCC2 fixed regional coverage
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/skin-gtex-gcc2-region-20261130d.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  region:
+    strategy:
+      fail-fast: false
+      matrix:
+        tissue: [Skin_Sun_Exposed_Lower_leg, Skin_Not_Sun_Exposed_Suprapubic]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 040eee7a16e3a1079e4ab5e2bcbd74ac3bea9bc7
+          path: indexed
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install PyYAML==6.0.2 scipy==1.15.3
+      - env:
+          PYTHONPATH: indexed/scripts:indexed/scripts/is
+          GH_TOKEN: ${{ github.token }}
+          TISSUE: ${{ matrix.tissue }}
+        run: |
+          python -u - <<'PY'
+          import collections as C,csv,hashlib,io,json,math,os,pathlib,re,subprocess,time,zipfile
+          from scipy.stats import spearmanr
+          import fixed_subtype_indexed as idx
+          out=pathlib.Path('evidence');out.mkdir()
+          lo,hi=108372562,109372562
+          anchor='2_108872562_C_T';gene='ENSG00000135968'
+          tissue=os.environ['TISSUE'];url='https://ftp.ebi.ac.uk/pub/databases/spot/eQTL/imported/GTEx_V8/ge/'+tissue+'.tsv.gz'
+          pins={'Skin_Sun_Exposed_Lower_leg':('91415fd6bee31041ae880facf889aa1516838777e128ba6de191167f9575e4a2','bef1091641b2d05e1cb0e2569a442cb5c9fd32faba22925a8e9a05a75cceefd9',.212102,.0334697,4.97398e-10),'Skin_Not_Sun_Exposed_Suprapubic':('b0e5041354f62762efec43ccc53ad610b204130d9d6013ee98df6df24b94e3c9','002da0fd9a00deb9bc573623d3349609d864ca08f86e4727b8f4865c41782859',.265162,.0380338,1.13004e-11)}
+          pin=pins[tissue]
+          report={'task_id':'SKIN-QTL-09','run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'region':['2',lo,hi],'gene':gene,'tissue':tissue,'source_url':url,'scientific_status':'HOLD_ANCESTRY_MATCHED_CONDITIONAL_VALIDATION'}
+          def key(pos,a,b):
+              if not all(re.fullmatch('[ACGT]',x) for x in (a,b)) or a==b or {a,b} in ({'A','T'},{'C','G'}):raise ValueError('ambiguous SNP')
+              return '2_'+str(pos)+'_'+'_'.join(sorted((a,b)))
+          try:
+              api='https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/15021902034/zip'
+              subprocess.run(['curl','-fLsS','--max-time','90','--max-filesize','4000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],api,'-o','gwas.zip'],check=True)
+              raw=pathlib.Path('gwas.zip').read_bytes()
+              if idx.sha(raw)!='3b5dd9125053116d4a07e38f71ea3010df02d6054b9a67556d08a2b275801702':raise ValueError('GWAS artifact digest')
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  matches=[m for m in z.infolist() if pathlib.PurePosixPath(m.filename).name=='gwas.json']
+                  if len(matches)!=1 or matches[0].file_size>10_000_000:raise ValueError('GWAS member')
+                  g0=json.loads(z.read(matches[0]))
+              g=g0['rows']
+              if g0['region']!=report['region'] or g0['status']!='VERIFIED_GWAS_REGION' or len(g)!=1492 or g[anchor]['rsid']!='rs4584990':raise ValueError('frozen GWAS contract')
+              ir,_=idx.get(url+'.tbi',12_000_000);tbi=idx.parse_index(ir)
+              first,cr=idx.get(url,65536,(0,65535));total=int(cr.rsplit('/',1)[1])
+              if idx.sha(ir)!=pin[0] or idx.sha(first)!=pin[1]:raise ValueError('GTEx source drift')
+              h=idx.parse_bgzf_range(first,0,0)['data_lines'].readline().lstrip('#').rstrip('\r\n').split('\t')
+              req={'variant','chromosome','position','ref','alt','molecular_trait_id','gene_id','beta','se','pvalue','maf','an'}
+              if not req<=set(h) or len(h)!=len(set(h)) or h[tbi['seq']-1]!='chromosome' or h[tbi['begin']-1]!='position' or tbi['format']&0x10000:raise ValueError('schema')
+              windows=[(s,min(s+49999,hi)) for s in range(lo,hi+1,50000)]
+              cache={};pool=C.defaultdict(list);ranges=[];scanned=0;rejected=0;transferred=0
+              while windows:
+                  a0,b0=windows.pop(0)
+                  try:span=idx.indexed_span(tbi,'2',a0,b0,total)
+                  except ValueError as e:
+                      if 'range exceeds budget' not in str(e).lower() or b0-a0<10000:raise
+                      mid=(a0+b0)//2;windows[:0]=[(a0,mid),(mid+1,b0)];continue
+                  if span is None:continue
+                  a,b,x,y=span
+                  if span not in cache:
+                      if transferred+b-a+1>120_000_000:raise ValueError('regional cap')
+                      time.sleep(.5);rr,rc=idx.get(url,b-a+1,(a,b));cache[span]=(rr,rc);transferred+=len(rr)
+                  rr,rc=cache[span];ranges.append({'window':[a0,b0],'range':rc,'sha256':idx.sha(rr)})
+                  for row in csv.reader(idx.parse_bgzf_range(rr,x,y)['data_lines'],delimiter='\t'):
+                      if len(row)!=len(h):continue
+                      d=dict(zip(h,row))
+                      if d['chromosome'].removeprefix('chr')!='2' or d['gene_id'].split('.')[0]!=gene:continue
+                      try:pos=int(d['position'])
+                      except ValueError:continue
+                      if not a0<=pos<=b0:continue
+                      scanned+=1
+                      try:
+                          ref,alt=d['ref'],d['alt'];k=key(pos,ref,alt)
+                          if d['variant'] not in (f'chr2_{pos}_{ref}_{alt}',f'2_{pos}_{ref}_{alt}') or d['molecular_trait_id'].split('.')[0]!=gene:raise ValueError('identity')
+                          beta,se,p,maf,an=[float(d[t]) for t in ('beta','se','pvalue','maf','an')]
+                          if not all(math.isfinite(v) for v in (beta,se,p,maf,an)) or se<=0 or not 0<=p<=1 or not 0<maf<=.5 or an<2 or not an.is_integer():raise ValueError('statistic')
+                          pool[k].append({'beta_second':beta if alt==k.split('_')[-1] else -beta,'se':se,'p':p,'maf':maf,'an':int(an)})
+                      except (ValueError,KeyError):rejected+=1
+              counts=C.Counter(k.split('_')[1] for k in pool)
+              q={k:v[0] for k,v in pool.items() if len(v)==1 and counts[k.split('_')[1]]==1}
+              if anchor not in q or any(not math.isclose(q[anchor][k],v,rel_tol=1e-9) for k,v in [('beta_second',pin[2]),('se',pin[3]),('p',pin[4])]):raise ValueError('anchor drift')
+              common=sorted(set(g)&set(q));n=len(common);gf=n/len(g);qf=n/len(q)
+              report.update(technical_status='TECHNICAL_PASS_REGIONAL_PROFILE',gwas_eligible=len(g),qtl_eligible=len(q),common=n,gwas_fraction=gf,qtl_fraction=qf,coverage_gate=n>=100 and gf>=.8 and qf>=.8,scanned=scanned,rejected=rejected,bytes_transferred=transferred,ranges=ranges,anchor=q[anchor])
+              if n>=100:
+                  rho=float(spearmanr([-math.log10(max(g[k]['p'],1e-300)) for k in common],[-math.log10(max(q[k]['p'],1e-300)) for k in common]).statistic)
+                  top=lambda d:set(sorted(common,key=lambda k:(d[k]['p'],k))[:10])
+                  report.update(spearman_neg_log_p=rho if math.isfinite(rho) else None,top10_overlap=len(top(g)&top(q)),gwas_anchor_rank=1+sum(g[k]['p']<g[anchor]['p'] for k in common),qtl_anchor_rank=1+sum(q[k]['p']<q[anchor]['p'] for k in common))
+              (out/'qtl-rows.json').write_text(json.dumps(q,sort_keys=True))
+          except Exception as e:report.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:160])
+          report['limits']='Descriptive fixed regional profile, correlated SNPs not independent; no p-value for Spearman, no ABF/coloc/MR. GTEx not Korean matched; tissue samples may overlap, scale and conditional signals unresolved.'
+          (out/'profile.json').write_text(json.dumps(report,indent=2))
+          print(json.dumps({k:v for k,v in report.items() if k!='ranges'},indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: skin-gtex-gcc2-region-${{ matrix.tissue }}
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
