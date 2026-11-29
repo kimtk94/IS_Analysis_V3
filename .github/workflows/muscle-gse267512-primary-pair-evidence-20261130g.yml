@@ -1,0 +1,83 @@
+name: "Muscle: primary article and conditional 24-pair design evidence"
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/muscle-gse267512-primary-pair-evidence-20261130g.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET,math,zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':"MUS-RT-EXPR-12",'prior_run':46298421481,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap=8_000_000):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}),timeout=60) as f:b=f.read(cap+1)
+              if len(b)>cap:raise ValueError('transfer cap')
+              report['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return b
+          def norm(v):return re.sub(r'[^a-z0-9]','',str(v or '').lower())
+          def matrix(base,file,pin=None):
+              b=get(base+'matrix/'+file,'matrix',4_000_000)
+              if pin and hashlib.sha256(b).hexdigest()!=pin:raise ValueError('matrix drift')
+              with gzip.GzipFile(fileobj=io.BytesIO(b)) as f:t=f.read(100_000_001)
+              if len(t)>100_000_000:raise ValueError('matrix cap')
+              rows=[next(csv.reader([l],delimiter='\t')) for l in t.decode('utf-8-sig').splitlines() if l.startswith(('!Sample_','!Series_'))]
+              ids=next(r[1:] for r in rows if r[0]=='!Sample_geo_accession')
+              if len(ids)!=len(set(ids)):raise ValueError('duplicate accession')
+              a=[C.defaultdict(set) for _ in ids]
+              for r in rows:
+                  if r[0]!='!Sample_characteristics_ch1':continue
+                  if len(r)!=len(ids)+1:raise ValueError('width')
+                  for d,v in zip(a,r[1:]):
+                      k,sep,val=v.partition(':')
+                      if sep:d[norm(k)].add(val.strip())
+              return rows,ids,a
+          
+          try:
+              base='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE267nnn/GSE267512/'
+              rows,ids,attrs=matrix(base,'GSE267512_series_matrix.txt.gz','a46b7bd17903cc3e5dcf205e3f54922622878eb7161c978e51966dc221dc8cbc')
+              titles=next(r[1:] for r in rows if r[0]=='!Sample_title')
+              if len(ids)!=57 or len(set(titles))!=57:raise ValueError('cohort')
+              pairs=C.defaultdict(C.Counter)
+              for t,a in zip(titles,attrs):
+                  m=re.fullmatch(r'([A-Za-z0-9]+?)[ _-]?(PRE|POST)',t,re.I)
+                  if not m or len(a.get('treatment',[]))!=1 or norm(next(iter(a['treatment'])))!=m.group(2).lower():raise ValueError('title treatment contract')
+                  pairs[m.group(1).upper()][m.group(2).upper()]+=1
+              if sum(v=={'PRE':1,'POST':1} for v in pairs.values())!=24:raise ValueError('pair drift')
+              q=urllib.parse.urlencode({'query':'EXT_ID:39393048 AND SRC:MED','format':'json','resultType':'core'})
+              d=json.loads(get('https://www.ebi.ac.uk/europepmc/webservices/rest/search?'+q,'publication',2_000_000))
+              hits=[v for v in d.get('resultList',{}).get('result',[]) if str(v.get('pmid'))=='39393048']
+              if len(hits)!=1:raise ValueError('publication identity')
+              p=hits[0];pc=p.get('pmcid');report['pmcid']=pc
+              if not pc or not re.fullmatch(r'PMC[0-9]+',pc):raise ValueError('no public PMC full text')
+              b=get('https://www.ebi.ac.uk/europepmc/webservices/rest/'+pc+'/fullTextXML','article',12_000_000);x=ET.fromstring(b)
+              report['accession_mentioned']=b'GSE267512' in b
+              sections=[]
+              for s in x.iter('sec'):
+                  title=' '.join(s.find('title').itertext()) if s.find('title') is not None else ''
+                  if not re.search(r'participant|subject|biopsy|training|rna|transcript|method',title,re.I):continue
+                  t=' '.join(' '.join(p.itertext()) for p in s.findall('p'))
+                  if not t:continue
+                  sections.append({'section':title[:100],'paired_language':bool(re.search(r'\bpaired\b|within.subject|same participant|before and after|pre.and post',t,re.I)),'participant_counts':sorted(set(re.findall(r'\b(?:[0-9]+|twenty.four|thirty.three)\s+(?:healthy\s+|female\s+|pre.menopausal\s+)*(?:participants?|women|females?|subjects?)\b',t,re.I))),'biopsy_language':bool(re.search(r'biops',t,re.I))})
+              report['methods_evidence']=sections;report['conditional_pairs']=24
+              report['technical_status']='TECHNICAL_PASS_PRIMARY_DESIGN_SOURCE'
+              report['limits']='Paper-level design only; exact title stem still provisional without source-defined individual coding. No model fit.'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:150])
+          (out/'result.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: muscle-gse267512-primary-pair-evidence-20261130g
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
