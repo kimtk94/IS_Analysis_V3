@@ -1,0 +1,88 @@
+name: glaucoma-gse269489-fixed-expression-20261130o
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/glaucoma-gse269489-fixed-expression-20261130o.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,statistics,math,collections as C,tarfile
+          out=pathlib.Path('evidence');out.mkdir()
+          def get(url,label,cap=20_000_000,sha=None):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0'}),timeout=90) as f:b=f.read(cap+1)
+              h=hashlib.sha256(b).hexdigest();r['sources'][label]={'bytes':len(b),'sha256':h}
+              if len(b)>cap or (sha and h!=sha):raise ValueError(label+' contract')
+              return b
+          def geo(acc,sha=None):
+              base='https://ftp.ncbi.nlm.nih.gov/geo/series/'+acc[:-3]+'nnn/'+acc+'/'
+              b=get(base+'matrix/'+acc+'_series_matrix.txt.gz',acc,20_000_000,sha)
+              raw=gzip.decompress(b).decode('utf-8-sig')
+              m=[next(csv.reader([l],delimiter='\t')) for l in raw.splitlines() if l.startswith('!Sample_')]
+              ids=next(x[1:] for x in m if x[0]=='!Sample_geo_accession')
+              titles=next(x[1:] for x in m if x[0]=='!Sample_title')
+              if len(set(ids))!=len(ids) or len(titles)!=len(ids):raise ValueError('sample keys')
+              attrs=[C.defaultdict(set) for x in ids]
+              for x in m:
+                  if x[0]!='!Sample_characteristics_ch1':continue
+                  if len(x)!=len(ids)+1:raise ValueError('metadata width')
+                  for d,v in zip(attrs,x[1:]):
+                      k,s,v=v.partition(':')
+                      if s:d[k.strip().lower()].add(v.strip())
+              return base,raw,m,ids,titles,attrs
+          r={'task_id':'GLAU-EXT-15','prior_run':46303699039,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          try:
+              base,raw,m,ids,titles,attrs=geo('GSE269489','1fc76ba497430707e3e7670b2da1bb8b99f260e78f0086351ce122c0ab41723e')
+              if len(ids)!=6:raise ValueError('cohort')
+              group=[next(iter(a['treatment'])) if len(a['treatment'])==1 else None for a in attrs]
+              r['source_treatment_counts']=dict(C.Counter(group))
+              b=get(base+'suppl/GSE269489_All.ReadsCount.txt.gz','count_table',30_000_000,'370f35b5b00f993c2f33550153ec85e1081a20b5b4a2655ce9f041ba4c6359cd')
+              it=csv.reader(io.StringIO(gzip.decompress(b).decode('utf-8-sig')),delimiter='\t');h=next(it)
+              ix=[];r['header_width']=len(h);r['sample_header_linkage']={}
+              # Use only explicit GEO sample field values and exact filename basenames.
+              # Never infer pairing from ordering, replicate suffix or treatment.
+              from urllib.parse import urlparse,unquote
+              for j,(gsm,t) in enumerate(zip(ids,titles)):
+                  keys={gsm,t}
+                  for row in m:
+                      if row[0] in {'!Sample_supplementary_file','!Sample_supplementary_file_1','!Sample_supplementary_file_2','!Sample_description'} and len(row)==len(ids)+1:
+                          v=row[j+1].strip()
+                          if v:keys.add(v)
+                          if v.startswith(('ftp://','https://','http://')):
+                              keys.add(pathlib.PurePosixPath(unquote(urlparse(v).path)).name)
+                  hits=[i for i,v in enumerate(h) if v in keys and v]
+                  ix.append(hits[0] if len(hits)==1 else None)
+              r['sample_header_linkage']={'unique':sum(v is not None for v in ix),'unresolved':sum(v is None for v in ix),'distinct_resolved':len({v for v in ix if v is not None})}
+              if None in ix:raise ValueError('no complete exact official sample title/accession/file linkage')
+              if len(set(ix))!=6 or None in group or len(set(group))!=2:raise ValueError('design')
+              lib=[0.]*6;fixed={};seen=set();n=0
+              for row in it:
+                  if len(row)!=len(h):raise ValueError('width')
+                  k=row[0];vals=[float(row[i]) for i in ix]
+                  if k in seen or not all(math.isfinite(v) and v>=0 for v in vals):raise ValueError('count key')
+                  seen.add(k);n+=1
+                  if n>100000:raise ValueError('row cap')
+                  for i,v in enumerate(vals):lib[i]+=v
+                  if k in {'MYOC','FKBP5','ANGPTL7','TSC22D3'}:fixed[k]=vals
+              if min(lib)<=0:raise ValueError('library')
+              r['rows']=n;r['fixed_gene_profiles']={k:{g:statistics.median([1e6*v[i]/lib[i] for i in range(6) if group[i]==g]) for g in sorted(set(group))} for k,v in fixed.items()}
+              r['fixed_gene_matches']=len(fixed);r['technical_status']='TECHNICAL_PASS_FIXED_SOURCE_PROFILE';r['limits']='Exact source labels, descriptive library-scaled abundance; one cell line, no donor-level or independent validation claim.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:160])
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if r['technical_status'].startswith('HOLD'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glaucoma-gse269489-fixed-expression-20261130o
+          path: evidence/result.json
+          if-no-files-found: error
+          retention-days: 30
