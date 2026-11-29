@@ -1,0 +1,60 @@
+name: "Muscle: source-defined estimated count and gene aggregation provenance"
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/muscle-primary-quantitation-provenance-20261130m.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET,math,zipfile,statistics
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':"MUS-RT-EXPR-18",'prior_run':46302302846,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap=8_000_000):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}),timeout=90) as f:b=f.read(cap+1)
+              if len(b)>cap:raise ValueError('transfer cap')
+              report['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return b
+          def pin(url,label,sha,cap=8_000_000):
+              b=get(url,label,cap)
+              if hashlib.sha256(b).hexdigest()!=sha:raise ValueError(label+' drift')
+              return b
+          def norm(v):return re.sub('[^a-z0-9]','',str(v or '').lower())
+          
+          try:
+              b=pin('https://www.ebi.ac.uk/europepmc/webservices/rest/PMC12456396/fullTextXML','paper','6af85cdc62a206d581d30546f4f900d2d7e45ab532d2413d6cff0a0a398de1a3',12_000_000)
+              x=ET.fromstring(b)
+              terms=r'\b(?:kallisto|tximport|tximeta|DESeq2|edgeR|limma|voom|estimated counts|transcript counts|gene counts|raw counts|rounded|rounding|summed|aggregation|paired|TMM|TPM|GENCODE|Ensembl|GRCh38|hg38|biopsy|biopsies)\b'
+              report['methods']=[]
+              for s in x.iter('sec'):
+                  title=' '.join(s.find('title').itertext()) if s.find('title') is not None else ''
+                  if not re.search(r'RNA|transcript|sequenc|statistic|bioinform',title,re.I):continue
+                  for p in s.findall('p'):
+                      t=' '.join(p.itertext());m=sorted(set(re.findall(terms,t,re.I)))
+                      if m:report['methods'].append({'section':title[:100],'terms':m,'explicit_rounding_term':bool(re.search(r'\bround(?:ed|ing)?\b',t,re.I)),'explicit_tximport':bool(re.search(r'\btximport\b',t,re.I))})
+              b=pin('https://ftp.ncbi.nlm.nih.gov/geo/series/GSE267nnn/GSE267512/matrix/GSE267512_series_matrix.txt.gz','matrix','a46b7bd17903cc3e5dcf205e3f54922622878eb7161c978e51966dc221dc8cbc')
+              rr=[next(csv.reader([l],delimiter='\t')) for l in gzip.decompress(b).decode().splitlines() if l.startswith('!Sample_')]
+              proc=[v for r in rr if r[0]=='!Sample_data_processing' for v in r[1:]]
+              report['geo_processing_terms']=sorted({v for t in proc for v in re.findall(terms,t,re.I)})
+              report['geo_unique_processing_descriptions']=len(set(proc))
+              report['technical_status']='TECHNICAL_PASS_QUANTITATION_PROVENANCE_AUDIT'
+              report['limits']='Source text keyword evidence, not exact transcript-to-gene algorithm or biological pairing. No inference or model.'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:150])
+          (out/'result.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: muscle-primary-quantitation-provenance-20261130m
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
