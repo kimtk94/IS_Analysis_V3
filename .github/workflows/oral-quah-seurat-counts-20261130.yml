@@ -1,0 +1,108 @@
+name: Oral Quah Seurat RNA counts identity audit
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/oral-quah-seurat-counts-20261130.yml']
+permissions:
+  contents: read
+jobs:
+  counts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: '4.4.3'
+          use-public-rspm: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Bound and verify source transfer
+        run: |
+          python -u - <<'PY'
+          import gzip,hashlib,json,os,pathlib,urllib.request
+          root='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE188nnn/GSE188737/suppl/'
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':'ORAL-PB-04','run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD_PRIMARY_SUBSITE_INDEPENDENCE_AND_PSEUDOBULK','sources':{}}
+          cap=800_000_000;uncap=3_000_000_000
+          def fetch(name,limit):
+              h=hashlib.sha256();n=0;p=pathlib.Path(name)
+              with urllib.request.urlopen(urllib.request.Request(root+name,headers={'Accept-Encoding':'identity'}),timeout=90) as f:
+                  declared=f.headers.get('Content-Length')
+                  if declared and int(declared)>limit:raise ValueError('declared compressed source cap')
+                  with p.open('wb') as w:
+                      while True:
+                          b=f.read(1024*1024)
+                          if not b:break
+                          n+=len(b)
+                          if n>limit:raise ValueError('compressed transfer cap')
+                          w.write(b);h.update(b)
+                  if declared and n!=int(declared):raise ValueError('content length mismatch')
+              report['sources'][name]={'bytes':n,'sha256':h.hexdigest()}
+              return p
+          try:
+              m=fetch('GSE188737_metacells.csv.gz',10_000_000)
+              if report['sources'][m.name]['sha256']!='7e71b6c22d4321df50049e3a89069dd2cdafc3c80d32f74100bce81332d939d6':raise ValueError('metadata drift')
+              p=fetch('GSE188737_hnscc_seu.RData.gz',cap)
+              n=0
+              with gzip.open(p,'rb') as f,pathlib.Path('source.RData').open('wb') as w:
+                  while True:
+                      b=f.read(1024*1024)
+                      if not b:break
+                      n+=len(b)
+                      if n>uncap:raise ValueError('uncompressed size cap')
+                      w.write(b)
+              report['uncompressed_bytes']=n
+              p.unlink()
+              report['technical_status']='SOURCE_TRANSFER_PASS'
+          except Exception as e:report.update(technical_status='HOLD_SOURCE_TRANSFER',error_type=type(e).__name__,reason=str(e)[:160])
+          (out/'source.json').write_text(json.dumps(report,indent=2))
+          print(json.dumps(report,indent=2))
+          if report['technical_status']!='SOURCE_TRANSFER_PASS':raise SystemExit(1)
+          PY
+      - name: Inspect serialized object without executing author scripts
+        run: |
+          ulimit -v 5500000
+          Rscript --vanilla - <<'RS'
+          out <- "evidence/counts.tsv"
+          result <- list(status="HOLD_COUNTS_OR_SCHEMA")
+          tryCatch({
+            e <- new.env(parent=emptyenv())
+            nm <- load("source.RData",envir=e)
+            objs <- nm[vapply(nm,function(x) inherits(get(x,envir=e),"Seurat"),logical(1))]
+            if(length(objs)!=1L) stop("unique Seurat object required")
+            obj <- get(objs[[1]],envir=e)
+            assays <- attr(obj,"assays")
+            if(is.null(assays)||!is.list(assays)||!"RNA" %in% names(assays)) stop("RNA assay unavailable")
+            a <- assays[["RNA"]]
+            mat <- attr(a,"counts")
+            if(is.null(mat)) {
+              layers <- attr(a,"layers")
+              if(is.null(layers)||!is.list(layers)||!"counts" %in% names(layers)) stop("exact counts layer unavailable")
+              mat <- layers[["counts"]]
+            }
+            # Reject unlabeled layers rather than inferring row or column names.
+            if(!inherits(mat,"dgCMatrix")) stop("expected dgCMatrix")
+            d <- attr(mat,"Dim");dn <- attr(mat,"Dimnames");p <- attr(mat,"p");i <- attr(mat,"i");x <- attr(mat,"x")
+            if(length(d)!=2L||any(d<1L)||length(dn)!=2L||length(dn[[1]])!=d[1]||length(dn[[2]])!=d[2]) stop("exact dimnames required")
+            if(anyNA(dn[[1]])||anyNA(dn[[2]])||any(!nzchar(dn[[1]]))||any(!nzchar(dn[[2]]))||anyDuplicated(dn[[1]])||anyDuplicated(dn[[2]])) stop("invalid dimnames")
+            if(length(p)!=d[2]+1L||p[1]!=0L||any(diff(p)<0L)||tail(p,1)!=length(x)||length(i)!=length(x)||any(i<0L|i>=d[1])) stop("invalid sparse structure")
+            # No dense conversion or patient identifiers in output.
+            if(any(!is.finite(x))||any(x<0)||any(x!=floor(x))) stop("noninteger or invalid RNA count entries")
+            meta <- read.csv(gzfile("GSE188737_metacells.csv.gz"),row.names=1,check.names=FALSE,stringsAsFactors=FALSE)
+            keys <- rownames(meta)
+            if(nrow(meta)!=53459L||anyDuplicated(keys)||any(!nzchar(keys))) stop("metadata key contract")
+            joined <- sum(keys %in% dn[[2]])
+            result <- list(status=if(joined==length(keys)) "TECHNICAL_PASS_COUNTS_METADATA_COVERAGE" else "HOLD_PARTIAL_CELL_JOIN",features=d[1],count_cells=d[2],stored_entries=length(x),metadata_cells=length(keys),exact_matches=joined,extra_count_cells=sum(!dn[[2]] %in% keys),all_nonnegative_integer=TRUE,exact_metadata_subset=joined==length(keys),feature_symbols_exact=sum(c("SPP1","CXCR4") %in% dn[[1]]),assay="RNA")
+          },error=function(err){result <<- list(status="HOLD_COUNTS_OR_SCHEMA",error=substr(conditionMessage(err),1,150))})
+          write.table(data.frame(key=names(result),value=vapply(result,as.character,character(1))),out,row.names=FALSE,sep="\t",quote=TRUE)
+          print(result)
+          if(!identical(result$status,"TECHNICAL_PASS_COUNTS_METADATA_COVERAGE")) quit(status=1)
+          RS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-quah-seurat-counts
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
