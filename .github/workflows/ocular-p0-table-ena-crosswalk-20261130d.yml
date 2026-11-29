@@ -1,0 +1,69 @@
+name: "Ocular: exact primary Table 1 to ENA sample alias linkage"
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/ocular-p0-table-ena-crosswalk-20261130d.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET,math,zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':"OCU-DESIGN-08",'prior_run':46296634698,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap=8_000_000):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}),timeout=60) as f:b=f.read(cap+1)
+              if len(b)>cap:raise ValueError('transfer cap')
+              report['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return b
+          def norm(v):return re.sub(r'[^a-z0-9]','',str(v or '').lower())
+          def ena(project,fields):
+              url='https://www.ebi.ac.uk/ena/portal/api/filereport?'+urllib.parse.urlencode({'accession':project,'result':'read_run','fields':fields,'format':'tsv','download':'false'})
+              r=csv.DictReader(io.StringIO(get(url,'ena_'+project,4_000_000).decode()),delimiter='\t')
+              if not set(fields.split(','))<=set(r.fieldnames or []):raise ValueError('manifest schema')
+              rows=list(r)
+              if not rows or len(rows)>150 or len({x['run_accession'] for x in rows})!=len(rows):raise ValueError('manifest cardinality')
+              return rows
+          
+          try:
+              b=get('https://www.ebi.ac.uk/europepmc/webservices/rest/PMC12882097/fullTextXML','primary_xml',12_000_000)
+              if hashlib.sha256(b).hexdigest()!='d6eb3f64924e6f32a61d22b36360b42c7fb82afb1e8dbe3a727d24bbf822de62':raise ValueError('paper drift')
+              x=ET.fromstring(b);tables=[]
+              for w in x.iter('table-wrap'):
+                  for t in w.iter('table'):
+                      rs=[[' '.join(' '.join(c.itertext()).split()) for c in row if c.tag in ('th','td')] for row in t.iter('tr')]
+                      for i,row in enumerate(rs[:5]):
+                          ix=[j for j,k in enumerate(row) if norm(k)=='sampleid']
+                          if len(ix)==1:tables.append((row,ix[0],rs[i+1:]))
+              if len(tables)!=1:raise ValueError('unique table sample ID field')
+              head,ix,rows=tables[0];keys={r[ix] for r in rows if len(r)>ix and r[ix]}
+              if not keys:raise ValueError('empty paper keys')
+              fields='run_accession,sample_accession,experiment_accession,sample_alias,sample_title,experiment_alias,run_alias'
+              r=ena('PRJNA1243143',fields)
+              if len(r)!=46 or len({v['sample_accession'] for v in r})!=46:raise ValueError('fixed cohort')
+              report['table']={'rows':len(rows),'unique_sample_keys':len(keys),'duplicate_key_rows':sum(len(z)>ix and bool(z[ix]) for z in rows)-len(keys),'header_fields':[norm(v) for v in head]}
+              report['crosswalk']={}
+              for k in ('sample_accession','sample_alias','sample_title','experiment_accession','experiment_alias','run_accession','run_alias'):
+                  vals=C.Counter(v[k] for v in r if v[k])
+                  common=keys&set(vals)
+                  report['crosswalk'][k]={'table_keys_matched':len(common),'unique_one_to_one':sum(vals[v]==1 for v in common),'ena_nonempty':sum(bool(v[k]) for v in r)}
+              report['technical_status']='TECHNICAL_PASS_EXACT_CROSSWALK_AUDIT'
+              report['limits']='Exact string only; no participant IDs exported, no design rank or donor independence until verified row-level metadata.'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:150])
+          (out/'result.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ocular-p0-table-ena-crosswalk-20261130d
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
