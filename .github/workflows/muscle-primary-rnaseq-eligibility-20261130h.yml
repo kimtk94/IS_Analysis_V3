@@ -1,0 +1,60 @@
+name: "Muscle: pinned RNA sequencing participant denominator and exclusion audit"
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/muscle-primary-rnaseq-eligibility-20261130h.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET,math,zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':"MUS-RT-EXPR-13",'prior_run':46299119801,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap=8_000_000):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}),timeout=60) as f:b=f.read(cap+1)
+              if len(b)>cap:raise ValueError('transfer cap')
+              report['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return b
+          def norm(v):return re.sub(r'[^a-z0-9]','',str(v or '').lower())
+          def pinned(url,label,sha,cap=8_000_000):
+              b=get(url,label,cap)
+              if hashlib.sha256(b).hexdigest()!=sha:raise ValueError(label+' source drift')
+              return b
+          
+          try:
+              b=pinned('https://www.ebi.ac.uk/europepmc/webservices/rest/PMC12456396/fullTextXML','article','6af85cdc62a206d581d30546f4f900d2d7e45ab532d2413d6cff0a0a398de1a3',12_000_000)
+              x=ET.fromstring(b);report['sections']=[]
+              for s in x.iter('sec'):
+                  title=' '.join(s.find('title').itertext()) if s.find('title') is not None else ''
+                  if not re.search(r'participant|RNAseq|RNA.seq|muscle transcriptomic profile|muscle biops|study design',title,re.I):continue
+                  t=' '.join(' '.join(p.itertext()) for p in s.findall('p'))
+                  if not t:continue
+                  # Only short numeric phrases with their explicit context, never participant IDs.
+                  matches=[]
+                  for sentence in re.split(r'(?<=[.!?])\s+',t):
+                      if not re.search(r'RNA|sequenc|biops|exclu|participant|sample|paired',sentence,re.I):continue
+                      vals=re.findall(r'\b(?:n\s*=\s*)?[0-9]+\s*(?:participants?|samples?|biopsies|women|females?|subjects?|pairs?|individuals?)\b|\bn\s*=\s*[0-9]+\b',sentence,re.I)
+                      if vals:matches.append({'counts':sorted(set(vals)),'exclusion_context':bool(re.search(r'exclu|discard|quality|fail|missing|insufficient',sentence,re.I)),'prepost_context':bool(re.search(r'\bpre\b|\bpost\b|paired|before|after',sentence,re.I))})
+                  report['sections'].append({'section':title[:100],'numeric_context':matches})
+              report['supplement_types']=dict(C.Counter(pathlib.Path(v).suffix.lower() for s in x.iter('supplementary-material') for e in s.iter() for k,v in e.attrib.items() if k.endswith('href')))
+              report['technical_status']='TECHNICAL_PASS_PRIMARY_DENOMINATOR_AUDIT'
+              report['limits']='Paper-level numeric context only; title stems not validated against participant IDs. No statistical model.'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:150])
+          (out/'result.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: muscle-primary-rnaseq-eligibility-20261130h
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
