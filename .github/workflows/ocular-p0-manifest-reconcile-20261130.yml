@@ -1,0 +1,128 @@
+name: Ocular P0 manifest reconciliation and distinct FASTQ pair
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/ocular-p0-manifest-reconcile-20261130.yml'
+permissions:
+  contents: read
+jobs:
+  fastq:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify second eligible paired run against ENA MD5 and read synchronization
+        run: |
+          python -u - <<'PY'
+          import collections,csv,gzip,hashlib,io,itertools,json,os,pathlib,re,tempfile,urllib.parse,urllib.request
+          out=pathlib.Path("evidence");out.mkdir(exist_ok=True)
+          accession="PRJNA1243143"
+          report={"task_id":"OCU-RAW-02R","run_id":os.environ["GITHUB_RUN_ID"],"commit":os.environ["GITHUB_SHA"],"accession":accession,"scientific_status":"HOLD_FULL_COHORT_INTEGRITY_AND_DONOR_INDEPENDENCE","files":[]}
+          cap=1100000000
+          def download(url,path,size,md5):
+              if not url.startswith("https://ftp.sra.ebi.ac.uk/"): raise ValueError("non-ENA source")
+              a,b=hashlib.md5(),hashlib.sha256();n=0
+              with urllib.request.urlopen(urllib.request.Request(url,headers={"User-Agent":"ocular-public-fastq-qc/1.0"}),timeout=90) as f,open(path,"wb") as o:
+                  while chunk:=f.read(1024*1024):
+                      n+=len(chunk)
+                      if n>size or n>cap: raise ValueError("download cap exceeded")
+                      a.update(chunk);b.update(chunk);o.write(chunk)
+              if n!=size or a.hexdigest()!=md5: raise ValueError("source byte or MD5 mismatch")
+              return {"bytes":n,"md5":a.hexdigest(),"sha256":b.hexdigest()}
+          def read_records(f):
+              while True:
+                  h=f.readline()
+                  if not h: return
+                  s,p,q=(f.readline() for _ in range(3))
+                  if not all(x.endswith(b"\n") for x in (h,s,p,q)) or not h.startswith(b"@") or not p.startswith(b"+"): raise ValueError("FASTQ record framing")
+                  seq=s.rstrip(b"\r\n");qual=q.rstrip(b"\r\n")
+                  if not seq or len(seq)!=len(qual) or seq.translate(None,b"ACGTNacgtn") or min(qual)<33 or max(qual)>126: raise ValueError("FASTQ sequence or quality")
+                  yield re.sub(rb"/[12]$",b"",h[1:].split()[0]),len(seq)
+          assert list(read_records(io.BytesIO(b"@read/1\nAC\n+\nII\n")))==[(b"read",2)]
+          try:
+              fields="run_accession,library_layout,fastq_ftp,fastq_md5,fastq_bytes,read_count"
+              url="https://www.ebi.ac.uk/ena/portal/api/filereport?"+urllib.parse.urlencode({"accession":accession,"result":"read_run","fields":fields,"format":"tsv","download":"false"})
+              with urllib.request.urlopen(url,timeout=60) as f: raw=f.read(2000001)
+              if len(raw)>2000000: raise ValueError("manifest cap")
+              rows=list(csv.DictReader(io.StringIO(raw.decode()),delimiter="\t"))
+              report["manifest"]={"sha256":hashlib.sha256(raw).hexdigest(),"rows":len(rows),"url":url}
+              prior_hash="c9629ecf3e94ddcb8f47fd5f027b1a52124c14b43af9fbc3922f92a03cdedb11"
+              report["historical_manifest_sha256"]=prior_hash
+              report["historical_manifest_equivalence"]="EXACT" if hashlib.sha256(raw).hexdigest()==prior_hash else "HOLD_HISTORICAL_BYTES_UNAVAILABLE"
+              def canonical(records):
+                  if any(set(x)!=set(fields.split(",")) or any(v is None for v in x.values()) for x in records): raise ValueError("manifest schema")
+                  return json.dumps(sorted(records,key=lambda x:x["run_accession"]),sort_keys=True,separators=(",",":")).encode()
+              with urllib.request.urlopen(url,timeout=60) as f: raw2=f.read(2000001)
+              if len(raw2)>2000000: raise ValueError("manifest cap")
+              rows2=list(csv.DictReader(io.StringIO(raw2.decode()),delimiter="\t"))
+              canon=canonical(rows)
+              report["manifest"]["second_raw_sha256"]=hashlib.sha256(raw2).hexdigest()
+              report["manifest"]["canonical_sha256"]=hashlib.sha256(canon).hexdigest()
+              if canon!=canonical(rows2): raise ValueError("current manifest row-level instability")
+              (out/"public-manifest.json").write_bytes(canon)
+              report["manifest"]["current_repeat_row_parity"]=True
+              if len(rows)!=46 or len({r["run_accession"] for r in rows})!=46: raise ValueError("prior 46-run denominator drift")
+              eligible=[]
+              declared_sizes=[]
+              reject=collections.Counter()
+              report["library_layout_counts"]=dict(collections.Counter(r["library_layout"] for r in rows))
+              for r in rows:
+                  paths=r["fastq_ftp"].split(";"); hashes=r["fastq_md5"].split(";"); sizes=r["fastq_bytes"].split(";")
+                  if r["library_layout"]!="PAIRED" or not(len(paths)==len(hashes)==len(sizes)==2):
+                      reject["not_two_file_paired_layout"]+=1; continue
+                  if not all(re.fullmatch(r"[0-9a-f]{32}",h) for h in hashes) or not all(s.isdigit() and int(s)>0 for s in sizes):
+                      reject["invalid_md5_or_size"]+=1; continue
+                  sizes=list(map(int,sizes))
+                  if not all(p.startswith("ftp.sra.ebi.ac.uk/") for p in paths):
+                      reject["non_ena_path"]+=1; continue
+                  declared_sizes.append(sum(sizes))
+                  if sum(sizes)>cap: reject["over_cap"]+=1
+                  if sum(sizes)<=cap: eligible.append((sum(sizes),r["run_accession"],paths,hashes,sizes,r["read_count"]))
+              report["eligible_paired_runs"]=len(eligible)
+              report["eligibility_rejections"]=dict(reject)
+              report["min_declared_paired_bytes"]=min(declared_sizes) if declared_sizes else None
+              report["transfer_cap_bytes"]=cap
+              if len(eligible)!=2 or min(eligible)[1]!="SRR32897719": raise ValueError("prior eligibility or selected run changed")
+              previous=min(eligible)
+              if previous[3]!=["60dcdba73a58a06e11b588ae5864309c","74fef6364eb0832c79fc57c4f55bcfec"] or previous[4]!=[489867574,564583446] or previous[5]!="29269548": raise ValueError("previous verified run metadata drift")
+              report["prior_verified_row_md5_size_count_match"]=True
+              total,run,paths,hashes,sizes,declared=sorted(eligible)[1]
+              direct_url="https://www.ebi.ac.uk/ena/portal/api/filereport?"+urllib.parse.urlencode({"accession":run,"result":"read_run","fields":fields,"format":"tsv","download":"false"})
+              with urllib.request.urlopen(direct_url,timeout=60) as f: direct=f.read(2000001)
+              if len(direct)>2000000: raise ValueError("direct run manifest cap")
+              direct_rows=list(csv.DictReader(io.StringIO(direct.decode()),delimiter="\t"))
+              if len(direct_rows)!=1 or canonical(direct_rows)!=canonical([r for r in rows if r["run_accession"]==run]): raise ValueError("direct run metadata mismatch")
+              report["direct_run_manifest_sha256"]=hashlib.sha256(direct).hexdigest()
+              report["direct_run_row_match"]=True
+              report["prior_verified_run"]="SRR32897719"
+              report["prior_run_id"]=46285986893
+              report["selected_run"]=run
+              report["selection"]="second smallest combined declared compressed size, excluding prior verified run; no outcome-based selection"
+              report["declared_read_count"]=declared
+              with tempfile.TemporaryDirectory() as tmp:
+                  p=[pathlib.Path(tmp)/("mate"+str(i)+".fastq.gz") for i in (1,2)]
+                  for i in range(2): report["files"].append(download("https://"+paths[i],p[i],sizes[i],hashes[i]))
+                  n=0; bases=[0,0]; sentinel=object()
+                  with gzip.open(p[0],"rb") as a,gzip.open(p[1],"rb") as b:
+                      for x,y in itertools.zip_longest(read_records(a),read_records(b),fillvalue=sentinel):
+                          if x is sentinel or y is sentinel or x[0]!=y[0]: raise ValueError("mate synchronization")
+                          n+=1;bases[0]+=x[1];bases[1]+=y[1]
+                  if n==0 or not declared.isdigit() or int(declared)!=n: raise ValueError("empty FASTQ or ENA pair count mismatch")
+                  report.update(paired_records=n,bases_per_mate=bases,declared_read_count_relation="equals_pairs" if declared.isdigit() and int(declared)==n else "equals_reads" if declared.isdigit() and int(declared)==2*n else "unresolved",technical_status="TECHNICAL_PASS_PAIRED_FASTQ_PILOT")
+          except Exception as e:
+              report.update(technical_status="HOLD_SOURCE_OR_FASTQ_QC",error_type=type(e).__name__,error_reason=str(e)[:160])
+          report["limits"]="Independent current-snapshot second distinct bounded public run; historical manifest equivalence stays HOLD unless raw hashes agree; not all 46 or proof of donor independence; raw reads never uploaded, no expression, phenotype, or causal inference."
+          (out/"fastq.json").write_text(json.dumps(report,indent=2,sort_keys=True))
+          print(json.dumps(report,indent=2,sort_keys=True))
+          if report["technical_status"]!="TECHNICAL_PASS_PAIRED_FASTQ_PILOT": raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ocular-p0-manifest-reconcile
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
