@@ -1,0 +1,67 @@
+name: "Ocular: biological replicate metadata validity and crossing"
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/ocular-explicit-replicate-structure-20261130f.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET,math,zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':"OCU-DESIGN-10",'prior_run':46297799832,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap=8_000_000):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}),timeout=60) as f:b=f.read(cap+1)
+              if len(b)>cap:raise ValueError('transfer cap')
+              report['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return b
+          def norm(v):return re.sub(r'[^a-z0-9]','',str(v or '').lower())
+          def ena(project,fields):
+              u='https://www.ebi.ac.uk/ena/portal/api/filereport?'+urllib.parse.urlencode({'accession':project,'result':'read_run','fields':fields,'format':'tsv','download':'false'})
+              r=csv.DictReader(io.StringIO(get(u,'ena_'+project,4_000_000).decode()),delimiter='\t')
+              if not set(fields.split(','))<=set(r.fieldnames or []):raise ValueError('manifest schema')
+              rows=list(r)
+              if not rows or len(rows)>150 or len({x['run_accession'] for x in rows})!=len(rows):raise ValueError('manifest cardinality')
+              return rows
+          
+          try:
+              r=ena('PRJNA1243143','run_accession,sample_accession,experiment_accession,library_layout,library_strategy')
+              if len(r)!=46 or len({x['sample_accession'] for x in r})!=46:raise ValueError('cohort')
+              keys={'replicate':{'biologicalreplicate'},'strain':{'cellline','strain','cellstrain'},'tissue':{'tissue'},'treatment':{'treatment'}}
+              data=[];missing={'','na','unknown','notprovided','notapplicable','missing','notspecified','notcollected','restrictedaccess'}
+              for i,row in enumerate(r):
+                  x=ET.fromstring(get('https://www.ebi.ac.uk/ena/browser/api/xml/'+row['sample_accession'],'sample_'+str(i),1_000_000));ss=x.findall('.//SAMPLE')
+                  if len(ss)!=1:raise ValueError('sample cardinality')
+                  s=ss[0];ids={s.attrib.get('accession')}|{n.text for n in s.iter() if n.tag in ('PRIMARY_ID','EXTERNAL_ID','SECONDARY_ID')}
+                  if row['sample_accession'] not in ids:raise ValueError('sample identity')
+                  a=C.defaultdict(set)
+                  for at in s.iter('SAMPLE_ATTRIBUTE'):
+                      k=norm(at.findtext('TAG'));v=(at.findtext('VALUE') or '').strip()
+                      if norm(v) not in missing:a[k].add(v)
+                  data.append({g:{v for k in ks for v in a.get(k,set())} for g,ks in keys.items()})
+              report['coverage']={g:{'explicit':sum(len(x[g])==1 for x in data),'distinct':len({next(iter(x[g])) for x in data if len(x[g])==1}),'missing':sum(not x[g] for x in data)} for g in keys}
+              cross=C.defaultdict(C.Counter)
+              for x in data:
+                  if all(len(x[g])==1 for g in keys):cross[tuple(next(iter(x[g])) for g in ('replicate','strain','tissue'))][next(iter(x['treatment']))]+=1
+              report['crossing']={'complete_groups':len(cross),'exact_two_treatment_singletons':sum(len(v)==2 and set(v.values())=={1} for v in cross.values()),'multiple_treatments':sum(len(v)>1 for v in cross.values()),'group_size_histogram':dict(C.Counter(sum(v.values()) for v in cross.values()))}
+              report['technical_status']='TECHNICAL_PASS_REPLICATE_FIELD_AUDIT'
+              report['limits']='Biological replicate label not automatically a person or independent donor. No timepoint inference, no model fit.'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:150])
+          (out/'result.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ocular-explicit-replicate-structure-20261130f
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
