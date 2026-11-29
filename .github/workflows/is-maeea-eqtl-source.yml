@@ -1,0 +1,75 @@
+name: IS MAEEA East Asian eQTL source inventory
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/is-maeea-eqtl-source.yml'
+permissions:
+  contents: read
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Verify Zenodo versions and public aggregate file inventory
+        run: |
+          python - <<'PY'
+          import hashlib,json,re,time,urllib.request,urllib.parse
+          from pathlib import Path
+          root=Path("maeea_audit");root.mkdir()
+          ids=(21296030,17190663)
+          rows=[]
+          for rid in ids:
+              url=f"https://zenodo.org/api/records/{rid}"
+              row={"id":rid,"url":url,"status":"HOLD"}
+              try:
+                  req=urllib.request.Request(url,headers={"Accept":"application/json","User-Agent":"IS-research-metadata-audit/1.0"})
+                  with urllib.request.urlopen(req,timeout=45) as r:
+                      raw=r.read(2000001)
+                      assert len(raw)<=2000000,"metadata cap"
+                  obj=json.loads(raw)
+                  assert str(obj["id"])==str(rid),"record ID mismatch"
+                  meta=obj["metadata"]
+                  title=meta["title"]
+                  assert "snp" in title.lower() and "east asian" in title.lower()
+                  files=[]
+                  for f in obj.get("files",[]):
+                      key=f["key"];size=f["size"]
+                      assert isinstance(size,int) and size>=0
+                      assert isinstance(key,str) and key
+                      files.append({"key":key,"size":size,"checksum":f.get("checksum"),
+                        "chromosome10_name_hint":bool(re.search(r"(?i)(?:^|[^a-z0-9])(?:chr|chromosome)[_.-]?10(?:[^0-9]|$)",key)),
+                        "index_name_hint":key.lower().endswith((".tbi",".csi")),
+                        "maeea_name_hint":"maeea" in key.lower()})
+                  assert len({f["key"] for f in files})==len(files),"duplicate filenames"
+                  related=[{"identifier":x.get("identifier"),"relation":x.get("relation"),"scheme":x.get("scheme")} for x in meta.get("related_identifiers",[])]
+                  row.update(status="RECORD_METADATA_READ",sha256=hashlib.sha256(raw).hexdigest(),
+                    doi=meta.get("doi") or obj.get("doi"),conceptrecid=obj.get("conceptrecid"),
+                    title=title,version=meta.get("version"),publication_date=meta.get("publication_date"),
+                    access_right=meta.get("access_right"),license=meta.get("license"),
+                    related_identifiers=related,files=files,total_file_bytes=sum(f["size"] for f in files),
+                    files_listed=len(files))
+              except Exception as exc:row["error"]=str(exc)[:300]
+              rows.append(row);time.sleep(1)
+          a,b=rows
+          concepts=[r.get("conceptrecid") for r in rows]
+          same=all(concepts) and str(concepts[0])==str(concepts[1])
+          result={"status":"SOURCE_METADATA_ONLY","scientific_validation":False,
+            "paper_doi":"10.1093/nsr/nwag566","reported_maeea_n":2024,"reported_chinese_n":1005,
+            "literature_provenance":"Published abstract; not sample-level verification.",
+            "records":rows,"same_concept_record":bool(same) if all(concepts) else None,
+            "fixed_region_GRCh38":"10:35333363-36333363",
+            "fixed_gene_count":9,"original_qtl_cells":27,"original_fixed192_unchanged":True,
+            "formal_coloc":0,"regional_data_status":"HOLD_NOT_DOWNLOADED",
+            "limits":["Metadata-only requests; no full archives, genotypes or individual-level records downloaded.",
+                      "Filename hints do not establish regional range access, schema, complete nominal coverage, build or effect scale.",
+                      "Same or different concept record does not establish sample independence.",
+                      "Whole blood is not artery or brain; ancestry matching alone is not tissue matching.",
+                      "No new association, causal claim, or formal colocalization."]}
+          (root/"report.json").write_text(json.dumps(result,indent=2,allow_nan=False)+"\n")
+          print(json.dumps(result,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-maeea-eqtl-source-inventory
+          path: maeea_audit/report.json
+          if-no-files-found: error
