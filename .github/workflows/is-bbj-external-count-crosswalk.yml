@@ -1,0 +1,71 @@
+name: IS BBJ external count crosswalk
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/is-bbj-external-count-crosswalk.yml'
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: python -m pip install 'openpyxl==3.1.5'
+      - name: Compare pinned GIGASTROKE workbook to separately reported BBJ counts
+        run: |
+          python - <<'PY'
+          import csv, hashlib, io, json, urllib.request
+          from pathlib import Path
+          from openpyxl import load_workbook
+          url="https://static-content.springer.com/esm/art%3A10.1038%2Fs41586-022-05165-3/MediaObjects/41586_2022_5165_MOESM4_ESM.xlsx"
+          sha="7c688f864c73ec2e9624bde9f53ac48a9880a6a08e59f5e1266690e243618ba4"
+          # Transcription from the dated preprint Supplementary Methods, not from the final abstract.
+          # The final journal citation establishes publication lineage, not equivalence of cohorts.
+          source="https://www.medrxiv.org/content/10.1101/2024.06.17.24309034v1.full"
+          final="https://pubmed.ncbi.nlm.nih.gov/40135360/"
+          bbj1={"AIS":17621,"LAS":981,"CES":608,"SVS":3108,"controls":162317}
+          bbj2={"AIS":1470,"LAS":268,"CES":122,"SVS":508,"controls":40459}
+          expected={"AIS":17651,"LAS":1331,"CES":758,"SVS":4915,"controls":159610}
+          with urllib.request.urlopen(url,timeout=45) as response:
+              raw=response.read(756911)
+          assert len(raw)==756910 and hashlib.sha256(raw).hexdigest()==sha
+          wb=load_workbook(io.BytesIO(raw),read_only=True,data_only=True)
+          ws=wb["Suppl.Table1"]
+          def norm(v):return " ".join(str(v if v is not None else "").split())
+          assert norm(ws.cell(62,2).value)=="BIOBANK_JAPAN*"
+          columns={"AIS":11,"LAS":14,"CES":12,"SVS":13,"controls":16}
+          assert [norm(ws.cell(4,c).value) for c in columns.values()]==["AIS","LAS","CES","SVS","Controls"]
+          actual={k:int(norm(ws.cell(62,c).value).replace(",","")) for k,c in columns.items()}
+          assert actual==expected
+          rows=[]
+          for k in columns:
+              a,b,c=actual[k],bbj1[k],bbj2[k]
+              rows.append({"phenotype":k,"gigastroke":a,"bbj1":b,"bbj2":c,
+                           "delta_bbj1":a-b,"delta_bbj2":a-c,"delta_simple_sum":a-b-c})
+          matches={k:sum(x[k]==0 for x in rows) for k in ("delta_bbj1","delta_bbj2","delta_simple_sum")}
+          assert matches==dict.fromkeys(matches,0)
+          result={"status":"COUNT_CROSSWALK_PASS","scientific_validation":False,
+                  "cohort_identity":"HOLD","effect_scale":"HOLD","independence":"HOLD",
+                  "source_workbook":url,"workbook_sha256":sha,"workbook_row":62,
+                  "external_preprint":source,"external_final_article":final,
+                  "external_counts_provenance":"manual transcription of versioned preprint Supplementary Methods; external text not fetched by this workflow",
+                  "exact_count_matches_out_of_five":matches,"rows":rows,
+                  "limits":["Count disagreement does not establish different participants or non-overlap.",
+                            "Simple sum is a diagnostic only; no pooled dataset is inferred.",
+                            "External PRS training/testing regression is not a certified GIGASTROKE subtype GWAS model.",
+                            "No new association, no change to fixed 192 family, no scientific promotion."]}
+          Path("bbj_external_count_crosswalk.json").write_text(json.dumps(result,indent=2)+"\n")
+          with open("bbj_external_count_crosswalk.tsv","w",newline="") as f:
+              writer=csv.DictWriter(f,fieldnames=list(rows[0]),delimiter="\t")
+              writer.writeheader()
+              writer.writerows(rows)
+          print(json.dumps(result,indent=2))
+          wb.close()
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-bbj-external-count-crosswalk
+          path: |
+            bbj_external_count_crosswalk.json
+            bbj_external_count_crosswalk.tsv
+          if-no-files-found: error
