@@ -1,0 +1,96 @@
+name: IS frozen PR integration feasibility audit
+on:
+  push:
+    branches: [research/is-integration-conflict-audit-20261130]
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 243d2c7ae2ba412f6d9a94a8d59334f01b94f59f
+          persist-credentials: false
+      - name: Check frozen PR file inventory and stage isolated workflows locally
+        run: |
+          python3 - <<'PY'
+          import base64,csv,hashlib,io,json,re,subprocess,zipfile
+          from collections import defaultdict
+          from pathlib import Path,PurePosixPath
+          repo='repos/kimtk94/IS_Analysis_V3'
+          base='243d2c7ae2ba412f6d9a94a8d59334f01b94f59f'
+          def gh(path):return subprocess.check_output(['gh','api',repo+'/'+path],timeout=50)
+          def get(path):return json.loads(gh(path))
+          def git(*args):return subprocess.check_output(['git',*args],text=True,timeout=45).strip()
+          assert git('rev-parse','HEAD')==base and not git('status','--porcelain')
+          tracked=set(git('ls-files').splitlines())
+          b=gh('actions/artifacts/15320904508/zip')
+          assert hashlib.sha256(b).hexdigest()=='0e751b169d008f6fbb85181a01321bea83f6411a2e3e37d97e2dee35fa2d8c54'
+          with zipfile.ZipFile(io.BytesIO(b)) as z:
+              assert z.getinfo('pr-inventory.tsv').file_size<1000000
+              pins=list(csv.DictReader(io.StringIO(z.read('pr-inventory.tsv').decode()),delimiter='\t'))
+          assert len(pins)==36 and len({p['pr'] for p in pins})==36
+          files={}; by_path=defaultdict(list); meta={}
+          for pin in pins:
+              n=int(pin['pr']); p=get('pulls/'+str(n))
+              assert p['head']['sha']==pin['head'],f'PR {n} head drift'
+              assert p['state']=='open' and p['title'].startswith('IS:')
+              count=p['changed_files']; assert 0<count<=3000
+              rr=[]
+              for page in range(1,(count+99)//100+1):
+                  rr+=get(f'pulls/{n}/files?per_page=100&page={page}')
+              assert len(rr)==count and len({r['filename'] for r in rr})==count
+              for r in rr:
+                  path=r['filename']; q=PurePosixPath(path)
+                  assert not q.is_absolute() and '..' not in q.parts and '.git' not in q.parts
+                  by_path[path].append(n)
+                  if r.get('previous_filename'):by_path[r['previous_filename']].append(n)
+              files[n]=rr; meta[n]={'head':pin['head'],'exact_head_success':pin['exact_head_success']=='True','draft':p['draft'],'changed_files':count}
+          collision={k:sorted(set(v)) for k,v in by_path.items() if len(set(v))>1}
+          candidates=[]; inventory=[]
+          for n,rr in files.items():
+              reasons=[]
+              if not meta[n]['exact_head_success']:reasons.append('HEAD_CI_NOT_CONFIRMED')
+              if meta[n]['draft']:reasons.append('DRAFT')
+              if any(r['filename'] in collision or r.get('previous_filename') in collision for r in rr):reasons.append('SHARED_CHANGED_PATH')
+              if any(r['status']!='added' or r['filename'] in tracked for r in rr):reasons.append('NOT_ISOLATED_NEW_PATH')
+              if any(not re.fullmatch(r'\.github/workflows/[^/]+\.ya?ml',r['filename']) for r in rr):reasons.append('NOT_WORKFLOW_ONLY')
+              if not reasons:candidates.append(n)
+              inventory.append({'pr':n,**meta[n],'disposition':'LOCAL_STAGE_CANDIDATE' if not reasons else 'REVIEW_REQUIRED','reasons':';'.join(reasons)})
+          staged=[]; deps=[]
+          for n in candidates:
+              for r in files[n]:
+                  blob=get('git/blobs/'+r['sha'])
+                  assert blob['encoding']=='base64' and blob['size']<1000000
+                  raw=base64.b64decode(blob['content'])
+                  actual=hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest()
+                  assert actual==r['sha'] and len(raw)==blob['size']
+                  path=Path(r['filename']); assert not path.exists() and not path.is_symlink()
+                  path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(raw)
+                  txt=raw.decode('utf-8')
+                  yaml_check=subprocess.run(['ruby','-rpsych','-e','Psych.parse_file(ARGV.fetch(0))',str(path)],capture_output=True,text=True,timeout=30)
+                  staged.append({'pr':n,'path':str(path),'blob':actual,'yaml_syntax_pass':yaml_check.returncode==0,'yaml_error':yaml_check.stderr[:500]})
+                  deps.append({'pr':n,'path':str(path),'literal_artifact_ids':sorted(set(re.findall(r'actions/artifacts/(\d+)',txt))),'literal_checkout_refs':sorted(set(re.findall(r'(?m)^\s*ref:\s*([0-9a-f]{40})\s*$',txt))),'research_branch_trigger_present':'research/' in txt})
+                  git('add','--',str(path))
+          assert set(git('diff','--cached','--name-only').splitlines())=={x['path'] for x in staged}
+          check=subprocess.run(['git','diff','--cached','--check'],capture_output=True,text=True,timeout=45)
+          tree=git('write-tree')
+          with Path('integration-inventory.tsv').open('w') as f:
+              w=csv.DictWriter(f,fieldnames=list(inventory[0]),delimiter='\t');w.writeheader();w.writerows(inventory)
+          out={'status':'LOCAL_STAGE_INTEGRATION_AUDIT_ONLY','scientific_validation':False,'base':base,'frozen_pr_count':36,'changed_path_count':len(by_path),'shared_path_count':len(collision),'shared_paths':collision,'candidate_prs':candidates,'review_required_count':36-len(candidates),'staged_workflows':staged,'literal_dependency_inventory':deps,'local_tree':tree,'git_diff_check_pass':check.returncode==0,'git_diff_check_output':(check.stdout+check.stderr)[:3000],'all_staged_yaml_syntax_pass':all(x['yaml_syntax_pass'] for x in staged),'limits':['Local index tree only, no merge commit or remote write.','Shared path is a potential conflict, not proven merge conflict.','Only non-draft exact-head successful isolated new workflow paths staged; no change to branch triggers.','Literal references are partial inventory, not full dependency resolution.','YAML syntax and whitespace checks are not workflow execution or full regression.']}
+          Path('integration-audit.json').write_text(json.dumps(out,indent=2)+'\n')
+          print(json.dumps(out,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-integration-conflict-audit
+          path: |
+            integration-inventory.tsv
+            integration-audit.json
+          if-no-files-found: error
