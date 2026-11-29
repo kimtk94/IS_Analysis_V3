@@ -1,0 +1,103 @@
+name: IS CNBrainQTL public source access audit
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/is-cnbrainqtl-public-access.yml'
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Probe publication and author-declared public landing page
+        run: |
+          python - <<'PY'
+          import urllib.request, urllib.error, urllib.parse, hashlib, json, re
+          import xml.etree.ElementTree as ET
+          from html.parser import HTMLParser
+          from pathlib import Path
+          source = "http://121.41.22.25:8080/qtl_v1/"
+          article = "https://www.ebi.ac.uk/europepmc/webservices/rest/PMC11568756/fullTextXML"
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+          opener = urllib.request.build_opener(NoRedirect)
+          def fetch(url, cap):
+              row = {"url": url}
+              try:
+                  req = urllib.request.Request(url, headers={"User-Agent":"IS-public-source-audit/1.0","Accept":"text/html, application/xml, text/xml, */*"})
+                  with opener.open(req, timeout=15) as response:
+                      data = response.read(cap+1)
+                      row.update(http_status=response.status,content_type=response.headers.get("Content-Type"),bytes_read=len(data),truncated=len(data)>cap)
+                      if len(data)>cap:
+                          return row,None
+                      row["sha256"]=hashlib.sha256(data).hexdigest()
+                      return row,data
+              except urllib.error.HTTPError as exc:
+                  row.update(http_status=exc.code,error_type="HTTPError")
+              except (OSError, ValueError) as exc:
+                  row.update(error_type=type(exc).__name__,error=str(exc)[:250])
+              return row,None
+          a, raw = fetch(article, 3000000)
+          a["article_verified"]=False
+          a["data_availability_cnbrainqtl_mentioned"]=False
+          a["data_availability_link_matches"]=[]
+          if raw is not None:
+              try:
+                  root=ET.fromstring(raw)
+                  ids={e.attrib.get("pub-id-type"):e.text for e in root.findall(".//article-id")}
+                  a["article_verified"]=ids.get("pmid")=="39362218" or ids.get("pmc") in ("11568756","PMC11568756")
+                  for sec in root.iter("sec"):
+                      title=sec.findtext("title","")
+                      if "data availability" in title.lower() or "data and code availability" in title.lower():
+                          body=" ".join(sec.itertext())
+                          a["data_availability_cnbrainqtl_mentioned"] |= "cnbrainqtl" in body.lower()
+                          for e in sec.iter("ext-link"):
+                              href=e.attrib.get("{http://www.w3.org/1999/xlink}href","")
+                              if href.startswith(source):
+                                  a["data_availability_link_matches"].append(href)
+                  for sec in root.iter("notes"):
+                      body=" ".join(sec.itertext())
+                      if "cnbrainqtl" in body.lower():
+                          a["data_availability_cnbrainqtl_mentioned"]=True
+                          for e in sec.iter("ext-link"):
+                              href=e.attrib.get("{http://www.w3.org/1999/xlink}href","")
+                              if href.startswith(source):
+                                  a["data_availability_link_matches"].append(href)
+              except ET.ParseError:
+                  a["parse_error"]="XML parse failed"
+          b, raw = fetch(source, 1000000)
+          class Inventory(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.assets=[]
+                  self.links=[]
+              def handle_starttag(self,tag,attrs):
+                  attrs=dict(attrs)
+                  value=attrs.get("src") if tag=="script" else attrs.get("href") if tag=="a" else None
+                  if value and len(value)<500:
+                      u=urllib.parse.urljoin(source,value)
+                      p=urllib.parse.urlparse(u)
+                      if p.scheme in ("http","https") and not p.query and not p.username and not p.password:
+                          (self.assets if tag=="script" else self.links).append(u)
+          if raw is not None:
+              parser=Inventory()
+              parser.feed(raw.decode("utf-8",errors="replace"))
+              b.update(script_assets=sorted(set(parser.assets))[:30],public_links=sorted(set(parser.links))[:30],nominal_text_present=bool(re.search(r"nominal",raw.decode("utf-8",errors="replace"),re.I)))
+          result={"status":"PUBLIC_LANDING_PAGE_PROBE_ONLY","scientific_validation":False,
+                  "prior_pr":599,"prior_run":46325001815,"article":a,"landing_page":b,
+                  "full_nominal_file":"HOLD","fixed_gene_count":9,"fixed_region_GRCh38":"10:35333363-36333363",
+                  "fixed192_unchanged":True,"formal_coloc":"HOLD",
+                  "limits":["One bounded GET per source; no retries, redirects, port scans, login, undocumented API guesses or individual-level requests.",
+                            "HTTP reachability or HTML links do not establish data availability or completeness.",
+                            "Failure is runner-specific, not proof of global outage.",
+                            "No external contact, association inference, or genome-build promotion."]}
+          Path("cnbrainqtl_public_access.json").write_text(json.dumps(result,indent=2,allow_nan=False)+"\n")
+          print(json.dumps(result,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-cnbrainqtl-public-access
+          path: cnbrainqtl_public_access.json
+          if-no-files-found: error
