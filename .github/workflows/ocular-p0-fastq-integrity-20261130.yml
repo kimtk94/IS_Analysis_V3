@@ -17,11 +17,11 @@ jobs:
       - name: Verify smallest eligible paired run against ENA MD5 and read synchronization
         run: |
           python -u - <<'PY'
-          import csv,gzip,hashlib,io,itertools,json,os,pathlib,re,tempfile,urllib.parse,urllib.request
+          import collections,csv,gzip,hashlib,io,itertools,json,os,pathlib,re,tempfile,urllib.parse,urllib.request
           out=pathlib.Path("evidence");out.mkdir(exist_ok=True)
           accession="PRJNA1243143"
           report={"task_id":"OCU-RAW-01","run_id":os.environ["GITHUB_RUN_ID"],"commit":os.environ["GITHUB_SHA"],"accession":accession,"scientific_status":"HOLD_FULL_COHORT_INTEGRITY_AND_DONOR_INDEPENDENCE","files":[]}
-          cap=500000000
+          cap=1100000000
           def download(url,path,size,md5):
               if not url.startswith("https://ftp.sra.ebi.ac.uk/"): raise ValueError("non-ENA source")
               a,b=hashlib.md5(),hashlib.sha256();n=0
@@ -39,7 +39,7 @@ jobs:
                   s,p,q=(f.readline() for _ in range(3))
                   if not all(x.endswith(b"\n") for x in (h,s,p,q)) or not h.startswith(b"@") or not p.startswith(b"+"): raise ValueError("FASTQ record framing")
                   seq=s.rstrip(b"\r\n");qual=q.rstrip(b"\r\n")
-                  if not seq or len(seq)!=len(qual) or any(c not in b"ACGTNacgtn" for c in seq) or min(qual)<33 or max(qual)>126: raise ValueError("FASTQ sequence or quality")
+                  if not seq or len(seq)!=len(qual) or seq.translate(None,b"ACGTNacgtn") or min(qual)<33 or max(qual)>126: raise ValueError("FASTQ sequence or quality")
                   yield re.sub(rb"/[12]$",b"",h[1:].split()[0]),len(seq)
           assert list(read_records(io.BytesIO(b"@read/1\nAC\n+\nII\n")))==[(b"read",2)]
           try:
@@ -51,15 +51,26 @@ jobs:
               report["manifest"]={"sha256":hashlib.sha256(raw).hexdigest(),"rows":len(rows),"url":url}
               if len(rows)!=46 or len({r["run_accession"] for r in rows})!=46: raise ValueError("prior 46-run denominator drift")
               eligible=[]
+              declared_sizes=[]
+              reject=collections.Counter()
+              report["library_layout_counts"]=dict(collections.Counter(r["library_layout"] for r in rows))
               for r in rows:
                   paths=r["fastq_ftp"].split(";"); hashes=r["fastq_md5"].split(";"); sizes=r["fastq_bytes"].split(";")
-                  if r["library_layout"]!="PAIRED" or not(len(paths)==len(hashes)==len(sizes)==2): continue
-                  if not all(re.fullmatch(r"[0-9a-f]{32}",h) for h in hashes) or not all(s.isdigit() and int(s)>0 for s in sizes): continue
+                  if r["library_layout"]!="PAIRED" or not(len(paths)==len(hashes)==len(sizes)==2):
+                      reject["not_two_file_paired_layout"]+=1; continue
+                  if not all(re.fullmatch(r"[0-9a-f]{32}",h) for h in hashes) or not all(s.isdigit() and int(s)>0 for s in sizes):
+                      reject["invalid_md5_or_size"]+=1; continue
                   sizes=list(map(int,sizes))
-                  if not all(p.startswith("ftp.sra.ebi.ac.uk/") for p in paths): continue
+                  if not all(p.startswith("ftp.sra.ebi.ac.uk/") for p in paths):
+                      reject["non_ena_path"]+=1; continue
+                  declared_sizes.append(sum(sizes))
+                  if sum(sizes)>cap: reject["over_cap"]+=1
                   if sum(sizes)<=cap: eligible.append((sum(sizes),r["run_accession"],paths,hashes,sizes,r["read_count"]))
               report["eligible_paired_runs"]=len(eligible)
-              if not eligible: raise ValueError("no eligible pair within 500MB")
+              report["eligibility_rejections"]=dict(reject)
+              report["min_declared_paired_bytes"]=min(declared_sizes) if declared_sizes else None
+              report["transfer_cap_bytes"]=cap
+              if not eligible: raise ValueError("no eligible pair within 1.1GB")
               total,run,paths,hashes,sizes,declared=min(eligible)
               report["selected_run"]=run
               report["selection"]="smallest combined declared compressed size, tie break run accession; no outcome-based selection"
