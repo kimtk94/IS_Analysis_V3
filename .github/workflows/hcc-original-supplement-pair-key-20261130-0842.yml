@@ -1,0 +1,81 @@
+name: hcc-original-supplement-pair-key-20261130-0842
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/hcc-original-supplement-pair-key-20261130-0842.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,math,os,pathlib,re,statistics,urllib.request,urllib.parse,zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          r={'task_id':'HCC-EXT-24','prior_run':46308825349,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap,sha=None):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0'}),timeout=90) as f:b=f.read(cap+1)
+              h=hashlib.sha256(b).hexdigest();r['sources'][label]={'bytes':len(b),'sha256':h}
+              if len(b)>cap or (sha and h!=sha):raise ValueError(label+' source contract')
+              return b
+          try:
+              r['supplement_audits']=[]
+              for pmc in ('PMC3064515','PMC3321110'):
+                  a={'pmc':pmc,'tables':[]};r['supplement_audits'].append(a)
+                  try:
+                      b=get('https://www.ebi.ac.uk/europepmc/webservices/rest/'+pmc+'/supplementaryFiles',pmc,60000000)
+                      if not zipfile.is_zipfile(io.BytesIO(b)):
+                          import xml.etree.ElementTree as ET,tarfile
+                          a['europe_pmc_nonzip']=True
+                          oa=ET.fromstring(get('https://www.ncbi.nlm.nih.gov/pmc/utils/oa/oa.fcgi?id='+pmc,pmc+'_oa_metadata',1000000))
+                          links=[x.get('href','') for x in oa.findall('.//link') if x.get('format')=='tgz']
+                          a['oa_tgz_links']=len(links)
+                          if len(links)!=1:raise ValueError('No unique public NCBI OA package; access HOLD')
+                          u=links[0].replace('ftp://ftp.ncbi.nlm.nih.gov/','https://ftp.ncbi.nlm.nih.gov/',1)
+                          if not u.startswith('https://ftp.ncbi.nlm.nih.gov/pub/pmc/'):raise ValueError('unexpected OA host or path')
+                          raw=get(u,pmc+'_oa_package',60000000)
+                          buf=io.BytesIO();total=0
+                          with tarfile.open(fileobj=io.BytesIO(raw),mode='r:gz') as tar,zipfile.ZipFile(buf,'w',compression=zipfile.ZIP_DEFLATED) as dest:
+                              for member in tar:
+                                  if not member.isfile() or member.size>15000000:continue
+                                  ext=pathlib.PurePosixPath(member.name).suffix.lower()
+                                  if ext not in ('.txt','.tsv','.csv','.xml','.xlsx','.nxml'):continue
+                                  total+=member.size
+                                  if total>60000000:raise ValueError('OA decompressed selection cap')
+                                  stream=tar.extractfile(member)
+                                  if stream is not None:dest.writestr(member.name,stream.read())
+                          b=buf.getvalue()
+                          a['fallback']='NCBI_OA_PUBLIC_PACKAGE'
+                      with zipfile.ZipFile(io.BytesIO(b)) as z:
+                          members=[x for x in z.infolist() if not x.is_dir() and x.file_size<=15000000]
+                          a['member_count']=len(members)
+                          for f in members:
+                              ext=pathlib.PurePosixPath(f.filename).suffix.lower()
+                              if ext not in ('.txt','.tsv','.csv','.xml','.xlsx','.nxml'):continue
+                              raw=z.read(f);text=raw.decode(errors='replace') if ext!='.xlsx' else ''
+                              if ext=='.xlsx':
+                                  with zipfile.ZipFile(io.BytesIO(raw)) as x:
+                                      text=' '.join(x.read(m).decode(errors='replace') for m in x.infolist() if m.filename.endswith('.xml') and m.file_size<10000000)
+                              stems=C.defaultdict(set)
+                              for m in re.finditer(r'\b((?:LCS-[0-9]+|X[0-9]+-[0-9]+))([AB])\b',text):stems[m[1]].add(m[2])
+                              a['tables'].append({'file':pathlib.PurePosixPath(f.filename).name,'sha256':hashlib.sha256(raw).hexdigest(),'candidate_stems':len(stems),'both_suffixes':sum(v=={'A','B'} for v in stems.values()),'explicit_patient_tissue_terms':bool(re.search(r'patient.{0,120}tissue|tissue.{0,120}patient',text,re.I))})
+                          a['parsed']=True
+                  except Exception as e:a['error']=type(e).__name__+': '+str(e)[:100]
+              r['technical_status']='TECHNICAL_PASS_SUPPLEMENT_PAIR_KEY_SEARCH' if any(a.get('parsed') for a in r['supplement_audits']) else 'HOLD_SUPPLEMENT_ACCESS'
+              r['limits']='Search original article supplementary tables for explicit candidate code pairs; lexical matches not patient linkage. No inferred pairing, no DE.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:160])
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hcc-original-supplement-pair-key-20261130-0842
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
