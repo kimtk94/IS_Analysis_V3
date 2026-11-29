@@ -1,0 +1,79 @@
+name: "Oral: official series and primary preprocessing provenance"
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/oral-gse198315-primary-preprocessing-20261130l.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET,math,zipfile,subprocess,statistics
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':"ORAL-EXT-17",'prior_run':46301614367,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap=8_000_000):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}),timeout=90) as f:b=f.read(cap+1)
+              if len(b)>cap:raise ValueError('transfer cap')
+              report['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return b
+          def pin(url,label,sha,cap=8_000_000):
+              b=get(url,label,cap)
+              if hashlib.sha256(b).hexdigest()!=sha:raise ValueError(label+' drift')
+              return b
+          def artifact(aid,digest):
+              p=pathlib.Path(str(aid)+'.zip')
+              subprocess.run(['curl','-fLsS','--max-time','90','--max-filesize','4000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/'+str(aid)+'/zip','-o',str(p)],check=True)
+              b=p.read_bytes()
+              if hashlib.sha256(b).hexdigest()!=digest:raise ValueError('artifact digest')
+              report['sources'][str(aid)]={'sha256':digest,'bytes':len(b)}
+              return b
+          def norm(v):return re.sub('[^a-z0-9]','',str(v or '').lower())
+          
+          try:
+              base='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE198nnn/GSE198315/'
+              b=pin(base+'matrix/GSE198315_series_matrix.txt.gz','matrix','0c1fc954d1abc4d942a2e1facb8dc0c32f8bfbc5268db377d0b51e6ce1086339')
+              rr=[next(csv.reader([l],delimiter='\t')) for l in gzip.decompress(b).decode().splitlines() if l.startswith(('!Series_','!Sample_'))]
+              ids=next(r[1:] for r in rr if r[0]=='!Sample_geo_accession')
+              if len(ids)!=36:raise ValueError('cohort')
+              terms=r'\b(?:Cell Ranger|CellRanger|Seurat|SCTransform|NormalizeData|normaliz(?:ation|ed)|imput(?:ation|ed)|MAGIC|scran|log.normaliz(?:ation|ed)|UMI|raw counts|count matrix|corrected counts|batch correction|Harmony|integrat(?:ion|ed)|SoupX|cell type|annotation)\b'
+              report['geo_processing_terms']=sorted(set(v for r in rr if r[0]=='!Sample_data_processing' for text in r[1:] for v in re.findall(terms,text,re.I)))
+              pmids={v for r in rr if r[0]=='!Series_pubmed_id' for v in r[1:] if re.fullmatch(r'[0-9]+',v)}
+              report['pmids']=sorted(pmids);report['papers']=[]
+              for pmid in sorted(pmids):
+                  q=urllib.parse.urlencode({'query':'EXT_ID:'+pmid+' AND SRC:MED','format':'json','resultType':'core'})
+                  d=json.loads(get('https://www.ebi.ac.uk/europepmc/webservices/rest/search?'+q,'pmid_'+pmid,2_000_000))
+                  hits=[v for v in d.get('resultList',{}).get('result',[]) if str(v.get('pmid'))==pmid]
+                  if len(hits)!=1:raise ValueError('paper identity')
+                  pc=hits[0].get('pmcid');rec={'pmid':pmid,'pmcid':pc,'sections':[]}
+                  if pc and re.fullmatch(r'PMC[0-9]+',pc):
+                      try:
+                          b=get('https://www.ebi.ac.uk/europepmc/webservices/rest/'+pc+'/fullTextXML','article_'+pmid,16_000_000);x=ET.fromstring(b)
+                          rec['accession_present']=b'GSE198315' in b
+                          for s in x.iter('sec'):
+                              title=' '.join(s.find('title').itertext()) if s.find('title') is not None else ''
+                              if not re.search(r'process|sequenc|single.cell|analysis|methods|annotation|data availability',title,re.I):continue
+                              t=' '.join(' '.join(p.itertext()) for p in s.findall('p'))
+                              if t:rec['sections'].append({'title':title[:100],'terms':sorted(set(re.findall(terms,t,re.I)))})
+                      except Exception as e:rec['error']=type(e).__name__
+                  report['papers'].append(rec)
+              report['sra_relations']=sum('SRA' in v.upper() or 'PRJNA' in v.upper() for r in rr if r[0]=='!Series_relation' for v in r[1:])
+              report['technical_status']='TECHNICAL_PASS_PRIMARY_PREPROCESSING_INVENTORY'
+              report['limits']='Keyword provenance audit, not proof of exact file transformation or integer counts. No new fit.'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:150])
+          (out/'result.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-gse198315-primary-preprocessing-20261130l
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
