@@ -1,0 +1,63 @@
+name: Oral Quah Seurat bounded resource preflight
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/oral-quah-seurat-resource-preflight-20261130.yml']
+permissions:
+  contents: read
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import hashlib,json,os,pathlib,re,shutil,struct,urllib.request,urllib.parse,zlib
+          out=pathlib.Path('evidence');out.mkdir()
+          url='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE188nnn/GSE188737/suppl/GSE188737_hnscc_seu.RData.gz'
+          report={'task_id':'ORAL-PB-05','run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'prior_run':46291699412,'scientific_status':'HOLD_COUNTS_AND_PSEUDOBULK','sources':{}}
+          def req(method,span=None):
+              headers={'Accept-Encoding':'identity','User-Agent':'oral-seurat-preflight/1.0'}
+              if span:headers['Range']=f'bytes={span[0]}-{span[1]}'
+              return urllib.request.urlopen(urllib.request.Request(url,headers=headers,method=method),timeout=45)
+          def bounded(a,b,total):
+              with req('GET',(a,b)) as f:
+                  if f.status!=206 or f.headers.get('Content-Range')!=f'bytes {a}-{b}/{total}' or urllib.parse.urlsplit(f.geturl()).hostname!='ftp.ncbi.nlm.nih.gov':raise ValueError('range contract')
+                  raw=f.read(b-a+2)
+              if len(raw)!=b-a+1:raise ValueError('range length')
+              return raw
+          try:
+              with req('HEAD') as f:
+                  if urllib.parse.urlsplit(f.geturl()).hostname!='ftp.ncbi.nlm.nih.gov':raise ValueError('source host')
+                  n=int(f.headers['Content-Length'])
+                  report['sources']['head']={'compressed_bytes':n,'etag':f.headers.get('ETag'),'last_modified':f.headers.get('Last-Modified'),'accept_ranges':f.headers.get('Accept-Ranges')}
+              if n<65536:raise ValueError('unexpected file size')
+              first=bounded(0,65535,n);last=bounded(n-8,n-1,n)
+              if first[:3]!=b'\x1f\x8b\x08':raise ValueError('gzip magic')
+              crc,isize=struct.unpack('<II',last)
+              # ISIZE is modulo 2^32 and only for final gzip member, not total size.
+              dec=zlib.decompressobj(31).decompress(first,262144)
+              report['sources']['prefix']={'sha256':hashlib.sha256(first).hexdigest(),'decompressed_prefix_bytes':len(dec),'r_serialization_magic':dec[:5].hex()}
+              report['sources']['trailer']={'sha256':hashlib.sha256(last).hexdigest(),'crc32':f'{crc:08x}','isize_mod_2_32':isize}
+              mem={}
+              for line in pathlib.Path('/proc/meminfo').read_text().splitlines():
+                  m=re.fullmatch(r'(MemTotal|MemAvailable):\s+(\d+) kB',line)
+                  if m:mem[m[1]]=int(m[2])*1024
+              cg=pathlib.Path('/sys/fs/cgroup/memory.max')
+              report['runner']={'memory_bytes':mem,'cgroup_memory_max':cg.read_text().strip() if cg.exists() else None,'free_disk_bytes':shutil.disk_usage('.').free}
+              report['technical_status']='TECHNICAL_PASS_RESOURCE_METADATA_ONLY'
+          except Exception as e:report.update(technical_status='HOLD_SOURCE_OR_RANGE',error_type=type(e).__name__,reason=str(e)[:160])
+          report['limits']='No full file transfer or counts inspection. Gzip trailer ISIZE is modulo 2^32 and applies only to last member, not a certified decompressed size or Seurat memory estimate. No automatic cap increases, no patient data.'
+          (out/'preflight.json').write_text(json.dumps(report,indent=2))
+          print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-quah-seurat-resource-preflight
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
