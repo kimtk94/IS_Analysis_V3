@@ -1,0 +1,73 @@
+name: IS EAS replication source eligibility
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/is-eas-replication-source-eligibility.yml'
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - run: python -m pip install 'openpyxl==3.1.5'
+      - name: Check source cohort labels and Taiwan LAA Catalog availability
+        run: |
+          python - <<'PY'
+          import hashlib, io, json, urllib.request
+          from pathlib import Path
+          from openpyxl import load_workbook
+          url="https://static-content.springer.com/esm/art%3A10.1038%2Fs41586-022-05165-3/MediaObjects/41586_2022_5165_MOESM4_ESM.xlsx"
+          expected="7c688f864c73ec2e9624bde9f53ac48a9880a6a08e59f5e1266690e243618ba4"
+          def get(url,cap):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={"Accept":"application/json, */*"}),timeout=45) as f:
+                  data=f.read(cap+1)
+              if len(data)>cap:raise ValueError("source exceeds cap")
+              return data
+          def norm(v):return " ".join(str(v if v is not None else "").split())
+          raw=get(url,756910)
+          assert len(raw)==756910 and hashlib.sha256(raw).hexdigest()==expected
+          wb=load_workbook(io.BytesIO(raw),read_only=True,data_only=True)
+          a=wb["Suppl.Table1"]
+          assert [norm(a.cell(4,c).value) for c in (2,11,14,16)]==["Study","AIS","LAS","Controls"]
+          targets={61:"KCPS2_ASN**",62:"BIOBANK_JAPAN*",63:"HISAYAMA_FSR",64:"INTERSTROKE_ASN",105:"CKBB",106:"TBB",107:"CRCS-K and KBA GWAS"}
+          rows=[]
+          for i,label in targets.items():
+              vals=[norm(a.cell(i,c).value) for c in range(1,24)]
+              assert vals[1]==label,(i,vals[1])
+              rows.append({"row":i,"study":label,"literal_cells":[{"column":c,"value":v} for c,v in enumerate(vals,1) if v]})
+          wb.close()
+          endpoint="https://www.ebi.ac.uk/gwas/rest/api/v2/studies?pubmed_id=27025970&page=0&size=100"
+          result={"status":"SOURCE_INVENTORY_ONLY","scientific_validation":False,"independent_replication":"HOLD","workbook_sha256":expected,"source_rows":rows,"catalog_url":endpoint,
+            "literature_candidates":[
+            {"id":"Taiwan_LAA_2016","url":"https://doi.org/10.1161/JAHA.115.003003","cases":444,"controls":1727,"replication_cases":319,"replication_controls":1802,"status":"HOLD_TARGET_STATS_AND_OVERLAP"},
+            {"id":"TPMI_2026","url":"https://doi.org/10.1212/WNL.0000000000218126","cases":21544,"controls":267198,"status":"NOT_LAS_PHENOTYPE_IN_REPORTED_GWAS"},
+            {"id":"GENESIS_K","url":"https://pmc.ncbi.nlm.nih.gov/articles/PMC13146107/","registered_patients":5328,"status":"HOLD_TARGET_STATS_AND_OVERLAP"},
+            {"id":"TWB","url":"https://pheweb.twbiobank.org.tw/","status":"HOLD_ACCESS_AND_PHENOTYPE"},
+            {"id":"CKB","url":"https://www.ckbiobank.org/publication/1330726","status":"HOLD_TARGET_STATS_AND_OVERLAP"}],
+            "limits":["Literature values are manually transcribed source metadata, not reretrieved by this workflow.",
+            "Literal workbook labels do not certify cohort identity, exact participant overlap or discovery versus follow-up roles.",
+            "A Catalog metadata record or curated hit is not proof of full summary statistics or target SNP availability.",
+            "No new association tests or change to fixed 192 family."]}
+          try:
+              response=get(endpoint,2000000)
+              parsed=json.loads(response)
+              result["catalog_response_sha256"]=hashlib.sha256(response).hexdigest()
+              Path("taiwan_laa_catalog_response.json").write_bytes(response)
+              result["catalog_response_type"]=type(parsed).__name__
+              result["catalog_top_level_keys"]=list(parsed) if isinstance(parsed,dict) else None
+              result["catalog_status"]="RESPONSE_RETAINED_REVIEW_REQUIRED"
+          except Exception as exc:
+              result["catalog_status"]="HOLD_FETCH_ERROR"
+              result["catalog_error"]=str(exc)[:300]
+          Path("eas_replication_source_inventory.json").write_text(json.dumps(result,indent=2)+"\n")
+          print(json.dumps(result,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-eas-replication-source-eligibility
+          path: |
+            eas_replication_source_inventory.json
+            taiwan_laa_catalog_response.json
+          if-no-files-found: error
