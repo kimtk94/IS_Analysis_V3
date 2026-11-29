@@ -1,0 +1,106 @@
+name: IS cross-PR aggregate evidence audit
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-cross-pr-evidence-audit-20261130.yml', 'docs/is/evidence/IS_CROSS_PR_LOG_READBACK_20261130.json']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  evidence:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-cross-pr-evidence-audit-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Exact archived aggregate parity and independent LD and CI arithmetic
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json, math, re, subprocess
+          from pathlib import Path
+          repo='kimtk94/IS_Analysis_V3'
+          source=Path('docs/is/evidence/IS_CROSS_PR_LOG_READBACK_20261130.json')
+          d=json.loads(source.read_text())
+          assert d['scientific_validation'] is False
+          expected={
+            'g0014_ld':(141369200119,46270206230,'cf540f0f2ae19a527dc2089a1af377d305ffcef1'),
+            'g0014_profile':(141369200449,46270206230,'cf540f0f2ae19a527dc2089a1af377d305ffcef1'),
+            'pitx2_ld':(141368095084,46269856394,'1006deacea7ae41381d43198c957d3488da23acc'),
+            'pitx2_prior':(141367245982,46269585174,'7f340d54a41bd520f2c7285631ff82e82b43a5d1'),
+            'multiplicity':(141360573382,46267468875,'a33f94e24a64fb0e646132102130a37c3ccd8045')}
+          assert set(d['jobs'])==set(expected)
+          def api(path):
+              raw=subprocess.check_output(['gh','api','--allow-escape-sequences',f'repos/{repo}/actions/{path}'],timeout=45)
+              assert len(raw)<2_000_000
+              return raw.decode()
+          for name,(job,run,sha) in expected.items():
+              item=d['jobs'][name]
+              assert item['job_id']==job
+              meta=json.loads(api(f'jobs/{job}'))
+              assert meta['run_id']==run and meta['conclusion']=='success' and meta['head_sha']==sha
+              raw=api(f'jobs/{job}/logs')
+              lines=[re.sub(r'^\d{4}-\d\d-\d\dT\S+\s','',x) for x in raw.splitlines()]
+              candidates=[]
+              for i,line in enumerate(lines):
+                  if line!='{':continue
+                  for j in range(i+1,len(lines)):
+                      if lines[j]=='}':
+                          try:
+                              out=json.loads('\n'.join(lines[i:j+1]))
+                              if out.get('scientific_validation') is False:candidates.append(out)
+                          except (ValueError,AttributeError):pass
+                          break
+              assert len(candidates)==1 and candidates[0]==item['output'],name
+          def near(a,b):
+              return math.isclose(a,b,rel_tol=1e-10,abs_tol=1e-12)
+          count=0;error=0
+          for key,anchor,partners in [('g0014_ld','rs2767060',{'rs994544','rs2845914','rs2845915'}),('pitx2_ld','rs2129981',{'rs2200733','rs2723334','rs6843082'})]:
+              o=d['jobs'][key]['output']
+              pops={'CHB','CHS','JPT','CDX','KHV','CEU','GBR','FIN','IBS','TSI','EAS_POOL','EUR_POOL'}
+              assert set(o['results'])==set(o['sample_counts'])==pops
+              assert set(o['variants'])=={anchor}|partners
+              for pop,rows in o['results'].items():
+                  assert set(rows)==partners
+                  for rs,v in rows.items():
+                      a,b,c,e=v['haplotype_counts_00_01_10_11']
+                      assert all(type(x) is int and x>=0 for x in (a,b,c,e))
+                      n=a+b+c+e
+                      assert n==v['haplotypes']==2*o['sample_counts'][pop]
+                      assert near((c+e)/n,v['allele_frequency_first']) and near((b+e)/n,v['allele_frequency_second'])
+                      den=(a+b)*(c+e)*(a+c)*(b+e)
+                      if den:
+                          val=(a*e-b*c)**2/den
+                          assert near(val,v['r2'])
+                          error=max(error,abs(val-v['r2']))
+                      else:assert v['status']=='MONOMORPHIC'
+                      count+=1
+              for pooled,parts in [('EAS_POOL',['CHB','CHS','JPT','CDX','KHV']),('EUR_POOL',['CEU','GBR','FIN','IBS','TSI'])]:
+                  for rs in partners:
+                      assert o['results'][pooled][rs]['haplotype_counts_00_01_10_11']==[sum(o['results'][p][rs]['haplotype_counts_00_01_10_11'][i] for p in parts) for i in range(4)]
+          assert count==72
+          p=d['jobs']['g0014_profile']['output']
+          assert p['marker']['rsid']=='rs2767060'
+          assert len(p['rows'])==8 and {x['study'] for x in p['rows']}=={a+'_'+t for a in ('EAS','EUR') for t in ('AIS','CES','LAS','SVS')}
+          for row in p['rows']:
+              assert row['status']=='MATCHED_HARMONISED_ROW'
+              beta,se=row['beta'],row['se']
+              assert math.isfinite(beta) and math.isfinite(se) and se>0
+              assert 0<row['alt_eaf']<1 and 0<=row['source_p']<=1
+              assert all(near(x,y) for x,y in zip(row['ci95_beta'],[beta-1.95996398454*se,beta+1.95996398454*se]))
+          prior=d['jobs']['pitx2_prior']['output']
+          assert prior['status']=='PRIOR_EXACT_SNP_REPORT_VERIFIED' and prior['p']==6.5e-24
+          mult=d['jobs']['multiplicity']['output']
+          assert mult['original_family']==192 and mult['sensitivity'][0]=={'hypothetical_family':192,'zero':11,'max':4}
+          result={'status':'TECHNICAL_AGGREGATE_AUDIT_PASS','scientific_validation':False,'jobs_exact_match':5,'reference_ld_pairs':count,'max_r2_error':error,'pointwise_ci_rows':8,'external_replication':'HOLD','formal_coloc':'HOLD','limits':['Original job logs only; not independent raw-data or cohort replication. No new association tests or variant selection.']}
+          print(json.dumps(result,indent=2))
+          Path('cross_pr_audit.json').write_text(json.dumps(result,indent=2)+'\n')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-cross-pr-evidence-audit
+          path: cross_pr_audit.json
+          if-no-files-found: error
