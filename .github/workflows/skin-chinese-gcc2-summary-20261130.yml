@@ -1,0 +1,78 @@
+name: Skin Chinese GCC2 summary statistics qualification
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/skin-chinese-gcc2-summary-20261130.yml']
+permissions:
+  contents: read
+jobs:
+  gcc2:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify publisher MD5 and enumerate exact GCC2 Ensembl associations
+        run: |
+          python -u - <<'PY'
+          import csv,hashlib,json,os,pathlib,urllib.request,urllib.parse,re,math,collections
+          out=pathlib.Path('evidence');out.mkdir(exist_ok=True)
+          report={'task_id':'SKIN-QTL-06','prior_run':46293591927,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD_REGIONAL_DENOMINATOR_BUILD_AND_KOREAN_LD','sources':{}}
+          def norm(s):return re.sub(r'[^a-z0-9]','',s.lower())
+          files=[('skin eQTL summary statistics.txt',70906052,'caca80b5a56f3fd9ceeb3b03b9b4cc07'),('skin pQTL summary statistics.txt',8085897,'5ed66ce34705c8aeff36b68162c73b64')]
+          for name,size,md5 in files:
+              rec={};report['sources'][name]=rec
+              try:
+                  p=pathlib.Path(name);h=hashlib.sha256();m=hashlib.md5();n=0
+                  url='https://zenodo.org/records/19638349/files/'+urllib.parse.quote(name)+'?download=1'
+                  with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept-Encoding':'identity'}),timeout=90) as f,p.open('wb') as w:
+                      if urllib.parse.urlsplit(f.geturl()).hostname not in ('zenodo.org','www.zenodo.org'):raise ValueError('source host')
+                      while True:
+                          chunk=f.read(1024*1024)
+                          if not chunk:break
+                          n+=len(chunk)
+                          if n>size:raise ValueError('publisher size bound')
+                          h.update(chunk);m.update(chunk);w.write(chunk)
+                  if n!=size or m.hexdigest()!=md5:raise ValueError('publisher checksum/size')
+                  rec.update(bytes=n,md5=m.hexdigest(),sha256=h.hexdigest())
+                  with p.open(encoding='utf-8-sig',newline='') as f:
+                      first=f.readline();delim='\t' if '\t' in first else ',' if ',' in first else None
+                      if delim is None:raise ValueError('delimiter not certified')
+                      f.seek(0);reader=csv.DictReader(f,delimiter=delim)
+                      cols=reader.fieldnames
+                      if not cols or len(set(cols))!=len(cols):raise ValueError('header')
+                      rec['columns']=cols
+                      g=[x for x in cols if x=='gene_id']
+                      pv=[x for x in cols if x=='pval_nominal']
+                      if len(g)!=1 or len(pv)!=1 or 'variant_id' not in cols:raise ValueError('exact gene_id, variant_id and pval_nominal required')
+                      hit=0;rows=0;invalid=0;minimum=None;anchor=0;formats=collections.Counter();variants=set()
+                      for row in reader:
+                          rows+=1
+                          if None in row or any(v is None for v in row.values()):raise ValueError('ragged row')
+                          if not re.fullmatch(r'ENSG00000135968(?:\.[0-9]+)?',row[g[0]].strip()):continue
+                          hit+=1
+                          vid=row['variant_id'].strip();variants.add(vid)
+                          formats['rsid' if re.fullmatch(r'rs[0-9]+',vid) else 'coordinate_like' if re.fullmatch(r'(?:chr)?[0-9XY]+[:_][0-9]+[:_][ACGT]+[:_][ACGT]+(?:_b[0-9]+)?',vid) else 'other']+=1
+                          anchor+=row['variant_id'].strip()=='rs4584990'
+                          try:
+                              pval=float(row[pv[0]])
+                              if not math.isfinite(pval) or not 0<=pval<=1:raise ValueError()
+                              minimum=pval if minimum is None else min(minimum,pval)
+                          except (ValueError,TypeError):invalid+=1
+                      rec.update(total_rows=rows,gcc2_exact_ensembl_rows=hit,gcc2_anchor_rsid_rows=anchor,gcc2_invalid_p_rows=invalid,gcc2_unique_variant_ids=len(variants),gcc2_variant_formats=dict(formats),gcc2_min_reported_p=minimum,technical_status='TECHNICAL_PASS_EXACT_ENSEMBL_INVENTORY' if not invalid else 'HOLD_INVALID_P')
+              except Exception as e:rec.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:120])
+              finally:
+                  pathlib.Path(name).unlink(missing_ok=True)
+          report['technical_status']='TECHNICAL_PASS_BOTH_FILES' if all(x.get('technical_status')=='TECHNICAL_PASS_EXACT_ENSEMBL_INVENTORY' for x in report['sources'].values()) else 'HOLD_PARTIAL_SOURCE_OR_SCHEMA'
+          report['limits']='Exact stable GCC2 Ensembl ID ENSG00000135968 from prior #431 and reported nominal p inventory only; no significant-only ascertainment assumptions, harmonization, colocalization, or causality. Minimum p descriptive, not a corrected result.'
+          (out/'gcc2.json').write_text(json.dumps(report,indent=2))
+          print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: skin-chinese-gcc2-summary
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
