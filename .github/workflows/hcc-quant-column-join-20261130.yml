@@ -24,14 +24,20 @@ jobs:
       - name: Verify actual quantitation matrix columns against official aliquot identifiers
         run: |
           python -u - <<'PY'
-          import collections as C, hashlib, json, os, pathlib, sys, urllib.request
+          import collections as C, csv, hashlib, io, json, os, pathlib, sys, time, urllib.error, urllib.request
           study=os.environ["STUDY"]
           endpoint="https://pdc.cancer.gov/graphql"
           report={"task_id":"HCC-GCT-JOIN-03","study":study,"run_id":os.environ["GITHUB_RUN_ID"],"commit":os.environ["GITHUB_SHA"],"python":sys.version,"sources":{},"scientific_status":"HOLD_RNA_JOIN_AND_BIOLOGICAL_VALIDATION"}
           def query(q, key, limit=20_000_000):
               req=urllib.request.Request(endpoint,data=json.dumps({"query":q}).encode(),headers={"Content-Type":"application/json","User-Agent":"HCC-quantitation-join/1.0"})
-              with urllib.request.urlopen(req,timeout=150) as r:
-                  raw=r.read(limit+1)
+              for attempt in range(2):
+                  try:
+                      with urllib.request.urlopen(req,timeout=150) as r:
+                          raw=r.read(limit+1)
+                      break
+                  except urllib.error.HTTPError as exc:
+                      if attempt or exc.code not in (502,503,504): raise
+                      time.sleep(3)
               if len(raw)>limit: raise ValueError("bounded source size exceeded")
               report["sources"][key]={"bytes":len(raw),"sha256":hashlib.sha256(raw).hexdigest(),"query_sha256":hashlib.sha256(q.encode()).hexdigest()}
               d=json.loads(raw)
@@ -76,13 +82,47 @@ jobs:
               # Official documented scalar matrix API; this is not a downloaded GCT file.
               q='query { quantDataMatrix(pdc_study_id:"'+study+'" data_type:"log2_ratio") }'
               rows=query(q,"quant_log2_ratio",200_000_000)["quantDataMatrix"]
-              if not isinstance(rows,list) or not rows or not isinstance(rows[0],dict): raise ValueError("unexpected matrix structure")
-              if "Gene/Aliquot" not in rows[0]: raise ValueError("missing documented Gene/Aliquot identifier")
-              cols=set(rows[0])-{"Gene/Aliquot"}
-              if not cols: raise ValueError("empty matrix columns")
-              # Check every row's column universe without printing any individual value.
-              inconsistent=sum(not isinstance(r,dict) or set(r)!=cols|{"Gene/Aliquot"} for r in rows)
-              if inconsistent: raise ValueError("inconsistent quantitation row schema")
+              def matrix_columns(value):
+                  # Scalar GraphQL responses may be JSON text, CSV/TSV, or array rows.
+                  if isinstance(value,str):
+                      stripped=value.lstrip()
+                      if stripped.startswith(("[","{")):
+                          return matrix_columns(json.loads(value))
+                      first=value.splitlines()[0] if value else ""
+                      if first=="#1.3" or first=="#1.2":
+                          raise ValueError("GCT text requires separate explicit parser")
+                      delimiter="\t" if "\t" in first else ","
+                      it=csv.reader(io.StringIO(value),delimiter=delimiter)
+                      head=next(it,[])
+                      if not head or head[0]!="Gene/Aliquot": raise ValueError("unexpected delimited header")
+                      n=0
+                      for row in it:
+                          if len(row)!=len(head): raise ValueError("inconsistent delimited row width")
+                          n+=1
+                      return head[1:],n
+                  if isinstance(value,list) and value:
+                      if isinstance(value[0],dict):
+                          if "Gene/Aliquot" not in value[0]: raise ValueError("missing documented Gene/Aliquot identifier")
+                          cols=set(value[0])-{"Gene/Aliquot"}
+                          if any(not isinstance(r,dict) or set(r)!=cols|{"Gene/Aliquot"} for r in value):
+                              raise ValueError("inconsistent quantitation row schema")
+                          return sorted(cols),len(value)
+                      if isinstance(value[0],list):
+                          head=value[0]
+                          if not head or head[0]!="Gene/Aliquot": raise ValueError("unexpected array header")
+                          if any(not isinstance(r,list) or len(r)!=len(head) for r in value[1:]): raise ValueError("inconsistent array row width")
+                          return head[1:],len(value)-1
+                  raise ValueError("unsupported matrix response structure")
+              assert matrix_columns('[{"Gene/Aliquot":"g","A":1}]')==(["A"],1)
+              assert matrix_columns("Gene/Aliquot,A\ng,1\n")==(["A"],1)
+              assert matrix_columns([["Gene/Aliquot","A"],["g",1]])==(["A"],1)
+              report["matrix_response_shape"]={"type":type(rows).__name__,"length":len(rows) if isinstance(rows,(str,list,dict)) else None,"first_item_type":type(rows[0]).__name__ if isinstance(rows,list) and rows else None}
+              if isinstance(rows,str):
+                  report["matrix_response_shape"]["starts_as_json"]=rows.lstrip().startswith(("[","{"))
+                  report["matrix_response_shape"]["starts_as_gct"]=rows.startswith(("#1.2","#1.3"))
+              col_list,nrows=matrix_columns(rows)
+              if not nrows or not col_list or len(col_list)!=len(set(col_list)) or any(not isinstance(c,str) or not c for c in col_list): raise ValueError("empty or duplicate column universe")
+              cols=set(col_list)
               matches,missing,ambiguous=align(cols,aliases)
               by_case=C.defaultdict(lambda:C.defaultdict(set))
               parent_missing=0
@@ -104,7 +144,7 @@ jobs:
                   for i,t in enumerate(keys):
                       for u in keys[i+1:]:
                           pair_types[t+" | "+u]+=1
-              report.update(matrix_rows=len(rows),quant_columns=len(cols),matched_columns=len(matches),unmatched_columns=missing,ambiguous_columns=ambiguous,missing_unique_parent=parent_missing,unique_matched_aliquots=len(set(matches.values())),duplicate_aliquot_columns=len(matches)-len(set(matches.values())),columns_with_multiple_design_channels=multi_channel,design_aliquots_without_quant_column=len(set(channels)-set(matches.values())),sample_type_aliquot_counts=dict(types),case_sample_type_pair_counts=dict(pair_types),column_set_sha256=hashlib.sha256(json.dumps(sorted(cols)).encode()).hexdigest(),technical_status="TECHNICAL_PASS_API_COLUMN_JOIN" if not any((missing,ambiguous,parent_missing,len(matches)-len(set(matches.values())),multi_channel)) else "HOLD_UNRESOLVED_COLUMN_OR_CHANNEL")
+              report.update(matrix_rows=nrows,quant_columns=len(cols),matched_columns=len(matches),unmatched_columns=missing,ambiguous_columns=ambiguous,missing_unique_parent=parent_missing,unique_matched_aliquots=len(set(matches.values())),duplicate_aliquot_columns=len(matches)-len(set(matches.values())),columns_with_multiple_design_channels=multi_channel,design_aliquots_without_quant_column=len(set(channels)-set(matches.values())),sample_type_aliquot_counts=dict(types),case_sample_type_pair_counts=dict(pair_types),column_set_sha256=hashlib.sha256(json.dumps(sorted(cols)).encode()).hexdigest(),technical_status="TECHNICAL_PASS_API_COLUMN_JOIN" if not any((missing,ambiguous,parent_missing,len(matches)-len(set(matches.values())),multi_channel)) else "HOLD_UNRESOLVED_COLUMN_OR_CHANNEL")
           except Exception as exc:
               report.update(technical_status="HOLD_SOURCE_OR_SCHEMA",error_type=type(exc).__name__,error=str(exc)[:250])
           report["limitations"]="Official PDC log2_ratio API matrix, not byte-level GCT file verification. No assumed 363 quant columns, no reference assignment, no expression effects or RNA sample join. No sample identifiers or values exported."
