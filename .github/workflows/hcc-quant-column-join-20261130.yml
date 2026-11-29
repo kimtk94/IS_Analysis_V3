@@ -24,7 +24,7 @@ jobs:
       - name: Verify actual quantitation matrix columns against official aliquot identifiers
         run: |
           python -u - <<'PY'
-          import collections as C, csv, hashlib, io, json, os, pathlib, sys, time, urllib.error, urllib.request
+          import collections as C, csv, hashlib, io, json, os, pathlib, re, sys, time, urllib.error, urllib.request
           study=os.environ["STUDY"]
           endpoint="https://pdc.cancer.gov/graphql"
           report={"task_id":"HCC-GCT-JOIN-03","study":study,"run_id":os.environ["GITHUB_RUN_ID"],"commit":os.environ["GITHUB_SHA"],"python":sys.version,"sources":{},"scientific_status":"HOLD_RNA_JOIN_AND_BIOLOGICAL_VALIDATION"}
@@ -62,11 +62,13 @@ jobs:
                           aliases[a["aliquot_submitter_id"]].add(a["aliquot_id"])
                           channels[a["aliquot_id"]].add((row["plex_dataset_name"],str(row["experiment_number"]),f))
               if len(channels)!=331 or sum(map(len,channels.values()))!=363: raise ValueError("frozen design denominator drift")
+              official_aliases=C.defaultdict(set)
+              parent_submitters=C.defaultdict(set)
               parents=C.defaultdict(set)
               cases=set()
               total=None
               for offset in range(0,1000,50):
-                  q='query { paginatedCasesSamplesAliquots(pdc_study_id:"'+study+'" offset:'+str(offset)+' limit:50){ total casesSamplesAliquots { case_id samples { sample_id sample_type aliquots { aliquot_id } } } } }'
+                  q='query { paginatedCasesSamplesAliquots(pdc_study_id:"'+study+'" offset:'+str(offset)+' limit:50){ total casesSamplesAliquots { case_id samples { sample_id sample_type aliquots { aliquot_id aliquot_submitter_id aliquot_run_metadata { alias experiment_number label } } } } } }'
                   page=query(q,"parents_"+str(offset))["paginatedCasesSamplesAliquots"]
                   n=int(page["total"])
                   if total is None: total=n
@@ -76,7 +78,12 @@ jobs:
                       cases.add(c["case_id"])
                       for s in c.get("samples") or []:
                           for a in s.get("aliquots") or []:
-                              parents[a["aliquot_id"]].add((c["case_id"],s["sample_id"],s["sample_type"]))
+                              aid=a["aliquot_id"]
+                              parents[aid].add((c["case_id"],s["sample_id"],s["sample_type"]))
+                              if aid in channels:
+                                  if a.get("aliquot_submitter_id"): parent_submitters[a["aliquot_submitter_id"]].add(aid)
+                                  for meta in a.get("aliquot_run_metadata") or []:
+                                      if meta.get("alias"): official_aliases[meta["alias"]].add(aid)
                   if offset+50>=total: break
               if len(cases)!=total: raise ValueError("incomplete pagination")
               # Official documented scalar matrix API; this is not a downloaded GCT file.
@@ -109,7 +116,9 @@ jobs:
                           return sorted(cols),len(value)
                       if isinstance(value[0],list):
                           head=value[0]
-                          if not head or head[0]!="Gene/Aliquot": raise ValueError("unexpected array header")
+                          if not head or not isinstance(head[0],str) or not re.fullmatch(r"[A-Za-z /_-]{1,60}",head[0]): raise ValueError("unexpected array header")
+                          # Only permit a feature axis label ending in /Aliquot; other labels remain HOLD.
+                          if not head[0].endswith("/Aliquot"): raise ValueError("unrecognized feature axis")
                           if any(not isinstance(r,list) or len(r)!=len(head) for r in value[1:]): raise ValueError("inconsistent array row width")
                           return head[1:],len(value)-1
                   raise ValueError("unsupported matrix response structure")
@@ -120,10 +129,21 @@ jobs:
               if isinstance(rows,str):
                   report["matrix_response_shape"]["starts_as_json"]=rows.lstrip().startswith(("[","{"))
                   report["matrix_response_shape"]["starts_as_gct"]=rows.startswith(("#1.2","#1.3"))
+              if isinstance(rows,list) and rows and isinstance(rows[0],list) and rows[0]:
+                  head0=rows[0][0]
+                  report["matrix_response_shape"]["feature_axis_label"]=head0 if isinstance(head0,str) and re.fullmatch(r"[A-Za-z /_-]{1,60}",head0) else "nonstandard_redacted"
+                  report["matrix_response_shape"]["header_width"]=len(rows[0])
               col_list,nrows=matrix_columns(rows)
               if not nrows or not col_list or len(col_list)!=len(set(col_list)) or any(not isinstance(c,str) or not c for c in col_list): raise ValueError("empty or duplicate column universe")
               cols=set(col_list)
-              matches,missing,ambiguous=align(cols,aliases)
+              uuid_map={k:{k} for k in channels}
+              namespaces={"design_submitter_id":aliases,"official_aliquot_uuid":uuid_map,"parent_submitter_id":parent_submitters,"official_run_alias_diagnostic":official_aliases}
+              report["exact_namespace_counts"]={name:{"unique":sum(len(m.get(k,set()))==1 for k in cols),"ambiguous":sum(len(m.get(k,set()))>1 for k in cols)} for name,m in namespaces.items()}
+              # Alias is only diagnostic; approve exact submitter ID or UUID with no cross-namespace conflict.
+              combined=C.defaultdict(set)
+              for m in (aliases,uuid_map,parent_submitters):
+                  for k,v in m.items(): combined[k].update(v)
+              matches,missing,ambiguous=align(cols,combined)
               by_case=C.defaultdict(lambda:C.defaultdict(set))
               parent_missing=0
               multi_channel=0
