@@ -1,0 +1,88 @@
+name: Oral author supplement donor and cell mapping search
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/oral-author-supplement-donor-cell-20261130n.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install openpyxl==3.1.5
+      - run: |
+          python -u - <<'PY'
+          import csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,zipfile,collections as C
+          import openpyxl
+          out=pathlib.Path('evidence');out.mkdir()
+          r={'task_id':'ORAL-EXT-19','prior_run':46302867969,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD_DONOR_CELL_MAPPING','sources':{}}
+          def get(url,label,cap):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0'}),timeout=90) as f:b=f.read(cap+1)
+              r['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              if len(b)>cap:raise ValueError('cap')
+              return b
+          def norm(x):return re.sub('[^a-z0-9]','',str(x or '').lower())
+          try:
+              b=get('https://ftp.ncbi.nlm.nih.gov/geo/series/GSE198nnn/GSE198315/matrix/GSE198315_series_matrix.txt.gz','geo',1_000_000)
+              if r['sources']['geo']['sha256']!='0c1fc954d1abc4d942a2e1facb8dc0c32f8bfbc5268db377d0b51e6ce1086339':raise ValueError('matrix drift')
+              meta=[next(csv.reader([l],delimiter='\t')) for l in gzip.decompress(b).decode().splitlines() if l.startswith('!Sample_')]
+              gsm=next(x[1:] for x in meta if x[0]=='!Sample_geo_accession');titles=next(x[1:] for x in meta if x[0]=='!Sample_title')
+              if len(gsm)!=36 or len(set(gsm))!=36 or len(set(titles))!=36:raise ValueError('cohort')
+              mapping={v:k for k in gsm for v in [k]}
+              for k,v in zip(gsm,titles):
+                  if v in mapping and mapping[v]!=k:raise ValueError('ambiguous sample key')
+                  mapping[v]=k
+              b=get('https://www.ebi.ac.uk/europepmc/webservices/rest/PMC12496189/supplementaryFiles','author_supplement',60_000_000)
+              r['tables']=[];r['skipped_members']=[]
+              def table(label,rows):
+                  it=iter(rows);h=next(it,());hn=[norm(x) for x in h];n=0;linked=set();donors=C.defaultdict(set);cell_rows=0;ambiguous=0
+                  if not 1<=len(h)<=1000:return
+                  di=[i for i,x in enumerate(hn) if x in {'donor','donorid','patient','patientid','subject','subjectid','participantid'}]
+                  ci=[i for i,x in enumerate(hn) if x in {'celltype','celltypeannotation','cellannotation','cellbarcode','barcode'}]
+                  si=[i for i,x in enumerate(hn) if x in {'sample','sampleid','samplename','sampleaccession','gsm','geoaccession','geosample','sampletitle'}]
+                  for a in it:
+                      n+=1
+                      if n>200000:raise ValueError('table row cap')
+                      if len(a)!=len(h):continue
+                      keys={mapping[str(a[i]).strip()] for i in si if str(a[i]).strip() in mapping}
+                      if len(keys)>1:ambiguous+=1
+                      if len(keys)==1:
+                          k=next(iter(keys));linked.add(k)
+                          if len(di)==1 and a[di[0]] is not None and str(a[di[0]]).strip():donors[k].add(str(a[di[0]]).strip())
+                          if ci and any(a[i] is not None and str(a[i]).strip() for i in ci):cell_rows+=1
+                  r['tables'].append({'table':label,'rows':n,'columns':len(h),'explicit_sample_columns':len(si),'explicit_donor_columns':len(di),'explicit_cell_columns':len(ci),'exact_linked_samples':len(linked),'samples_with_unique_donor':sum(len(v)==1 for v in donors.values()),'samples_with_conflicting_donor':sum(len(v)>1 for v in donors.values()),'ambiguous_sample_rows':ambiguous,'linked_rows_with_cell_annotation':cell_rows})
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  if len(z.infolist())>100:raise ValueError('archive members')
+                  for m in z.infolist():
+                      label=pathlib.PurePosixPath(m.filename).name
+                      suffix=pathlib.PurePosixPath(label).suffix.lower()
+                      if suffix not in {'.xlsx','.csv','.tsv'}:continue
+                      if m.file_size>15_000_000:r['skipped_members'].append({'name':label,'reason':'member cap'});continue
+                      raw=z.read(m)
+                      if suffix=='.xlsx':
+                          with zipfile.ZipFile(io.BytesIO(raw)) as x:
+                              if sum(v.file_size for v in x.infolist())>100_000_000:r['skipped_members'].append({'name':label,'reason':'workbook expansion cap'});continue
+                          w=openpyxl.load_workbook(io.BytesIO(raw),read_only=True,data_only=True)
+                          if len(w.sheetnames)>40:raise ValueError('sheet cap')
+                          for s in w:
+                              if (s.max_row or 0)>200001 or (s.max_column or 0)>1000:r['skipped_members'].append({'name':label+'/'+s.title,'reason':'sheet cap'});continue
+                              table(label+'/'+s.title,s.values)
+                      else:table(label,csv.reader(io.StringIO(raw.decode('utf-8-sig')),delimiter=',' if suffix=='.csv' else '\t'))
+              r['technical_status']='TECHNICAL_PASS_BOUNDED_AUTHOR_MAPPING_SEARCH'
+              r['candidate_complete_sample_donor_tables']=sum(t['exact_linked_samples']==36 and t['samples_with_unique_donor']==36 and not t['samples_with_conflicting_donor'] and not t['ambiguous_sample_rows'] for t in r['tables'])
+              r['limits']='Exact public GEO sample title/accession matching only, explicit donor field required; aggregate counts only, no donor IDs, no barcode values. Non-tabular and over-cap files not evaluated. Candidate mapping still requires independent source verification.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:150])
+          (out/'result.json').write_text(json.dumps(r,indent=2));print(json.dumps(r,indent=2))
+          if r['technical_status'].startswith('HOLD'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-author-supplement-donor-cell-20261130n
+          path: evidence/result.json
+          if-no-files-found: error
+          retention-days: 30
