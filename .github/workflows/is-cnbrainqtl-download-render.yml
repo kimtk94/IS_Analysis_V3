@@ -1,0 +1,80 @@
+name: IS CNBrainQTL public download page render
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/is-cnbrainqtl-download-render.yml'
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - name: Install bounded browser tooling
+        run: |
+          python -m pip install playwright==1.56.0
+          python -m playwright install chromium
+      - name: Render ordinary public download route
+        run: |
+          python - <<'PY'
+          import hashlib,json,re
+          from pathlib import Path
+          from urllib.parse import urlparse
+          from playwright.sync_api import sync_playwright
+          base="http://121.41.22.25:8080/qtl_v1/"
+          result={"status":"PUBLIC_RENDER_ONLY","scientific_validation":False,"prior_pr":608,
+                  "prior_run":46325449543,"prior_artifact":15336230212,
+                  "full_nominal":"HOLD","formal_coloc":"HOLD","fixed192_unchanged":True}
+          with sync_playwright() as p:
+              browser=p.chromium.launch(headless=True)
+              context=browser.new_context(accept_downloads=False,service_workers="block")
+              page=context.new_page()
+              blocked=[0]
+              def guard(route):
+                  req=route.request
+                  u=urlparse(req.url)
+                  if req.method not in ("GET","HEAD") or u.hostname!="121.41.22.25" or u.port!=8080 or req.resource_type in ("media","font"):
+                      blocked[0]+=1
+                      route.abort()
+                  else:
+                      route.continue_()
+              context.route("**/*",guard)
+              try:
+                  resp=page.goto(base+"#/",wait_until="domcontentloaded",timeout=25000)
+                  page.get_by_text("DOWNLOAD",exact=True).first.wait_for(timeout=12000)
+                  home=page.locator("body").inner_text(timeout=5000)
+                  result["home_http"]=resp.status if resp else None
+                  result["home_text_sha256"]=hashlib.sha256(home.encode()).hexdigest()
+                  page.get_by_text("DOWNLOAD",exact=True).first.click(timeout=8000)
+                  page.wait_for_url(re.compile(r"#/download(?:[/?].*)?$"),timeout=12000)
+                  page.wait_for_timeout(2000)
+                  body=page.locator("body").inner_text(timeout=5000)
+                  result["final_url"]=page.url.split("?")[0]
+                  result["rendered"]=True
+                  result["body_text_sha256"]=hashlib.sha256(body.encode()).hexdigest()
+                  result["visible_text_length"]=len(body)
+                  # Preserve only short public dataset labels, not arbitrary page
+                  # content, request payloads, configuration or private identifiers.
+                  pattern=re.compile(r"download|nominal|significant|eQTL|sQTL|EAS|EUR|Asian|European|African|summary|statistics|genotype|expression|hg19|GRCh|beta|allele|frequency|\.gz|\.zip|\.txt|\.tsv",re.I)
+                  result["visible_dataset_labels"]=[s.strip()[:240] for s in body.splitlines() if pattern.search(s) and 0<len(s.strip())<=240][:100]
+                  links=page.locator("a:visible").evaluate_all("(els)=>els.map(e=>({label:(e.innerText||'').trim(),href:e.getAttribute('href')||''}))")
+                  result["visible_download_link_labels"]=[x["label"][:160] for x in links if pattern.search(x["label"]) and len(x["label"])<=160][:60]
+                  result["visible_link_count"]=len(links)
+                  result["visible_button_labels"]=[s[:120] for s in page.get_by_role("button").all_text_contents() if pattern.search(s) and len(s)<=120][:40]
+              except Exception as exc:
+                  result.update(rendered=False,error_type=type(exc).__name__)
+              finally:
+                  result["blocked_request_count"]=blocked[0]
+                  browser.close()
+          result["limits"]=["Ordinary public menu navigation only; no download clicks, login, guessed APIs or bulk data.",
+                            "Same-origin GET/HEAD only; third-party and non-read requests blocked, which may affect rendering.",
+                            "Visible labels do not establish complete nominal variant coverage or schema.",
+                            "No new statistical result or scientific gate promotion."]
+          Path("cnbrainqtl_download_render.json").write_text(json.dumps(result,indent=2,allow_nan=False)+"\n")
+          print(json.dumps(result,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-cnbrainqtl-download-render
+          path: cnbrainqtl_download_render.json
+          if-no-files-found: error
