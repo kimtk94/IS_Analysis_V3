@@ -1,0 +1,68 @@
+name: "HCC: exact protein-coding HGNC and UniProt accession coverage"
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/hcc-hgnc-protein-coding-uniprot-20261130j.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET,math,zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':"HCC-EXT-16",'prior_run':46300268341,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap=8_000_000):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}),timeout=60) as f:b=f.read(cap+1)
+              if len(b)>cap:raise ValueError('transfer cap')
+              report['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return b
+          def pin(url,label,sha,cap=8_000_000):
+              b=get(url,label,cap)
+              if hashlib.sha256(b).hexdigest()!=sha:raise ValueError(label+' drift')
+              return b
+          
+          try:
+              import tarfile
+              b=pin('https://ftp.ncbi.nlm.nih.gov/geo/series/GSE233nnn/GSE233422/suppl/GSE233422_RAW.tar','raw_tar','db62636f5bc251d682138ec1afd1c0de985dfb01d41d2ee4a33ddd6cfde374a8',64_000_000)
+              sets=[]
+              with tarfile.open(fileobj=io.BytesIO(b)) as z:
+                  for m in [i for i in z.getmembers() if i.isfile()]:
+                      with gzip.GzipFile(fileobj=io.BytesIO(z.extractfile(m).read())) as f:t=f.read(30_000_001)
+                      if len(t)>30_000_000:raise ValueError('cap')
+                      k={re.split(r'[\t, ]+',l.strip())[0] for l in t.decode().splitlines() if l.strip()}
+                      if len(k)!=58322:raise ValueError('schema')
+                      sets.append(k)
+              ks=set.intersection(*sets)
+              if len(sets)!=26 or len(ks)!=58317:raise ValueError('fixed universe')
+              b=pin('https://storage.googleapis.com/public-download-files/hgnc/tsv/tsv/hgnc_complete_set.txt','hgnc','46b83736ec351f15e22331575dce2f08416c5233765b26a08c65e6b42e56b651',64_000_000)
+              r=csv.DictReader(io.StringIO(b.decode('utf-8-sig')),delimiter='\t')
+              if not {'symbol','status','locus_group','ensembl_gene_id','uniprot_ids'}<=set(r.fieldnames or []):raise ValueError('HGNC schema')
+              rows=[x for x in r if x['status']=='Approved' and x['symbol'] in ks]
+              if len(rows)!=32972:raise ValueError('approved universe')
+              p=[x for x in rows if x['locus_group']=='protein-coding gene' and re.fullmatch(r'ENSG[0-9]+',x['ensembl_gene_id'])]
+              access=C.defaultdict(set);counts=C.Counter()
+              for x in p:
+                  a={v for v in x['uniprot_ids'].split('|') if re.fullmatch(r'[A-Z0-9]{6}|[A-Z0-9]{10}',v)}
+                  counts[len(a)]+=1
+                  for v in a:access[v].add(x['ensembl_gene_id'])
+              report.update(protein_coding_ensembl=len(p),uniprot_per_gene_histogram=dict(counts),unique_uniprot_accessions=len(access),uniprot_shared_between_genes=sum(len(v)>1 for v in access.values()),unique_one_to_one_gene_accession=sum(len(v)==1 for v in access.values()))
+              report['technical_status']='TECHNICAL_PASS_REFERENCE_PROTEIN_NAMESPACE'
+              report['limits']='HGNC reference annotation only; no measured PDC protein intersection or patient pairing. One-to-one accession count denotes one gene per accession, not necessarily one accession per gene.'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:150])
+          (out/'result.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hcc-hgnc-protein-coding-uniprot-20261130j
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
