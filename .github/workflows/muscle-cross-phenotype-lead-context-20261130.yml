@@ -1,0 +1,69 @@
+name: Muscle fixed loci cross-phenotype strength context
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/muscle-cross-phenotype-lead-context-20261130.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compare exact published strength leads with fixed seed and archived LD
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import csv,hashlib,io,json,os,pathlib,re,urllib.request,xml.etree.ElementTree as ET,zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':'MUS-XPHENO-01','run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'source_run':46285515722,'sources':{},'scientific_status':'HOLD_SAME_PHENOTYPE_INDEPENDENT_REPLICATION'}
+          def get(url,key,cap=10000000,auth=False):
+              h={'User-Agent':'muscle-fixed-leads/1.0'}
+              if auth:h['Authorization']='Bearer '+os.environ['GH_TOKEN'];h['Accept']='application/vnd.github+json'
+              with urllib.request.urlopen(urllib.request.Request(url,headers=h),timeout=60) as f:raw=f.read(cap+1)
+              if len(raw)>cap:raise ValueError('source cap')
+              report['sources'][key]={'sha256':hashlib.sha256(raw).hexdigest(),'bytes':len(raw)}
+              return raw
+          try:
+              seed=pathlib.Path('config/muscle/stage1_seed_loci.tsv').read_bytes()
+              assert hashlib.sha1(('blob '+str(len(seed))+'\0').encode()+seed).hexdigest()=='8c4ce76d8cbbfd6f12ff3233c0890bc7b148c690'
+              seeds={r['rsid']:r for r in csv.DictReader(seed.decode().splitlines(),delimiter='\t')}
+              assert len(seeds)==20
+              report['seed_sha256']=hashlib.sha256(seed).hexdigest()
+              xml=get('https://www.ebi.ac.uk/europepmc/webservices/rest/PMC12244378/fullTextXML','strength_2025_xml')
+              doc=ET.fromstring(xml)
+              tables=[t for t in doc.iter('table-wrap') if t.find('label') is not None and ''.join(t.find('label').itertext()).strip() in ('Table 1','Table 1.','TABLE 1')]
+              assert len(tables)==1
+              rows=[]
+              for tr in tables[0].iter('tr'):
+                  fields=[''.join(c.itertext()).strip() for c in tr if c.tag in ('td','th')]
+                  hits=[x for x in fields if re.fullmatch(r'rs[0-9]+',x)]
+                  if len(hits)==1:rows.append(hits[0])
+              assert len(rows)==len(set(rows))==19 and 'rs4623258' in rows
+              leads=set(rows)
+              report['published_lead_count']=len(leads);report['exact_seed_overlap']=sorted(leads&seeds.keys())
+              for pop,aid in [('EUR',15319862926),('EAS',15319417872)]:
+                  raw=get('https://api.github.com/repos/kimtk94/IS_Analysis_V3/actions/artifacts/'+str(aid)+'/zip','ld_'+pop,1000000,True)
+                  with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                      names=[n for n in z.namelist() if n.endswith('ld.json')]
+                      assert len(names)==1
+                      ld=json.loads(z.read(names[0]))
+                  assert ld['run_id']=='46285515722' and ld['population']=='1000GENOMES:phase_3:'+pop and ld['seed_sha256']==report['seed_sha256']
+                  assert {x['seed'] for x in ld['loci']}==set(seeds)
+                  pairs=[{'seed':x['seed'],'lead':v['rsid'],'r2':v['r2']} for x in ld['loci'] for v in x.get('proxies',[]) if v['rsid'] in leads and v['r2']>=.8]
+                  report[pop]={'exact_high_ld_pairs':pairs,'seed_with_proxy_overlap':len({x['seed'] for x in pairs})}
+              report['technical_status']='TECHNICAL_PASS_PUBLISHED_CROSS_PHENOTYPE_CONTEXT'
+          except Exception as e:report.update(technical_status='HOLD_SOURCE_OR_ARTIFACT',error_type=type(e).__name__,http_status=getattr(e,'code',None))
+          report['limits']='Isometric strength change differs from muscle thickness and lean mass change. Lead table is not genome-wide summary statistics, cohort overlap is not excluded, high LD is not signed effect alignment. No same-phenotype replication or independence claim. Absence from selected lead list is not a null result.'
+          (out/'compare.json').write_text(json.dumps(report,indent=2,sort_keys=True));print(json.dumps(report,indent=2,sort_keys=True))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: muscle-cross-phenotype-lead-context
+          path: evidence/compare.json
+          if-no-files-found: error
+          retention-days: 30
