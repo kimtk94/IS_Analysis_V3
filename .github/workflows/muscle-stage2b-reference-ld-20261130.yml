@@ -1,0 +1,90 @@
+name: Muscle stage 2B ancestry reference LD
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/muscle-stage2b-reference-ld-20261130.yml'
+permissions:
+  contents: read
+jobs:
+  ld:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        population: [EAS, EUR]
+    env:
+      POP: ${{ matrix.population }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Fixed seed reference LD
+        run: |
+          python -u - <<'PY'
+          import csv, hashlib, json, math, os, pathlib, re, time, urllib.parse, urllib.request, urllib.error
+          pop="1000GENOMES:phase_3:"+os.environ["POP"]
+          seed=pathlib.Path("config/muscle/stage1_seed_loci.tsv").read_bytes()
+          assert hashlib.sha1(("blob "+str(len(seed))+"\0").encode()+seed).hexdigest()=="8c4ce76d8cbbfd6f12ff3233c0890bc7b148c690"
+          rows=list(csv.DictReader(seed.decode().splitlines(),delimiter="\t"))
+          assert len(rows)==20 and len({x["rsid"] for x in rows})==20 and all(x["cohort_type"]=="RT" for x in rows)
+          base="https://rest.ensembl.org"
+          out=pathlib.Path("evidence"); out.mkdir(exist_ok=True)
+          report={"task_id":"MUS-LD-01","run_id":os.environ["GITHUB_RUN_ID"],"commit":os.environ["GITHUB_SHA"],"population":pop,"seed_sha256":hashlib.sha256(seed).hexdigest(),"window_size_kb":250,"r2_min":0.8,"loci":[],"scientific_status":"HOLD_GWAS_REPLICATION_AND_ALLELE_HARMONIZATION","source":"https://rest.ensembl.org/documentation/info/ld_id_get"}
+          def get(path,params):
+              url=base+path+"?"+urllib.parse.urlencode(params)
+              request=urllib.request.Request(url,headers={"Accept":"application/json","Content-Type":"application/json","User-Agent":"muscle-reference-ld/1.0"})
+              for attempt in range(2):
+                  try:
+                      with urllib.request.urlopen(request,timeout=35) as response:
+                          raw=response.read(8_000_001)
+                      break
+                  except urllib.error.HTTPError as e:
+                      if attempt or e.code not in (429,502,503,504): raise
+                      time.sleep(3)
+              if len(raw)>8_000_000: raise ValueError("response size cap")
+              return json.loads(raw),hashlib.sha256(raw).hexdigest()
+          def parse(data,rs):
+              if not isinstance(data,list): raise ValueError("LD response not a list")
+              seen={}
+              for row in data:
+                  if row.get("population_name")!=pop: raise ValueError("population mismatch")
+                  a,b=row.get("variation1"),row.get("variation2")
+                  if rs not in (a,b): raise ValueError("seed mismatch")
+                  partner=b if a==rs else a
+                  if not isinstance(partner,str) or not re.fullmatch(r"rs[0-9]+",partner) or partner==rs: continue
+                  r=float(row["r2"]); d=float(row["d_prime"])
+                  if not math.isfinite(r) or not math.isfinite(d) or not 0<=r<=1 or not -1<=d<=1: raise ValueError("invalid LD statistic")
+                  if r<.8: continue
+                  val=(r,d)
+                  if partner in seen and seen[partner]!=val: raise ValueError("conflicting duplicate proxy")
+                  seen[partner]=val
+              return [{"rsid":k,"r2":v[0],"d_prime":v[1]} for k,v in sorted(seen.items())]
+          assert parse([{"variation1":"rs1","variation2":"rs2","population_name":pop,"r2":".9","d_prime":"1"}],"rs1")[0]["rsid"]=="rs2"
+          for row in rows:
+              rs=row["rsid"]; item={"seed":rs,"source_p":row["p"],"status":"HOLD"}
+              try:
+                  data,sha=get("/ld/human/"+rs+"/"+urllib.parse.quote(pop,safe=":"),{"window_size":250,"r2":.8,"content-type":"application/json"})
+                  proxies=parse(data,rs)
+                  item.update(status="LD_PROXY_READ" if proxies else "NO_REPORTED_HIGH_LD_PROXY",response_sha256=sha,response_rows=len(data),proxies=proxies)
+              except Exception as e:
+                  item.update(error_type=type(e).__name__,http_status=getattr(e,"code",None))
+              report["loci"].append(item)
+              time.sleep(.3)
+          report["successful_queries"]=sum(x["status"]!="HOLD" for x in report["loci"])
+          report["technical_status"]="TECHNICAL_PASS_REFERENCE_LD" if report["successful_queries"]==20 else "HOLD_INCOMPLETE_REFERENCE_LD"
+          report["limits"]="Public Ensembl Phase 3 r2 proxy inventory only; empty response is not proof of absence of LD. No allele-aligned effect direction, fine-mapping, coloc or training-response association inference. All 20 seed SNPs are suggestive; no causal inference."
+          (out/"ld.json").write_text(json.dumps(report,indent=2,sort_keys=True,allow_nan=False))
+          print(json.dumps({k:v for k,v in report.items() if k!="loci"},indent=2))
+          for x in report["loci"]: print(json.dumps({k:v for k,v in x.items() if k!="proxies"}|{"proxy_count":len(x.get("proxies",[]))}))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: muscle-stage2b-ld-${{ matrix.population }}
+          path: evidence/ld.json
+          if-no-files-found: error
+          retention-days: 30
