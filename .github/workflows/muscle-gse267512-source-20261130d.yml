@@ -1,0 +1,78 @@
+name: "Muscle: GSE267512 processed data and independent training design qualification"
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/muscle-gse267512-source-20261130d.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET,math,zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':"MUS-RT-EXPR-09",'prior_run':46296742883,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap=8_000_000):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}),timeout=60) as f:b=f.read(cap+1)
+              if len(b)>cap:raise ValueError('transfer cap')
+              report['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return b
+          def norm(v):return re.sub(r'[^a-z0-9]','',str(v or '').lower())
+          def ena(project,fields):
+              url='https://www.ebi.ac.uk/ena/portal/api/filereport?'+urllib.parse.urlencode({'accession':project,'result':'read_run','fields':fields,'format':'tsv','download':'false'})
+              r=csv.DictReader(io.StringIO(get(url,'ena_'+project,4_000_000).decode()),delimiter='\t')
+              if not set(fields.split(','))<=set(r.fieldnames or []):raise ValueError('manifest schema')
+              rows=list(r)
+              if not rows or len(rows)>150 or len({x['run_accession'] for x in rows})!=len(rows):raise ValueError('manifest cardinality')
+              return rows
+          
+          try:
+              from html.parser import HTMLParser
+              class Links(HTMLParser):
+                  def __init__(self):super().__init__();self.links=[]
+                  def handle_starttag(self,t,a):
+                      if t=='a':self.links.extend(v for k,v in a if k=='href' and v)
+              base='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE267nnn/GSE267512/'
+              report['directories']={}
+              for sub in ('matrix','suppl'):
+                  p=Links();p.feed(get(base+sub+'/',sub+'_listing',1_000_000).decode())
+                  files=sorted({urllib.parse.unquote(v) for v in p.links if re.fullmatch(r'GSE267512[^/]*\.(?:gz|tar|zip|txt|xlsx|csv|tsv)',urllib.parse.unquote(v))})
+                  report['directories'][sub]=files
+                  if sub=='matrix':
+                      for f in files:
+                          if not f.endswith('_series_matrix.txt.gz'):continue
+                          b=get(base+sub+'/'+urllib.parse.quote(f),f,12_000_000)
+                          with gzip.GzipFile(fileobj=io.BytesIO(b)) as g:t=g.read(100_000_001)
+                          if len(t)>100_000_000:raise ValueError('matrix cap')
+                          rows=[next(csv.reader([x],delimiter='\t')) for x in t.decode('utf-8-sig').splitlines() if x.startswith(('!Sample_','!Series_'))]
+                          if ['!Series_geo_accession','GSE267512'] not in rows:raise ValueError('series identity')
+                          ids=[r[1:] for r in rows if r[0]=='!Sample_geo_accession']
+                          if len(ids)!=1 or len(set(ids[0]))!=len(ids[0]):raise ValueError('sample identity')
+                          n=len(ids[0]);attrs=[C.defaultdict(set) for _ in range(n)]
+                          for r in rows:
+                              if r[0]!='!Sample_characteristics_ch1':continue
+                              if len(r)!=n+1:raise ValueError('matrix width')
+                              for d,v in zip(attrs,r[1:]):
+                                  k,sep,val=v.partition(':')
+                                  if sep:d[norm(k)].add(val.strip())
+                          groups={'donor':{'patient','patientid','subjectid','donor','donorid','participant','participantid','subject'},'time':{'time','timepoint','timepointofbiopsy','treatment','condition','trainingstatus','biopsy','visit'},'training':{'training','intervention','exercise','group','traininggroup'}}
+                          report['matrix']={'samples':n,'attribute_keys':sorted({k for d in attrs for k in d}),'coverage':{g:sum(len({v for k in ks for v in d.get(k,set())})==1 for d in attrs) for g,ks in groups.items()},'series_title':next((r[1] for r in rows if r[0]=='!Series_title'),None),'series_pubmed_ids':[r[1] for r in rows if r[0]=='!Series_pubmed_id']}
+              report['technical_status']='TECHNICAL_PASS_TRAINING_SOURCE_INVENTORY' if 'matrix' in report else 'HOLD_NO_MATRIX'
+              report['limits']='Source qualification; no fixed gene results or discovery GWAS replication yet.'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:150])
+          (out/'result.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: muscle-gse267512-source-20261130d
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
