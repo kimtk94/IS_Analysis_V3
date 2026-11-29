@@ -1,0 +1,76 @@
+name: "Oral: remaining bounded official OA PDF donor-key inventory"
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/oral-quah-small-pdf-audit-20261130e.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pypdf==5.9.0
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET,math,zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':"ORAL-SUBSITE-10",'prior_run':46297402601,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap=8_000_000):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}),timeout=60) as f:b=f.read(cap+1)
+              if len(b)>cap:raise ValueError('transfer cap')
+              report['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return b
+          def norm(v):return re.sub(r'[^a-z0-9]','',str(v or '').lower())
+          def ena(project,fields):
+              url='https://www.ebi.ac.uk/ena/portal/api/filereport?'+urllib.parse.urlencode({'accession':project,'result':'read_run','fields':fields,'format':'tsv','download':'false'})
+              r=csv.DictReader(io.StringIO(get(url,'ena_'+project,4_000_000).decode()),delimiter='\t')
+              if not set(fields.split(','))<=set(r.fieldnames or []):raise ValueError('manifest schema')
+              rows=list(r)
+              if not rows or len(rows)>150 or len({x['run_accession'] for x in rows})!=len(rows):raise ValueError('manifest cardinality')
+              return rows
+          
+          try:
+              from pypdf import PdfReader
+              b=get('https://ftp.ncbi.nlm.nih.gov/geo/series/GSE188nnn/GSE188737/suppl/GSE188737_metacells.csv.gz','metadata')
+              if hashlib.sha256(b).hexdigest()!='7e71b6c22d4321df50049e3a89069dd2cdafc3c80d32f74100bce81332d939d6':raise ValueError('metadata drift')
+              with gzip.GzipFile(fileobj=io.BytesIO(b)) as f:t=f.read(150_000_001)
+              if len(t)>150_000_000:raise ValueError('metadata cap')
+              rows=list(csv.DictReader(io.StringIO(t.decode('utf-8-sig'))));ds={r['patientID'] for r in rows}
+              if len(rows)!=53459 or len(ds)!=7:raise ValueError('fixed cohort')
+              b=get('https://www.ebi.ac.uk/europepmc/webservices/rest/PMC10042873/supplementaryFiles','oa_archive',80_000_000);z=zipfile.ZipFile(io.BytesIO(b))
+              if len(z.infolist())>300 or sum(i.file_size for i in z.infolist())>250_000_000:raise ValueError('archive cap')
+              report['pdfs']=[]
+              for num,size in [(2,1933723),(3,415826),(18,256307)]:
+                  name=f'41467_2023_37379_MOESM{num}_ESM.pdf'
+                  m=[i for i in z.infolist() if pathlib.PurePosixPath(i.filename).name==name]
+                  if len(m)!=1 or m[0].file_size!=size:raise ValueError('member size drift')
+                  p=z.read(m[0]);report['sources'][name]={'bytes':len(p),'sha256':hashlib.sha256(p).hexdigest()}
+                  pdf=PdfReader(io.BytesIO(p))
+                  if len(pdf.pages)>150:raise ValueError('page cap')
+                  seen=set();clinical=0;same=set()
+                  for page in pdf.pages:
+                      t=page.extract_text(extraction_mode='layout') or ''
+                      if len(t)>500000:raise ValueError('text cap')
+                      isclinical=bool(re.search(r'primary\s+(?:tumou?r\s+)?site|anatomical\s+subsite',t,re.I));clinical+=isclinical
+                      for line in t.splitlines():
+                          hits={d for d in ds if re.search(r'(?<![A-Za-z0-9])'+re.escape(d)+r'(?![A-Za-z0-9])',line)}
+                          seen.update(hits)
+                          if isclinical and len(hits)==1 and re.search(r'oral cavity|oral tongue|floor of mouth|buccal mucosa|gingiva|hard palate|oropharynx|hypopharynx|larynx|tonsil',line,re.I):same.update(hits)
+                  report['pdfs'].append({'member':num,'pages':len(pdf.pages),'exact_donor_mentions':len(seen),'clinical_candidate_pages':clinical,'same_line_candidate_donors':len(same)})
+              report['technical_status']='TECHNICAL_PASS_SMALL_PDF_KEY_AUDIT'
+              report['limits']='Not row-aligned clinical proof; main large PDF remains unexamined, no IDs exported.'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:150])
+          (out/'result.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-quah-small-pdf-audit-20261130e
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
