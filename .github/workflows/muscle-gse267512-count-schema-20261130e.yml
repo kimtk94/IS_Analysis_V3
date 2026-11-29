@@ -1,0 +1,81 @@
+name: "Muscle: GSE267512 raw-count exact columns and candidate gene inventory"
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/muscle-gse267512-count-schema-20261130e.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET,math,zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':"MUS-RT-EXPR-10",'prior_run':46297280940,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap=8_000_000):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}),timeout=60) as f:b=f.read(cap+1)
+              if len(b)>cap:raise ValueError('transfer cap')
+              report['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return b
+          def norm(v):return re.sub(r'[^a-z0-9]','',str(v or '').lower())
+          def ena(project,fields):
+              url='https://www.ebi.ac.uk/ena/portal/api/filereport?'+urllib.parse.urlencode({'accession':project,'result':'read_run','fields':fields,'format':'tsv','download':'false'})
+              r=csv.DictReader(io.StringIO(get(url,'ena_'+project,4_000_000).decode()),delimiter='\t')
+              if not set(fields.split(','))<=set(r.fieldnames or []):raise ValueError('manifest schema')
+              rows=list(r)
+              if not rows or len(rows)>150 or len({x['run_accession'] for x in rows})!=len(rows):raise ValueError('manifest cardinality')
+              return rows
+          
+          try:
+              base='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE267nnn/GSE267512/'
+              b=get(base+'matrix/GSE267512_series_matrix.txt.gz','matrix',1_000_000)
+              if hashlib.sha256(b).hexdigest()!='a46b7bd17903cc3e5dcf205e3f54922622878eb7161c978e51966dc221dc8cbc':raise ValueError('matrix drift')
+              with gzip.GzipFile(fileobj=io.BytesIO(b)) as f:t=f.read(10_000_001)
+              meta=[next(csv.reader([x],delimiter='\t')) for x in t.decode().splitlines() if x.startswith('!Sample_')]
+              gsm=next(r[1:] for r in meta if r[0]=='!Sample_geo_accession')
+              title=next(r[1:] for r in meta if r[0]=='!Sample_title')
+              if len(gsm)!=57 or len(set(gsm))!=57 or len(title)!=57:raise ValueError('fixed sample keys')
+              b=get(base+'suppl/GSE267512_GeneCounts_RAW_DATA.csv.gz','counts',64_000_000)
+              with gzip.GzipFile(fileobj=io.BytesIO(b)) as f:t=f.read(240_000_001)
+              if len(t)>240_000_000:raise ValueError('decoded cap')
+              r=csv.reader(io.StringIO(t.decode('utf-8-sig')));h=next(r);report['columns']=len(h);report['first_column_header']=h[0]
+              report['column_linkage']={'gsm_exact':len(set(h)&set(gsm)),'title_exact':len(set(h)&set(title)),'unique_columns':len(set(h)),'duplicate_titles':len(title)-len(set(title))}
+              ix=[i for i,v in enumerate(h) if v in set(gsm)|set(title)]
+              report['matched_sample_columns']=len(ix)
+              targets=['SNX17','CCDC15','LIMS1','SV2B'];gids={}
+              for s in targets:
+                  d=json.loads(get('https://rest.ensembl.org/lookup/symbol/homo_sapiens/'+s+'?content-type=application/json','gene_'+s,1_000_000))
+                  if d.get('display_name')!=s:raise ValueError('gene identity')
+                  gids[s]=d['id']
+              found=C.Counter();n=0;bad=0;noninteger=0
+              for row in r:
+                  n+=1
+                  if n>150000 or len(row)!=len(h):raise ValueError('row cap or width')
+                  for s,g in gids.items():
+                      if row[0]==s or row[0].split('.')[0]==g:found[s]+=1
+                  for i in ix:
+                      try:
+                          v=float(row[i])
+                          if not math.isfinite(v) or v<0:bad+=1
+                          elif not v.is_integer():noninteger+=1
+                      except ValueError:bad+=1
+              report.update(rows=n,exact_fixed_gene_rows={s:found[s] for s in targets},invalid_matched_count_cells=bad,noninteger_matched_count_cells=noninteger)
+              report['technical_status']='TECHNICAL_PASS_COUNT_SCHEMA' if len(ix)==57 and not bad and not noninteger and len(set(h))==len(h) else 'HOLD_COUNT_COLUMN_OR_SCHEMA'
+              report['limits']='No donor inference, no count matrix export, no differential expression.'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:150])
+          (out/'result.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: muscle-gse267512-count-schema-20261130e
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
