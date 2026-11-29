@@ -1,0 +1,209 @@
+name: HCC quantitation composite aliquot identity
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/hcc-quant-composite-id-20261130.yml'
+permissions:
+  contents: read
+jobs:
+  quant:
+    runs-on: ubuntu-latest
+    timeout-minutes: 14
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        study: [PDC000198, PDC000199]
+    env:
+      STUDY: ${{ matrix.study }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify official composite aliquot UUID and submitter ID
+        run: |
+          python -u - <<'PY'
+          import collections as C, csv, hashlib, io, json, os, pathlib, re, sys, time, urllib.error, urllib.request
+          study=os.environ["STUDY"]
+          endpoint="https://pdc.cancer.gov/graphql"
+          report={"task_id":"HCC-GCT-JOIN-05","study":study,"run_id":os.environ["GITHUB_RUN_ID"],"commit":os.environ["GITHUB_SHA"],"python":sys.version,"sources":{},"scientific_status":"HOLD_RNA_JOIN_AND_BIOLOGICAL_VALIDATION"}
+          def query(q, key, limit=20_000_000):
+              req=urllib.request.Request(endpoint,data=json.dumps({"query":q}).encode(),headers={"Content-Type":"application/json","User-Agent":"HCC-quantitation-join/1.0"})
+              for attempt in range(2):
+                  try:
+                      with urllib.request.urlopen(req,timeout=150) as r:
+                          raw=r.read(limit+1)
+                      break
+                  except urllib.error.HTTPError as exc:
+                      if attempt or exc.code not in (502,503,504): raise
+                      time.sleep(3)
+              if len(raw)>limit: raise ValueError("bounded source size exceeded")
+              report["sources"][key]={"bytes":len(raw),"sha256":hashlib.sha256(raw).hexdigest(),"query_sha256":hashlib.sha256(q.encode()).hexdigest()}
+              d=json.loads(raw)
+              if d.get("errors"): raise ValueError("GraphQL errors in "+key)
+              return d["data"]
+          def align(columns, aliases):
+              matches={k:next(iter(aliases[k])) for k in columns if len(aliases.get(k,set()))==1}
+              return matches, sum(k not in aliases for k in columns),sum(len(aliases.get(k,set()))>1 for k in columns)
+          assert align(["A","B","C"],{"A":{"1"},"B":{"2","3"}})==({"A":"1"},1,1)
+          try:
+              # Same frozen design as #378: use exact submitter IDs, not inferred names.
+              fields=["tmt_"+x for x in ("126","127n","127c","128n","128c","129n","129c","130n","130c","131","131c","132n","132c","133n","133c","134n","134c","135n")]
+              q='query { studyExperimentalDesign(pdc_study_id:"'+study+'"){ pdc_study_id plex_dataset_name experiment_number '+ " ".join(f+"{aliquot_id aliquot_submitter_id aliquot_run_metadata_id}" for f in fields)+' } }'
+              design=query(q,"official_design")["studyExperimentalDesign"]
+              if len(design)!=33 or any(r["pdc_study_id"]!=study for r in design): raise ValueError("design drift or wrong accession")
+              aliases=C.defaultdict(set)
+              design_pairs=C.defaultdict(set)
+              parent_pairs=C.defaultdict(set)
+              channels=C.defaultdict(set)
+              for row in design:
+                  for f in fields:
+                      for a in row.get(f) or []:
+                          if not a.get("aliquot_submitter_id") or not a.get("aliquot_id"): raise ValueError("missing official ID")
+                          aliases[a["aliquot_submitter_id"]].add(a["aliquot_id"])
+                          design_pairs[(a["aliquot_id"],a["aliquot_submitter_id"])].add(a["aliquot_id"])
+                          channels[a["aliquot_id"]].add((row["plex_dataset_name"],str(row["experiment_number"]),f))
+              if len(channels)!=331 or sum(map(len,channels.values()))!=363: raise ValueError("frozen design denominator drift")
+              official_aliases=C.defaultdict(set)
+              parent_submitters=C.defaultdict(set)
+              parents=C.defaultdict(set)
+              sample_uuid=C.defaultdict(set)
+              sample_submitter=C.defaultdict(set)
+              cases=set()
+              total=None
+              for offset in range(0,1000,50):
+                  q='query { paginatedCasesSamplesAliquots(pdc_study_id:"'+study+'" offset:'+str(offset)+' limit:50){ total casesSamplesAliquots { case_id samples { sample_id sample_submitter_id sample_type aliquots { aliquot_id aliquot_submitter_id aliquot_run_metadata { alias experiment_number label } } } } } }'
+                  page=query(q,"parents_"+str(offset))["paginatedCasesSamplesAliquots"]
+                  n=int(page["total"])
+                  if total is None: total=n
+                  if n!=total or not 0<n<=1000: raise ValueError("pagination drift")
+                  for c in page["casesSamplesAliquots"]:
+                      if not c["case_id"] or c["case_id"] in cases: raise ValueError("duplicate case")
+                      cases.add(c["case_id"])
+                      for s in c.get("samples") or []:
+                          for a in s.get("aliquots") or []:
+                              aid=a["aliquot_id"]
+                              parents[aid].add((c["case_id"],s["sample_id"],s["sample_type"]))
+                              if aid in channels:
+                                  if s.get("sample_id"): sample_uuid[s["sample_id"]].add(aid)
+                                  if s.get("sample_submitter_id"): sample_submitter[s["sample_submitter_id"]].add(aid)
+                                  if a.get("aliquot_submitter_id"):
+                                      parent_submitters[a["aliquot_submitter_id"]].add(aid)
+                                      parent_pairs[(aid,a["aliquot_submitter_id"])].add(aid)
+                                  for meta in a.get("aliquot_run_metadata") or []:
+                                      if meta.get("alias"): official_aliases[meta["alias"]].add(aid)
+                  if offset+50>=total: break
+              if len(cases)!=total: raise ValueError("incomplete pagination")
+              # Official documented scalar matrix API; this is not a downloaded GCT file.
+              q='query { quantDataMatrix(pdc_study_id:"'+study+'" data_type:"log2_ratio") }'
+              rows=query(q,"quant_log2_ratio",200_000_000)["quantDataMatrix"]
+              def matrix_columns(value):
+                  # Scalar GraphQL responses may be JSON text, CSV/TSV, or array rows.
+                  if isinstance(value,str):
+                      stripped=value.lstrip()
+                      if stripped.startswith(("[","{")):
+                          return matrix_columns(json.loads(value))
+                      first=value.splitlines()[0] if value else ""
+                      if first=="#1.3" or first=="#1.2":
+                          raise ValueError("GCT text requires separate explicit parser")
+                      delimiter="\t" if "\t" in first else ","
+                      it=csv.reader(io.StringIO(value),delimiter=delimiter)
+                      head=next(it,[])
+                      if not head or head[0]!="Gene/Aliquot": raise ValueError("unexpected delimited header")
+                      n=0
+                      for row in it:
+                          if len(row)!=len(head): raise ValueError("inconsistent delimited row width")
+                          n+=1
+                      return head[1:],n
+                  if isinstance(value,list) and value:
+                      if isinstance(value[0],dict):
+                          if "Gene/Aliquot" not in value[0]: raise ValueError("missing documented Gene/Aliquot identifier")
+                          cols=set(value[0])-{"Gene/Aliquot"}
+                          if any(not isinstance(r,dict) or set(r)!=cols|{"Gene/Aliquot"} for r in value):
+                              raise ValueError("inconsistent quantitation row schema")
+                          return sorted(cols),len(value)
+                      if isinstance(value[0],list):
+                          head=value[0]
+                          if not head or not isinstance(head[0],str) or not re.fullmatch(r"[A-Za-z /_-]{1,60}",head[0]): raise ValueError("unexpected array header")
+                          # Only permit a feature axis label ending in /Aliquot; other labels remain HOLD.
+                          if not head[0].endswith("/Aliquot"): raise ValueError("unrecognized feature axis")
+                          if any(not isinstance(r,list) or len(r)!=len(head) for r in value[1:]): raise ValueError("inconsistent array row width")
+                          return head[1:],len(value)-1
+                  raise ValueError("unsupported matrix response structure")
+              assert matrix_columns('[{"Gene/Aliquot":"g","A":1}]')==(["A"],1)
+              assert matrix_columns("Gene/Aliquot,A\ng,1\n")==(["A"],1)
+              assert matrix_columns([["Gene/Aliquot","A"],["g",1]])==(["A"],1)
+              report["matrix_response_shape"]={"type":type(rows).__name__,"length":len(rows) if isinstance(rows,(str,list,dict)) else None,"first_item_type":type(rows[0]).__name__ if isinstance(rows,list) and rows else None}
+              if isinstance(rows,str):
+                  report["matrix_response_shape"]["starts_as_json"]=rows.lstrip().startswith(("[","{"))
+                  report["matrix_response_shape"]["starts_as_gct"]=rows.startswith(("#1.2","#1.3"))
+              if isinstance(rows,list) and rows and isinstance(rows[0],list) and rows[0]:
+                  head0=rows[0][0]
+                  report["matrix_response_shape"]["feature_axis_label"]=head0 if isinstance(head0,str) and re.fullmatch(r"[A-Za-z /_-]{1,60}",head0) else "nonstandard_redacted"
+                  report["matrix_response_shape"]["header_width"]=len(rows[0])
+              col_list,nrows=matrix_columns(rows)
+              if not nrows or not col_list or len(col_list)!=len(set(col_list)) or any(not isinstance(c,str) or not c for c in col_list): raise ValueError("empty or duplicate column universe")
+              cols=set(col_list)
+              uuid_map={k:{k} for k in channels}
+              namespaces={"official_sample_uuid":sample_uuid,"official_sample_submitter_id":sample_submitter,"design_submitter_id":aliases,"official_aliquot_uuid":uuid_map,"parent_submitter_id":parent_submitters,"official_run_alias_diagnostic":official_aliases}
+              report["exact_namespace_counts"]={name:{"unique":sum(len(m.get(k,set()))==1 for k in cols),"ambiguous":sum(len(m.get(k,set()))>1 for k in cols)} for name,m in namespaces.items()}
+              # NCI PDC official tutorial documents aliquot_id:aliquot_submitter_id.
+              # Both components must match the same official design and parent record.
+              def composite(columns, design, parent):
+                  result={}
+                  malformed=discordant=0
+                  for col in columns:
+                      parts=col.split(":")
+                      if len(parts)!=2 or not all(parts) or not re.fullmatch(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}",parts[0]):
+                          malformed+=1
+                          continue
+                      key=tuple(parts)
+                      d,p=design.get(key,set()),parent.get(key,set())
+                      if d==p=={parts[0]}:
+                          result[col]=parts[0]
+                      else:
+                          discordant+=1
+                  return result,malformed,discordant
+              u="11111111-1111-1111-1111-111111111111"
+              assert composite([u+":A",u+":B","A"],{(u,"A"):{u},(u,"B"):{u}},{(u,"A"):{u}})==({u+":A":u},1,1)
+              matches,malformed,discordant=composite(cols,design_pairs,parent_pairs)
+              missing=len(cols)-len(matches)
+              ambiguous=discordant
+              report["composite_validation"]={"documented_format":"aliquot_id:aliquot_submitter_id","source":"https://proteomic.datacommons.cancer.gov/API_documentation/PDC_clustergram.html","malformed":malformed,"discordant":discordant,"dual_exact_matches":len(matches),"design_pairs":len(design_pairs),"parent_pairs":len(parent_pairs),"unrepresented_design_aliquots":len(set(channels)-set(matches.values()))}
+              report["column_label_structure"]={"length_histogram":dict(C.Counter(str(len(k)) for k in cols)),"one_colon":sum(k.count(":")==1 for k in cols)}
+              by_case=C.defaultdict(lambda:C.defaultdict(set))
+              parent_missing=0
+              multi_channel=0
+              for col,a in matches.items():
+                  if len(parents.get(a,set()))!=1:
+                      parent_missing+=1
+                      continue
+                  c,s,t=next(iter(parents[a]))
+                  by_case[c][t].add(a)
+                  multi_channel+=len(channels[a])>1
+              types=C.Counter()
+              for tmap in by_case.values():
+                  for t,aset in tmap.items(): types[str(t)]+=len(aset)
+              # Report exact type pairs, no classification by guessed sample names.
+              pair_types=C.Counter()
+              for tmap in by_case.values():
+                  keys=sorted(str(t) for t in tmap)
+                  for i,t in enumerate(keys):
+                      for u in keys[i+1:]:
+                          pair_types[t+" | "+u]+=1
+              report.update(matrix_rows=nrows,quant_columns=len(cols),matched_columns=len(matches),unmatched_columns=missing,ambiguous_columns=ambiguous,missing_unique_parent=parent_missing,unique_matched_aliquots=len(set(matches.values())),duplicate_aliquot_columns=len(matches)-len(set(matches.values())),columns_with_multiple_design_channels=multi_channel,design_aliquots_without_quant_column=len(set(channels)-set(matches.values())),sample_type_aliquot_counts=dict(types),case_sample_type_pair_counts=dict(pair_types),column_set_sha256=hashlib.sha256(json.dumps(sorted(cols)).encode()).hexdigest(),technical_status="TECHNICAL_PASS_DUAL_EXACT_COMPOSITE" if not any((missing,ambiguous,parent_missing,len(matches)-len(set(matches.values())),multi_channel)) else "HOLD_UNRESOLVED_COLUMN_OR_CHANNEL")
+          except Exception as exc:
+              report.update(technical_status="HOLD_SOURCE_OR_SCHEMA",error_type=type(exc).__name__,error=str(exc)[:250])
+          report["limitations"]="Official PDC log2_ratio API matrix, not byte-level GCT file verification. Both UUID and submitter ID must match official design and parent metadata. No assumed 363 quant columns, no reference assignment, no expression effects or RNA sample join. No sample identifiers or values exported."
+          pathlib.Path("evidence").mkdir(exist_ok=True)
+          pathlib.Path("evidence/quant.json").write_text(json.dumps(report,indent=2,sort_keys=True))
+          print(json.dumps(report,indent=2,sort_keys=True))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hcc-quant-composite-id-${{ matrix.study }}
+          path: evidence/quant.json
+          if-no-files-found: error
+          retention-days: 30
