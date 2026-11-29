@@ -1,0 +1,70 @@
+name: IS fixed192 multiplicity readback audit
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-fixed192-multiplicity-readback-20261129.yml', 'docs/is/IS_FIXED192_MULTIPLICITY_HEADROOM_20261129.md']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  readback:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-multiplicity-headroom-20261129'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dea5733170cebab70946721e4d599ddff91c13bd
+          persist-credentials: false
+      - name: Compare frozen aggregate with original job log and audit sensitivity
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json, math, re, subprocess
+          from pathlib import Path
+          p=Path('docs/publication/evidence/is_fixed24_subtype_contrasts_20261125.json')
+          def require(ok, reason):
+              if not ok:
+                  raise ValueError(reason)
+          require(subprocess.check_output(['git','hash-object',str(p)],text=True).strip()=='e505329c7325c9778088ad426a635a57c4748c3b','archive blob')
+          archive=json.loads(p.read_text())
+          require(archive['provenance']['job_id']==138952626268,'job identity')
+          raw=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/jobs/138952626268/logs'],text=True,timeout=60)
+          log='\n'.join(line.split(' ',1)[-1] for line in raw.splitlines())
+          blocks=re.findall(r'\{\n  "status": "EXPLORATORY_FIXED_24_SUBTYPE_COMPARISONS"[\s\S]*?\n\}',log)
+          require(len(blocks)==1,'unique aggregate stdout')
+          d=json.loads(blocks[0])
+          require(d==archive['result'],'aggregate parity')
+          require((d['family'],d['matched_cells'],d['matched_contrasts'])==(192,170,158),'denominators')
+          z=d['significant_zero_covariance']; w=d['significant_max_variance']
+          require(len(z)==11 and len(w)==4,'hit counts')
+          keys=lambda x:(x['rsid'],x['first'],x['second'])
+          require(len({keys(x) for x in z})==11 and {keys(x) for x in w}<={keys(x) for x in z},'hit identity')
+          for x in z:
+              for pkey,adjkey in [('p_zero_covariance','bonferroni_192_zero'),('p_max_variance','bonferroni_192_max')]:
+                  v=x[pkey]
+                  require(math.isfinite(v) and 0<v<=1,'p range')
+                  require(math.isclose(min(1,192*v),x[adjkey],rel_tol=1e-12,abs_tol=1e-15),'adjusted p')
+          require({keys(x) for x in z if 192*x['p_max_variance']<.05}=={keys(x) for x in w},'worst-case hit set')
+          rows=[]
+          for n in (192,240,288,384,768,1920):
+              rows.append({'hypothetical_family':n,'zero':sum(n*x['p_zero_covariance']<.05 for x in z),'max':sum(n*x['p_max_variance']<.05 for x in w)})
+          require([(r['zero'],r['max']) for r in rows]==[(11,4),(10,3),(10,3),(10,2),(8,2),(7,2)],'sensitivity parity')
+          headroom=[]
+          for x in w:
+              pval=x['p_max_variance']
+              n=math.ceil(.05/pval)-1
+              require(n*pval<.05<=(n+1)*pval,'strict threshold boundary')
+              headroom.append({'rsid':x['rsid'],'first':x['first'],'second':x['second'],'max_family_strict':n})
+          require([x['max_family_strict'] for x in headroom]==[2747367,11391,292,219],'headroom parity')
+          out={'status':'VERIFIED_AGGREGATE_READBACK_ONLY','scientific_validation':False,'original_family':192,'source_job':138952626268,'sensitivity':rows,'headroom':headroom,'limits':['Hypothetical enlarged families describe survival of original hits only, not results of additional tests.','No family redefinition, raw data replay, or external validation.']}
+          Path('audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-fixed192-multiplicity-readback
+          path: audit.json
+          if-no-files-found: error
+          retention-days: 90
