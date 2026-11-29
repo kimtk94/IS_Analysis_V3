@@ -1,0 +1,63 @@
+name: muscle-sqtl-manifest-20261130r
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/muscle-sqtl-manifest-20261130r.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import hashlib,json,os,pathlib,re,urllib.request,urllib.parse,csv,io,gzip,collections as C
+          out=pathlib.Path('evidence');out.mkdir()
+          def get(url,label,cap):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0'}),timeout=90) as f:b=f.read(cap+1)
+              r['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              if len(b)>cap:raise ValueError('cap')
+              return b
+          r={'task_id':'MUS-RT-EXPR-23','prior_run':46305919644,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          try:
+              base='https://raw.githubusercontent.com/eQTL-Catalogue/eQTL-Catalogue-resources/master/'
+              d=get(base+'data_tables/dataset_metadata_r8_beta.tsv','catalog',4000000)
+              rows=list(csv.DictReader(io.StringIO(d.decode()),delimiter='\t'))
+              fixed={'QTD000285':'leafcutter','QTD000984':'majiq'}
+              sel=[x for x in rows if x.get('dataset_id') in fixed]
+              if len(sel)!=2 or any(x['quant_method']!=fixed[x['dataset_id']] for x in sel):raise ValueError('fixed manifest')
+              r['columns']=list(rows[0]);r['records']=[{k:v for k,v in x.items() if k in {'dataset_id','study_id','study_label','sample_group','tissue_label','sample_size','quant_method'} or re.search(r'ftp|url|path|file|download',k,re.I)} for x in sel]
+              # Official repository tree lists exact manifest paths, not guessed download paths.
+              api='https://api.github.com/repos/eQTL-Catalogue/eQTL-Catalogue-resources/git/trees/master?recursive=1'
+              tree=json.loads(get(api,'official_repository_tree',5000000))
+              if tree.get('truncated'):raise ValueError('incomplete tree')
+              paths=[x['path'] for x in tree.get('tree',[]) if x.get('type')=='blob' and x['path'].startswith('data_tables/') and re.search(r'ftp|download|file|sumstat|manifest|dataset_metadata',x['path'],re.I)]
+              r['manifest_candidates']=paths
+              r['exact_dataset_links']=[]
+              for p in paths[:25]:
+                  if not p.endswith(('.tsv','.csv','.txt')) or not re.fullmatch(r'[A-Za-z0-9_./-]+',p):continue
+                  try:
+                      b=get(base+p,'manifest_'+p,6000000)
+                      for line in b.decode().splitlines():
+                          if any(re.search(r'(?<![A-Za-z0-9])'+k+r'(?![A-Za-z0-9])',line) for k in fixed):
+                              urls=re.findall(r'(?:https?|ftp)://[^\s\t,"]+',line)
+                              for u in urls:
+                                  if urllib.parse.urlparse(u).hostname in {'ftp.ebi.ac.uk','www.ebi.ac.uk'}:r['exact_dataset_links'].append({'manifest':p,'url':u})
+                  except Exception as e:r.setdefault('manifest_errors',[]).append({'file':p,'error':str(e)[:120]})
+              r['technical_status']='TECHNICAL_PASS_OFFICIAL_MANIFEST_INVENTORY'
+              r['limits']='Bounded official repository tree and matching records only. No exact association rows or sQTL effect; absence of links not proof of no data.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:160])
+          (out/'result.json').write_text(json.dumps(r,indent=2));print(json.dumps(r,indent=2))
+          if r['technical_status'].startswith('HOLD'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: muscle-sqtl-manifest-20261130r
+          path: evidence/result.json
+          if-no-files-found: error
+          retention-days: 30
