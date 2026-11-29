@@ -1,0 +1,70 @@
+name: "HCC: source article quantification pipeline and key format audit"
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/hcc-primary-quantification-method-20261130h.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET,math,zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':"HCC-EXT-14",'prior_run':46299099441,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap=8_000_000):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}),timeout=60) as f:b=f.read(cap+1)
+              if len(b)>cap:raise ValueError('transfer cap')
+              report['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return b
+          def norm(v):return re.sub(r'[^a-z0-9]','',str(v or '').lower())
+          def pinned(url,label,sha,cap=8_000_000):
+              b=get(url,label,cap)
+              if hashlib.sha256(b).hexdigest()!=sha:raise ValueError(label+' source drift')
+              return b
+          
+          try:
+              import tarfile
+              b=pinned('https://ftp.ncbi.nlm.nih.gov/geo/series/GSE233nnn/GSE233422/suppl/GSE233422_RAW.tar','raw_tar','db62636f5bc251d682138ec1afd1c0de985dfb01d41d2ee4a33ddd6cfde374a8',64_000_000)
+              with tarfile.open(fileobj=io.BytesIO(b)) as z:
+                  m=sorted([i for i in z.getmembers() if i.isfile()],key=lambda i:i.name)[0]
+                  with gzip.GzipFile(fileobj=io.BytesIO(z.extractfile(m).read())) as f:t=f.read(30_000_001)
+                  if len(t)>30_000_000:raise ValueError('decoded cap')
+                  keys=[re.split(r'[\t, ]+',l.strip())[0] for l in t.decode('utf-8-sig').splitlines() if l.strip()]
+                  if len(keys)!=58322:raise ValueError('row contract')
+                  report['key_patterns']=dict(C.Counter('quoted_ensembl' if re.fullmatch(r'["\x27]ENSG[0-9]+(?:\.[0-9]+)?["\x27]',k) else 'ensembl_substring' if re.search(r'ENSG[0-9]+',k) else 'symbol_like' if re.fullmatch(r'["\x27]?[A-Za-z][A-Za-z0-9_.-]*["\x27]?',k) else 'numeric_like' if re.fullmatch(r'["\x27]?[0-9]+["\x27]?',k) else 'other' for k in keys))
+                  report['key_length_histogram']=dict(C.Counter(len(k) for k in keys))
+              q=urllib.parse.urlencode({'query':'EXT_ID:39189979 AND SRC:MED','format':'json','resultType':'core'})
+              d=json.loads(get('https://www.ebi.ac.uk/europepmc/webservices/rest/search?'+q,'paper_search',2_000_000))
+              hits=[x for x in d.get('resultList',{}).get('result',[]) if str(x.get('pmid'))=='39189979']
+              if len(hits)!=1:raise ValueError('paper identity')
+              pc=hits[0].get('pmcid');report['pmcid']=pc
+              if not pc or not re.fullmatch(r'PMC[0-9]+',pc):raise ValueError('public full text absent')
+              b=get('https://www.ebi.ac.uk/europepmc/webservices/rest/'+pc+'/fullTextXML','paper',12_000_000);x=ET.fromstring(b)
+              report['accession_mentioned']=b'GSE233422' in b
+              report['method_sections']=[]
+              for s in x.iter('sec'):
+                  title=' '.join(s.find('title').itertext()) if s.find('title') is not None else ''
+                  if not re.search(r'RNA|transcript|sequenc|bioinform|data analys',title,re.I):continue
+                  t=' '.join(' '.join(p.itertext()) for p in s.findall('p'))
+                  vocab=r'\b(?:GENCODE|Ensembl|GRCh37|GRCh38|hg19|hg38|STAR|HISAT2|HTSeq|featureCounts|RSEM|Salmon|DESeq2|edgeR|TPM|FPKM|raw counts|read counts)\b'
+                  report['method_sections'].append({'section':title[:100],'tool_or_unit_mentions':sorted(set(re.findall(vocab,t,re.I)))})
+              report['technical_status']='TECHNICAL_PASS_NAMESPACE_AND_METHOD_AUDIT'
+              report['limits']='Pattern classification, not gene mapping; paper keyword evidence not exact quantitation provenance.'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:150])
+          (out/'result.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hcc-primary-quantification-method-20261130h
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
