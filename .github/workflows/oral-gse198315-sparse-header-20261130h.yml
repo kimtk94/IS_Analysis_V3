@@ -1,0 +1,71 @@
+name: "Oral: pinned sparse matrix header and bounded UMI entry pilot"
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/oral-gse198315-sparse-header-20261130h.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET,math,zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':"ORAL-EXT-13",'prior_run':46299129718,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap=8_000_000):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}),timeout=60) as f:b=f.read(cap+1)
+              if len(b)>cap:raise ValueError('transfer cap')
+              report['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return b
+          def norm(v):return re.sub(r'[^a-z0-9]','',str(v or '').lower())
+          def pinned(url,label,sha,cap=8_000_000):
+              b=get(url,label,cap)
+              if hashlib.sha256(b).hexdigest()!=sha:raise ValueError(label+' source drift')
+              return b
+          
+          try:
+              base='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE198nnn/GSE198315/suppl/'
+              bar=pinned(base+'GSE198315_barcodes.tsv.gz','barcodes','1ee3b0f85f983524b1b4d49fe04032f212029ecde0038ec96ffd4dfc441cdf44')
+              feat=pinned(base+'GSE198315_features.tsv.gz','features','45a4916fa87ab8dbc06499836f1b1a19f141c3e8877542018dde32706354801c')
+              bc=gzip.decompress(bar).decode().splitlines();ft=gzip.decompress(feat).decode().splitlines()
+              if len(bc)!=268131 or len(ft)!=33694 or len(set(bc))!=len(bc):raise ValueError('fixed dimensions')
+              url=base+'GSE198315_matrix.mtx.gz'
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'Range':'bytes=0-4194303','Accept-Encoding':'identity'}),timeout=90) as f:
+                  status=f.status;cr=f.headers.get('Content-Range');cl=f.headers.get('Content-Length')
+                  b=f.read(4194304)
+              report['sources']['sparse_prefix']={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest(),'http_status':status,'content_range':cr,'content_length':cl,'whole_file_verified':False}
+              if status not in (200,206) or status==206 and not re.fullmatch(r'bytes 0-[0-9]+/[0-9]+',cr or ''):raise ValueError('prefix response')
+              with gzip.GzipFile(fileobj=io.BytesIO(b)) as g:
+                  h=g.readline(512).decode().strip().lower()
+                  if h!='%%matrixmarket matrix coordinate integer general':raise ValueError('MatrixMarket integer coordinate contract')
+                  line=g.readline(512)
+                  while line.startswith(b'%'):line=g.readline(512)
+                  nr,nc,nnz=map(int,line.split())
+                  report['matrix']={'features':nr,'cells':nc,'declared_nnz':nnz}
+                  if (nr,nc)!=(len(ft),len(bc)) or not 0<nnz<=nr*nc:raise ValueError('dimension mismatch')
+                  seen=set();bad=0;duplicates=0;n=min(nnz,100000);minval=None;maxval=None
+                  for _ in range(n):
+                      row=g.readline(512);i,j,v=map(int,row.split())
+                      if not 1<=i<=nr or not 1<=j<=nc or v<=0:bad+=1
+                      if (i,j) in seen:duplicates+=1
+                      seen.add((i,j));minval=v if minval is None else min(minval,v);maxval=v if maxval is None else max(maxval,v)
+              report['prefix_qc']={'entries_tested':n,'invalid':bad,'duplicate_coordinates':duplicates,'min_value':minval,'max_value':maxval}
+              report['technical_status']='TECHNICAL_PASS_SPARSE_PREFIX_QC' if not bad and not duplicates else 'HOLD_PREFIX_QC'
+              report['limits']='Bounded compressed prefix only, not full matrix integrity or proof of UMI units. No cell-type labels, no expression effects.'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:150])
+          (out/'result.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-gse198315-sparse-header-20261130h
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
