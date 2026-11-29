@@ -5,7 +5,6 @@ on:
     paths: ['.github/workflows/muscle-cross-phenotype-lead-context-20261130.yml']
 permissions:
   contents: read
-  actions: read
 jobs:
   compare:
     runs-on: ubuntu-latest
@@ -13,8 +12,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Compare exact published strength leads with fixed seed and archived LD
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           python -u - <<'PY'
           import csv,hashlib,io,json,os,pathlib,re,urllib.request,xml.etree.ElementTree as ET,zipfile
@@ -22,7 +19,6 @@ jobs:
           report={'task_id':'MUS-XPHENO-01','run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'source_run':46285515722,'sources':{},'scientific_status':'HOLD_SAME_PHENOTYPE_INDEPENDENT_REPLICATION'}
           def get(url,key,cap=10000000,auth=False):
               h={'User-Agent':'muscle-fixed-leads/1.0'}
-              if auth:h['Authorization']='Bearer '+os.environ['GH_TOKEN'];h['Accept']='application/vnd.github+json'
               with urllib.request.urlopen(urllib.request.Request(url,headers=h),timeout=60) as f:raw=f.read(cap+1)
               if len(raw)>cap:raise ValueError('source cap')
               report['sources'][key]={'sha256':hashlib.sha256(raw).hexdigest(),'bytes':len(raw)}
@@ -45,17 +41,29 @@ jobs:
               assert len(rows)==len(set(rows))==19 and 'rs4623258' in rows
               leads=set(rows)
               report['published_lead_count']=len(leads);report['exact_seed_overlap']=sorted(leads&seeds.keys())
-              for pop,aid in [('EUR',15319862926),('EAS',15319417872)]:
-                  raw=get('https://api.github.com/repos/kimtk94/IS_Analysis_V3/actions/artifacts/'+str(aid)+'/zip','ld_'+pop,1000000,True)
-                  with zipfile.ZipFile(io.BytesIO(raw)) as z:
-                      names=[n for n in z.namelist() if n.endswith('ld.json')]
-                      assert len(names)==1
-                      ld=json.loads(z.read(names[0]))
-                  assert ld['run_id']=='46285515722' and ld['population']=='1000GENOMES:phase_3:'+pop and ld['seed_sha256']==report['seed_sha256']
-                  assert {x['seed'] for x in ld['loci']}==set(seeds)
-                  pairs=[{'seed':x['seed'],'lead':v['rsid'],'r2':v['r2']} for x in ld['loci'] for v in x.get('proxies',[]) if v['rsid'] in leads and v['r2']>=.8]
-                  report[pop]={'exact_high_ld_pairs':pairs,'seed_with_proxy_overlap':len({x['seed'] for x in pairs})}
-              report['technical_status']='TECHNICAL_PASS_PUBLISHED_CROSS_PHENOTYPE_CONTEXT'
+              # Archived artifact API returned 401. Query the new 19 strength leads instead
+              # of repeating the original 20 seed queries; no authentication or access bypass.
+              import urllib.parse,time,math
+              for pop in ('EUR','EAS'):
+                  population='1000GENOMES:phase_3:'+pop
+                  pairs=[];failed=[];empty=0
+                  for lead in sorted(leads):
+                      try:
+                          url='https://rest.ensembl.org/ld/human/'+lead+'/'+urllib.parse.quote(population,safe=':')+'?window_size=250&r2=0.8&content-type=application/json'
+                          d=json.loads(get(url,'ld_'+pop+'_'+lead,8000000))
+                          if not isinstance(d,list):raise ValueError('LD response')
+                          if not d:empty+=1
+                          for v in d:
+                              x,y=v['variation1'],v['variation2']
+                              if v['population_name']!=population or lead not in (x,y):raise ValueError('LD identity')
+                              partner=y if x==lead else x
+                              r2=float(v['r2'])
+                              if not math.isfinite(r2) or not 0<=r2<=1:raise ValueError('LD statistic')
+                              if partner in seeds and r2>=.8:pairs.append({'seed':partner,'lead':lead,'r2':r2})
+                      except Exception as e:failed.append({'lead':lead,'error_type':type(e).__name__,'http_status':getattr(e,'code',None)})
+                      time.sleep(.25)
+                  report[pop]={'exact_high_ld_pairs':pairs,'seed_with_proxy_overlap':len({x['seed'] for x in pairs}),'successful_queries':19-len(failed),'empty_queries':empty,'failed':failed}
+              report['technical_status']='TECHNICAL_PASS_PUBLISHED_CROSS_PHENOTYPE_CONTEXT' if all(report[x]['successful_queries']==19 for x in ('EUR','EAS')) else 'HOLD_PARTIAL_REFERENCE_LD'
           except Exception as e:report.update(technical_status='HOLD_SOURCE_OR_ARTIFACT',error_type=type(e).__name__,http_status=getattr(e,'code',None))
           report['limits']='Isometric strength change differs from muscle thickness and lean mass change. Lead table is not genome-wide summary statistics, cohort overlap is not excluded, high LD is not signed effect alignment. No same-phenotype replication or independence claim. Absence from selected lead list is not a null result.'
           (out/'compare.json').write_text(json.dumps(report,indent=2,sort_keys=True));print(json.dumps(report,indent=2,sort_keys=True))
