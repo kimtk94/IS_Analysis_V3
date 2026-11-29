@@ -1,0 +1,58 @@
+name: Skin GCC2 pinned GTEx release sensitivity
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/skin-gtex-release-pinned-sensitivity-20261130l.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install scipy==1.15.3
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import hashlib,io,json,math,os,pathlib,subprocess,zipfile
+          from scipy.stats import spearmanr
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':'SKIN-QTL-17','prior_run':46301702943,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD_ANCESTRY_AND_COVERAGE','sources':{}}
+          def read(aid,digest,n):
+              p=pathlib.Path(str(aid)+'.zip')
+              subprocess.run(['curl','-fLsS','--max-time','90','--max-filesize','4000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/'+str(aid)+'/zip','-o',str(p)],check=True)
+              b=p.read_bytes()
+              if hashlib.sha256(b).hexdigest()!=digest:raise ValueError('artifact digest')
+              report['sources'][str(aid)]=digest
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  m=[i for i in z.infolist() if pathlib.PurePosixPath(i.filename).name==n]
+                  if len(m)!=1 or m[0].file_size>10_000_000:raise ValueError('member contract')
+                  return json.loads(z.read(m[0]))
+          try:
+              g=read(15021902034,'3b5dd9125053116d4a07e38f71ea3010df02d6054b9a67556d08a2b275801702','gwas.json')['rows']
+              if len(g)!=1492:raise ValueError('GWAS')
+              fixed=[('sun_exposed',15324143190,'9fb5c0eeb684ec29f06cd94bf02f2bb449fcb47bf7daa7ed8891f24fb36ffeb2',15326212480,'4a9021ac47bbac75e6e00957221126f4d9eb12ecd598df976ca8ab6cca7939ab',2786,.212102,.217968),('not_sun_exposed',15323958575,'4109d9b7f72e266d8c7f7cb280de486d176eba573842e9560a9f48fc5f062403',15325329482,'e89ca13e3c29f5f521e567c657eec42011b3fda2461d086d6dc4473e033c7529',2755,.265162,.321777)]
+              report['tissues']={}
+              for tissue,aid,sha,bid,sb,n,ba,bb in fixed:
+                  a=read(aid,sha,'qtl-rows.json');b=read(bid,sb,'qtl-rows.json')
+                  anchor='2_108872562_C_T'
+                  if len(a)!=2849 or len(b)!=n or a[anchor]['beta_second']!=ba or b[anchor]['beta_second']!=bb:raise ValueError('fixed source')
+                  k=sorted(set(a)&set(b));tri=sorted(set(k)&set(g))
+                  report['tissues'][tissue]={'shared_release_variants':len(k),'v8_only':len(set(a)-set(b)),'v10_only':len(set(b)-set(a)),'shared_with_korean_gwas':len(tri),'same_direction':sum(a[x]['beta_second']*b[x]['beta_second']>0 for x in k),'beta_spearman':float(spearmanr([a[x]['beta_second'] for x in k],[b[x]['beta_second'] for x in k]).statistic),'p_spearman':float(spearmanr([-math.log10(max(a[x]['p'],1e-300)) for x in k],[-math.log10(max(b[x]['p'],1e-300)) for x in k]).statistic),'common_gwas_v8':len(set(g)&set(a)),'common_gwas_v10':len(set(g)&set(b))}
+              report['technical_status']='TECHNICAL_PASS_RELEASE_SENSITIVITY'
+          except Exception as e:report.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:150])
+          report['limits']='Descriptive release comparison only. Correlated SNPs and potentially overlapping donors prohibit independence or causal inference. No gate relaxation, MR or coloc.'
+          (out/'audit.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: skin-gtex-release-pinned-sensitivity
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
