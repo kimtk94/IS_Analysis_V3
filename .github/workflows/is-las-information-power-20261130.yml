@@ -1,0 +1,112 @@
+name: IS LAS independent association design sensitivity
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-las-information-power-20261130.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  design:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-las-information-power-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify original source and compute conditional prospective scenarios
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json, math, subprocess, re
+          from pathlib import Path
+          from statistics import NormalDist
+          repo='kimtk94/IS_Analysis_V3'
+          def job_json(job,run,commit):
+              def api(s):
+                  b=subprocess.check_output(['gh','api','--allow-escape-sequences',f'repos/{repo}/actions/jobs/{job}'+s],timeout=40)
+                  assert len(b)<2_000_000
+                  return b.decode()
+              m=json.loads(api(''))
+              assert m['run_id']==run and m['head_sha']==commit and m['conclusion']=='success'
+              lines=[re.sub(r'^\d{4}-\d\d-\d\dT\S+\s','',x) for x in api('/logs').splitlines()]
+              found=[]
+              for i,l in enumerate(lines):
+                  if l!='{':continue
+                  for j in range(i+1,len(lines)):
+                      if lines[j]=='}':
+                          try:
+                              d=json.loads('\n'.join(lines[i:j+1]))
+                              if d.get('scientific_validation') is False:found.append(d)
+                          except (ValueError,AttributeError):pass
+                          break
+              assert len(found)==1
+              return found[0]
+          c=job_json(141397258776,46279189853,'72d916efe2de960ce9afe6a365b0d562363087ef')
+          p=job_json(141369200449,46270206230,'cf540f0f2ae19a527dc2089a1af377d305ffcef1')
+          assert c['catalog_verified']==c['counts_total_match']==8
+          assert p['marker']['rsid']=='rs2767060' and p['marker']['requested_effect_allele']=='T'
+          rows={x['study']:x for x in p['rows']}
+          counts={x['study']:x['counts'] for x in c['studies']}
+          assert counts['EAS_LAS']=={'case':1735,'control':237242}
+          assert counts['EUR_LAS']=={'case':6399,'control':1234808}
+          x=rows['EAS_LAS']
+          assert x['status']=='MATCHED_HARMONISED_ROW' and (x['beta'],x['se'],x['alt_eaf'])==(.3582,.068,.0596)
+          norm=NormalDist()
+          def v(n,m,f):
+              assert n>0 and m>0 and 0<f<1
+              return (1/n+1/m)/(2*f*(1-f))
+          def power(beta,var,alpha):
+              z=norm.inv_cdf(1-alpha/2)
+              u=abs(beta)/math.sqrt(var)
+              return norm.cdf(u-z)+norm.cdf(-u-z)
+          def needed(beta,f,k,alpha,target,inflation):
+              # Exact integer bisection on the normal-approximation power function.
+              lo,hi=0,1
+              while power(beta,v(hi,hi*k,f)*inflation,alpha)<target:
+                  hi*=2
+                  assert hi<10_000_000
+              while hi-lo>1:
+                  n=(lo+hi)//2
+                  if power(beta,v(n,n*k,f)*inflation,alpha)>=target:hi=n
+                  else:lo=n
+              assert power(beta,v(hi,hi*k,f)*inflation,alpha)>=target
+              if hi>1:assert power(beta,v(hi-1,(hi-1)*k,f)*inflation,alpha)<target
+              return hi
+          assert abs(power(0,1,.05)-.05)<1e-12
+          assert needed(.2,.06,4,.05/48,.8,1)>needed(.4,.06,4,.05/48,.8,1)
+          assert needed(.2,.06,4,.05/48,.8,1)>needed(.2,.06,4,.05/24,.8,1)
+          assert needed(.2,.06,4,.05/48,.8,1.5)>needed(.2,.06,4,.05/48,.8,1)
+          calibration=[]
+          for s in ('EAS_LAS','EUR_LAS'):
+              y=rows[s];n=counts[s]['case'];m=counts[s]['control']
+              naive=v(n,m,y['alt_eaf'])
+              calibration.append({'study':s,'catalog_cases':n,'catalog_controls':m,'reported_eaf':y['alt_eaf'],'observed_se':y['se'],'idealized_se':math.sqrt(naive),'variance_ratio_observed_to_ideal':y['se']**2/naive,'catalog_count_based_neff':4/(1/n+1/m)})
+          # Reported EAF is only a design proxy, not known control EAF.
+          scenarios=[]
+          for f in (.03,.0596,.10):
+              for retain in (1.,.75,.5):
+                  beta=x['beta']*retain
+                  for k in (1,4,10):
+                      for family in (24,48):
+                          for goal in (.8,.9):
+                              for inflation in (1.,1.5,2.):
+                                  n=needed(beta,f,k,.05/family,goal,inflation)
+                                  scenarios.append({'assumed_control_eaf':f,'retained_fraction':retain,'hypothetical_logodds':beta,'controls_per_case':k,'family':family,'target_power':goal,'variance_inflation':inflation,'required_cases':n,'required_controls':n*k,'power_at_required_n':power(beta,v(n,n*k,f)*inflation,.05/family)})
+          assert len(scenarios)==324
+          selected=[s for s in scenarios if s['assumed_control_eaf']==.0596 and s['controls_per_case']==4 and s['family']==48 and s['target_power']==.8 and s['variance_inflation'] in (1.,1.5)]
+          # The registry total is a previously discussed design ceiling, not an eligible cohort.
+          registry=[]
+          for fraction in (.15,.25,.35,.5):
+              n=math.floor(5328*fraction)
+              for retain in (1.,.75,.5):
+                  for infl in (1.,1.5,2.):
+                      registry.append({'hypothetical_las_fraction':fraction,'assumed_cases':n,'assumed_controls':4*n,'retained_fraction':retain,'variance_inflation':infl,'conditional_power':power(x['beta']*retain,v(n,4*n,.0596)*infl,.05/48)})
+          out={'status':'PROSPECTIVE_DESIGN_SENSITIVITY_ONLY','scientific_validation':False,'source_jobs':[141397258776,141369200449],'external_data_received':0,'calibration':calibration,'scenario_count':len(scenarios),'selected':selected,'registry_example':[s for s in registry if s['hypothetical_las_fraction']==.25 and s['variance_inflation']==1.5],'scenarios':scenarios,'registry':registry,'limits':['Single ancestry association replication only; cannot replicate EAS-EUR heterogeneity. Hypothetical common additive logOR, unrelated samples, HWE, local-effect information approximation, specified control EAF and independent case/control ascertainment.','Catalog N is not per-SNP N. Reported EAF is not certified control EAF. Observed-to-ideal ratios are descriptive only, not transferable calibration or quality evidence.','Retention factors are hypothetical winner-curse sensitivity, not estimated bias correction. Family 24 or 48 is a prospective design scenario and needs protocol approval and adjustment across jointly tested families.','5328 is a reported overall registry enrollment, not LAS case count or eligible genetic samples. No actual external replication, novel locus or causal claim.']}
+          Path('las_design.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps({k:v for k,v in out.items() if k not in ('scenarios','registry')},indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-las-information-power-design
+          path: las_design.json
+          if-no-files-found: error
