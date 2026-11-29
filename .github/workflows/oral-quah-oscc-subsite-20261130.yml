@@ -1,0 +1,95 @@
+name: Oral Quah published subsite and paired coverage
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/oral-quah-oscc-subsite-20261130.yml']
+permissions:
+  contents: read
+jobs:
+  qualification:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install openpyxl==3.1.5
+      - name: Qualify exact donor subsite using original published clinical tables
+        run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request
+          import openpyxl
+          out=pathlib.Path('evidence');out.mkdir(exist_ok=True)
+          report={'task_id':'ORAL-SUBSITE-03','source_run':46286698381,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'sources':{},'tables':[],'scientific_status':'HOLD_RAW_COUNT_PSEUDOBULK_AND_INDEPENDENCE'}
+          root='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE188nnn/GSE188737/'
+          def get(url,key,cap=10000000,expected=None):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'Mozilla/5.0'}),timeout=45) as f: raw=f.read(cap+1)
+              if len(raw)>cap: raise ValueError('source cap')
+              digest=hashlib.sha256(raw).hexdigest()
+              report['sources'][key]={'url':url,'bytes':len(raw),'sha256':digest}
+              if expected and expected!=digest: raise ValueError('source drift')
+              return raw
+          def norm(x):return re.sub(r'[^a-z0-9]','',str(x or '').lower())
+          # Anatomically ambiguous tongue and palate labels remain unclassified.
+          oral={'oralcavity','oraltongue','floorofmouth','buccalmucosa','gingiva','hardpalate','alveolarridge','retromolartrigone','oralcavityscc'}
+          nonoral={'oropharynx','hypopharynx','larynx','baseoftongue','tonguebase','tonsil','softpalate','nasopharynx'}
+          idheads={'patientid','patient','patientidentifier','patientno','patientnumber','caseid','sampleid','subjectid'}
+          siteheads={'tumorsite','tumoursite','subsite','anatomicalsubsite','anatomicalsite','primarysite','primarytumorsite','primarytumoursite','site','siteofprimarytumor','siteofprimarytumour','tumorlocation','tumourlocation','location'}
+          assert norm('Oral cavity') in oral and norm('Tongue') not in oral
+          try:
+              raw=get(root+'suppl/GSE188737_metacells.csv.gz','author_metadata',expected='7e71b6c22d4321df50049e3a89069dd2cdafc3c80d32f74100bce81332d939d6')
+              with gzip.GzipFile(fileobj=io.BytesIO(raw)) as f: decoded=f.read(150000001)
+              if len(decoded)>150000000:raise ValueError('decompression cap')
+              rows=csv.DictReader(io.StringIO(decoded.decode('utf-8-sig')))
+              counts=C.defaultdict(C.Counter)
+              total=0
+              for row in rows:
+                  d=row['patientID'];s=row['P_Mid']
+                  if not re.fullmatch(r'HN[0-9]+',d):raise ValueError('donor key')
+                  s={'P':'Pri','M':'Met','Pri':'Pri','Met':'Met','Primary':'Pri','Metastatic':'Met'}.get(s)
+                  if s is None:raise ValueError('site key')
+                  lab=[k for k in row if norm(k) in {'celltype','celltypeclassification','celltypes','celltypemajor','majorcelltype','cellannotation','annotation'}]
+                  if len(lab)!=1 or not row[lab[0]]:raise ValueError('cell label')
+                  counts[d,s][row[lab[0]]]+=1;total+=1
+              paired={d for d,s in counts if (d,'Pri') in counts and (d,'Met') in counts}
+              if total!=53459 or len(paired)!=7 or len(counts)!=14:raise ValueError('prior paired denominator drift')
+              found=C.defaultdict(set)
+              for number in (4,5):
+                  key='supplement_'+str(number-3)
+                  url='https://media.springernature.com/original/springer-static/esm/art%3A10.1038%2Fs41467-023-37379-y/MediaObjects/41467_2023_37379_MOESM'+str(number)+'_ESM.xlsx'
+                  try:
+                      wb=openpyxl.load_workbook(io.BytesIO(get(url,key)),read_only=True,data_only=True)
+                      for sheet in wb:
+                          if (sheet.max_row or 0)>10000 or (sheet.max_column or 0)>200:raise ValueError('worksheet cap')
+                          table=list(sheet.values);entry={'source':key,'rows':len(table),'matched_donors':0,'recognized_header':False}
+                          matched=set()
+                          for i,row in enumerate(table[:20]):
+                              h=[norm(v) for v in row];di=[j for j,x in enumerate(h) if x in idheads];si=[j for j,x in enumerate(h) if x in siteheads]
+                              if len(di)!=1 or len(si)!=1:continue
+                              entry['recognized_header']=True
+                              for rr in table[i+1:]:
+                                  d=str(rr[di[0]] or '').strip()
+                                  if d not in paired:continue
+                                  value=norm(rr[si[0]])
+                                  category='ORAL' if value in oral else 'NONORAL' if value in nonoral else 'AMBIGUOUS'
+                                  found[d].add(category);matched.add(d)
+                              break
+                          entry['matched_donors']=len(matched);report['tables'].append(entry)
+                  except Exception as e:report['tables'].append({'source':key,'status':'HOLD_SOURCE','error_type':type(e).__name__})
+              qualified={d for d in paired if found[d]=={'ORAL'}}
+              report['cohort']={'paired_donors':len(paired),'oral_exact':len(qualified),'nonoral_exact':sum(found[d]=={'NONORAL'} for d in paired),'ambiguous_or_missing':sum(found[d] not in ({'ORAL'},{'NONORAL'}) for d in paired),'oral_cells':sum(sum(counts[d,s].values()) for d in qualified for s in ('Pri','Met'))}
+              labels=sorted({k for c in counts.values() for k in c})
+              report['oral_celltype_pair_coverage']={k:sum(min(counts[d,'Pri'][k],counts[d,'Met'][k])>=50 for d in qualified) for k in labels}
+              report['technical_status']='TECHNICAL_PASS_EXACT_SUBSITE_QUALIFICATION' if all(found[d] in ({'ORAL'},{'NONORAL'}) for d in paired) else 'HOLD_UNRESOLVED_SUBSITE'
+          except Exception as e:report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__)
+          report['limits']='Original author clinical supplement and exact published donor IDs only; no inferred anatomical site, no patient rows or identifiers exported, no expression significance or independence claims. Prior GEO source join conditional on author labeling.'
+          (out/'subsite.json').write_text(json.dumps(report,indent=2,sort_keys=True))
+          print(json.dumps(report,indent=2,sort_keys=True))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-quah-oscc-subsite
+          path: evidence/subsite.json
+          if-no-files-found: error
+          retention-days: 30
