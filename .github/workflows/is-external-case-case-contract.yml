@@ -1,0 +1,92 @@
+name: IS external direct case-case response contract
+on:
+  push:
+    branches: [research/is-external-case-case-contract-20261130]
+permissions:
+  contents: read
+jobs:
+  contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: a1e73db8beda7c34e7311d58559c5d9ce304c678
+          persist-credentials: false
+      - name: Build separate fixed-marker SVS versus CES contract
+        run: |
+          python3 - <<'PY'
+          import csv, json, hashlib, math, copy
+          from pathlib import Path
+          from statistics import NormalDist
+          raw=Path('docs/is/external_las/aggregate_response_template.tsv').read_bytes()
+          assert hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest()=='69a1d8d8516dabc215efb8fd74fc272d40cc4a99'
+          src=list(csv.DictReader(raw.decode().splitlines(),delimiter='\t'))
+          fixed=['marker_id','rsid','requested_build','chromosome','position','requested_effect_allele','requested_other_allele','historical_GRCh37_key','ancestry']
+          response=['status','cohort_id','returned_build','returned_chromosome','returned_position','returned_effect_allele','returned_other_allele','beta','se','p','svs_eaf','ces_eaf','svs_n','ces_n','marker_n','info','model_scale','model_id','phenotype_definition_id','overlap_status','governance_status','qc_reason']
+          fields=fixed+['outcome_coding']+response
+          template=[{**{k:r[k] for k in fixed},'outcome_coding':'SVS=1;CES=0',**{k:'' for k in response},'status':'NOT_RECEIVED'} for r in src]
+          def key(r):return r['marker_id'],r['ancestry']
+          expected={key(r):r for r in template}
+          assert len(template)==len(expected)==48 and len({r['marker_id'] for r in template})==24
+          assert all(r['phenotype']=='LAS' and r['status']=='NOT_RECEIVED' for r in src)
+          assert {r['ancestry'] for r in template}=={'EAS','EUR'}
+          assert all(sum(x['marker_id']==r['marker_id'] for x in template)==2 for r in template)
+          assert all(r['requested_build']=='GRCh38' and r['requested_effect_allele']!=r['requested_other_allele'] for r in template)
+          def validate(rows):
+              if len(rows)!=48 or len({key(r) for r in rows})!=48 or set(map(key,rows))!=set(expected):raise ValueError('fixed family')
+              counts={'missing':0,'unavailable':0,'technical_candidate':0,'hold':0}
+              for r in rows:
+                  e=expected[key(r)]
+                  if any(r[k]!=e[k] for k in fixed+['outcome_coding']):raise ValueError('fixed identity or outcome')
+                  status=r['status']
+                  if status=='NOT_RECEIVED':
+                      if any(r[k] for k in response if k!='status'):raise ValueError('missing cell contains data')
+                      counts['missing']+=1;continue
+                  if status=='NOT_AVAILABLE':
+                      if not r['qc_reason'] or any(r[k] for k in ['beta','se','p','svs_eaf','ces_eaf']):raise ValueError('unavailable evidence')
+                      counts['unavailable']+=1;continue
+                  if status!='RECEIVED':raise ValueError('status')
+                  for a,b in [('returned_build','requested_build'),('returned_chromosome','chromosome'),('returned_position','position'),('returned_effect_allele','requested_effect_allele'),('returned_other_allele','requested_other_allele')]:
+                      if r[a]!=r[b]:raise ValueError('returned identity mismatch')
+                  if not all(r[k] for k in ['cohort_id','model_id','phenotype_definition_id']):raise ValueError('metadata missing')
+                  vals={k:float(r[k]) for k in ['beta','se','p','svs_eaf','ces_eaf','info']}
+                  if not all(math.isfinite(v) for v in vals.values()) or vals['se']<=0 or not 0<vals['p']<=1 or not all(0<=vals[k]<=1 for k in ['svs_eaf','ces_eaf','info']):raise ValueError('numeric')
+                  n=[int(r[k]) for k in ['svs_n','ces_n','marker_n']]
+                  if min(n)<=0 or n[2]>n[0]+n[1]:raise ValueError('counts')
+                  wald=2*NormalDist().cdf(-abs(vals['beta']/vals['se']))
+                  if abs(wald-vals['p'])>max(1e-8,.02*vals['p']):raise ValueError('Wald p mismatch')
+                  if r['model_scale']!='DIRECT_CASE_CASE_LOG_OR_WALD' or r['overlap_status']!='DOCUMENTED_NONOVERLAP' or r['governance_status']!='DOCUMENTED_APPROVAL' or vals['info']<.8:
+                      counts['hold']+=1;continue
+                  counts['technical_candidate']+=1
+              return counts
+          assert validate(template)=={'missing':48,'unavailable':0,'technical_candidate':0,'hold':0}
+          good=copy.deepcopy(template)
+          good[0].update(status='RECEIVED',cohort_id='SYNTHETIC_ONLY',returned_build=good[0]['requested_build'],returned_chromosome=good[0]['chromosome'],returned_position=good[0]['position'],returned_effect_allele=good[0]['requested_effect_allele'],returned_other_allele=good[0]['requested_other_allele'],beta='.1',se='.1',p=str(2*NormalDist().cdf(-1)),svs_eaf='.3',ces_eaf='.28',svs_n='100',ces_n='100',marker_n='190',info='.9',model_scale='DIRECT_CASE_CASE_LOG_OR_WALD',model_id='SYNTHETIC_MODEL',phenotype_definition_id='SYNTHETIC_TOAST',overlap_status='DOCUMENTED_NONOVERLAP',governance_status='DOCUMENTED_APPROVAL')
+          assert validate(good)['technical_candidate']==1
+          checks=2
+          for k,v in [('outcome_coding','CES=1;SVS=0'),('returned_effect_allele','X'),('returned_position','0'),('beta','nan'),('p','.9'),('se','0'),('marker_n','201'),('cohort_id','')]:
+              bad=copy.deepcopy(good);bad[0][k]=v
+              try:validate(bad)
+              except ValueError:checks+=1
+              else:raise AssertionError(k)
+          for k,v in [('info','.79'),('overlap_status','UNKNOWN'),('governance_status','UNKNOWN'),('model_scale','CASE_CONTROL_LOG_OR')]:
+              bad=copy.deepcopy(good);bad[0][k]=v
+              assert validate(bad)['hold']==1;checks+=1
+          for bad in [good[:-1],good[:-1]+[good[0]]]:
+              try:validate(bad)
+              except ValueError:checks+=1
+              else:raise AssertionError('family')
+          with Path('case-case-response-template.tsv').open('w') as f:
+              w=csv.DictWriter(f,fieldnames=fields,delimiter='\t');w.writeheader();w.writerows(template)
+          out={'status':'CASE_CASE_CONTRACT_SYNTHETIC_QC_ONLY','scientific_validation':False,'independent_replication':False,'fixed_markers':24,'ancestries':2,'case_case_cells':48,'existing_las_cells_preserved':48,'received':0,'counts':validate(template),'synthetic_checks':checks,'template_sha256':hashlib.sha256(Path('case-case-response-template.tsv').read_bytes()).hexdigest(),'limits':['Separate proposed follow-up request, not a replacement for original 192 discovery tests or primary LAS request.','Direct case-case logistic Wald only; SVS=1, CES=0; no subtraction of case-control results.','INFO .8 and Wald parity tolerance proposed screening only; human review of actual model, allele coding, ancestry, phenotype, sample overlap and governance mandatory.','No received data, no contact sent, no cohort approved; synthetic records not exported.']}
+          Path('case-case-contract-audit.json').write_text(json.dumps(out,indent=2)+'\n')
+          print(json.dumps(out,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-external-case-case-contract
+          path: |
+            case-case-response-template.tsv
+            case-case-contract-audit.json
+          if-no-files-found: error
