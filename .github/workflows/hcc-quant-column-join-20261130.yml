@@ -1,0 +1,121 @@
+name: HCC official quantitation column join
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/hcc-quant-column-join-20261130.yml'
+permissions:
+  contents: read
+jobs:
+  quant:
+    runs-on: ubuntu-latest
+    timeout-minutes: 14
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        study: [PDC000198, PDC000199]
+    env:
+      STUDY: ${{ matrix.study }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify actual quantitation matrix columns against official aliquot identifiers
+        run: |
+          python -u - <<'PY'
+          import collections as C, hashlib, json, os, pathlib, sys, urllib.request
+          study=os.environ["STUDY"]
+          endpoint="https://pdc.cancer.gov/graphql"
+          report={"task_id":"HCC-GCT-JOIN-03","study":study,"run_id":os.environ["GITHUB_RUN_ID"],"commit":os.environ["GITHUB_SHA"],"python":sys.version,"sources":{},"scientific_status":"HOLD_RNA_JOIN_AND_BIOLOGICAL_VALIDATION"}
+          def query(q, key, limit=20_000_000):
+              req=urllib.request.Request(endpoint,data=json.dumps({"query":q}).encode(),headers={"Content-Type":"application/json","User-Agent":"HCC-quantitation-join/1.0"})
+              with urllib.request.urlopen(req,timeout=150) as r:
+                  raw=r.read(limit+1)
+              if len(raw)>limit: raise ValueError("bounded source size exceeded")
+              report["sources"][key]={"bytes":len(raw),"sha256":hashlib.sha256(raw).hexdigest(),"query_sha256":hashlib.sha256(q.encode()).hexdigest()}
+              d=json.loads(raw)
+              if d.get("errors"): raise ValueError("GraphQL errors in "+key)
+              return d["data"]
+          def align(columns, aliases):
+              matches={k:next(iter(aliases[k])) for k in columns if len(aliases.get(k,set()))==1}
+              return matches, sum(k not in aliases for k in columns),sum(len(aliases.get(k,set()))>1 for k in columns)
+          assert align(["A","B","C"],{"A":{"1"},"B":{"2","3"}})==({"A":"1"},1,1)
+          try:
+              # Same frozen design as #378: use exact submitter IDs, not inferred names.
+              fields=["tmt_"+x for x in ("126","127n","127c","128n","128c","129n","129c","130n","130c","131","131c","132n","132c","133n","133c","134n","134c","135n")]
+              q='query { studyExperimentalDesign(pdc_study_id:"'+study+'"){ pdc_study_id plex_dataset_name experiment_number '+ " ".join(f+"{aliquot_id aliquot_submitter_id aliquot_run_metadata_id}" for f in fields)+' } }'
+              design=query(q,"official_design")["studyExperimentalDesign"]
+              if len(design)!=33 or any(r["pdc_study_id"]!=study for r in design): raise ValueError("design drift or wrong accession")
+              aliases=C.defaultdict(set)
+              channels=C.defaultdict(set)
+              for row in design:
+                  for f in fields:
+                      for a in row.get(f) or []:
+                          if not a.get("aliquot_submitter_id") or not a.get("aliquot_id"): raise ValueError("missing official ID")
+                          aliases[a["aliquot_submitter_id"]].add(a["aliquot_id"])
+                          channels[a["aliquot_id"]].add((row["plex_dataset_name"],str(row["experiment_number"]),f))
+              if len(channels)!=331 or sum(map(len,channels.values()))!=363: raise ValueError("frozen design denominator drift")
+              parents=C.defaultdict(set)
+              cases=set()
+              total=None
+              for offset in range(0,1000,50):
+                  q='query { paginatedCasesSamplesAliquots(pdc_study_id:"'+study+'" offset:'+str(offset)+' limit:50){ total casesSamplesAliquots { case_id samples { sample_id sample_type aliquots { aliquot_id } } } } }'
+                  page=query(q,"parents_"+str(offset))["paginatedCasesSamplesAliquots"]
+                  n=int(page["total"])
+                  if total is None: total=n
+                  if n!=total or not 0<n<=1000: raise ValueError("pagination drift")
+                  for c in page["casesSamplesAliquots"]:
+                      if not c["case_id"] or c["case_id"] in cases: raise ValueError("duplicate case")
+                      cases.add(c["case_id"])
+                      for s in c.get("samples") or []:
+                          for a in s.get("aliquots") or []:
+                              parents[a["aliquot_id"]].add((c["case_id"],s["sample_id"],s["sample_type"]))
+                  if offset+50>=total: break
+              if len(cases)!=total: raise ValueError("incomplete pagination")
+              # Official documented scalar matrix API; this is not a downloaded GCT file.
+              q='query { quantDataMatrix(pdc_study_id:"'+study+'" data_type:"log2_ratio") }'
+              rows=query(q,"quant_log2_ratio",200_000_000)["quantDataMatrix"]
+              if not isinstance(rows,list) or not rows or not isinstance(rows[0],dict): raise ValueError("unexpected matrix structure")
+              if "Gene/Aliquot" not in rows[0]: raise ValueError("missing documented Gene/Aliquot identifier")
+              cols=set(rows[0])-{"Gene/Aliquot"}
+              if not cols: raise ValueError("empty matrix columns")
+              # Check every row's column universe without printing any individual value.
+              inconsistent=sum(not isinstance(r,dict) or set(r)!=cols|{"Gene/Aliquot"} for r in rows)
+              if inconsistent: raise ValueError("inconsistent quantitation row schema")
+              matches,missing,ambiguous=align(cols,aliases)
+              by_case=C.defaultdict(lambda:C.defaultdict(set))
+              parent_missing=0
+              multi_channel=0
+              for col,a in matches.items():
+                  if len(parents.get(a,set()))!=1:
+                      parent_missing+=1
+                      continue
+                  c,s,t=next(iter(parents[a]))
+                  by_case[c][t].add(a)
+                  multi_channel+=len(channels[a])>1
+              types=C.Counter()
+              for tmap in by_case.values():
+                  for t,aset in tmap.items(): types[str(t)]+=len(aset)
+              # Report exact type pairs, no classification by guessed sample names.
+              pair_types=C.Counter()
+              for tmap in by_case.values():
+                  keys=sorted(str(t) for t in tmap)
+                  for i,t in enumerate(keys):
+                      for u in keys[i+1:]:
+                          pair_types[t+" | "+u]+=1
+              report.update(matrix_rows=len(rows),quant_columns=len(cols),matched_columns=len(matches),unmatched_columns=missing,ambiguous_columns=ambiguous,missing_unique_parent=parent_missing,unique_matched_aliquots=len(set(matches.values())),duplicate_aliquot_columns=len(matches)-len(set(matches.values())),columns_with_multiple_design_channels=multi_channel,design_aliquots_without_quant_column=len(set(channels)-set(matches.values())),sample_type_aliquot_counts=dict(types),case_sample_type_pair_counts=dict(pair_types),column_set_sha256=hashlib.sha256(json.dumps(sorted(cols)).encode()).hexdigest(),technical_status="TECHNICAL_PASS_API_COLUMN_JOIN" if not any((missing,ambiguous,parent_missing,len(matches)-len(set(matches.values())),multi_channel)) else "HOLD_UNRESOLVED_COLUMN_OR_CHANNEL")
+          except Exception as exc:
+              report.update(technical_status="HOLD_SOURCE_OR_SCHEMA",error_type=type(exc).__name__,error=str(exc)[:250])
+          report["limitations"]="Official PDC log2_ratio API matrix, not byte-level GCT file verification. No assumed 363 quant columns, no reference assignment, no expression effects or RNA sample join. No sample identifiers or values exported."
+          pathlib.Path("evidence").mkdir(exist_ok=True)
+          pathlib.Path("evidence/quant.json").write_text(json.dumps(report,indent=2,sort_keys=True))
+          print(json.dumps(report,indent=2,sort_keys=True))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hcc-quant-join-${{ matrix.study }}
+          path: evidence/quant.json
+          if-no-files-found: error
+          retention-days: 30
