@@ -1,0 +1,92 @@
+name: IS durable evidence archive
+on:
+  push:
+    branches: [research/is-evidence-archive-20261130]
+    paths: ['.github/workflows/is-evidence-archive.yml']
+permissions:
+  contents: write
+  actions: read
+jobs:
+  preserve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      GH_TOKEN: ${{ github.token }}
+      EXPECTED_BRANCH: research/is-evidence-archive-20261130
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+          persist-credentials: true
+      - name: Verify exact ZIP bytes and preserve on this research branch only
+        run: |
+          python3 - <<'PY'
+          import hashlib,io,json,os,subprocess,zipfile
+          from pathlib import Path
+          repo='repos/kimtk94/IS_Analysis_V3'
+          branch=os.environ['EXPECTED_BRANCH']
+          assert os.environ['GITHUB_REPOSITORY']=='kimtk94/IS_Analysis_V3'
+          assert os.environ['GITHUB_REF']=='refs/heads/'+branch
+          assert branch=='research/is-evidence-archive-20261130'
+          def git(*args):
+              return subprocess.check_output(['git',*args],text=True,timeout=60).strip()
+          assert git('rev-parse','HEAD')==os.environ['GITHUB_SHA']
+          assert not git('status','--porcelain')
+          pins=[
+              (15261284616,46141055117,'09ed9e920a89fd8dd4449449edcba6ff6b47aa7cacf8108c5886574d9d4e7520',['reconstruction.json']),
+              (15317251439,46278673865,'5dc017a470bdd7c8bbb8e4fd84da084945e2bc5ade7f84f5c9485c1b9eea6302',['effect_scale_audit.json']),
+              (15318508553,46282761757,'62a72e8b993811172183a88eed536630136a2eea458ede6959d9264e029c6282',['is_methods_estimand.json']),
+              (15321483009,46289631266,'87b7a883857057d30d80ef85cbd5bbfb65fe1e6f85cd67b23636f84713ca9179',['forest.svg','forest.tsv','forest-audit.json']),
+              (15321417654,46289888904,'599594c06eb8aef945ba2dcac669d8e052d47d2fa72e66fc800f28b0bb58dc2f',['case-case-response-template.tsv','case-case-contract-audit.json']),
+              (15320904508,46290347641,'0e751b169d008f6fbb85181a01321bea83f6411a2e3e37d97e2dee35fa2d8c54',['pr-inventory.tsv','readiness-audit.json','docs/is/IS_PUBLICATION_READINESS_LEDGER_20261130.md']),
+              (15321757669,46290669904,'1c995b2c61a56dbe6578b0d2a2da62dc7858c094c9fe3fa138c39bc8e3c62aae',['integration-inventory.tsv','integration-audit.json'])
+          ]
+          root=Path('docs/is/evidence_archive/20261130')
+          assert not root.exists()
+          root.mkdir(parents=True)
+          out={'status':'HOLD_ARCHIVE_NOT_PUSHED','scientific_validation':False,'branch':branch,'source_workflow_commit':os.environ['GITHUB_SHA'],'archives':[]}
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          try:
+              total=0
+              for aid,rid,digest,members in pins:
+                  meta=json.loads(subprocess.check_output(['gh','api',repo+'/actions/artifacts/'+str(aid)],timeout=30))
+                  assert not meta['expired'] and meta['digest']=='sha256:'+digest
+                  assert meta['workflow_run']['id']==rid and 0<meta['size_in_bytes']<=2_000_000
+                  raw=subprocess.check_output(['gh','api',repo+'/actions/artifacts/'+str(aid)+'/zip'],timeout=90)
+                  assert sha(raw)==digest
+                  with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                      assert sorted(z.namelist())==sorted(members)
+                      assert sum(i.file_size for i in z.infolist())<10_000_000 and z.testzip() is None
+                  total+=len(raw);assert total<5_000_000
+                  path=root/(str(aid)+'.zip')
+                  assert not path.exists()
+                  path.write_bytes(raw)
+                  assert sha(path.read_bytes())==digest
+                  out['archives'].append({'artifact_id':aid,'run_id':rid,'sha256':digest,'bytes':len(raw),'source_expires_at':meta['expires_at'],'members':members,'path':str(path)})
+              assert len(out['archives'])==7
+              manifest={'scope':'Seven compact aggregate research and engineering outputs; excludes individual-level genotypes, private cohort data and full GWAS matrices.','archives':out['archives'],'total_bytes':total,'scientific_validation':False,'note':'Exact original ZIP bytes retained. Not an exhaustive dependency archive or independent scientific replication.'}
+              (root/'manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
+              git('add','--',str(root))
+              staged=git('diff','--cached','--name-only').splitlines()
+              assert len(staged)==8 and all(x.startswith(str(root)+'/') for x in staged)
+              git('-c','user.name=github-actions[bot]','-c','user.email=41898282+github-actions[bot]@users.noreply.github.com','commit','-m','IS: preserve seven hash-verified aggregate evidence archives')
+              commit=git('rev-parse','HEAD')
+              assert git('rev-parse','HEAD^')==os.environ['GITHUB_SHA']
+              remote=git('ls-remote','origin','refs/heads/'+branch).split()[0]
+              assert remote==os.environ['GITHUB_SHA']
+              git('push','origin','HEAD:refs/heads/'+branch)
+              assert git('ls-remote','origin','refs/heads/'+branch).split()[0]==commit
+              out.update(status='DURABLE_RESEARCH_BRANCH_ARCHIVE_VERIFIED',archive_commit=commit,total_bytes=total,archive_count=7,main_changed=False)
+          except Exception as e:
+              out['error']=type(e).__name__+': '+str(e)[:500]
+              raise
+          finally:
+              Path('archive-audit.json').write_text(json.dumps(out,indent=2)+'\n')
+              print(json.dumps(out,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-evidence-archive-audit
+          path: archive-audit.json
+          if-no-files-found: error
