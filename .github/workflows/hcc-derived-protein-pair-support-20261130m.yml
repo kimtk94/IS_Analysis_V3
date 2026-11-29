@@ -1,0 +1,67 @@
+name: "HCC: paired protein summary denominators and numeric consistency"
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/hcc-derived-protein-pair-support-20261130m.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET,math,zipfile,statistics
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':"HCC-GCT-JOIN-13",'prior_run':46302313044,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap=8_000_000):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}),timeout=90) as f:b=f.read(cap+1)
+              if len(b)>cap:raise ValueError('transfer cap')
+              report['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return b
+          def pin(url,label,sha,cap=8_000_000):
+              b=get(url,label,cap)
+              if hashlib.sha256(b).hexdigest()!=sha:raise ValueError(label+' drift')
+              return b
+          def norm(v):return re.sub('[^a-z0-9]','',str(v or '').lower())
+          
+          try:
+              b=pin('https://zenodo.org/api/records/22897452','record','ff98145f6e7e3a8c0046658dc25184fdd61c38cc21d4156fe7d7db3f17059691',2_000_000)
+              f=[v for v in json.loads(b)['files'] if v['key']=='minimal_data_addendum.zip']
+              if len(f)!=1:raise ValueError('archive')
+              b=pin(f[0]['links']['self'],'archive','58623d261104507a2419446c12c0bc194a9a03bd91d57389e7a407d6cf111e9d',80_000_000)
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  m=[i for i in z.infolist() if pathlib.PurePosixPath(i.filename).name=='08_global_paired_differential_proteins.tsv.gz' and i.file_size==449036]
+                  if len(m)!=1:raise ValueError('member')
+                  with gzip.GzipFile(fileobj=io.BytesIO(z.read(m[0]))) as g:t=g.read(40_000_001)
+              if len(t)>40_000_000:raise ValueError('expanded cap')
+              r=csv.DictReader(io.StringIO(t.decode('utf-8-sig')),delimiter='\t');rows=list(r)
+              if len(rows)!=10249 or len({x['gene_symbol'] for x in rows})!=10249:raise ValueError('fixed rows')
+              h=C.Counter();valid=0;missing=0;bad=0;sign_conflicts=0;sig=0
+              for x in rows:
+                  try:n=int(x['n_complete_pairs'])
+                  except ValueError:bad+=1;continue
+                  if n<0:bad+=1;continue
+                  h[n]+=1
+                  try:beta,p,q,t=[float(x[k]) for k in ('mean_tumor_minus_paratumor','paired_t_p','fdr','paired_t_stat')]
+                  except ValueError:missing+=1;continue
+                  if not all(math.isfinite(v) for v in (beta,p,q,t)) or not 0<=p<=1 or not 0<=q<=1:bad+=1;continue
+                  valid+=1;sign_conflicts+=beta*t<0;sig+=q<.05
+              report.update(pair_count_histogram=dict(h),finite_stat_rows=valid,missing_or_nonnumeric_rows=missing,invalid_rows=bad,effect_t_sign_conflicts=sign_conflicts,author_fdr_lt_05=sig)
+              report['technical_status']='TECHNICAL_PASS_DERIVED_PAIRED_SUMMARY_AUDIT'
+              report['limits']='Author summary audit only; no patient mapping or independent RNA/protein paired statistic. No selection by significance.'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:150])
+          (out/'result.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hcc-derived-protein-pair-support-20261130m
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
