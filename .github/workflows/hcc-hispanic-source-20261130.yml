@@ -1,0 +1,66 @@
+name: HCC South Texas independent cohort source qualification
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/hcc-hispanic-source-20261130.yml']
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections as C,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':'HCC-EXT-06','run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'paper':'PMID39189979','sources':{},'scientific_status':'HOLD_EXACT_CROSSOMICS_SAMPLE_MAPPING_AND_SMALL_N'}
+          def get(url,cap=2_000_000):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'HCC-public-source-audit/1.0','Accept-Encoding':'identity'}),timeout=45) as f:
+                  b=f.read(cap+1)
+              if len(b)>cap:raise ValueError('bounded response')
+              return b
+          def attempt(label,url,fn):
+              try:
+                  b=get(url);rec=fn(b);rec.update(status='SOURCE_READ',bytes=len(b),sha256=hashlib.sha256(b).hexdigest())
+              except Exception as e:rec={'status':'HOLD_SOURCE','error_type':type(e).__name__,'reason':str(e)[:160]}
+              report['sources'][label]=rec
+          def geo(b):
+              with gzip.GzipFile(fileobj=io.BytesIO(b)) as f:t=f.read(10_000_001).decode()
+              if len(t)>10_000_000:raise ValueError('SOFT cap')
+              if '^SERIES = GSE233422' not in t:raise ValueError('accession')
+              rows=C.Counter();keys=set();supp=set()
+              for l in t.splitlines():
+                  if l.startswith('^SAMPLE = '):rows['sample_records']+=1
+                  if l.startswith('!Sample_characteristics_ch1 = '):
+                      k,_,v=l.split(' = ',1)[1].partition(': ')
+                      keys.add(k)
+                  if l.startswith('!Series_supplementary_file = '):
+                      supp.add(pathlib.PurePosixPath(urllib.parse.urlsplit(l.split(' = ',1)[1]).path).name)
+              return {'sample_records':rows['sample_records'],'characteristic_keys':sorted(keys),'series_supplementary_basenames':sorted(supp)}
+          def pride(b):
+              d=json.loads(b)
+              if d.get('accession')!='PXD043687':raise ValueError('accession')
+              return {'accession':d['accession'],'title':d.get('title'),'publication_date':d.get('publicationDate')}
+          def synapse(b):
+              d=json.loads(b)
+              if d.get('id')!='syn51591313':raise ValueError('accession')
+              return {'entity_id':d['id'],'entity_type':d.get('concreteType'),'name':d.get('name'),'version':d.get('versionNumber')}
+          attempt('GSE233422','https://ftp.ncbi.nlm.nih.gov/geo/series/GSE233nnn/GSE233422/soft/GSE233422_family.soft.gz',geo)
+          attempt('PXD043687','https://www.ebi.ac.uk/pride/ws/archive/v2/projects/PXD043687',pride)
+          attempt('syn51591313','https://repo-prod.prod.sagebase.org/repo/v1/entity/syn51591313',synapse)
+          report['technical_status']='TECHNICAL_PASS_PUBLIC_METADATA_INVENTORY' if all(v['status']=='SOURCE_READ' for v in report['sources'].values()) else 'HOLD_PARTIAL_PUBLIC_METADATA'
+          report['limits']='Paper reports 31 collected, 13 RNA pairs, 15 proteomics pairs and six patients with both modalities. Distinct study candidate only, not certified independent sample overlap. No controlled EGA access, no individual raw reads or identifiers, no assumed paired matrix or biological replication.'
+          (out/'source.json').write_text(json.dumps(report,indent=2))
+          print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hcc-hispanic-source
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
