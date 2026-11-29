@@ -1,0 +1,71 @@
+name: "Skin: fixed twelve r8 datasets primary study ancestry evidence"
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/skin-r8-primary-study-ancestry-20261130h.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET,math,zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':"SKIN-QTL-13",'prior_run':46299233735,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap=8_000_000):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}),timeout=60) as f:b=f.read(cap+1)
+              if len(b)>cap:raise ValueError('transfer cap')
+              report['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return b
+          def norm(v):return re.sub(r'[^a-z0-9]','',str(v or '').lower())
+          def pinned(url,label,sha,cap=8_000_000):
+              b=get(url,label,cap)
+              if hashlib.sha256(b).hexdigest()!=sha:raise ValueError(label+' source drift')
+              return b
+          
+          try:
+              u='https://raw.githubusercontent.com/eQTL-Catalogue/eQTL-Catalogue-resources/master/data_tables/dataset_metadata_r8_beta.tsv'
+              b=pinned(u,'r8_metadata','8937b7e0199d14b8c27316c5069d9bf0a2dbff98c274f016e61b0327ae951ad0')
+              rows=list(csv.DictReader(io.StringIO(b.decode('utf-8-sig')),delimiter='\t'))
+              fixed={'QTD'+str(i).zfill(6) for i in list(range(311,321))+[990,991]}
+              selected=[r for r in rows if r['dataset_id'] in fixed]
+              if len(rows)!=592 or len(selected)!=12 or {r['dataset_id'] for r in selected}!=fixed:raise ValueError('fixed inventory')
+              report['datasets']=[{k:r[k] for k in ('study_id','dataset_id','study_label','tissue_label','sample_group','sample_size','quant_method','pmid')} for r in selected]
+              report['primary_sources']=[]
+              for pmid in sorted({r['pmid'] for r in selected if re.fullmatch(r'[0-9]+',r['pmid'])}):
+                  q=urllib.parse.urlencode({'query':'EXT_ID:'+pmid+' AND SRC:MED','format':'json','resultType':'core'})
+                  d=json.loads(get('https://www.ebi.ac.uk/europepmc/webservices/rest/search?'+q,'pmid_'+pmid,2_000_000))
+                  hits=[v for v in d.get('resultList',{}).get('result',[]) if str(v.get('pmid'))==pmid]
+                  if len(hits)!=1:raise ValueError('publication cardinality')
+                  p=hits[0];pc=p.get('pmcid');rec={'pmid':pmid,'pmcid':pc,'methods_ancestry_terms':[]}
+                  if pc and re.fullmatch(r'PMC[0-9]+',pc):
+                      try:
+                          b=get('https://www.ebi.ac.uk/europepmc/webservices/rest/'+pc+'/fullTextXML','article_'+pmid,16_000_000);x=ET.fromstring(b)
+                          terms=set()
+                          for s in x.iter('sec'):
+                              title=' '.join(s.find('title').itertext()) if s.find('title') is not None else ''
+                              if not re.search(r'cohort|population|participant|subject|ancestr|sample|methods',title,re.I):continue
+                              t=' '.join(' '.join(p.itertext()) for p in s.findall('p'))
+                              terms.update(re.findall(r'\b(?:East Asian|European ancestry|European descent|Chinese ancestry|Han Chinese|Korean ancestry|Japanese ancestry|African ancestry)\b',t,re.I))
+                          rec['methods_ancestry_terms']=sorted(terms)
+                      except Exception as e:rec['fulltext_status']=type(e).__name__
+                  report['primary_sources'].append(rec)
+              report['technical_status']='TECHNICAL_PASS_PRIMARY_ANCESTRY_SOURCE_AUDIT'
+              report['limits']='Ancestry phrase inventory, not dataset-specific ancestry assignment. No EAS matched QTL certification or global completeness.'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:150])
+          (out/'result.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: skin-r8-primary-study-ancestry-20261130h
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
