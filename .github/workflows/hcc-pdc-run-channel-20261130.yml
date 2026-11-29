@@ -1,0 +1,100 @@
+name: HCC official PDC run-channel evidence
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/hcc-pdc-run-channel-20261130.yml'
+permissions:
+  contents: read
+jobs:
+  official-channel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        study: [PDC000198, PDC000199]
+    env:
+      STUDY: ${{ matrix.study }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify official run label to aliquot to sample to case mapping
+        run: |
+          python -u - <<'PY'
+          import os, json, hashlib, urllib.request, pathlib, collections, sys
+          study=os.environ["STUDY"]
+          endpoint="https://pdc.cancer.gov/graphql"
+          report={"task_id":"HCC-PDC-RUN-CHANNEL-01","study":study,"run_id":os.environ["GITHUB_RUN_ID"],"commit":os.environ["GITHUB_SHA"],"python":sys.version,"source":endpoint,"pages":[],"scientific_status":"HOLD_QUANT_COLUMN_AND_RNA_JOIN"}
+          def get_page(offset):
+              query=('query { paginatedCasesSamplesAliquots(pdc_study_id:"'+study+'" offset:'+str(offset)+' limit:50) { total casesSamplesAliquots { case_id samples { sample_id sample_type aliquots { aliquot_id aliquot_run_metadata { aliquot_run_metadata_id label experiment_number fraction replicate_number alias } } } } } }')
+              req=urllib.request.Request(endpoint,data=json.dumps({"query":query}).encode(),headers={"Content-Type":"application/json","User-Agent":"HCC-public-source-audit/1.0"})
+              with urllib.request.urlopen(req,timeout=35) as r:
+                  raw=r.read(20_000_001)
+              if len(raw)>20_000_000: raise ValueError("page byte limit")
+              obj=json.loads(raw)
+              if obj.get("errors"): raise ValueError("GraphQL rejected documented fields")
+              v=obj["data"]["paginatedCasesSamplesAliquots"]
+              report["pages"].append({"offset":offset,"bytes":len(raw),"sha256":hashlib.sha256(raw).hexdigest(),"query_sha256":hashlib.sha256(query.encode()).hexdigest()})
+              return int(v["total"]),v["casesSamplesAliquots"]
+          def audit(rows):
+              parents=collections.defaultdict(set)
+              channels=collections.defaultdict(set)
+              run_ids=collections.defaultdict(set)
+              stats=collections.Counter()
+              cases=set()
+              for case in rows:
+                  cid=case["case_id"]
+                  if not cid or cid in cases: raise ValueError("blank or duplicate case")
+                  cases.add(cid)
+                  for sample in case.get("samples") or []:
+                      sid=sample["sample_id"]
+                      if not sid: raise ValueError("blank sample")
+                      for aliquot in sample.get("aliquots") or []:
+                          aid=aliquot["aliquot_id"]
+                          if not aid: raise ValueError("blank aliquot")
+                          parents[aid].add((cid,sid,sample.get("sample_type")))
+                          for meta in aliquot.get("aliquot_run_metadata") or []:
+                              stats["run_metadata_rows"]+=1
+                              exp,label,mid=(meta.get(k) for k in ("experiment_number","label","aliquot_run_metadata_id"))
+                              if exp is None or label is None or not str(exp).strip() or not str(label).strip() or not mid:
+                                  stats["incomplete_run_keys"]+=1
+                                  continue
+                              key=(str(exp).strip(),str(label).strip())
+                              channels[key].add(aid)
+                              run_ids[mid].add((aid,key))
+              stats.update({"cases":len(cases),"aliquots":len(parents),"unique_experiment_label_keys":len(channels),"aliquot_parent_conflicts":sum(len(v)!=1 for v in parents.values()),"multi_aliquot_channel_keys":sum(len(v)!=1 for v in channels.values()),"run_id_conflicts":sum(len(v)!=1 for v in run_ids.values()),"aliquots_with_channel":len({a for v in channels.values() for a in v})})
+              return dict(stats)
+          assert audit([{"case_id":"C","samples":[{"sample_id":"S","sample_type":"Tumor","aliquots":[{"aliquot_id":"A","aliquot_run_metadata":[{"experiment_number":1,"label":"126","aliquot_run_metadata_id":"R"}]}]}]}])["unique_experiment_label_keys"]==1
+          try:
+              total,rows=get_page(0)
+              if not 0<total<=1000 or not rows: raise ValueError("empty or over-limit study")
+              for offset in range(50,total,50):
+                  n,page=get_page(offset)
+                  if n!=total or not page: raise ValueError("pagination drift")
+                  rows.extend(page)
+              if len(rows)!=total: raise ValueError("incomplete pagination")
+              counts=audit(rows)
+              report["counts"]=counts
+              if not counts["run_metadata_rows"] or not counts["unique_experiment_label_keys"]:
+                  report["technical_status"]="HOLD_NO_CHANNEL_METADATA"
+              elif any(counts.get(k,0) for k in ("aliquot_parent_conflicts","multi_aliquot_channel_keys","run_id_conflicts","incomplete_run_keys")):
+                  report["technical_status"]="HOLD_AMBIGUOUS_OR_INCOMPLETE_CHANNEL_KEY"
+              else:
+                  report["technical_status"]="TECHNICAL_PASS"
+          except Exception as exc:
+              report.update(technical_status="HOLD_SOURCE_OR_SCHEMA",error_type=type(exc).__name__,error=str(exc)[:300])
+          report["limitations"]="Official run metadata only; experiment number and label are tested as a candidate key, not assumed equal to GCT column names. Fractions and replicate rows may legitimately share a key. No quantification, patient identifiers, protein effects, or scientific promotion."
+          pathlib.Path("evidence").mkdir(exist_ok=True)
+          pathlib.Path("evidence/channel.json").write_text(json.dumps(report,indent=2,sort_keys=True))
+          print(json.dumps(report,indent=2,sort_keys=True))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pdc-run-channel-${{ matrix.study }}
+          path: evidence/channel.json
+          if-no-files-found: error
+          retention-days: 30
