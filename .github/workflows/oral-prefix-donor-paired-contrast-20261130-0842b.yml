@@ -1,0 +1,86 @@
+name: oral-prefix-donor-paired-contrast-20261130-0842b
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/oral-prefix-donor-paired-contrast-20261130-0842b.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,math,os,pathlib,re,statistics,urllib.request,urllib.parse,zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          r={'task_id':'ORAL-EXT-30','prior_run':46325204395,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap,sha=None):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0'}),timeout=90) as f:b=f.read(cap+1)
+              h=hashlib.sha256(b).hexdigest();r['sources'][label]={'bytes':len(b),'sha256':h}
+              if len(b)>cap or (sha and h!=sha):raise ValueError(label+' source contract')
+              return b
+          try:
+              base='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE198nnn/GSE198315/'
+              m=gzip.decompress(get(base+'matrix/GSE198315_series_matrix.txt.gz','matrix',1000000,'0c1fc954d1abc4d942a2e1facb8dc0c32f8bfbc5268db377d0b51e6ce1086339')).decode()
+              meta=[next(csv.reader([x],delimiter='\t')) for x in m.splitlines() if x.startswith('!Sample_')]
+              titles=next(x[1:] for x in meta if x[0]=='!Sample_title');attrs=[{} for _ in titles]
+              for row in meta:
+                  if row[0]!='!Sample_characteristics_ch1':continue
+                  for a,v in zip(attrs,row[1:]):
+                      k,s,x=v.partition(':')
+                      if s:a.setdefault(k.strip().lower(),set()).add(x.strip())
+              if any(len(a.get('patient id',set()))!=1 or len(a.get('tissue',set()))!=1 for a in attrs):raise ValueError('source metadata')
+              bc=set(gzip.decompress(get(base+'suppl/GSE198315_barcodes.tsv.gz','barcodes',20000000,'1ee3b0f85f983524b1b4d49fe04032f212029ecde0038ec96ffd4dfc441cdf44')).decode().splitlines())
+              cap=16*1024*1024;url=base+'suppl/GSE198315_OSCC_UMI_count_matrix.txt.gz'
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'Range':f'bytes=0-{cap-1}','Accept-Encoding':'identity'}),timeout=90) as f:cr=f.headers.get('Content-Range','');status=f.status;b=f.read(cap+1)
+              if status!=206 or not re.fullmatch(r'bytes 0-'+str(cap-1)+r'/[0-9]+',cr) or len(b)!=cap:raise ValueError('range')
+              r['sources']['prefix']={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest(),'range':cr}
+              with gzip.GzipFile(fileobj=io.BytesIO(b)) as g:
+                  h=g.readline(20000001).decode().rstrip('\r\n').split('\t')
+                  if h[0] not in bc:h=h[1:]
+                  if len(h)!=len(bc) or set(h)!=bc:raise ValueError('complete header barcode bijection')
+                  group=[]
+                  for v in h:
+                      hit=[j for j,t in enumerate(titles) if v.startswith(t+'_') or v.endswith('_'+t) or v.startswith(t+':') or v.endswith(':'+t)]
+                      if len(hit)!=1:raise ValueError('barcode mapping')
+                      group.append(hit[0])
+                  n=C.Counter(group);result=[]
+                  for _ in range(20):
+                      try:line=g.readline(20000001)
+                      except EOFError:break
+                      if not line:break
+                      x=line.decode().rstrip('\r\n').split('\t')
+                      if len(x)!=len(h)+1:raise ValueError('width')
+                      sums=C.defaultdict(float);frac=C.Counter()
+                      for j,s in zip(group,x[1:]):
+                          v=float(s)
+                          if not math.isfinite(v) or v<0:raise ValueError('numeric')
+                          sums[j]+=v;frac[j]+=not v.is_integer()
+                      donors=C.defaultdict(lambda:C.defaultdict(list))
+                      for j,attr in enumerate(attrs):
+                          if j in n:
+                              donor=next(iter(attr['patient id']));tissue=next(iter(attr['tissue']))
+                              donors[donor][tissue].append(sums[j]/n[j])
+                      pairs={}
+                      for first,second in [('Lymph node metastasis of OSCC','Tumor core of OSCC'),('Tumor core of OSCC','Adjacent non-tumor tissue of OSCC')]:
+                          diffs=[v[first][0]-v[second][0] for v in donors.values() if len(v[first])==len(v[second])==1]
+                          pairs[first+' vs '+second]={'complete_unique_pairs':len(diffs),'median_difference':statistics.median(diffs) if diffs else None,'positive':sum(x>0 for x in diffs),'negative':sum(x<0 for x in diffs),'ties':sum(x==0 for x in diffs)}
+                      result.append({'row_number':len(result)+1,'fractional_samples':sum(v>0 for v in frac.values()),'paired_descriptive_contrasts':pairs})
+              r['prefix_rows']=len(result);r['aggregates']=result
+              r['technical_status']='TECHNICAL_PASS_PREFIX_DONOR_PAIRED_DESCRIPTIVE' if len(result)==20 else 'HOLD_INCOMPLETE_FIXED_PREFIX'
+              r['limits']='Fixed first 20 source rows, exact unique donor-tissue pairs; descriptive mean differences only, no cell-type adjustment, raw count certification, gene claims or DE.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:160])
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-prefix-donor-paired-contrast-20261130-0842b
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
