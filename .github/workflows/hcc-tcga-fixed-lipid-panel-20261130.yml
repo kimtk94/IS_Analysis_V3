@@ -1,0 +1,114 @@
+name: HCC TCGA fixed eight lipid genes
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/hcc-tcga-fixed-lipid-panel-20261130.yml'
+permissions:
+  contents: read
+concurrency:
+  group: hcc-tcga-lipid-${{ github.head_ref }}
+  cancel-in-progress: false
+jobs:
+  paired:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Exact GDC paired RNA validation, fixed eight genes
+        run: |
+          python - <<'PY'
+          import collections, concurrent.futures, csv, hashlib, io, json, math, os, pathlib, statistics, sys, urllib.request
+          genes=("SOAT1","HMGCR","SQLE","LDLR","FASN","ACACA","ACLY","SREBF2")
+          root=pathlib.Path("evidence");root.mkdir()
+          report={"task_id":"HCC-TCGA-LIPID-8-01","commit":os.environ["GITHUB_SHA"],"run_id":os.environ["GITHUB_RUN_ID"],"python":sys.version,"genes":genes,"sources":{},"scientific_status":"HOLD_PROTEIN_ALIQUOT_NOVELTY_AND_INDEPENDENCE"}
+          def term(field,value):return {"op":"in","content":{"field":field,"value":value}}
+          def api(endpoint,params):
+              url="https://api.gdc.cancer.gov/"+endpoint
+              req=urllib.request.Request(url,data=json.dumps(params).encode(),headers={"Content-Type":"application/json","Accept":"application/json"})
+              with urllib.request.urlopen(req,timeout=90) as r:raw=r.read(20_000_001)
+              if len(raw)>20_000_000:raise ValueError("metadata cap")
+              report["sources"][endpoint]={"url":url,"query":params,"sha256":hashlib.sha256(raw).hexdigest()}
+              data=json.loads(raw)["data"]
+              if not data["hits"] or len(data["hits"])!=data["pagination"]["total"]:raise ValueError("incomplete inventory")
+              return data["hits"]
+          def sign(d):
+              pos=sum(x>0 for x in d);neg=sum(x<0 for x in d);n=pos+neg
+              p=min(1.,2*sum(math.comb(n,i) for i in range(min(pos,neg)+1))/2**n) if n else 1.
+              return {"n":len(d),"positive":pos,"negative":neg,"ties":len(d)-n,"median_log2_tpm_plus1_delta":statistics.median(d),"p_exact_sign":p,"bonferroni_8":min(1.,8*p),"loo_median_range":[min(statistics.median(d[:i]+d[i+1:]) for i in range(len(d))),max(statistics.median(d[:i]+d[i+1:]) for i in range(len(d)))]}
+          assert sign([1.,1.,1.])["p_exact_sign"]==.25
+          try:
+              cases=api("cases",{"filters":term("project.project_id",["TCGA-LIHC"]),"size":2000,"format":"JSON","fields":"submitter_id,samples.submitter_id,samples.sample_type,samples.portions.analytes.aliquots.submitter_id"})
+              entity={}
+              for c in cases:
+                  for s in c.get("samples",[]):
+                      keys=[s["submitter_id"]]
+                      for p in s.get("portions",[]):
+                          for a in p.get("analytes",[]):keys.extend(x["submitter_id"] for x in a.get("aliquots",[]))
+                      for k in keys:
+                          v=(c["submitter_id"],s["sample_type"])
+                          if k in entity and entity[k]!=v:raise ValueError("ambiguous official entity")
+                          entity[k]=v
+              filters={"op":"and","content":[term("cases.project.project_id",["TCGA-LIHC"]),term("data_type",["Gene Expression Quantification"]),term("analysis.workflow_type",["STAR - Counts"]),term("access",["open"])]}
+              files=api("files",{"filters":filters,"size":2000,"format":"JSON","fields":"file_id,file_size,md5sum,cases.submitter_id,associated_entities.entity_submitter_id"})
+              grouped=collections.defaultdict(list);seen=set();unresolved=0
+              for f in files:
+                  if f["file_id"] in seen:raise ValueError("duplicate file")
+                  seen.add(f["file_id"])
+                  cids={c["submitter_id"] for c in f.get("cases",[])}
+                  mappings={entity[e["entity_submitter_id"]] for e in f.get("associated_entities",[]) if e.get("entity_submitter_id") in entity}
+                  if len(cids)!=1 or len(mappings)!=1 or {c for c,t in mappings}!=cids:
+                      unresolved+=1;continue
+                  grouped[next(iter(mappings))].append(f)
+              tumor="Primary Tumor";normal="Solid Tissue Normal"
+              eligible=sorted({c for c,t in grouped if t==tumor}&{c for c,t in grouped if t==normal})
+              pairs=[c for c in eligible if len(grouped[c,tumor])==len(grouped[c,normal])==1]
+              selected=[grouped[c,t][0] for c in pairs for t in (tumor,normal)]
+              total=sum(f["file_size"] for f in selected)
+              report["inventory"]={"all_rna_files":len(files),"unresolved_files":unresolved,"paired_cases_before_unique_file_gate":len(eligible),"unique_pairs":len(pairs),"excluded_ambiguous_pairs":len(eligible)-len(pairs),"planned_bytes":total}
+              if len(pairs)<20 or unresolved:raise ValueError("predeclared complete mapping and >=20 unique pairs required")
+              if total>1_000_000_000 or any(f["file_size"]>15_000_000 for f in selected):raise ValueError("resource cap")
+              def read_file(f):
+                  with urllib.request.urlopen("https://api.gdc.cancer.gov/data/"+f["file_id"],timeout=90) as r:raw=r.read(15_000_001)
+                  if len(raw)!=f["file_size"] or hashlib.md5(raw).hexdigest()!=f["md5sum"]:raise ValueError("GDC file size/MD5 mismatch")
+                  lines=[s for s in raw.decode("utf-8").splitlines() if not s.startswith("#")]
+                  reader=csv.DictReader(lines,delimiter="\t")
+                  if not {"gene_id","gene_name","tpm_unstranded"}<=set(reader.fieldnames or []):raise ValueError("STAR header mismatch")
+                  values={}
+                  for row in reader:
+                      g=row["gene_name"]
+                      if g in genes:
+                          if g in values:raise ValueError("duplicate fixed gene")
+                          v=float(row["tpm_unstranded"])
+                          if not math.isfinite(v) or v<0 or not row["gene_id"].startswith("ENSG"):raise ValueError("invalid gene value")
+                          values[g]=(row["gene_id"],math.log2(v+1))
+                  if set(values)!=set(genes):raise ValueError("missing fixed gene")
+                  return values,hashlib.sha256(raw).hexdigest()
+              with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                  outputs=list(pool.map(read_file,selected))
+              for g in genes:
+                  if len({v[g][0] for v,h in outputs})!=1:raise ValueError("gene annotation identity differs")
+              results={}
+              for g in genes:
+                  d=[outputs[i][0][g][1]-outputs[i+1][0][g][1] for i in range(0,len(outputs),2)]
+                  results[g]=sign(d)
+                  results[g]["gene_id"]=outputs[0][0][g][0]
+              report["results"]=results
+              report["input_file_sha256_sorted"] = sorted(h for v,h in outputs)
+              report["technical_status"]="TECHNICAL_PASS"
+              report["limitations"]="Frozen previous eight-gene family, two-sided exact paired sign tests, Bonferroni eight, no outcome-driven exclusions. Descriptive RNA-only external context, not tumor protein, not established non-overlap with every previous cohort, no causal/clinical claim. No per-patient data exported."
+          except Exception as exc:
+              report.update({"technical_status":"HOLD","scientific_status":"HOLD_SOURCE_OR_MAPPING","error_type":type(exc).__name__,"error":str(exc)[:500]})
+          finally:
+              (root/"hcc_tcga_fixed_lipid.json").write_text(json.dumps(report,indent=2,sort_keys=True))
+              print(json.dumps({k:v for k,v in report.items() if k!="input_file_sha256_sorted"},indent=2,sort_keys=True))
+          if report["technical_status"]!="TECHNICAL_PASS":sys.exit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hcc-tcga-fixed-lipid-panel
+          path: evidence/hcc_tcga_fixed_lipid.json
+          if-no-files-found: error
+          retention-days: 30
