@@ -1,0 +1,76 @@
+name: hcc-gse14520-pairing-primary-20261130v
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/hcc-gse14520-pairing-primary-20261130v.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import hashlib,json,os,pathlib,re,urllib.request,urllib.parse,csv,io,gzip,collections as C,math,statistics
+          out=pathlib.Path('evidence');out.mkdir()
+          def get(url,label,cap):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0'}),timeout=90) as f:b=f.read(cap+1)
+              r['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              if len(b)>cap:raise ValueError('cap')
+              return b
+          r={'task_id':'HCC-EXT-22','prior_run':46307808050,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          try:
+              import xml.etree.ElementTree as ET
+              base='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE14nnn/GSE14520/matrix/'
+              r['platforms']={};pmids=set()
+              for platform in ('GPL3921','GPL571'):
+                  file='GSE14520-'+platform+'_series_matrix.txt.gz'
+                  with urllib.request.urlopen(urllib.request.Request(base+file,headers={'User-Agent':'public-research-audit/1.0'}),timeout=90) as f:
+                      with gzip.GzipFile(fileobj=f) as g:
+                          lines=[];n=0
+                          for l in g:
+                              n+=len(l)
+                              if n>12000000:raise ValueError('prefix cap')
+                              if l.startswith(b'!series_matrix_table_begin'):break
+                              lines.append(l)
+                          else:raise ValueError('matrix boundary')
+                  b=b''.join(lines);r['sources'][platform+'_metadata_prefix']={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+                  m=[next(csv.reader([x],delimiter='\t')) for x in b.decode('utf-8-sig').splitlines() if x.startswith(('!Sample_','!Series_'))]
+                  pmids.update(v for x in m if x[0]=='!Series_pubmed_id' for v in x[1:] if v.isdigit())
+                  titles=next(x[1:] for x in m if x[0]=='!Sample_title');groups=C.defaultdict(C.Counter)
+                  for t in titles:
+                      mt=re.fullmatch(r'Liver (Tumor|Non-Tumor) Tissue ((?:LCS-[0-9]+|X[0-9]+-[0-9]+))([AB])',t)
+                      if mt and ((mt[1]=='Tumor')==(mt[3]=='A')):groups[mt[2]][mt[3]]+=1
+                  r['platforms'][platform]={'title_pattern_candidates':len(groups),'candidate_unique_AB_pairs':sum(v['A']==1 and v['B']==1 for v in groups.values()),'ambiguous':sum(max(v.values())>1 for v in groups.values()),'not_assigned_to_pattern':len(titles)-sum(sum(v.values()) for v in groups.values())}
+              r['pubmed_ids']=sorted(pmids);r['primary_evidence']=[]
+              for pmid in sorted(pmids)[:6]:
+                  q=urllib.parse.urlencode({'query':'EXT_ID:'+pmid+' AND SRC:MED','format':'json','resultType':'core'})
+                  try:
+                      d=json.loads(get('https://www.ebi.ac.uk/europepmc/webservices/rest/search?'+q,'record_'+pmid,3000000))
+                      x=next(x for x in d['resultList']['result'] if str(x.get('pmid'))==pmid)
+                      p={'pmid':pmid,'title':x.get('title'),'pmcid':x.get('pmcid'),'clauses':[]};r['primary_evidence'].append(p)
+                      if not x.get('pmcid'):continue
+                      root=ET.fromstring(get('https://www.ebi.ac.uk/europepmc/webservices/rest/'+x['pmcid']+'/fullTextXML','fulltext_'+pmid,16000000))
+                      for el in root.findall('.//p'):
+                          t=' '.join(''.join(el.itertext()).split())
+                          for s in re.split(r'(?<=[.!?])\s+',t):
+                              if re.search(r'\bpaired\b|\bmatched\b|same patient|non.?tumor.{0,30}tumor|LCS-',s,re.I) and re.search(r'tumor|tissue|sample|patient|LCS-',s,re.I):
+                                  if len(p['clauses'])<12:p['clauses'].append(s[:300])
+                  except Exception as e:r.setdefault('paper_errors',[]).append({'pmid':pmid,'error':str(e)[:120]})
+              r['technical_status']='TECHNICAL_PASS_PAIRING_CANDIDATE_PROVENANCE'
+              r['limits']='Candidate A/B stem pairs are not verified patients; source clauses require adjudication. No paired statistics or individual identifiers exported.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:160])
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if r['technical_status'].startswith('HOLD'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hcc-gse14520-pairing-primary-20261130v
+          path: evidence/result.json
+          if-no-files-found: error
+          retention-days: 30
