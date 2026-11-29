@@ -1,0 +1,111 @@
+name: IS G0014 cross-artifact row-level audit
+on:
+  push:
+    branches: [research/is-g0014-cross-artifact-qc-20261130]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Verify pinned real-data artifacts and recompute row-level parity
+        shell: bash
+        run: |
+          python - <<'PY'
+          import csv, hashlib, io, json, math, subprocess, zipfile
+          from pathlib import Path
+          from xml.etree import ElementTree
+          pins = {
+              'figure': (15319434427, '2c7c52080e181e58b019ddb38ce4d4a2ca4064c69ab952e631d4b9c8f008e569'),
+              'eaf': (15320039436, '5c933f2cc8ca70318fba1af668aa71d2ae73d8230f3a7fd66265d4ff8da3787a'),
+              'highld': (15320301351, 'f223eee3c63ef194e89efbc98bbe476b4a3cb58137dd83b4c612f67962168428'),
+              'diagnostic': (15319828823, 'e5c3c0fa0133ba53308ada7f0f1282232830f4f91fa8270c0f1984d3db566e60'),
+              'source': (14998202102, '6553d594e883a5edc57a8533ff8e6b37432b3df8d6227e7838d22afd90874226'),
+          }
+          def require(test, msg):
+              if not test:
+                  raise ValueError(msg)
+          def sha(b): return hashlib.sha256(b).hexdigest()
+          def close(a,b): return math.isclose(float(a),float(b),rel_tol=1e-8,abs_tol=1e-9)
+          def rows(z, name): return list(csv.DictReader(io.StringIO(z.read(name).decode()), delimiter='\t'))
+          def unique(rr):
+              d={r['rsid']:r for r in rr}
+              require(len(d)==len(rr),'duplicate rsid')
+              return d
+          def obj(z,name): return json.loads(z.read(name))
+          out={'status':'HOLD_ARTIFACT_PARITY','scientific_validation':False,'fine_mapping_executed':False,'sources':pins,'population':{}}
+          try:
+              zs={}
+              for k,(aid,digest) in pins.items():
+                  b=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/'+str(aid)+'/zip'],timeout=90)
+                  require(sha(b)==digest,'ZIP digest mismatch '+k)
+                  z=zipfile.ZipFile(io.BytesIO(b))
+                  require(sum(x.file_size for x in z.infolist())<30_000_000,'ZIP size limit')
+                  zs[k]=z
+              f,e,h,d,g=[obj(zs[k],n) for k,n in [('figure','regional-figure-audit.json'),('eaf','eaf-audit.json'),('highld','highld-audit.json'),('diagnostic','z-ld-diagnostic.json'),('source','las-region.json')]]
+              require([f['status'],e['status'],h['status'],d['status']]==['DESCRIPTIVE_REGIONAL_FIGURE_READ','REFERENCE_EAF_COMPARISON_READ','HIGH_LD_DISCORDANCE_SOURCE_READ','NULL_RSS_DIAGNOSTICS_READ'],'source statuses')
+              require(all(not x['scientific_validation'] and not x['fine_mapping_executed'] for x in (f,e,h,d)),'unexpected scientific promotion')
+              order=rows(zs['eaf'],'variant-order.tsv')
+              ids=[r['rsid'] for r in order]
+              require(len(set(ids))==len(ids)==d['family']==h['family']==1094,'matched denominator')
+              require(sha(zs['eaf'].read('variant-order.tsv'))==e['order_sha256']==d['order_sha256'],'variant order SHA')
+              src=unique(g['rows'])
+              missing=set(e['excluded_reference_rsids'])
+              require(len(src)==f['gwas_rows']==e['gwas_common_denominator']==1099 and set(src)-set(ids)==missing and len(missing)==5,'source denominator')
+              table=rows(zs['figure'],'regional-plot-input.tsv')
+              require(len(table)==2198,'plot rows')
+              require(sha(zs['figure'].read('regional-plot-input.tsv'))==f['plot_table_sha256'],'plot hash')
+              svg=zs['figure'].read('g0014-regional-las.svg')
+              require(sha(svg)==f['svg_sha256'],'SVG hash')
+              root=ElementTree.fromstring(svg)
+              require(len(root.findall('{http://www.w3.org/2000/svg}circle'))==2202,'SVG circle count')
+              for pop in ('EAS','EUR'):
+                  er=rows(zs['eaf'],pop+'-eaf.tsv'); dr=rows(zs['diagnostic'],pop+'-diagnostic.tsv')
+                  require([r['rsid'] for r in er]==[r['rsid'] for r in dr]==ids,'ordered row mismatch '+pop)
+                  ed=unique(er); dd=unique(dr)
+                  plot=unique([r for r in table if r['ancestry']==pop])
+                  require(set(plot)==set(src),'plot membership '+pop)
+                  s=d['population'][pop]['grid_best_s']; key='residual_s_'+str(s)
+                  maxdiff=0.; gapcounts={str(t):0 for t in (.02,.05,.1,.2)}
+                  residualcounts={str(t):0 for t in (3,4,5)}
+                  for rs,r in plot.items():
+                      v=src[rs]
+                      require(int(r['pos_grch38'])==int(v['pos']) and close(r['source_p'],v[pop+'_p']) and r['effect_allele']==v['effect_allele'] and r['other_allele']==v['other_allele'],'plot vs source '+pop+' '+rs)
+                      if rs in missing:
+                          require(r['r2_anchor'] in ('','None','nan'),'missing LD value '+rs)
+                      else:
+                          require(0<=float(r['r2_anchor'])<=1+1e-8,'LD range '+rs)
+                          a=ed[rs]; res=float(dd[rs][key])
+                          require(a['effect_allele']==v['effect_allele'] and close(a['gwas_eaf'],v[pop+'_eaf']) and close(a['se'],v[pop+'_se']),'EAF source '+rs)
+                          require(close(a['residual'],res),'residual parity '+rs)
+                          maxdiff=max(maxdiff,abs(float(a['residual'])-res))
+                          gap=abs(float(a['gwas_eaf'])-float(a['reference_eaf']))
+                          require(close(a['gwas_minus_reference'],float(a['gwas_eaf'])-float(a['reference_eaf'])),'gap parity '+rs)
+                          for t in (.02,.05,.1,.2): gapcounts[str(t)]+=int(gap>=t)
+                          for t in (3,4,5): residualcounts[str(t)]+=int(abs(res)>=t)
+                  require(gapcounts==e['eaf_qc'][pop]['abs_gap_ge'],'EAF gap counts '+pop)
+                  best=next(x for x in d['population'][pop]['grid_results'] if x['s']==s)
+                  require(residualcounts==best['abs_residual_ge'],'diagnostic counts '+pop)
+                  for t in h['population'][pop]['targets']:
+                      rs=t['rsid']; v=src[rs]
+                      require(close(t['source']['beta'],v[pop+'_beta']) and close(t['source']['se'],v[pop+'_se']) and close(t['source']['source_p'],v[pop+'_p']) and close(t['grid_residual'],dd[rs][key]),'high-LD target parity '+rs)
+                  out['population'][pop]={'plot_rows':len(plot),'matched_order_rows':len(ed),'residual_max_abs_difference':maxdiff,'eaf_gap_counts':gapcounts,'residual_counts':residualcounts,'fixed_highld_targets_checked':len(h['population'][pop]['targets']),'grid_best_s_descriptive':s}
+              out.update(status='CROSS_ARTIFACT_ROW_PARITY_VERIFIED',fine_mapping_readiness='HOLD_GWAS_LD_MATCH_AND_PER_SNP_INFORMATION',limits=['No new association tests or SNP exclusions.','Common nonpalindromic subset only.','External reference LD and descriptive residuals do not establish matched LD or effective N.'])
+          except Exception as ex:
+              out['error']=type(ex).__name__+': '+str(ex)
+              raise
+          finally:
+              Path('cross-artifact-audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+              print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-g0014-cross-artifact-qc
+          path: cross-artifact-audit.json
+          if-no-files-found: error
