@@ -1,0 +1,82 @@
+name: IS P1 case-case replication power sensitivity
+on:
+  push:
+    branches: [research/is-p1-case-case-power-20261130]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dea5733170cebab70946721e4d599ddff91c13bd
+          persist-credentials: false
+      - name: Verify evidence and calculate conditional planning scenarios
+        run: |
+          python3 - <<'PY'
+          import math, json, csv, hashlib, subprocess, zipfile, io
+          from pathlib import Path
+          from statistics import NormalDist
+          out={'status':'HOLD_SOURCE_OR_QC','scientific_validation':False,'independent_replication':False}
+          try:
+              p=Path('docs/publication/evidence/is_fixed24_subtype_contrasts_20261125.json')
+              raw=p.read_bytes()
+              assert hashlib.sha1(('blob '+str(len(raw))+'\0').encode()+raw).hexdigest()=='e505329c7325c9778088ad426a635a57c4748c3b'
+              g=json.loads(raw)['result']; assert g['family']==192
+              matches=[r for r in g['significant_max_variance'] if r['rsid']=='rs7203740' and r['first']=='EAS_SVS' and r['second']=='EAS_CES']
+              assert len(matches)==1 and abs(matches[0]['delta']+.2945)<1e-10
+              b=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/15320743856/zip'],timeout=90)
+              assert hashlib.sha256(b).hexdigest()=='77ec60024d79090c54372bee7103ba0cc1ab652cba5a289634aa4219f738ce52'
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  assert z.getinfo('p1-ld.json').file_size<2000000
+                  ld=json.loads(z.read('p1-ld.json'))
+              assert ld['status']=='DESCRIPTIVE_P1_ALLELE_RESOLVED_REFERENCE_LD_READ'
+              counts=ld['population']['EAS']['anchor_counts']; assert counts=={'T':542,'C':466}
+              freq=counts['T']/sum(counts.values()); delta=abs(matches[0]['delta'])
+              nd=NormalDist()
+              def power(n,beta,p,q,info,alpha):
+                  critical=nd.inv_cdf(1-alpha/2)
+                  shift=abs(beta)*math.sqrt(n*q*(1-q)*2*p*(1-p)*info)
+                  return nd.cdf(shift-critical)+nd.cdf(-shift-critical)
+              def required(beta,p,q,info,alpha,target):
+                  lo,hi=0,1
+                  while power(hi,beta,p,q,info,alpha)<target:hi*=2
+                  while hi-lo>1:
+                      m=(hi+lo)//2
+                      if power(m,beta,p,q,info,alpha)>=target:hi=m
+                      else:lo=m
+                  assert power(hi,beta,p,q,info,alpha)>=target and power(hi-1,beta,p,q,info,alpha)<target
+                  return hi
+              assert abs(power(100,0,.5,.5,1,.05)-.05)<1e-12
+              rows=[]
+              for retain in (1,.75,.5,.25):
+                  for q in (.5,.25,.1):
+                      for info in (1,.8,.6):
+                          for family in (1,24,192):
+                              for target in (.8,.9):
+                                  beta=delta*retain; alpha=.05/family
+                                  n=required(beta,freq,q,info,alpha,target)
+                                  rows.append({'effect_retention':retain,'assumed_log_or_abs':beta,'reference_T_eaf':freq,'CES_fraction':q,'information_fraction':info,'planning_family':family,'alpha':alpha,'target_power':target,'total_cases_min_approx':n,'power_at_n':power(n,beta,freq,q,info,alpha)})
+              assert len(rows)==216
+              with Path('p1-power.tsv').open('w') as f:
+                  w=csv.DictWriter(f,fieldnames=list(rows[0]),delimiter='\t');w.writeheader();w.writerows(rows)
+              out.update(status='CONDITIONAL_CASE_CASE_POWER_PLANNING',source_contrast=matches[0],reference_T_eaf=freq,scenario_count=len(rows),selected=[r for r in rows if r['CES_fraction']==.25 and r['information_fraction']==.8 and r['target_power']==.8 and r['planning_family'] in (1,24)],table_sha256=hashlib.sha256(Path('p1-power.tsv').read_bytes()).hexdigest(),limits=['Local-alternative normal approximation with null logistic information N*q*(1-q)*2*p*(1-p)*information_fraction.','Historical reported beta difference is a scenario scale, NOT a verified case-case log OR.','Reference EAF is not case-cohort allele frequency; HWE and residual information assumptions are hypothetical.','CES/SVS only; no shared-control conversion, observed sample size, external replication or approved new testing family. Existing 192 tests unchanged.'])
+          except Exception as e:
+              out['error']=type(e).__name__+': '+str(e)
+              raise
+          finally:
+              Path('p1-power.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+              print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-p1-case-case-power
+          path: |
+            p1-power.json
+            p1-power.tsv
