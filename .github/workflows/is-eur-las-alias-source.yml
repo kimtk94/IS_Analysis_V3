@@ -1,0 +1,85 @@
+name: IS EUR LAS unresolved cohort source crosswalk
+on:
+  push:
+    branches: [research/is-eur-las-alias-source-crosswalk-20261130]
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - run: python -m pip install 'openpyxl==3.1.5'
+      - name: Audit fixed unresolved EUR study rows and methods evidence
+        run: |
+          python - <<'PY'
+          import hashlib, io, json, re, urllib.request, zipfile
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          from openpyxl import load_workbook
+          prefix='https://static-content.springer.com/esm/art%3A10.1038%2Fs41586-022-05165-3/MediaObjects/41586_2022_5165_'
+          def sha(b): return hashlib.sha256(b).hexdigest()
+          def get(file,expected,size):
+              with urllib.request.urlopen(prefix+file,timeout=45) as f: raw=f.read(size+1)
+              assert len(raw)==size and sha(raw)==expected, 'source byte drift'
+              return raw
+          def norm(v): return ' '.join(str(v if v is not None else '').split())
+          def count(v):
+              s=norm(v)
+              return int(s.replace(',','')) if re.fullmatch(r'[0-9]+(?:,[0-9]{3})*',s) else None
+          def model(v):
+              s=norm(v).lower()
+              c=bool(re.search(r'\bcox\b',s)); l=bool(re.search(r'\blogistic\b',s))
+              return 'MIXED' if c and l else 'COX' if c else 'LOGISTIC' if l else 'UNCLASSIFIED'
+          assert count('1,817')==1817 and count('NA') is None and model('Cox logistic')=='MIXED'
+          fixed=[
+              (22,'EstBB**',29,[21],['EstBB'],r'\bEstBB\b|Estonian Biobank'),
+              (30,'METASTROKE',1817,list(range(29,39)),['METASTROKE-'+x for x in ['ASGC','BRAINS','GEOS','HPS','ISGS/SWISS','MGH-GASROS','MILANO','WTCCC2','VISP','WHI']],r'\bMETASTROKE\b'),
+              (45,'NL_EA(Future&PSI&Odyssey§)**',44,[53],['NL_EA'],r'\bNL_EA\b|\bFUTURE\b|\bODYSSEY\b|\bPSI\b')]
+          out={'status':'HOLD','scientific_validation':False,'source_jobs':[141401102381,141407488802,141408453932],'alias_certification':'HOLD','effect_scale':'HOLD','sample_overlap':'HOLD','workbook_corrected_version':'HOLD'}
+          try:
+              d=get('MOESM1_ESM.docx','ca2f67323c6ac54c40c150d9027aedeaddd99b35528d98c95cd3b9c98196ad66',429899)
+              w=get('MOESM4_ESM.xlsx','7c688f864c73ec2e9624bde9f53ac48a9880a6a08e59f5e1266690e243618ba4',756910)
+              with zipfile.ZipFile(io.BytesIO(d)) as z:
+                  assert z.getinfo('word/document.xml').file_size<32*1024*1024
+                  doc=ET.fromstring(z.read('word/document.xml'))
+              ns={'w':'http://schemas.openxmlformats.org/wordprocessingml/2006/main'}
+              paras=[norm(''.join(t.text or '' for t in e.findall('.//w:t',ns))) for e in doc.findall('.//w:p',ns)]
+              assert len(paras)==1321
+              wb=load_workbook(io.BytesIO(w),read_only=True,data_only=True)
+              a,b=wb['Suppl.Table1'],wb['Suppl.Table2']
+              assert (a.max_row,a.max_column,b.max_row,b.max_column)==(118,23,114,17)
+              assert [norm(a.cell(4,c).value) for c in (2,7,9,14,16)]==['Study','LAS','Controls','LAS','Controls']
+              assert [norm(b.cell(3,c).value) for c in (2,14)]==['Study','Regression (cox/logistic)']
+              rows=[]
+              for row,label,cases,targets,labels,pattern in fixed:
+                  vals=[norm(a.cell(row,c).value) for c in range(1,24)]
+                  assert vals[1]==label and count(vals[13])==cases
+                  candidates=[]
+                  for j,expected in zip(targets,labels):
+                      v=[norm(b.cell(j,c).value) for c in range(1,18)]
+                      assert v[1]==expected
+                      candidates.append({'row':j,'study':v[1],'model':model(v[13]),'regression':v[13],'fields':[{'column':c,'header':norm(b.cell(3,c).value),'value':v[c-1]} for c in (13,14,15,16,17) if v[c-1]]})
+                  controls=count(vals[15])
+                  features={'las':r'\bLAS\b|large.artery|large.vessel','discovery':r'discovery','pgs':r'\bPGS\b|polygenic','followup':r'follow.up|replication|validation','logistic':r'logistic|firth','cox':r'\bcox\b|hazard ratio','incident':r'incident','prevalent':r'prevalent'}
+                  hits=[]
+                  for i,p in enumerate(paras,1):
+                      if not re.search(pattern,p,re.I): continue
+                      nums={int(t.replace(',','')) for t in re.findall(r'(?<![\w.])\d{1,3}(?:,\d{3})+(?![\w.])|(?<![\w.])\d+(?![\w.])',p)}
+                      hits.append({'paragraph':i,'sha256':sha(p.encode()),'features':[k for k,v in features.items() if re.search(v,p,re.I)],'contains_las_count':cases in nums,'contains_control_count':controls is not None and controls in nums})
+                  rows.append({'table1_row':row,'study':label,'combined_las':cases,'combined_controls':controls,'incident_las':count(vals[6]),'incident_controls':count(vals[8]),'table1_fields':[{'column':c,'header':norm(a.cell(4,c).value),'value':vals[c-1]} for c in range(3,24) if vals[c-1]],'candidates':candidates,'candidate_models':sorted({v['model'] for v in candidates}),'methods_hits':hits,'alias':'HOLD_UNCERTIFIED'})
+              assert sum(r['combined_las'] for r in rows)==1890 and sum(len(r['candidates']) for r in rows)==12
+              wb.close()
+              out.update({'status':'EUR_LAS_ALIAS_SOURCE_READ','source_sha256':{'methods':sha(d),'workbook':sha(w)},'rows':rows,'unresolved_eur_cases':1890,'candidate_model_rows':12,'limits':['Numeric token and model-label matches are evidence, not proof of exact cohort identity, inclusion or subtype-specific model.','METASTROKE aggregate counts cannot be allocated to component studies.','No effects, weights, new association tests, common estimand or replication. BBJ separately audited in PR 382.']})
+          except Exception as e:
+              out['error']=str(e)[:400]
+          Path('eur_las_alias_source.json').write_text(json.dumps(out,indent=2)+'\n')
+          print(json.dumps(out,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-eur-las-alias-source
+          path: eur_las_alias_source.json
+          if-no-files-found: error
+      - name: Require exact source read
+        run: python -c "import json; assert json.load(open('eur_las_alias_source.json'))['status']=='EUR_LAS_ALIAS_SOURCE_READ'"
