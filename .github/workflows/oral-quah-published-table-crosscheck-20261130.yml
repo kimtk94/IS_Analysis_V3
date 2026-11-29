@@ -1,0 +1,109 @@
+name: Oral Quah published clinical table crosscheck
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/oral-quah-published-table-crosscheck-20261130.yml']
+permissions:
+  contents: read
+jobs:
+  qualification:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pdftotext -v
+      - name: Qualify exact donor subsite using original published clinical tables
+        run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request
+          import xml.etree.ElementTree as ET, subprocess
+          out=pathlib.Path('evidence');out.mkdir(exist_ok=True)
+          report={'task_id':'ORAL-SUBSITE-04','source_run':46287346386,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'sources':{},'tables':[],'scientific_status':'HOLD_RAW_COUNT_PSEUDOBULK_AND_INDEPENDENCE'}
+          root='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE188nnn/GSE188737/'
+          def get(url,key,cap=10000000,expected=None):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'Mozilla/5.0'}),timeout=45) as f: raw=f.read(cap+1)
+              if len(raw)>cap: raise ValueError('source cap')
+              digest=hashlib.sha256(raw).hexdigest()
+              report['sources'][key]={'url':url,'bytes':len(raw),'sha256':digest}
+              if expected and expected!=digest: raise ValueError('source drift')
+              return raw
+          def norm(x):return re.sub(r'[^a-z0-9]','',str(x or '').lower())
+          # Anatomically ambiguous tongue and palate labels remain unclassified.
+          oral={'oralcavity','oraltongue','floorofmouth','buccalmucosa','gingiva','hardpalate','alveolarridge','retromolartrigone','oralcavityscc'}
+          nonoral={'oropharynx','hypopharynx','larynx','baseoftongue','tonguebase','tonsil','softpalate','nasopharynx'}
+          idheads={'patientid','patient','patientidentifier','patientno','patientnumber','caseid','sampleid','subjectid'}
+          siteheads={'tumorsite','tumoursite','subsite','anatomicalsubsite','anatomicalsite','primarysite','primarytumorsite','primarytumoursite','site','siteofprimarytumor','siteofprimarytumour','tumorlocation','tumourlocation','location'}
+          assert norm('Oral cavity') in oral and norm('Tongue') not in oral
+          try:
+              raw=get(root+'suppl/GSE188737_metacells.csv.gz','author_metadata',expected='7e71b6c22d4321df50049e3a89069dd2cdafc3c80d32f74100bce81332d939d6')
+              with gzip.GzipFile(fileobj=io.BytesIO(raw)) as f: decoded=f.read(150000001)
+              if len(decoded)>150000000:raise ValueError('decompression cap')
+              rows=csv.DictReader(io.StringIO(decoded.decode('utf-8-sig')))
+              counts=C.defaultdict(C.Counter)
+              total=0
+              for row in rows:
+                  d=row['patientID'];s=row['P_Mid']
+                  if not re.fullmatch(r'HN[0-9]+',d):raise ValueError('donor key')
+                  s={'P':'Pri','M':'Met','Pri':'Pri','Met':'Met','Primary':'Pri','Metastatic':'Met'}.get(s)
+                  if s is None:raise ValueError('site key')
+                  lab=[k for k in row if norm(k) in {'celltype','celltypeclassification','celltypes','celltypemajor','majorcelltype','cellannotation','annotation'}]
+                  if len(lab)!=1 or not row[lab[0]]:raise ValueError('cell label')
+                  counts[d,s][row[lab[0]]]+=1;total+=1
+              paired={d for d,s in counts if (d,'Pri') in counts and (d,'Met') in counts}
+              if total!=53459 or len(paired)!=7 or len(counts)!=14:raise ValueError('prior paired denominator drift')
+              found=C.defaultdict(set)
+              # Independent secondary curation: exact published ID only, never derive HN IDs from numeric index.
+              try:
+                  xml=get('https://www.ebi.ac.uk/europepmc/webservices/rest/MED/40941002/fullTextXML','secondary_table',20000000)
+              except Exception:
+                  xml=get('https://www.ebi.ac.uk/europepmc/webservices/rest/PMC12427710/fullTextXML','secondary_table_pmc',20000000)
+              doc=ET.fromstring(xml)
+              tables=[t for t in doc.iter('table-wrap') if t.find('label') is not None and ''.join(t.find('label').itertext()).strip() in ('Table 4','Table 4.')]
+              if len(tables)!=1:raise ValueError('secondary Table 4 not unique')
+              t=tables[0]
+              caption=' '.join(t.find('caption').itertext())
+              if 'GSE188737' not in caption:raise ValueError('wrong clinical table')
+              table=[[ ''.join(c.itertext()).strip() for c in row if c.tag in ('td','th')] for row in t.iter('tr')]
+              entry={'source':'secondary_table4','rows':len(table),'matched_donors':0,'recognized_header':False}
+              for i,row in enumerate(table[:4]):
+                  h=[norm(v) for v in row];di=[j for j,x in enumerate(h) if x in idheads];si=[j for j,x in enumerate(h) if x in siteheads or x in ('anatomicalsubsiteofthetumor','tumoranatomicalsubsite')]
+                  if len(di)!=1 or len(si)!=1:continue
+                  entry['recognized_header']=True
+                  for rr in table[i+1:]:
+                      if len(rr)!=len(row):continue
+                      d=rr[di[0]]
+                      if d not in paired:continue
+                      value=norm(rr[si[0]])
+                      found[d].add('ORAL' if value in oral else 'NONORAL' if value in nonoral else 'AMBIGUOUS')
+                  break
+              entry['matched_donors']=len(found);report['tables'].append(entry)
+              # Original supplement: only explicit exact donor + clear anatomical vocabulary on same text line.
+              rawpdf=get('https://media.springernature.com/original/springer-static/esm/art%3A10.1038%2Fs41467-023-37379-y/MediaObjects/41467_2023_37379_MOESM1_ESM.pdf','original_supplement',30000000)
+              pathlib.Path('source.pdf').write_bytes(rawpdf)
+              txt=subprocess.run(['pdftotext','-layout','source.pdf','-'],check=True,capture_output=True,text=True).stdout
+              # A PDF same-line mention is a candidate only; not certified table-column lineage.
+              original_hits=set()
+              for line in txt.splitlines():
+                  keys=set(re.findall(r'\bHN[0-9]+\b',line))&paired
+                  if len(keys)==1 and re.search(r'\boral cavity\b|\boral tongue\b|\bfloor of mouth\b|\bbuccal mucosa\b|\bgingiva\b|\bhard palate\b',line,re.I):original_hits.update(keys)
+              report['primary_source_same_line_candidates']=len(original_hits)
+              report['secondary_oral_with_primary_candidate']=sum(found[d]=={'ORAL'} for d in original_hits)
+              qualified={d for d in paired if found[d]=={'ORAL'}}
+              report['cohort']={'paired_donors':len(paired),'oral_exact':len(qualified),'nonoral_exact':sum(found[d]=={'NONORAL'} for d in paired),'ambiguous_or_missing':sum(found[d] not in ({'ORAL'},{'NONORAL'}) for d in paired),'oral_cells':sum(sum(counts[d,s].values()) for d in qualified for s in ('Pri','Met'))}
+              labels=sorted({k for c in counts.values() for k in c})
+              report['oral_celltype_pair_coverage']={k:sum(min(counts[d,'Pri'][k],counts[d,'Met'][k])>=50 for d in qualified) for k in labels}
+              report['technical_status']='TECHNICAL_PASS_SECONDARY_SUBSITE_ONLY' if all(found[d] in ({'ORAL'},{'NONORAL'}) for d in paired) else 'HOLD_UNRESOLVED_SUBSITE'
+          except Exception as e:report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__)
+          report['limits']='Secondary clinical Table 4 is conditional; primary PDF same-line candidate is not certified row-level identity; no inferred anatomical site, no patient rows or identifiers exported, no expression significance or independence claims. Prior GEO source join conditional on author labeling.'
+          (out/'subsite.json').write_text(json.dumps(report,indent=2,sort_keys=True))
+          print(json.dumps(report,indent=2,sort_keys=True))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-quah-published-table-crosscheck
+          path: evidence/subsite.json
+          if-no-files-found: error
+          retention-days: 30
