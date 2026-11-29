@@ -1,0 +1,91 @@
+name: IS P2 case-case replication power sensitivity
+on:
+  push:
+    branches: [research/is-p2-case-case-power-20261130]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dea5733170cebab70946721e4d599ddff91c13bd
+          persist-credentials: false
+      - name: Verify evidence and calculate conditional planning scenarios
+        run: |
+          python3 - <<'PY'
+          import math, json, csv, hashlib, subprocess, zipfile, io
+          from pathlib import Path
+          from statistics import NormalDist
+          out={'status':'HOLD_SOURCE_OR_QC','scientific_validation':False,'independent_replication':False}
+          try:
+              p=Path('docs/publication/evidence/is_fixed24_subtype_contrasts_20261125.json')
+              raw=p.read_bytes()
+              assert hashlib.sha1(('blob '+str(len(raw))+'\0').encode()+raw).hexdigest()=='e505329c7325c9778088ad426a635a57c4748c3b'
+              g=json.loads(raw)['result']; assert g['family']==192
+              matches={p:[r for r in g['significant_max_variance'] if r['rsid']=='rs2129981' and r['first']==p+'_SVS' and r['second']==p+'_CES'] for p in ('EAS','EUR')}
+              assert all(len(v)==1 for v in matches.values())
+              assert abs(matches['EAS'][0]['delta']+.3118)<1e-10 and abs(matches['EUR'][0]['delta']+.2983)<1e-10
+              b=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/15313282588/zip'],timeout=90)
+              assert hashlib.sha256(b).hexdigest()=='7bda3f0b4f89fcc17d74532951626a23bd1a75a9b1b78d40146a042aa5c2acb5'
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  assert z.getinfo('ld.json').file_size<2000000
+                  ld=json.loads(z.read('ld.json'))
+              assert ld['status']=='FIXED_MARKER_REFERENCE_LD_ONLY'
+              assert ld['variants']['rs2129981']['ref']=='G' and ld['variants']['rs2129981']['alt']=='T'
+              freqs={}
+              for pop,nh in [('EAS',1008),('EUR',1006)]:
+                  x=ld['results'][pop+'_POOL']['rs2200733']
+                  assert x['haplotypes']==nh
+                  a,b,c,d=x['haplotype_counts_00_01_10_11']
+                  assert a+b+c+d==nh and abs((c+d)/nh-x['allele_frequency_first'])<1e-12
+                  freqs[pop]=(c+d)/nh
+              nd=NormalDist()
+              def power(n,beta,p,q,info,alpha):
+                  critical=nd.inv_cdf(1-alpha/2)
+                  shift=abs(beta)*math.sqrt(n*q*(1-q)*2*p*(1-p)*info)
+                  return nd.cdf(shift-critical)+nd.cdf(-shift-critical)
+              def required(beta,p,q,info,alpha,target):
+                  lo,hi=0,1
+                  while power(hi,beta,p,q,info,alpha)<target:hi*=2
+                  while hi-lo>1:
+                      m=(hi+lo)//2
+                      if power(m,beta,p,q,info,alpha)>=target:hi=m
+                      else:lo=m
+                  assert power(hi,beta,p,q,info,alpha)>=target and power(hi-1,beta,p,q,info,alpha)<target
+                  return hi
+              assert abs(power(100,0,.5,.5,1,.05)-.05)<1e-12
+              rows=[]
+              for pop in ('EAS','EUR'):
+                  freq=freqs[pop]; delta=abs(matches[pop][0]['delta'])
+                  for retain in (1,.75,.5,.25):
+                      for q in (.5,.25,.1):
+                          for info in (1,.8,.6):
+                              for family in (1,24,192):
+                                  for target in (.8,.9):
+                                      beta=delta*retain; alpha=.05/family
+                                      n=required(beta,freq,q,info,alpha,target)
+                                      rows.append({'ancestry':pop,'effect_retention':retain,'assumed_log_or_abs':beta,'reference_T_eaf':freq,'CES_fraction':q,'information_fraction':info,'planning_family':family,'alpha':alpha,'target_power':target,'total_cases_min_approx':n,'power_at_n':power(n,beta,freq,q,info,alpha)})
+              assert len(rows)==432
+              with Path('p2-power.tsv').open('w') as f:
+                  w=csv.DictWriter(f,fieldnames=list(rows[0]),delimiter='\t');w.writeheader();w.writerows(rows)
+              out.update(status='CONDITIONAL_CASE_CASE_POWER_PLANNING',source_contrasts=matches,reference_T_eaf=freqs,scenario_count=len(rows),selected=[r for r in rows if r['CES_fraction']==.25 and r['information_fraction']==.8 and r['target_power']==.8 and r['planning_family'] in (1,24)],table_sha256=hashlib.sha256(Path('p2-power.tsv').read_bytes()).hexdigest(),limits=['Local-alternative normal approximation with null logistic information N*q*(1-q)*2*p*(1-p)*information_fraction.','Historical reported beta differences are scenario scales, NOT verified case-case log ORs. Absolute effects and p(1-p) used; direction alignment not established by power model.','Reference EAF is not case-cohort allele frequency; HWE and residual information assumptions are hypothetical.','CES/SVS only; no shared-control conversion, observed sample size, external replication or approved new testing family. Existing 192 tests unchanged.'])
+          except Exception as e:
+              out['error']=type(e).__name__+': '+str(e)
+              raise
+          finally:
+              Path('p2-power.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+              print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-p2-case-case-power
+          path: |
+            p2-power.json
+            p2-power.tsv
