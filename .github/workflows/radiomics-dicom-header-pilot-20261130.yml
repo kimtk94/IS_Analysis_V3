@@ -1,0 +1,199 @@
+name: Radiomics publisher DICOM header lineage pilot
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/radiomics-dicom-header-pilot-20261130.yml'
+permissions:
+  contents: read
+concurrency:
+  group: radiomics-dicom-header-pilot-${{ github.head_ref }}
+  cancel-in-progress: false
+jobs:
+  linkage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pydicom==3.0.1
+      - name: Verify bounded publisher DICOM headers against official TCIA series
+        run: |
+          python - <<'PY'
+          import collections, hashlib, io, json, os, pathlib, re, sys, urllib.parse, urllib.request
+          import pydicom, zipfile, struct
+          out = pathlib.Path("evidence")
+          out.mkdir()
+          report = {"task_id":"RAD-MASK-06","commit":os.environ["GITHUB_SHA"],
+                    "run_id":os.environ["GITHUB_RUN_ID"],"python":sys.version,
+                    "scientific_status":"HOLD_DICOM_REFERENCE_GEOMETRY_AND_POWER","sources":{}}
+          def read(url, params, label, post=False):
+              if post:
+                  req = urllib.request.Request(url, data=json.dumps(params).encode(),
+                         headers={"Content-Type":"application/json","Accept":"application/json"})
+              else:
+                  req = urllib.request.Request(url+"?"+urllib.parse.urlencode(params),
+                         headers={"Accept":"application/json"})
+              with urllib.request.urlopen(req,timeout=90) as r:
+                  raw=r.read(20_000_001)
+              if len(raw)>20_000_000: raise ValueError("bounded API response exceeded")
+              report["sources"][label]={"url":url,"params":params,
+                  "bytes":len(raw),"sha256":hashlib.sha256(raw).hexdigest()}
+              return json.loads(raw)
+          def ids(rows):
+              found=set()
+              for row in rows:
+                  x=row.get("PatientId",row.get("PatientID"))
+                  if not isinstance(x,str) or not re.fullmatch(r"TCGA-[A-Z0-9]{2}-[A-Z0-9]{4}",x):
+                      raise ValueError("unexpected TCIA identifier; no fuzzy mapping")
+                  found.add(x)
+              return found
+          assert ids([{"PatientId":"TCGA-AA-1234"},{"PatientID":"TCGA-AA-1234"}])=={"TCGA-AA-1234"}
+          try:
+              base="https://services.cancerimagingarchive.net/nbia-api/services/v1/"
+              all_ids=ids(read(base+"getPatient",{"Collection":"TCGA-LIHC"},"tcia_all"))
+              mr=ids(read(base+"getPatientByCollectionAndModality",
+                     {"Collection":"TCGA-LIHC","Modality":"MR"},"tcia_mr"))
+              if not mr or not mr <= all_ids: raise ValueError("TCIA modality membership inconsistent")
+              def term(field,value): return {"op":"in","content":{"field":field,"value":value}}
+              filt={"op":"and","content":[term("cases.project.project_id",["TCGA-LIHC"]),
+                      term("data_type",["Gene Expression Quantification"]),
+                      term("analysis.workflow_type",["STAR - Counts"]),term("access",["open"])]}
+              res=read("https://api.gdc.cancer.gov/files",
+                   {"filters":filt,"format":"JSON","size":2000,
+                    "fields":"file_id,cases.submitter_id,cases.project.project_id,associated_entities.entity_submitter_id,associated_entities.entity_type"},
+                   "gdc_rna",True)["data"]
+              hits=res["hits"]
+              if not hits or len(hits)!=res["pagination"]["total"]: raise ValueError("incomplete GDC inventory")
+              case_res=read("https://api.gdc.cancer.gov/cases",
+                    {"filters":term("project.project_id",["TCGA-LIHC"]),"format":"JSON","size":2000,
+                     "fields":"submitter_id,samples.submitter_id,samples.sample_type,samples.portions.analytes.aliquots.submitter_id"},
+                     "gdc_samples",True)["data"]
+              if len(case_res["hits"])!=case_res["pagination"]["total"]: raise ValueError("incomplete case inventory")
+              entities={}
+              for c in case_res["hits"]:
+                  for s in c.get("samples",[]):
+                      keys=[s["submitter_id"]]
+                      for p in s.get("portions",[]):
+                          for a in p.get("analytes",[]):
+                              keys.extend(q["submitter_id"] for q in a.get("aliquots",[]))
+                      for k in keys:
+                          v=(c["submitter_id"],s["sample_type"])
+                          if k in entities and entities[k]!=v: raise ValueError("ambiguous GDC entity")
+                          entities[k]=v
+              file_ids=set()
+              linked=collections.defaultdict(set)
+              unresolved=0
+              for f in hits:
+                  fid=f["file_id"]
+                  if fid in file_ids: raise ValueError("duplicate file ID")
+                  file_ids.add(fid)
+                  cases={c["submitter_id"] for c in f.get("cases",[])}
+                  mappings={entities[e["entity_submitter_id"]] for e in f.get("associated_entities",[])
+                            if e.get("entity_submitter_id") in entities}
+                  if len(cases)!=1 or len(mappings)!=1 or {c for c,t in mappings}!=cases:
+                      unresolved+=1
+                      continue
+                  c,t=next(iter(mappings))
+                  linked[c,t].add(fid)
+              primary={c for c,t in linked if t=="Primary Tumor"}
+              normal={c for c,t in linked if t=="Solid Tissue Normal"}
+              exact=mr&primary
+              if len(exact)!=39: raise ValueError("prior exact MRI-RNA denominator drift")
+              series=read(base+"getSeries",{"Collection":"TCGA-LIHC","Modality":"MR"},"tcia_mr_series")
+              official={}
+              for s in series:
+                  uid=s["SeriesInstanceUID"]; identity=(s.get("PatientID",s.get("PatientId")),s["StudyInstanceUID"])
+                  if s.get("Modality")!="MR" or uid in official and official[uid]!=identity: raise ValueError("series conflict")
+                  official[uid]=identity
+              # The publisher's archive is 1.7 GB. Read only bounded HTTP byte ranges, never full ZIP.
+              archive="https://zenodo.org/records/8179129/files/dicoms.zip?download=1"
+              cap=64_000_000
+              class RangeFile(io.RawIOBase):
+                  def __init__(self):
+                      self.pos=0;self.total=0;self.calls=0;self.hashes=[]
+                      req=urllib.request.Request(archive,headers={"Range":"bytes=0-0","Accept-Encoding":"identity"})
+                      with urllib.request.urlopen(req,timeout=45) as response:
+                          cr=response.headers.get("Content-Range","")
+                          m=re.fullmatch(r"bytes 0-0/(\d+)",cr)
+                          if response.status!=206 or not m:raise ValueError("publisher does not honor exact byte ranges")
+                          self.size=int(m[1]);self.etag=response.headers.get("ETag")
+                          b=response.read(2)
+                          if len(b)!=1:raise ValueError("range response mismatch")
+                      self.total=1;self.calls=1
+                  def readable(self):return True
+                  def seekable(self):return True
+                  def tell(self):return self.pos
+                  def seek(self,offset,whence=0):
+                      self.pos=offset if whence==0 else self.pos+offset if whence==1 else self.size+offset
+                      if self.pos<0:raise ValueError("negative offset")
+                      return self.pos
+                  def read(self,n=-1):
+                      if n<0:n=self.size-self.pos
+                      n=min(n,self.size-self.pos)
+                      if n<=0:return b""
+                      if self.total+n>cap or self.calls>=120:raise ValueError("range transfer budget exceeded")
+                      a,b=self.pos,self.pos+n-1
+                      headers={"Range":f"bytes={a}-{b}","Accept-Encoding":"identity"}
+                      if self.etag:headers["If-Match"]=self.etag
+                      with urllib.request.urlopen(urllib.request.Request(archive,headers=headers),timeout=45) as response:
+                          if response.status!=206 or response.headers.get("Content-Range")!=f"bytes {a}-{b}/{self.size}":raise ValueError("unexpected range")
+                          if self.etag and response.headers.get("ETag")!=self.etag:raise ValueError("archive ETag drift")
+                          raw=response.read(n+1)
+                      if len(raw)!=n:raise ValueError("truncated range")
+                      self.total+=n;self.calls+=1;self.pos+=n
+                      self.hashes.append({"offset":a,"length":n,"sha256":hashlib.sha256(raw).hexdigest()})
+                      return raw
+              rf=RangeFile()
+              report["sources"]["publisher_dicom_archive"]={"url":archive,"advertised_md5":"1ff9f35e77d2892909dd2c67eea196b3","whole_archive_md5_verified":False,"bytes":rf.size,"etag":rf.etag}
+              matched=0;conflict=0;missing=0;errors=0;parse_reasons=collections.Counter()
+              with zipfile.ZipFile(rf) as z:
+                  groups=collections.defaultdict(list)
+                  for info in z.infolist():
+                      if info.is_dir() or info.file_size>8_000_000 or info.compress_size>8_000_000:continue
+                      parts=pathlib.PurePosixPath(info.filename).parts
+                      if len(parts)<4 or ".." in parts or any(p.startswith('.') or p=='__MACOSX' for p in parts):continue
+                      pp=[p for p in parts if re.fullmatch(r"TCGA-[A-Z0-9]{2}-[A-Z0-9]{4}",p)]
+                      if len(pp)!=1 or pp[0] not in exact:continue
+                      ix=parts.index(pp[0])
+                      if len(parts)<ix+4:continue
+                      if pathlib.PurePosixPath(info.filename).suffix.lower() not in (".dcm",".ima",""):continue
+                      groups[(pp[0],parts[ix+1],parts[ix+2])].append(info)
+                  report["candidate_path_groups"]=len(groups)
+                  # Select up to three groups from distinct patients, lexicographic and outcome-blind.
+                  chosen=[];seen=set()
+                  for key in sorted(groups):
+                      if key[0] in seen:continue
+                      chosen.append(key);seen.add(key[0])
+                      if len(chosen)==3:break
+                  report["selected_groups"]=len(chosen)
+                  for key in chosen:
+                      member=min(groups[key],key=lambda x:(pathlib.PurePosixPath(x.filename).suffix.lower() not in ('.dcm','.ima'),x.filename))
+                      try:
+                          raw=z.read(member) # ZIP CRC checked by stdlib
+                          ds=pydicom.dcmread(io.BytesIO(raw),stop_before_pixels=True,specific_tags=["PatientID","StudyInstanceUID","SeriesInstanceUID","SOPInstanceUID","Modality"])
+                          uid=str(ds.SeriesInstanceUID);pid=str(ds.PatientID);study=str(ds.StudyInstanceUID)
+                          if str(ds.Modality)!="MR" or pid!=key[0]:conflict+=1
+                          elif uid not in official:missing+=1
+                          elif official[uid]!=(pid,study):conflict+=1
+                          else:matched+=1
+                      except Exception as exc:errors+=1;parse_reasons[type(exc).__name__]+=1
+              report["parse_error_types"]=dict(parse_reasons)
+              report["range_readback"]={"bytes_transferred":rf.total,"requests":rf.calls,"ranges":rf.hashes}
+              report.update(technical_status="TECHNICAL_PASS_DICOM_HEADER_PILOT" if matched==len(chosen) and matched>0 and not(conflict or missing or errors) else "HOLD_DICOM_HEADER_PILOT",counts={"exact_mri_rna_cases":len(exact),"matched":matched,"conflicts":conflict,"missing_official_uid":missing,"parse_errors":errors},scientific_status="HOLD_NIFTI_DICOM_VOXEL_LINEAGE_AND_CLINICAL_VALIDATION")
+              report["limitations"]="Bounded single DICOM member per selected group, not complete series, NIfTI conversion or voxel lineage. Full ZIP MD5 not verified. No patient IDs, UIDs or image pixels exported."
+          except Exception as exc:
+              report.update({"technical_status":"HOLD","scientific_status":"HOLD_SOURCE_OR_MAPPING",
+                             "error_type":type(exc).__name__,"error":str(exc)[:500]})
+          finally:
+              (out/"radiomics_liverhccseg_uid.json").write_text(json.dumps(report,indent=2,sort_keys=True))
+              print(json.dumps(report,indent=2,sort_keys=True))
+          if report["technical_status"]!="TECHNICAL_PASS_DICOM_HEADER_PILOT": sys.exit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: radiomics-dicom-header-pilot
+          path: evidence/radiomics_liverhccseg_uid.json
+          if-no-files-found: error
+          retention-days: 30
