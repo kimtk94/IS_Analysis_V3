@@ -1,0 +1,68 @@
+name: muscle-lims1-catalog-method-source-20261130-0842d
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/muscle-lims1-catalog-method-source-20261130-0842d.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET
+          out=pathlib.Path('evidence');out.mkdir()
+          r={'task_id':'MUS-RT-EXPR-32','prior_run':46326935899,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0'}),timeout=90) as f:b=f.read(cap+1)
+              r['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              if len(b)>cap:raise ValueError('cap')
+              return b
+          try:
+              # Pin the official metadata file at the current immutable commit, then read by SHA.
+              base='https://api.github.com/repos/eQTL-Catalogue/eQTL-Catalogue-resources'
+              d=json.loads(get(base+'/commits?path=data_tables/dataset_metadata_r8_beta.tsv&per_page=1','metadata_commit',2000000))
+              sha=d[0]['sha']
+              if not re.fullmatch('[0-9a-f]{40}',sha):raise ValueError('metadata commit')
+              r['metadata_commit']=sha
+              b=get('https://raw.githubusercontent.com/eQTL-Catalogue/eQTL-Catalogue-resources/'+sha+'/data_tables/dataset_metadata_r8_beta.tsv','catalog',4000000)
+              rows=list(csv.DictReader(io.StringIO(b.decode()),delimiter='\t'))
+              hits=[x for x in rows if x['dataset_id']=='QTD000285']
+              if len(hits)!=1:raise ValueError('dataset')
+              x=hits[0];r['dataset']={k:x.get(k) for k in ('study_id','dataset_id','study_label','tissue_label','sample_group','sample_size','quant_method','pmid')}
+              if x['study_id']!='QTS000015' or x['quant_method']!='leafcutter':raise ValueError('dataset contract')
+              # Primary publication is evidence, not an assumed source of the Catalogue reanalysis model.
+              pmid=(x.get('pmid') or '').strip()
+              r['primary_method_clauses']=[]
+              if re.fullmatch('[0-9]+',pmid):
+                  q=urllib.parse.urlencode({'query':'EXT_ID:'+pmid+' AND SRC:MED','format':'json','resultType':'core'})
+                  d=json.loads(get('https://www.ebi.ac.uk/europepmc/webservices/rest/search?'+q,'publication_record',4000000))
+                  hits=[v for v in d['resultList']['result'] if v.get('pmid')==pmid]
+                  if len(hits)==1:
+                      v=hits[0];r['publication']={k:v.get(k) for k in ('pmid','pmcid','title','doi')}
+                      if v.get('pmcid'):
+                          try:
+                              root=ET.fromstring(get('https://www.ebi.ac.uk/europepmc/webservices/rest/'+v['pmcid']+'/fullTextXML','publication_xml',20000000))
+                              for p in root.findall('.//p'):
+                                  t=' '.join(''.join(p.itertext()).split())
+                                  for sent in re.split(r'(?<=[.!?])\s+',t):
+                                      if re.search(r'LeafCutter|tensorQTL|QTLtools|degrees of freedom|linear regression|conditional analysis',sent,re.I) and len(r['primary_method_clauses'])<20:r['primary_method_clauses'].append(sent[:350])
+                          except Exception as e:r['publication_access_status']=type(e).__name__+': '+str(e)[:120]
+              r['technical_status']='TECHNICAL_PASS_FIXED_DATASET_METHOD_PROVENANCE'
+              r['limits']='Pinned Catalogue metadata and primary publication method clauses only; sample size is dataset metadata, not degrees of freedom or proof of Catalogue model. No p-value replacement, MR or coloc.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:180])
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: muscle-lims1-catalog-method-source-20261130-0842d
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
