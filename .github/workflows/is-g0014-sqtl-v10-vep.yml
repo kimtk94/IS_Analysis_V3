@@ -1,0 +1,109 @@
+name: IS G0014 sQTL v10 control and VEP
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-g0014-sqtl-v10-vep.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-g0014-sqtl-v10-vep-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Resolve sQTL control version and annotate exact allele
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import hashlib,io,json,math,re,subprocess,zipfile
+          from pathlib import Path
+          from urllib.request import Request,urlopen
+          from urllib.parse import urlencode,urlsplit
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          raw=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/15354526352/zip'],timeout=40)
+          assert sha(raw)=='b91036bfe48f273693dc3d8223973ad32354bdb17466f52385985094d9c6c7fc'
+          with zipfile.ZipFile(io.BytesIO(raw)) as z: old=json.loads(z.read('audit.json'))
+          assert old['status']=='PARTIAL_RELEASE_INVENTORY' and old['qualified_releases']==['gtex_v8']
+          assert (old['family'],old['evaluable'])==(192,158)
+          genes={x['gene_id']:x['historical_gene_label'] for x in old['fixed_gene_inventory']}
+          assert len(genes)==9
+          target='chr10_35833363_C_T_b38'
+          out={'status':'SOURCE_AUDIT','scientific_validation':False,'family':192,'evaluable':158,'formal_coloc':0,'prior_artifact':15354526352,'sqtl':{'status':'HOLD_SOURCE','sources':{},'errors':[]},'vep':{'status':'HOLD_SOURCE'}}
+          def fetch(url,host):
+              with urlopen(Request(url,headers={'Accept':'application/json','Content-Type':'application/json','Accept-Encoding':'identity','User-Agent':'IS-public-functional-audit/1.0'}),timeout=25) as f:
+                  assert f.status==200 and urlsplit(f.geturl()).hostname==host and urlsplit(f.geturl()).scheme=='https'
+                  b=f.read(3000001)
+              assert 0<len(b)<=3000000
+              return json.loads(b),{'url':url,'sha256':sha(b),'bytes':len(b)}
+          def gtex(endpoint,params):
+              d,m=fetch('https://gtexportal.org/api/v2/'+endpoint+'?'+urlencode(params,doseq=True),'gtexportal.org')
+              rr=d['data'];n=int(d['paging_info']['totalNumberOfItems'])
+              assert isinstance(rr,list) and n>=len(rr)
+              m.update(total=n,count=len(rr))
+              return rr,n,m
+          s=out['sqtl'];control='chr1_152442732_A_G_b38';gid='ENSG00000203782'
+          # v10 GENCODE v39 reference; record exact stable-ID match rather than guessing a suffix.
+          version=None
+          try:
+              rr,n,m=gtex('reference/gene',{'geneId':gid,'gencodeVersion':'v39','genomeBuild':'GRCh38/hg38','itemsPerPage':20})
+              assert n==len(rr)==1
+              x=rr[0];version=x['gencodeId']
+              assert version.split('.')[0]==gid and re.fullmatch(r'ENSG[0-9]+\.[0-9]+',version)
+              s['sources']['v39_gene']={**m,'gencode_id':version,'gene_symbol':x.get('geneSymbol')}
+          except Exception as e:s['errors'].append({'source':'v39_gene','type':type(e).__name__,'message':str(e)[:150]})
+          def association(params):
+              return gtex('association/singleTissueSqtl',{'datasetId':'gtex_v10','page':0,'itemsPerPage':250,**params})
+          positive=False
+          controls=[('known_v8_variant',{'variantId':control})]
+          if version:controls.append(('v39_gene',{'gencodeId':version}))
+          for label,params in controls:
+              try:
+                  rr,n,m=association(params)
+                  assert len(rr)<=250
+                  for x in rr:
+                      assert x['datasetId']=='gtex_v10' and x['phenotypeId'] and x['tissueSiteDetailId']
+                      assert all(x[k]==v for k,v in params.items())
+                      assert math.isfinite(float(x['nes'])) and 0<=float(x['pValue'])<=1
+                  positive|=bool(rr)
+                  s['sources'][label+'_control']={**m,'positive':bool(rr),'first_record':rr[0] if rr else None}
+              except Exception as e:s['errors'].append({'source':label,'type':type(e).__name__,'message':str(e)[:150]})
+          if positive:
+              try:
+                  rr,n,m=association({'variantId':target})
+                  assert n==len(rr)<=250
+                  for x in rr:
+                      assert x['variantId']==target and x['datasetId']=='gtex_v10' and x['phenotypeId']
+                      assert math.isfinite(float(x['nes'])) and 0<=float(x['pValue'])<=1
+                  s['sources']['anchor']=m
+                  s['rows']=rr
+                  s['fixed_gene_rows']=sum(x['gencodeId'].split('.')[0] in genes for x in rr)
+                  s['status']='V10_SIGNIFICANT_INVENTORY_VERIFIED'
+              except Exception as e:s['errors'].append({'source':'anchor','type':type(e).__name__,'message':str(e)[:150]})
+          else:s['status']='HOLD_V10_POSITIVE_CONTROL'
+          v=out['vep']
+          try:
+              d,m=fetch('https://rest.ensembl.org/vep/human/region/10:35833363-35833363:1/T?canonical=1&regulatory=1','rest.ensembl.org')
+              assert isinstance(d,list) and len(d)==1
+              x=d[0]
+              assert x['assembly_name']=='GRCh38' and x['seq_region_name']=='10' and x['start']==x['end']==35833363 and x['allele_string']=='C/T'
+              assert x['strand']==1
+              tx=x.get('transcript_consequences',[]);reg=x.get('regulatory_feature_consequences',[]);motif=x.get('motif_feature_consequences',[])
+              for a in tx+reg+motif:
+                  assert a['variant_allele']=='T' and a['consequence_terms']
+              ids={a['gene_id'] for a in tx}
+              v.update(status='EXACT_ALLELE_VEP_VERIFIED',source=m,most_severe_consequence=x['most_severe_consequence'],transcript_rows=tx,regulatory_rows=reg,motif_rows=motif,fixed_genes_with_transcript_consequence=sorted(ids&set(genes)),all_transcript_gene_ids=sorted(ids),colocated_ids=sorted({a['id'] for a in x.get('colocated_variants',[]) if a.get('id')}))
+          except Exception as e:v.update(error_type=type(e).__name__,error=str(e)[:200])
+          out['completed']=int(s['status']=='V10_SIGNIFICANT_INVENTORY_VERIFIED')+int(v['status']=='EXACT_ALLELE_VEP_VERIFIED')
+          out['status']='SOURCE_AUDITS_VERIFIED' if out['completed']==2 else 'PARTIAL_SOURCE_AUDIT'
+          out['limits']=['GTEx significant-only inventory; v10 control may fail even with reference ID, no interpretation of unqualified zero rows.','VEP is computational sequence annotation, not tissue-specific regulatory activity, eQTL or causal evidence. No nearest gene promoted.','No new association, formal coloc, new hypothesis family, or independent replication.']
+          p=Path('evidence');p.mkdir()
+          (p/'audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-g0014-sqtl-v10-vep
+          path: evidence/
+          if-no-files-found: error
