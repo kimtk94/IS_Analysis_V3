@@ -1,0 +1,84 @@
+name: MASTER HCC immutable code lineage correction 1150
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/master-hcc-record-lineage-20261130-1150.yml']
+permissions:
+  contents: read
+jobs:
+  hcc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import csv,collections,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':'HCC-GCT-JOIN-18','run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'prior_run':46342860861,'original_record_run':46290259267,'scientific_status':'HOLD_OFFICIAL_ALIQUOT_MAPPING_AND_PAIRED_ANALYSIS','tables':[],'notes':[]}
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def get(url,cap):
+              if urllib.parse.urlsplit(url).hostname not in ('zenodo.org','www.zenodo.org'):raise ValueError('source host')
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept-Encoding':'identity','User-Agent':'HCC-mapping-lineage/1.0'}),timeout=90) as f:
+                  if urllib.parse.urlsplit(f.geturl()).hostname not in ('zenodo.org','www.zenodo.org'):raise ValueError('redirect host')
+                  b=f.read(cap+1)
+              if len(b)>cap:raise ValueError('transfer cap')
+              return b
+          def norm(s):return re.sub('[^a-z0-9]','',s.lower())
+          try:
+              import ast
+              meta=get('https://zenodo.org/api/records/22897452',2_000_000)
+              prior_record_sha='ff98145f6e7e3a8c0046658dc25184fdd61c38cc21d4156fe7d7db3f17059691'
+              doc=json.loads(meta)
+              report['record_lineage']={'prior_sha256':prior_record_sha,'observed_sha256':sha(meta),'exact_metadata_match':sha(meta)==prior_record_sha,'bytes':len(meta),'policy':'Record JSON drift is preserved; independent static code audit is allowed only for identical pinned archive and member bytes.'}
+              if str(doc.get('id'))!='22897452':raise ValueError('record identity')
+              title=doc.get('metadata',{}).get('title','')
+              if 'hepatocellular carcinoma' not in title.lower():raise ValueError('record title')
+              report['record_lineage']['identity_verified']=True
+              files=[f for f in json.loads(meta)['files'] if f['key']=='Code_package.zip']
+              if len(files)!=1 or files[0]['checksum']!='md5:4a19a33a9491c2dddf439d7d0a006d5c':raise ValueError('code archive')
+              raw=get(files[0]['links']['self'],2000000)
+              if hashlib.md5(raw).hexdigest()!='4a19a33a9491c2dddf439d7d0a006d5c' or sha(raw)!='3a014f11e889c5be18c20dd90a6d57992e7d31cf4a46d31a460c6273de75d70c':raise ValueError('code hash')
+              report['archive_sha256']=sha(raw)
+              targets={'03_download_HBV_HCC_PDC.py':'09e1b9b684a69e2322d37ec3f48ac7ae96b49e811fa13bebcbc74274119398e7','04_audit_and_extract_pd_l1_ecology_datasets.py':'9760c17810d89d562ce8a908ee4ccde01c2788474ef735b8e29438d343adceb0','78_pdc000199_gene_level_revision.py':'2f833781bb4957a16bc67a81a224aecc5bd8158a1eff1fbee33ad03e4ed46e1c'}
+              report['code_operations']=[]
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  for name,pin in targets.items():
+                      mm=[m for m in z.infolist() if pathlib.PurePosixPath(m.filename).name==name and m.file_size<2000000]
+                      if len(mm)!=1:raise ValueError('code member')
+                      b=z.read(mm[0])
+                      if sha(b)!=pin:raise ValueError('member digest')
+                      tree=ast.parse(b.decode('utf-8-sig'))
+                      calls=collections.Counter();keys=collections.Counter()
+                      for node in ast.walk(tree):
+                          if isinstance(node,ast.Call):
+                              fn=node.func
+                              attr=fn.attr if isinstance(fn,ast.Attribute) else fn.id if isinstance(fn,ast.Name) else ''
+                              if attr in ('merge','join','map','zip','enumerate','reset_index','set_index','reindex','rename','sort_values','read_csv'):
+                                  calls[attr]+=1
+                                  for kw in node.keywords:
+                                      if kw.arg not in ('on','left_on','right_on','left_index','right_index','validate','how'):continue
+                                      try:v=ast.literal_eval(kw.value)
+                                      except (ValueError,TypeError):v='NON_LITERAL'
+                                      # Only fixed schema tokens, never literal identifier data.
+                                      allowed={'aliquot_id','aliquot_submitter_id','sample_id','case_id','sample_submitter_id','case_submitter_id','sample','patient','sample_type','inner','left','right','outer','one_to_one','many_to_one','one_to_many','many_to_many','NON_LITERAL'}
+                                      vv=v if isinstance(v,list) else [v]
+                                      keys[attr+':'+kw.arg+':'+','.join(str(x) if isinstance(x,bool) or isinstance(x,str) and x in allowed else 'OTHER' for x in vv)]+=1
+                          if isinstance(node,ast.Attribute) and node.attr in ('iloc','loc','index','columns'):calls['attribute_'+node.attr]+=1
+                      report['code_operations'].append({'file':name,'sha256':pin,'operation_counts':dict(calls),'join_keyword_counts':dict(keys)})
+              report['technical_status']='TECHNICAL_PASS_PINNED_AUTHOR_MAPPING_CODE_STATIC_AUDIT_RECORD_DRIFT_RETAINED'
+          except Exception as e:report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:160])
+          report['limits']='Static AST operation audit only, author code is never executed. No inferred mapping, no proof of runtime lineage or official patient identity; no patient identifiers exported.'
+          (out/'lineage.json').write_text(json.dumps(report,indent=2))
+          print(json.dumps(report,indent=2))
+          if not report['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-1150-hcc
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
