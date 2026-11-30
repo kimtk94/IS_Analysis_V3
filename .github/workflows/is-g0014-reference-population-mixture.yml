@@ -1,0 +1,95 @@
+name: IS G0014 reference population LD mixture decomposition
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-g0014-reference-population-mixture.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-g0014-reference-population-mixture-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Decompose pooled reference LD using fixed aggregate counts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import csv, hashlib, json, math, subprocess, zipfile
+          from pathlib import Path
+          aid=15313339377
+          digest='972202d5a9d4a9eb32178149f38a3ca3549ef6394fa75856bb509913252b0a1e'
+          p=Path('reference.zip')
+          with p.open('wb') as f:
+              subprocess.run(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/'+str(aid)+'/zip'],stdout=f,check=True,timeout=60)
+          assert p.stat().st_size<100000 and hashlib.sha256(p.read_bytes()).hexdigest()==digest
+          with zipfile.ZipFile(p) as z:
+              assert z.namelist()==['ld.json'] and z.getinfo('ld.json').file_size<1000000
+              d=json.loads(z.read('ld.json'))
+          assert d['status']=='FIXED_MARKER_REFERENCE_LD_ONLY' and d['scientific_validation'] is False
+          assert d['variants']['rs2767060']['ref']=='C' and d['variants']['rs2767060']['alt']=='T'
+          groups={'EAS_POOL':['CHB','CHS','JPT','CDX','KHV'],'EUR_POOL':['CEU','GBR','FIN','IBS','TSI']}
+          targets=['rs994544','rs2845914','rs2845915']
+          def calc(c):
+              a,b,e,f=c
+              n=sum(c); assert n>0 and all(isinstance(v,int) and v>=0 for v in c)
+              x=(e+f)/n; y=(b+f)/n
+              D=f/n-x*y
+              denom=x*(1-x)*y*(1-y)
+              r=D/math.sqrt(denom) if denom>0 else None
+              r2=r*r if r is not None else None
+              if denom>0:
+                  assert math.isclose(r2,(a*f-b*e)**2/((a+b)*(e+f)*(a+e)*(b+f)),abs_tol=1e-12)
+              return {'n':n,'p':x,'q':y,'D':D,'r':r,'r2':r2}
+          def combine(cs):
+              return [sum(c[i] for c in cs) for i in range(4)]
+          assert calc([5,0,0,5])['r2']==1
+          assert calc([10,0,0,0])['r2'] is None
+          # Simpson-type mixture: two within-stratum monomorphic groups can have pooled LD.
+          assert calc(combine([[10,0,0,0],[0,0,0,10]]))['D']==0.25
+          rows=[]; leave=[]
+          for pool,pops in groups.items():
+              assert d['sample_counts'][pool]==sum(d['sample_counts'][k] for k in pops)
+              for rs in targets:
+                  cs=[]
+                  for k in pops:
+                      item=d['results'][k][rs]; c=item['haplotype_counts_00_01_10_11']
+                      v=calc(c)
+                      assert v['n']==2*d['sample_counts'][k]
+                      assert math.isclose(v['p'],item['allele_frequency_first'],abs_tol=1e-12)
+                      assert math.isclose(v['q'],item['allele_frequency_second'],abs_tol=1e-12)
+                      if v['r2'] is not None: assert math.isclose(v['r2'],item['r2'],abs_tol=1e-10)
+                      else: assert item['status']=='MONOMORPHIC'
+                      cs.append(c)
+                  pooled=combine(cs)
+                  src=d['results'][pool][rs]
+                  assert pooled==src['haplotype_counts_00_01_10_11']
+                  p0=calc(pooled); n=p0['n']; vals=[calc(c) for c in cs]
+                  assert math.isclose(p0['r2'],src['r2'],abs_tol=1e-10)
+                  within=sum(v['n']/n*v['D'] for v in vals)
+                  between=sum(v['n']/n*(v['p']-p0['p'])*(v['q']-p0['q']) for v in vals)
+                  residual=p0['D']-within-between
+                  assert abs(residual)<1e-12
+                  for i,k in enumerate(pops):
+                      v=calc(combine([c for j,c in enumerate(cs) if i!=j]))
+                      leave.append({'pool':pool,'target':rs,'omitted_population':k,'haplotypes':v['n'],'r':v['r'],'r2':v['r2'],'delta_r2':v['r2']-p0['r2'] if v['r2'] is not None else None})
+                  rr=[v['r2'] for v in leave if v['pool']==pool and v['target']==rs and v['r2'] is not None]
+                  rows.append({'pool':pool,'target':rs,'haplotypes':n,'pooled_r':p0['r'],'pooled_r2':p0['r2'],'pooled_D':p0['D'],'within_D':within,'between_D':between,'decomposition_residual':residual,'leave_one_out_min_r2':min(rr) if rr else None,'leave_one_out_max_r2':max(rr) if rr else None,'leave_one_out_defined':len(rr)})
+          assert len(rows)==6 and len(leave)==30
+          out={'status':'REFERENCE_POPULATION_MIXTURE_DIAGNOSTIC_ONLY','scientific_validation':False,'source_artifact':aid,'source_zip_sha256':digest,'fixed_gwas_family':192,'evaluable':158,'rows':rows,'leave_one_population_out':leave,'limits':['Phased reference ALT-coded LD, not GWAS-matched dosage LD.','Decomposition applies to signed D, not additive r-squared. Leave-one-population-out is a descriptive composition sensitivity, not a sampling confidence interval.','No population selected or excluded from discovery, no conditional association, PIP, causal independence or new significance tests.']}
+          Path('mixture.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          for name,data in [('mixture.tsv',rows),('leave_one_out.tsv',leave)]:
+              with open(name,'w',newline='') as f:
+                  w=csv.DictWriter(f,fieldnames=list(data[0]),delimiter='\t');w.writeheader();w.writerows(data)
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: is-g0014-reference-population-mixture
+          path: |
+            mixture.json
+            mixture.tsv
+            leave_one_out.tsv
+          if-no-files-found: error
