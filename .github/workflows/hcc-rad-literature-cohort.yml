@@ -1,0 +1,73 @@
+name: HCC radiogenomics reused cohort publication audit
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/hcc-rad-literature-cohort.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Verify exact publication and cohort metadata locators
+        run: |
+          python -u - <<'PY'
+          import hashlib,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET
+          r={'task_id':'RAD-COHORT-LIT-01','prior_run':46433491720,'prior_artifact':15388360905,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD_PHASE_TIMING_AND_ANALYSIS_READY_COHORT'}
+          def require(ok,msg):
+              if not ok:raise ValueError(msg)
+          def inspect(raw):
+              root=ET.fromstring(raw);meta=root.find('.//article-meta')
+              require(meta is not None,'article metadata')
+              ids={n.get('pub-id-type'):''.join(n.itertext()).strip() for n in meta.findall('article-id')}
+              require(ids.get('doi','').lower()=='10.1136/jitc-2024-011126','doi mismatch')
+              require((ids.get('pmc') or ids.get('pmcid') or '').upper().removeprefix('PMC')=='11881188','pmc mismatch')
+              def normalize(e):return ' '.join(''.join(e.itertext()).split())
+              body=root.find('body');require(body is not None,'body missing')
+              # Fixed text terms, not a semantic proof of baseline or individual eligibility.
+              terms={'tcia':r'\bTCIA\b|Cancer Imaging Archive','liverhccseg':r'LiverHccSeg|8179129','baseline':r'baseline|pre.?operative|pre.?surgical','pretreatment':r'pre.?treatment|prior to treatment','rna':r'RNA.sequencing|RNA.seq|transcriptom','individual_keys':r'StudyInstanceUID|SeriesInstanceUID|sample identifier|patient identifier'}
+              paras=[normalize(e) for e in body.iter('p')]
+              counts={k:sum(bool(re.search(p,t,re.I)) for t in paras) for k,p in terms.items()}
+              same=[t for t in paras if re.search(terms['tcia'],t,re.I)]
+              # Extract only explicit n=number tokens in TCIA-mentioned paragraphs; these are context candidates.
+              n_tokens=sorted({int(n) for t in same for n in re.findall(r'\bn\s*=\s*(\d{1,4})\b',t,re.I)})
+              href='{http://www.w3.org/1999/xlink}href'
+              loc=set()
+              for e in root.iter('supplementary-material'):
+                  for n in e.iter():
+                      h=n.get(href,'')
+                      if re.fullmatch(r'[A-Za-z0-9_.-]{1,180}',h) and '..' not in h:loc.add(h)
+              links=[n.get(href,'') for n in root.iter('ext-link')]
+              return {'paragraph_term_counts':counts,'tcia_paragraph_n_token_candidates':n_tokens,'supplement_basenames':sorted(loc),'explicit_zenodo_8179129_link':any(urllib.parse.urlsplit(u).hostname=='zenodo.org' and urllib.parse.urlsplit(u).path.rstrip('/')=='/records/8179129' for u in links)}
+          fixture=b'<article xmlns:xlink="http://www.w3.org/1999/xlink"><front><article-meta><article-id pub-id-type="doi">10.1136/jitc-2024-011126</article-id><article-id pub-id-type="pmc">11881188</article-id></article-meta></front><body><p>TCIA baseline MRI (n=17)<ext-link xlink:href="https://zenodo.org/records/8179129">dataset</ext-link></p><supplementary-material><media xlink:href="test.pdf"/><media xlink:href="../bad.pdf"/></supplementary-material></body></article>'
+          assert inspect(fixture)['tcia_paragraph_n_token_candidates']==[17]
+          assert inspect(fixture)['supplement_basenames']==['test.pdf']
+          assert inspect(fixture)['explicit_zenodo_8179129_link']
+          try:inspect(fixture.replace(b'11881188',b'11881189'))
+          except ValueError:pass
+          else:raise AssertionError('wrong identity')
+          r['synthetic_checks']=4
+          try:
+              url='https://www.ebi.ac.uk/europepmc/webservices/rest/PMC11881188/fullTextXML'
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept':'application/xml'}),timeout=75) as f:
+                  require(f.status==200,'HTTP contract')
+                  raw=f.read(5000001)
+              require(0<len(raw)<=5000000,'source size')
+              r['source']={'url':url,'bytes':len(raw),'sha256':hashlib.sha256(raw).hexdigest()}
+              r.update(inspect(raw))
+              r['technical_status']='TECHNICAL_PASS_PUBLICATION_LOCATOR_AUDIT'
+          except Exception as e:
+              r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,http_status=getattr(e,'code',None))
+          r['limits']='Secondary article uses same LiverHccSeg source; no independence, phase or baseline certification. Lexical terms and n tokens are not verified patient denominators. No patient data, imaging, associations, or restricted data retrieved. Strict RAD-SAP-01 unchanged.'
+          pathlib.Path('rad-cohort-literature.json').write_text(json.dumps(r,indent=2))
+          print(json.dumps(r,indent=2))
+          if r['technical_status']!='TECHNICAL_PASS_PUBLICATION_LOCATOR_AUDIT':raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hcc-rad-cohort-literature
+          path: rad-cohort-literature.json
+          if-no-files-found: error
+          retention-days: 30
