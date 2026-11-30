@@ -1,0 +1,108 @@
+name: IS rs1857274 fixed allele composition
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-rs1857274-allele-composition.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-rs1857274-allele-composition-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Audit complete Phase3 allele counts and archived dbSNP frequency evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import csv, hashlib, io, json, math, subprocess, time, zipfile
+          from pathlib import Path
+          from urllib.request import Request,urlopen
+          from urllib.parse import urlsplit
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          aid=15350206468; digest='1db79cb6f4ef5dfa32b85abcb10ea25f993d2aa02ab13f355faba509cc3a6022'
+          raw=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/'+str(aid)+'/zip'],timeout=90)
+          need(len(raw)<20_000_000 and sha(raw)==digest,'Artifact identity')
+          z=zipfile.ZipFile(io.BytesIO(raw));need(sum(i.file_size for i in z.infolist())<80_000_000,'Expanded cap')
+          def member(name):
+              matches=[i for i in z.infolist() if Path(i.filename).name==name]
+              need(len(matches)==1 and matches[0].file_size<16_000_001,'Unique member '+name)
+              return z.read(matches[0])
+          prior=json.loads(member('audit.json'))
+          need(prior['status']=='FIXED_DUAL_REGISTRY_IDENTITY_VERIFIED' and prior['verified']==3 and (prior['family'],prior['evaluable'])==(192,158),'Previous gate')
+          fixed={'rs1857274':('G','A',35998471,36287399),'rs2891526':('G','A',35999431,36288359),'rs5001994':('C','T',36002077,36291005)}
+          need({x['rsid'] for x in prior['variants']}==set(fixed),'Fixed SNP identity')
+          Path('evidence').mkdir()
+          def getpop(rs):
+              url='https://rest.ensembl.org/variation/human/'+rs+'?pops=1;content-type=application/json'
+              time.sleep(1)
+              with urlopen(Request(url,headers={'Accept':'application/json','Accept-Encoding':'identity','User-Agent':'IS-allele-composition/1.0'}),timeout=35) as f:
+                  need(f.status==200 and urlsplit(f.geturl()).hostname=='rest.ensembl.org','HTTP source')
+                  b=f.read(8_000_001)
+              need(0<len(b)<=8_000_000,'Response cap')
+              Path('evidence',rs+'-populations.json').write_bytes(b)
+              return json.loads(b),sha(b),url
+          out={'status':'HOLD_POPULATION_EVIDENCE','scientific_validation':False,'family':192,'evaluable':158,'source_artifact':aid,'source_sha256':digest,'variants':[]}
+          freqrows=[]
+          for rs,(ref,alt,p38,p37) in fixed.items():
+              rec={'rsid':rs,'historical_pair':[ref,alt],'populations':{},'dbsnp_frequency_status':'HOLD','status':'HOLD'}
+              try:
+                  old=next(x for x in prior['variants'] if x['rsid']==rs)
+                  extras=old['builds']['GRCh38']['additional_alleles']; registered={ref,alt,*extras}
+                  rec['additional_registered_alleles']=extras
+                  ncraw=member('ncbi-'+rs+'.json')
+                  need(sha(ncraw)==prior['sources']['ncbi-'+rs]['sha256'],'dbSNP raw hash')
+                  nc=json.loads(ncraw);need(str(nc['refsnp_id'])==rs[2:],'dbSNP identity')
+                  # Exact SPDI substitution only. No cross-study aggregation or ancestry inferred from a study name.
+                  for ann in nc['primary_snapshot_data'].get('allele_annotations',[]):
+                      for f in ann.get('frequency',[]):
+                          s=f.get('observation',{})
+                          seq=s.get('seq_id'); pos=s.get('position')
+                          a=s.get('inserted_sequence')
+                          expected={'NC_000010.11':p38-1,'NC_000010.10':p37-1}
+                          if seq not in expected or pos!=expected[seq] or s.get('deleted_sequence')!=ref or a not in registered:continue
+                          ac=f.get('allele_count'); n=f.get('total_count')
+                          if type(ac) is not int or type(n) is not int or not 0<=ac<=n or n==0:continue
+                          freqrows.append({'rsid':rs,'allele':a,'additional':a in extras,'study_name':f.get('study_name'),'study_version':f.get('study_version'),'seq_id':seq,'allele_count':ac,'total_count':n,'frequency':ac/n})
+                  rr=[x for x in freqrows if x['rsid']==rs]
+                  rec['dbsnp_frequency_status']='EXACT_SPDI_FREQUENCY_ROWS_OBSERVED' if rr else 'HOLD_NO_EXACT_SPDI_FREQUENCY_ROWS'
+                  rec['dbsnp_frequency_rows']=len(rr)
+                  rec['dbsnp_positive_extra_rows']=[x for x in rr if x['additional'] and x['allele_count']>0]
+                  obj,h,url=getpop(rs);rec.update(ensembl_sha256=h,ensembl_url=url)
+                  need(obj.get('name')==rs,'Ensembl identity')
+                  maps=[m for m in obj.get('mappings',[]) if m.get('assembly_name')=='GRCh38' and str(m.get('seq_region_name'))=='10' and m.get('start')==m.get('end')==p38 and m.get('strand')==1]
+                  need(len(maps)==1 and set(maps[0]['allele_string'].split('/'))==registered,'Registry pair drift')
+                  for pop,n in [('EAS',1008),('EUR',1006)]:
+                      rr=[x for x in obj.get('populations',[]) if x.get('population')=='1000GENOMES:phase_3:'+pop]
+                      v={'status':'HOLD','expected_allele_n':n,'source_rows':rr}
+                      try:
+                          need(rr and len({x['allele'] for x in rr})==len(rr) and {x['allele'] for x in rr}<=registered,'Population allele identity')
+                          counts={x['allele']:x['allele_count'] for x in rr}
+                          need(all(type(c) is int and c>=0 for c in counts.values()) and sum(counts.values())==n,'Complete count denominator')
+                          need(all(math.isfinite(float(x['frequency'])) and abs(float(x['frequency'])-counts[x['allele']]/n)<=.001 for x in rr),'Count-frequency discrepancy')
+                          v.update(status='COMPLETE_PHASE3_COUNTS',allele_n=n,counts={a:counts.get(a,0) for a in sorted(registered)},extra_count=sum(counts.get(a,0) for a in extras),historical_pair_complete=all(counts.get(a,0)==0 for a in extras))
+                      except (ValueError,KeyError,TypeError) as ex:v['reason']=str(ex)[:250]
+                      rec['populations'][pop]=v
+                  if all(x['status']=='COMPLETE_PHASE3_COUNTS' for x in rec['populations'].values()):rec['status']='BOTH_PHASE3_POPULATIONS_VERIFIED'
+              except (OSError,ValueError,KeyError,TypeError) as ex:rec['reason']=str(ex)[:250]
+              out['variants'].append(rec)
+          out['phase3_verified_cells']=sum(x['status']=='COMPLETE_PHASE3_COUNTS' for r in out['variants'] for x in r['populations'].values())
+          out['positive_extra_frequency_rows']=sum(r['additional'] and r['allele_count']>0 for r in freqrows)
+          out['frequency_rows']=len(freqrows)
+          out['status']='PHASE3_COMPOSITION_VERIFIED' if out['phase3_verified_cells']==6 else 'HOLD_PARTIAL_PHASE3_COMPOSITION'
+          out['limits']=['Phase3 population counts are same reference panel as prior LD, not independent replication. A missing allele is zero only if explicit counts exhaust the known denominator.','dbSNP frequency rows may overlap cohorts, study versions or assemblies; no pooling or inferred ancestry. Absence of a row is not zero. Positive counts do not imply occurrence in the GWAS.','No expanded-panel LD, inferred N, conditional association, causal explanation or SNP exclusion.']
+          Path('evidence/audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          fields=['rsid','allele','additional','study_name','study_version','seq_id','allele_count','total_count','frequency']
+          with open('evidence/dbsnp-frequency.tsv','w',newline='') as f:
+              w=csv.DictWriter(f,fieldnames=fields,delimiter='\t');w.writeheader();w.writerows(freqrows)
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: is-rs1857274-allele-composition
+          path: evidence/
+          if-no-files-found: error
