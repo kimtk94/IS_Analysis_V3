@@ -1,0 +1,112 @@
+name: MASTER HCC official OA package source recovery
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/master-hcc-oa-package-20261130.yml']
+permissions:
+  contents: read
+jobs:
+  hcc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install openpyxl==3.1.5
+      - run: |
+          python -u - <<'PY'
+          import hashlib,io,json,os,pathlib,re,time,urllib.error,urllib.request,urllib.parse,zipfile,openpyxl,collections,math,tarfile,xml.etree.ElementTree as ET
+          out=pathlib.Path('evidence');out.mkdir(exist_ok=True)
+          r={'task_id':'HCC-NOVELTY-09-R1','prior_run':46368436644,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          try:
+              # Discover the exact public package from NCBI's official OA service, not a guessed file URL.
+              url='https://www.ncbi.nlm.nih.gov/pmc/utils/oa/oa.fcgi?id=PMC13705115'
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept-Encoding':'identity','User-Agent':'master-public-evidence/1.0'}),timeout=60) as f:
+                  if urllib.parse.urlsplit(f.geturl()).hostname not in ('www.ncbi.nlm.nih.gov','pmc.ncbi.nlm.nih.gov'):raise ValueError('OA service host')
+                  b=f.read(2000001)
+              if not b or len(b)>2000000:raise ValueError('OA metadata cap')
+              r['sources']['oa_service']={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest(),'url':url}
+              root=ET.fromstring(b)
+              records=[x for x in root.findall('.//record') if x.attrib.get('id')=='PMC13705115']
+              if len(records)!=1:raise ValueError('exact OA package unavailable')
+              links=[x.attrib.get('href','') for x in records[0].findall('link') if x.attrib.get('format')=='tgz']
+              if len(links)!=1:raise ValueError('exact OA tgz unavailable')
+              u=urllib.parse.urlsplit(links[0])
+              if u.scheme not in ('ftp','https') or u.hostname!='ftp.ncbi.nlm.nih.gov' or not u.path.startswith('/pub/pmc/oa_package/') or not u.path.endswith('.tar.gz') or u.query or u.fragment:raise ValueError('official package link contract')
+              package='https://ftp.ncbi.nlm.nih.gov'+u.path
+              r['sources']['package']={'url':package}
+              dest=pathlib.Path('oa.tar.gz');sha=hashlib.sha256();n=0
+              with urllib.request.urlopen(urllib.request.Request(package,headers={'Accept-Encoding':'identity','User-Agent':'master-public-evidence/1.0'}),timeout=90) as f,dest.open('wb') as w:
+                  if urllib.parse.urlsplit(f.geturl()).hostname!='ftp.ncbi.nlm.nih.gov':raise ValueError('package host')
+                  while chunk:=f.read(1024*1024):
+                      n+=len(chunk)
+                      if n>150000000:raise ValueError('package cap')
+                      sha.update(chunk);w.write(chunk)
+              r['sources']['package'].update(bytes=n,sha256=sha.hexdigest())
+              with tarfile.open(dest,'r:gz') as t:
+                  members=[];total=0
+                  for m in t:
+                      total+=m.size
+                      if total>400000000:raise ValueError('package expanded cap')
+                      if m.isfile() and pathlib.PurePosixPath(m.name).name=='ijms-27-08977-s001.zip':members.append(m)
+                  if len(members)!=1 or members[0].size>100000000:raise ValueError('exact supplement unavailable in OA package')
+                  with t.extractfile(members[0]) as f:inner=f.read(100000001)
+              if len(inner)>100000000:raise ValueError('supplement cap')
+              if hashlib.sha256(inner).hexdigest()!='fd748d618ce222ef9ee6a2eecfd7a730a4934522cf2484216f3465bc31138972':raise ValueError('inner digest')
+              with zipfile.ZipFile(io.BytesIO(inner)) as z:
+                  hits=[x for x in z.infolist() if pathlib.PurePosixPath(x.filename).name=='Supplementary Table.xlsx']
+                  if len(hits)!=1 or hits[0].file_size>50000000:raise ValueError('workbook member')
+                  raw=z.read(hits[0])
+              if hashlib.sha256(raw).hexdigest()!='9b36d450e24cf758b723ae20ce5082e504999442ac21df925702e831588aaf43':raise ValueError('workbook digest')
+              r['sources']['workbook']={'bytes':len(raw),'sha256':hashlib.sha256(raw).hexdigest()}
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  if sum(x.file_size for x in z.infolist())>150000000:raise ValueError('workbook expansion cap')
+              wb=openpyxl.load_workbook(io.BytesIO(raw),read_only=True,data_only=True)
+              if wb.sheetnames!=['Table S'+str(i) for i in range(1,8)]:raise ValueError('sheet contract')
+              r['sheets']=[]
+              # Read only the fixed data-column headers. Parse alphabetic/numeric token structure;
+              # never infer participant identity from a number. Export known tissue-role terms and counts only.
+              r['sheets']=[]
+              role={'hcc':'tumor','tumor':'tumor','tumour':'tumor','t':'tumor','n':'adjacent_candidate','nt':'adjacent_candidate','nat':'adjacent_candidate','nonhcc':'adjacent_candidate','non-hcc':'adjacent_candidate','normal':'adjacent_candidate','adjacent':'adjacent_candidate','control':'adjacent_candidate','non':'adjacent_candidate','nontumor':'adjacent_candidate','nontumour':'adjacent_candidate','non-tumor':'adjacent_candidate','non-tumour':'adjacent_candidate','non-tumorous':'adjacent_candidate','nc':'adjacent_candidate','paracancer':'adjacent_candidate','paratumor':'adjacent_candidate','nhcc':'adjacent_candidate'}
+              rep_words={'r','rep','replicate','inj','injection','run','tech','technical'}
+              keys={};rawsets={}
+              for name,width,lo in [('Table S1',48,19),('Table S3',61,32)]:
+                  sh=wb[name]
+                  if sh.max_column!=width:raise ValueError('header width')
+                  header=next(sh.iter_rows(min_row=2,max_row=2,values_only=True))
+                  selected=[str(v or '').strip() for v in header[lo-1:]]
+                  if len(selected)!=30 or len(set(selected))!=30:raise ValueError('30 unique quant headers')
+                  rawsets[name]=set(selected)
+                  parsed=[];unmatched=0
+                  for v in selected:
+                      m=re.fullmatch(r'([A-Za-z][A-Za-z _-]*?)[ _-]*(\d+)[ _-]*([A-Za-z][A-Za-z _-]*?)[ _-]*(\d+)(?:\.raw)?',v)
+                      if not m:unmatched+=1;continue
+                      first=re.sub(r'[ _-]+','',m[1].lower());second=re.sub(r'[ _-]+','',m[3].lower())
+                      parsed.append((first,int(m[2]),second,int(m[4])))
+                  prefixes=collections.Counter(x[0] for x in parsed);suffixes=collections.Counter(x[2] for x in parsed)
+                  groups=collections.defaultdict(set)
+                  for first,n,second,k in parsed:groups[first,n,second].add(k)
+                  candidates={p:len({n for f,n,s in groups if f==p}) for p in prefixes}
+                  firsts=sorted(prefixes)
+                  intersection=set.intersection(*({n for f,n,s in groups if f==p} for p in firsts)) if firsts else set()
+                  keys[name]=set(parsed)
+                  def safe_token(t,allowed):return t if t in allowed else 'unclassified_'+hashlib.sha256(t.encode()).hexdigest()[:12]
+                  r['sheets'].append({'sheet':name,'parsed_headers':len(parsed),'unmatched_headers':unmatched,'unique_parsed_headers':len(set(parsed)),'prefix_classes':[{'token':safe_token(p,role),'role':role.get(p,'UNKNOWN'),'columns':prefixes[p],'distinct_numeric_groups':candidates[p]} for p in firsts],'suffix_classes':[{'token':safe_token(p,rep_words),'columns':n,'explicit_replicate_word':p in rep_words} for p,n in sorted(suffixes.items())],'same_numeric_keys_across_prefixes':len(intersection),'group_sizes':sorted(len(v) for v in groups.values())})
+              wb.close()
+              r['cross_layer_exact_raw_header_matches']=len(rawsets['Table S1']&rawsets['Table S3'])
+              r['cross_layer_exact_parsed_matches']=len(keys['Table S1']&keys['Table S3'])
+              r['technical_status']='TECHNICAL_PASS_PINNED_TWO_LAYER_HEADER_GRAMMAR'
+              r['gate']='HOLD_SOURCE_DOCUMENTED_TISSUE_PAIR_AND_SCALE'
+              r['limits']='Exact header token structure only; repeated numeric keys and matching layers do not prove patient pairing or technical replicate identity. No patient identifiers, raw header text, sample measurements, or S7 clinical data exported.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,http_status=getattr(e,'code',None),reason=str(e)[:150] if isinstance(e,ValueError) else 'source failure')
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-hcc-oa-package
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
