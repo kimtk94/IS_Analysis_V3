@@ -1,0 +1,122 @@
+name: IS G0014 exact LD Z gap decomposition
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-g0014-exactld-zgap-decomposition.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-g0014-exactld-zgap-decomposition-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      GH_TOKEN: ${{ github.token }}
+      OPENBLAS_NUM_THREADS: '2'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install numpy==2.2.6
+      - name: Reconcile exact LD pairs and decompose signed Z gaps
+        run: |
+          python - <<'PY'
+          import csv, hashlib, io, json, math, subprocess, zipfile
+          from pathlib import Path
+          import numpy as np
+          pins={'ld':(15319398363,'32e50f457f14c8bf8f799c06938d31c56bc0ce2f0378a9d0a41b91452e1d10af'), 'gwas':(14998202102,'6553d594e883a5edc57a8533ff8e6b37432b3df8d6227e7838d22afd90874226'), 'prior':(15320301351,'f223eee3c63ef194e89efbc98bbe476b4a3cb58137dd83b4c612f67962168428'), 'eaf':(15320039436,'5c933f2cc8ca70318fba1af668aa71d2ae73d8230f3a7fd66265d4ff8da3787a')}
+          def sha(b): return hashlib.sha256(b).hexdigest()
+          def load(k):
+              aid,digest=pins[k]
+              b=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/'+str(aid)+'/zip'],timeout=90)
+              assert len(b)<20_000_000 and sha(b)==digest
+              z=zipfile.ZipFile(io.BytesIO(b))
+              assert sum(x.file_size for x in z.infolist())<30_000_000
+              return z
+          def obj(z,n): return json.loads(z.read(n))
+          def tab(z,n): return list(csv.DictReader(io.StringIO(z.read(n).decode()),delimiter='\t'))
+          def decomp(b1,b2,se1,se2,sign):
+              b2=sign*b2; a1=1/se1;a2=1/se2
+              effect=(b1-b2)*(a1+a2)/2
+              precision=(b1+b2)*(a1-a2)/2
+              gap=b1*a1-b2*a2
+              assert np.allclose(effect+precision,gap,atol=1e-10,rtol=1e-10)
+              return gap,effect,precision
+          assert np.allclose(decomp(2,2,1,2,1),(1,0,1))
+          assert np.allclose(decomp(2,-1,1,1,-1),(1,1,0))
+          zs={k:load(k) for k in pins}
+          order=zs['ld'].read('variant-order.tsv')
+          matrix=zs['ld'].read('signed-dosage-ld.npz')
+          l=obj(zs['ld'],'signed-ld-audit.json')
+          assert l['status']=='REFERENCE_SIGNED_LD_MATRIX_QC_PASS'
+          assert sha(order)==l['order_sha256']=='2c751f88bede1645891eb97e7e9b55f074a1a0278ace106080e3c4937b00a0df'
+          assert sha(matrix)==l['matrix_file_sha256']=='0acc745c79ece590e9277a1770fc0fc78d5718b96ebbd3f9b5d831e554c8ec0a'
+          o=tab(zs['ld'],'variant-order.tsv'); ids=[x['rsid'] for x in o]
+          assert len(ids)==len(set(ids))==1094
+          g=obj(zs['gwas'],'las-region.json'); src={x['rsid']:x for x in g['rows']}
+          assert g['status']=='DESCRIPTIVE_POST_READOUT_LAS_REGION' and len(src)==len(g['rows'])==1099
+          assert set(src)-set(ids)==set(l['excluded_reference_rsids'])
+          for x in o:
+              v=src[x['rsid']]
+              assert int(x['GRCh38_pos'])==int(v['pos']) and x['effect_allele']==v['effect_allele'] and x['other_allele']==v['other_allele']
+          h=obj(zs['prior'],'highld-audit.json'); e=obj(zs['eaf'],'eaf-audit.json')
+          assert h['status']=='HIGH_LD_DISCORDANCE_SOURCE_READ' and h['family']==1094
+          assert e['status']=='REFERENCE_EAF_COMPARISON_READ' and e['order_sha256']==sha(order)
+          arrays={}; pairs={}
+          with np.load(io.BytesIO(matrix),allow_pickle=False) as ms:
+              for p in ('EAS','EUR'):
+                  R=ms[p]; assert R.shape==(1094,1094) and np.isfinite(R).all()
+                  assert np.allclose(R,R.T,atol=1e-10) and np.allclose(np.diag(R),1,atol=1e-10)
+                  b=np.array([src[x][p+'_beta'] for x in ids]); se=np.array([src[x][p+'_se'] for x in ids]); f=np.array([src[x][p+'_eaf'] for x in ids])
+                  er=tab(zs['eaf'],p+'-eaf.tsv'); assert [x['rsid'] for x in er]==ids
+                  ref=np.array([float(x['reference_eaf']) for x in er])
+                  assert np.allclose(f,[float(x['gwas_eaf']) for x in er],atol=1e-12,rtol=0)
+                  assert np.isfinite(b).all() and np.isfinite(se).all() and np.all(se>0) and np.all((f>0)&(f<1)) and np.all((ref>0)&(ref<1))
+                  i,j=np.where(np.triu(np.abs(R)>=1-1e-10,k=1)); signs=np.sign(R[i,j])
+                  gaps=np.abs(b[i]/se[i]-signs*b[j]/se[j])
+                  hp=h['population'][p]
+                  assert len(i)==hp['exact_ld_pair_n'] and int(np.sum(gaps>=1))==hp['exact_ld_gap_ge_1'] and int(np.sum(gaps>=2))==hp['exact_ld_gap_ge_2']
+                  pairs[p]={(int(x),int(y)) for x,y in zip(i,j)}
+                  arrays[p]=(R,b,se,f,ref)
+          union=sorted(pairs['EAS']|pairs['EUR']); assert union
+          rows=[]
+          for i,j in union:
+              row={'rsid1':ids[i],'rsid2':ids[j]}
+              for p in ('EAS','EUR'):
+                  R,b,se,f,ref=arrays[p]; r=float(R[i,j]); exact=(i,j) in pairs[p]
+                  row[p+'_r']=r; row[p+'_exact']=exact
+                  # Compute only for exact-reference pairs, never align an unrelated pair.
+                  if exact:
+                      s=1 if r>0 else -1
+                      gap,ef,pr=decomp(b[i],b[j],se[i],se[j],s)
+                      row.update({p+'_signed_z_gap':float(gap),p+'_effect_component':float(ef),p+'_se_component':float(pr),p+'_aligned_gwas_eaf_gap':float(abs(f[i]-(f[j] if s==1 else 1-f[j]))),p+'_aligned_reference_eaf_gap':float(abs(ref[i]-(ref[j] if s==1 else 1-ref[j]))),p+'_abs_log_se_ratio':float(abs(math.log(se[i]/se[j])))})
+                  else:
+                      for k in ('signed_z_gap','effect_component','se_component','aligned_gwas_eaf_gap','aligned_reference_eaf_gap','abs_log_se_ratio'):row[p+'_'+k]=None
+              row['class']='SHARED_SAME_SIGN' if row['EAS_exact'] and row['EUR_exact'] and row['EAS_r']*row['EUR_r']>0 else 'SHARED_OPPOSITE_SIGN' if row['EAS_exact'] and row['EUR_exact'] else 'EAS_ONLY' if row['EAS_exact'] else 'EUR_ONLY'
+              rows.append(row)
+          summary={}
+          for c in ('SHARED_SAME_SIGN','SHARED_OPPOSITE_SIGN','EAS_ONLY','EUR_ONLY'):
+              group=[x for x in rows if x['class']==c]
+              s={'pair_count':len(group)}
+              for p in ('EAS','EUR'):
+                  rr=[x for x in group if x[p+'_exact']]
+                  def med(k):return float(np.median([abs(x[p+'_'+k]) for x in rr])) if rr else None
+                  s[p]={'exact_pairs':len(rr),'abs_gap_ge_1':sum(abs(x[p+'_signed_z_gap'])>=1 for x in rr),'abs_gap_ge_2':sum(abs(x[p+'_signed_z_gap'])>=2 for x in rr),'median_abs_gap':med('signed_z_gap'),'median_abs_effect_component':med('effect_component'),'median_abs_se_component':med('se_component'),'median_gwas_eaf_gap':med('aligned_gwas_eaf_gap'),'max_reference_eaf_gap':max((x[p+'_aligned_reference_eaf_gap'] for x in rr),default=None),'median_abs_log_se_ratio':med('abs_log_se_ratio'),'effect_component_larger':sum(abs(x[p+'_effect_component'])>abs(x[p+'_se_component']) for x in rr)}
+              summary[c]=s
+          assert sum(x['pair_count'] for x in summary.values())==len(union)
+          for p in ('EAS','EUR'):
+              assert sum(x[p]['exact_pairs'] for x in summary.values())==len(pairs[p])
+          out={'status':'EXACT_REFERENCE_LD_Z_GAP_DECOMPOSITION_ONLY','scientific_validation':False,'fine_mapping_readiness':'HOLD_GWAS_LD_MATCH_AND_PER_SNP_INFORMATION','fixed_regional_family':1094,'gwas_common':1099,'fixed_discovery_family':192,'evaluable':158,'sources':pins,'union_pairs':len(rows),'summary':summary,'limits':['Pair classes are reference-defined, not independent tests. No P values or SNP exclusions.','Symmetric exact algebra partitions signed Z difference into reported beta and inverse-SE terms; not attribution of causal error.','Reference dosage LD is not GWAS-matched LD; exact in a finite panel does not mean identical association effects. No inferred N or conditional regression.']}
+          Path('exactld-summary.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          with open('exactld-pairs.tsv','w',newline='') as f:
+              w=csv.DictWriter(f,fieldnames=list(rows[0]),delimiter='\t');w.writeheader();w.writerows(rows)
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: is-g0014-exactld-zgap-decomposition
+          path: |
+            exactld-summary.json
+            exactld-pairs.tsv
+          if-no-files-found: error
