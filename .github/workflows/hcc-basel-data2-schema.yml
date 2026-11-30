@@ -1,0 +1,155 @@
+name: HCC Basel Supplementary Data 2 source schema
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/hcc-basel-data2-schema.yml'
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Verify exact publisher file and aggregate workbook schema
+        shell: bash
+        run: |
+          python -u - <<'PY'
+          import collections,hashlib,io,json,math,os,pathlib,posixpath,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET,zipfile
+          base='https://pmc-oa-opendata.s3.amazonaws.com/'
+          meta_pin='fdf5019d521fc998aff8f9f79ab4f9228768d2f2837e3ad64a8107c91fced716'
+          xml_pin='fb926a98950ac2b3c1d8735e27a601526e42869056740d08ad39b5eea1a2b70f'
+          target='41467_2022_29960_MOESM5_ESM.xlsx'
+          r={'task_id':'HCC-BASEL-02-DATA2','prior_run':46411579229,'prior_artifact':15374641433,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD_SPECIMEN_IDENTITY_AND_COMPARABILITY'}
+          def require(ok,msg):
+              if not ok:raise ValueError(msg)
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def get(url,cap):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'HCC-public-supplement-audit'}),timeout=90) as f:
+                  require(urllib.parse.urlsplit(f.geturl()).hostname=='pmc-oa-opendata.s3.amazonaws.com','source host')
+                  b=f.read(cap+1)
+              require(0<len(b)<=cap,'source byte cap')
+              return b
+          def fetch(url,version,cap):
+              p=urllib.parse.urlsplit(url)
+              if p.scheme=='s3' and p.netloc=='pmc-oa-opendata':
+                  url=base+p.path.lstrip('/')+'?'+p.query
+                  p=urllib.parse.urlsplit(url)
+              require(p.scheme=='https' and p.netloc=='pmc-oa-opendata.s3.amazonaws.com' and p.path.startswith('/'+version+'/'),'source URL contract')
+              md5=urllib.parse.parse_qs(p.query).get('md5',[])
+              require(len(md5)==1 and re.fullmatch('[a-fA-F0-9]{32}',md5[0]) is not None,'source md5 absent')
+              b=get(url,cap)
+              require(hashlib.md5(b).hexdigest()==md5[0].lower(),'source md5 mismatch')
+              return b
+          ns={'m':'http://schemas.openxmlformats.org/spreadsheetml/2006/main'}
+          rn='{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id'
+          aliases={'SQLE':{'SQLE','ENSG00000104549','Q14534'},'ACACA':{'ACACA','ENSG00000278540','Q13085'}}
+          role_aliases={
+              'patient_id':{'patient','patientid','patientidentifier','caseid','case','subjectid','donorid'},
+              'sample_id':{'sample','sampleid','specimen','specimenid','aliquot','aliquotid','sampleidentifier'},
+              'tissue':{'tissue','tissuetype','sampletype','tumornormal','condition','group','diagnosis'},
+              'gene':{'gene','geneid','genename','genesymbol','symbol','ensembl','ensemblgeneid'},
+              'protein':{'protein','proteinid','uniprot','uniprotid','accession','proteinaccession'},
+              'effect':{'logfc','log2fc','log2foldchange','foldchange','effect','estimate','coefficient','tstat'},
+              'p':{'p','pvalue','pval','rawp'},
+              'q':{'fdr','padj','padjust','adjp','adjustedpvalue','qvalue'}
+          }
+          def norm(s):return re.sub(r'[^a-z0-9]','',s.lower())
+          def roles(s):return [k for k,v in role_aliases.items() if norm(s) in v]
+          def numeric(s):
+              try:return math.isfinite(float(s))
+              except (ValueError,TypeError):return False
+          assert roles('Patient ID')==['patient_id']
+          assert roles('P001')==[]
+          assert numeric('0.1') and not numeric('nan')
+          def inspect(raw):
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  require(len(z.infolist())<=2000 and sum(x.file_size for x in z.infolist())<=500_000_000,'xlsx resource cap')
+                  require(len(set(z.namelist()))==len(z.namelist()),'duplicate zip members')
+                  wb=ET.fromstring(z.read('xl/workbook.xml'))
+                  rels={x.get('Id'):x.get('Target') for x in ET.fromstring(z.read('xl/_rels/workbook.xml.rels')) if x.get('Type','').endswith('/worksheet') and x.get('TargetMode','Internal')=='Internal'}
+                  shared=[]
+                  if 'xl/sharedStrings.xml' in z.namelist():
+                      shared=[''.join(s.itertext()).strip() for s in ET.fromstring(z.read('xl/sharedStrings.xml')).findall('m:si',ns)]
+                  def value(cell):
+                      v=cell.findtext('m:v',default='',namespaces=ns)
+                      if cell.get('t')=='s':
+                          require(v.isdigit() and int(v)<len(shared),'shared string reference')
+                          return shared[int(v)]
+                      if cell.get('t')=='inlineStr':
+                          t=cell.find('m:is',ns)
+                          return ''.join(t.itertext()).strip() if t is not None else ''
+                      return v.strip()
+                  summaries=[]
+                  for ordinal,s in enumerate(wb.findall('m:sheets/m:sheet',ns),1):
+                      require(s.get(rn) in rels,'worksheet relationship')
+                      p=rels[s.get(rn)]
+                      p=p.lstrip('/') if p.startswith('/') else posixpath.normpath(posixpath.join('xl',p))
+                      require(re.fullmatch(r'xl/worksheets/sheet\d+\.xml',p) is not None,'worksheet path')
+                      count=collections.Counter();header=[];widths=collections.Counter();fixed=collections.Counter()
+                      for row in ET.fromstring(z.read(p)).findall('.//m:sheetData/m:row',ns):
+                          n=int(row.get('r','0')); vals={}
+                          for c in row.findall('m:c',ns):
+                              m=re.fullmatch(r'([A-Z]+)\d+',c.get('r',''))
+                              if m:
+                                  v=value(c)
+                                  if v:vals[m.group(1)]=v
+                          if not vals:continue
+                          count['nonempty_rows']+=1
+                          count['nonempty_cells']+=len(vals)
+                          count['numeric_cells']+=sum(numeric(v) for v in vals.values())
+                          widths[len(vals)]+=1
+                          if n<=15:
+                              h={col:roles(v) for col,v in vals.items() if roles(v)}
+                              if h:header.append({'row':n,'recognized_column_roles':h})
+                          for gene,a in aliases.items():
+                              if any(v in a or any(k.startswith('ENSG') and re.fullmatch(re.escape(k)+r'\.\d+',v) for k in a) for v in vals.values()):
+                                  fixed[gene]+=1
+                      summaries.append({'ordinal':ordinal,'worksheet_sha256':sha(z.read(p)),'name_sha256':sha(s.get('name','').encode()),'rows':count['nonempty_rows'],'cells':count['nonempty_cells'],'numeric_cells':count['numeric_cells'],'top_row_width_counts':dict(widths.most_common(5)),'recognized_headers':header,'fixed_exact_gene_hit_rows':{g:fixed[g] for g in aliases}})
+                  return summaries
+          phase='version_listing'
+          try:
+              listing=ET.fromstring(get(base+'?list-type=2&prefix=PMC9068765.&delimiter=/',2_000_000))
+              versions=sorted({x.text.rstrip('/') for x in listing.findall('.//{*}CommonPrefixes/{*}Prefix') if x.text and re.fullmatch(r'PMC9068765\.\d+/',x.text)})
+              require(0<len(versions)<=5,'version count')
+              phase='metadata'
+              candidates=[]
+              for v in versions:
+                  b=get(base+v+'/'+v+'.json',2_000_000)
+                  if sha(b)==meta_pin:candidates.append((v,json.loads(b)))
+              require(len(candidates)==1,'metadata pin')
+              version,meta=candidates[0]
+              require(str(meta.get('pmid'))=='35508466' and str(meta.get('doi')).lower()=='10.1038/s41467-022-29960-8' and str(meta.get('pmcid'))=='PMC9068765','article identity')
+              require(str(meta.get('is_pmc_openaccess')).lower() in ('yes','true','1') and str(meta.get('license_code','')).upper().startswith('CC'),'public license')
+              r.update(version=version,metadata_sha256=meta_pin)
+              phase='article'
+              b=fetch(meta['xml_url'],version,8_000_000)
+              require(sha(b)==xml_pin,'article pin')
+              tree=ET.fromstring(b)
+              href='{http://www.w3.org/1999/xlink}href'
+              matches=[e for e in tree.iter() if pathlib.PurePosixPath(e.get(href,'')).name==target]
+              require(len(matches)>=1,'article supplement linkage')
+              r['article_sha256']=sha(b)
+              r['article_accession_presence']={a:a in ' '.join(tree.itertext()) for a in ('PXD025705','PXD025836')}
+              phase='workbook'
+              urls=[u for u in meta.get('media_urls',[]) if pathlib.PurePosixPath(urllib.parse.unquote(urllib.parse.urlsplit(u).path)).name==target]
+              require(len(urls)==1,'unique publisher media link')
+              wb=fetch(urls[0],version,80_000_000)
+              r.update(workbook=target,workbook_bytes=len(wb),workbook_sha256=sha(wb),workbook_md5=hashlib.md5(wb).hexdigest())
+              phase='schema'
+              r['sheets']=inspect(wb)
+              require(bool(r['sheets']),'empty workbook')
+              r['technical_status']='TECHNICAL_PASS_DATA2_SCHEMA'
+          except Exception as e:
+              r.update(technical_status='HOLD_SOURCE_OR_SCHEMA',failed_phase=phase,error_type=type(e).__name__,http_status=getattr(e,'code',None))
+              if isinstance(e,ValueError):r['reason']=str(e)[:100]
+          r['limits']='Aggregate schema only; header lexical roles do not certify specimen identity, abundance matrix, contrast, independent replication or pairing. No clinical or patient values exported. No controlled EGA access.'
+          pathlib.Path('hcc-basel-data2-schema.json').write_text(json.dumps(r,indent=2))
+          print(json.dumps(r,indent=2))
+          if r['technical_status']!='TECHNICAL_PASS_DATA2_SCHEMA':raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hcc-basel-data2-schema
+          path: hcc-basel-data2-schema.json
+          if-no-files-found: error
