@@ -1,0 +1,127 @@
+name: MASTER PSD3 published allele and signed QTL reconciliation
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/master-psd3-published-allele-20261130.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  muscle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install openpyxl==3.1.5
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import collections,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,urllib.error,xml.etree.ElementTree as ET,zipfile
+          out=pathlib.Path('evidence');out.mkdir(exist_ok=True)
+          def get(url,label,cap,hosts):
+              r['sources'][label]={'url':url}
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept-Encoding':'identity','User-Agent':'master-public-evidence/1.0'}),timeout=75) as f:
+                  if urllib.parse.urlsplit(f.geturl()).hostname not in hosts:raise ValueError('redirect host')
+                  b=f.read(cap+1)
+              if not b or len(b)>cap:raise ValueError('source size cap '+label)
+              r['sources'][label].update(bytes=len(b),sha256=hashlib.sha256(b).hexdigest())
+              return b
+          def tx(x):return ' '.join(' '.join(x.itertext()).split()) if x is not None else ''
+          def xml(b):
+              root=ET.fromstring(b)
+              for n in root.iter():n.tag=n.tag.rsplit('}',1)[-1]
+              return root
+          def sha(v):return hashlib.sha256(v).hexdigest()
+          def workbook_inventory(raw,limit=200000):
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  if sum(x.file_size for x in z.infolist())>120000000:raise ValueError('expanded workbook cap')
+                  ss=[tx(x) for x in xml(z.read('xl/sharedStrings.xml')).findall('si')] if 'xl/sharedStrings.xml' in z.namelist() else []
+                  result=[]
+                  for p in sorted(x for x in z.namelist() if re.fullmatch(r'xl/worksheets/sheet\d+\.xml',x)):
+                      root=xml(z.read(p));cells=root.findall('./sheetData/row/c')
+                      if len(cells)>limit:raise ValueError('stored cells cap')
+                      rows=collections.defaultdict(list)
+                      for c in cells:
+                          v=tx(c.find('v'))
+                          if c.get('t')=='s':
+                              if not v.isdigit() or int(v)>=len(ss):raise ValueError('shared string index')
+                              v=ss[int(v)]
+                          elif c.get('t')=='inlineStr':v=tx(c.find('is'))
+                          if v:rows[int(re.search(r'\d+$',c.get('r','')).group())].append(v)
+                      yield p,rows
+          
+          import time
+          def retry_get(url,label,cap,hosts):
+              attempts=[]
+              for attempt in range(1,4):
+                  try:
+                      b=get(url,label,cap,hosts)
+                      attempts.append({'attempt':attempt,'status':200})
+                      r['sources'][label]['attempts']=attempts
+                      return b
+                  except urllib.error.HTTPError as e:
+                      attempts.append({'attempt':attempt,'status':e.code})
+                      r['sources'][label]['attempts']=attempts
+                      if e.code not in (500,502,503,504) or attempt==3:raise
+                      time.sleep(5*attempt)
+          
+          r={'task_id':'MUS-RT-EXPR-78','prior_run':46367805821,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          try:
+              import openpyxl,subprocess,math
+              zraw=retry_get('https://www.ebi.ac.uk/europepmc/webservices/rest/PMC13371584/supplementaryFiles','archive',30000000,('www.ebi.ac.uk',))
+              with zipfile.ZipFile(io.BytesIO(zraw)) as z:
+                  hits=[m for m in z.infolist() if pathlib.PurePosixPath(m.filename).name=='JCSM-17-e70347-s002.xlsx']
+                  if len(hits)!=1 or hits[0].file_size>15000000:raise ValueError('member')
+                  raw=z.read(hits[0])
+              if sha(raw)!='2d5698c75a7276e7826344720648cd9b325acd3bba538bca1471f0918fd032b9':raise ValueError('digest')
+              w=openpyxl.load_workbook(io.BytesIO(raw),read_only=True,data_only=True)
+              def table(name,n):
+                  rows=list(w[name].iter_rows(min_row=1,max_row=n,max_col=40,values_only=True));h=list(rows[1]);idx=h.index('rsID')
+                  if len([x for x in h if x is not None])!=len(set(x for x in h if x is not None)):raise ValueError('duplicate header')
+                  return [dict(zip(h,x)) for x in rows[2:] if isinstance(x[idx],str) and re.fullmatch(r'rs\d+',x[idx])]
+              ld=table('Supplementary Table S2',47);eq=table('Supplementary Table S4',91)
+              if len(ld)!=44 or len(eq)!=88:raise ValueError('fixed counts')
+              w.close()
+              # Bind the prior GTEx v8 exact nominal evidence; do not use v10 NES with v8 SE.
+              dest=pathlib.Path('prior.zip')
+              subprocess.run(['curl','-fLsS','--max-time','90','--max-filesize','4000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/15352992379/zip','-o',str(dest)],check=True)
+              bb=dest.read_bytes()
+              # Digest loaded from independently verified run metadata, not merely archive content.
+              if sha(bb)!='c0139e8382949c0362d65ecf617ec00329f9d8722a29d427dfdd00008c382b1f':raise ValueError('prior artifact digest')
+              with zipfile.ZipFile(io.BytesIO(bb)) as z:
+                  hits=[m for m in z.infolist() if pathlib.PurePosixPath(m.filename).name=='result.json' and m.file_size<4000000]
+                  if len(hits)!=1:raise ValueError('prior member')
+                  q=json.loads(z.read(hits[0]))
+              if q['task_id']!='MUS-RT-EXPR-77' or q['technical_status']!='TECHNICAL_PASS_TWO_TISSUE_NOMINAL_QUERY':raise ValueError('prior contract')
+              r['prior_qtl_artifact']=15352992379
+              target=[x for x in ld if x['rsID']=='rs2131183']
+              context=[x for x in eq if x['rsID']=='rs2131183' and x['symbol']=='PSD3' and x['tissue']=='Brain_Spinal_cord_cervical_c-1']
+              if len(target)!=1 or len(context)!=1:raise ValueError('exact S2/S4 anchor')
+              x,y=target[0],context[0]
+              ea=str(x['effect_allele']).upper();oa=str(x['non_effect_allele']).upper()
+              tested=str(y['testedAllele']).upper();risk=str(y['RiskIncAllele']).upper();beta=float(x['beta'])
+              if not math.isfinite(beta) or ea not in ('A','C','G','T') or oa not in ('A','C','G','T') or ea==oa:raise ValueError('S2 signed fields')
+              r['published']={'rsid':'rs2131183','s2_index':x['IndSigSNP'],'s4_index':y['IndSigSNP'],'s2_ea':ea,'s2_oa':oa,'s2_beta':beta,'s4_tested_allele':tested,'s4_risk_inc_allele':risk,'s4_aligned_direction':y['alignedDirection'],'s2_s4_index_match':str(x['IndSigSNP'])==str(y['IndSigSNP'])}
+              # G/C is strand-palindromic. Exact labels alone do not resolve orientation or effect direction.
+              r['same_labeled_gc_pair']={ea,oa}=={'G','C'}
+              r['strand_palindromic']=True
+              r['prior_exact_nominal']=[{'tissue':v['tissue'],'rows':a['exact_rows']} for v in q['results'] for a in v['anchors'] if a['position']==18806934]
+              r['direction_harmonized']=False
+              r['technical_status']='TECHNICAL_PASS_FIXED_PUBLISHED_ALLELE_AUDIT'
+              r['gate']='HOLD_PALINDROMIC_STRAND_AND_INDEX_RECONCILIATION'
+              r['limits']='Exact S2 and S4 allele labels and reported beta only. G/C strand-palindromic and multiallelic locus; no inferred strand, discovery frequency, LD, harmonized effect, independent replication or coloc.'
+          except Exception as e:
+              r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,http_status=getattr(e,'code',None),reason=str(e)[:160] if isinstance(e,ValueError) else 'source failure')
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-psd3-published-allele
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
