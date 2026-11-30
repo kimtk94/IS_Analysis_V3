@@ -1,4 +1,4 @@
-name: HCC Basel fixed phosphoproteome table schema
+name: HCC Basel phosphoproteome exact sample key audit
 on:
   pull_request:
     paths: ['.github/workflows/hcc-basel-pride-inventory.yml']
@@ -20,7 +20,7 @@ jobs:
             '50f0d78a0d17b9e2e5a897803a96ca32ea3695687f59b87fff519f503025b56f':'.xlsx',
             'befd9fbdd0d34bea81d836518399199b158ad285ed1d56078b53638191838e41':'.tsv',
             'b01eeed0ec6fc4f4799e44c7b4084e649d6eee4f1aca52ac935553ff82108398':'.txt'}
-          r={'task_id':'HCC-BASEL-04','prior_run':46419273800,'prior_artifact':15377788052,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'accession':'PXD025836','scientific_status':'HOLD_SPECIMEN_LINKAGE_AND_QUANTITATIVE_ELIGIBILITY','files':[]}
+          r={'task_id':'HCC-BASEL-05','prior_run':46419694830,'prior_artifact':15377299456,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'accession':'PXD025836','scientific_status':'HOLD_SPECIMEN_LINKAGE_AND_QUANTITATIVE_ELIGIBILITY','files':[]}
           def sha(b):return hashlib.sha256(b).hexdigest()
           def require(ok,msg):
               if not ok:raise ValueError(msg)
@@ -126,36 +126,101 @@ jobs:
               else:return {'format':'unstructured_text','lines':len(t.splitlines()),'table_schema_certified':False}
               csv.field_size_limit(2_000_000)
               return {'format':'delimited','delimiter':'tab' if d=='\t' else 'comma','summary':summarize(csv.reader(io.StringIO(t),delimiter=d))}
+          byte_pins={
+              '4e6a66b851f1f575de1073f9399201ef277da072b3004a623892c1ea8c53fdeb':'a893752738c0fa789d11332931be5ab29b82a767c72111c4c060ab3267acb5de',
+              '712db3414dad3b7b6a72a3bfa66d33d5113bb9538d62ca80130d17fb88397ea9':'f850296919e25494f0622969b73859763b0b301b9ce6baa5dacadd943f2b2db4',
+              '50f0d78a0d17b9e2e5a897803a96ca32ea3695687f59b87fff519f503025b56f':'8306a6b0209e4e3b3e04341a07c888e85866672a88a891bd06c5b665729701c5',
+              'befd9fbdd0d34bea81d836518399199b158ad285ed1d56078b53638191838e41':'572da9d7ac46b0b0787c8a680cbb19db0ad2b9c8bec9bf5e50b14b2996b6e71f'}
+          tsv_pin='befd9fbdd0d34bea81d836518399199b158ad285ed1d56078b53638191838e41'
+          def read_sdrf(b):
+              rows=list(csv.reader(io.StringIO(b.decode('utf-8-sig')),delimiter='\t'))
+              require(len(rows)==192 and all(len(x)==35 for x in rows),'fixed TSV dimensions')
+              h=rows[0];body=rows[1:]
+              expected={1:'sample',3:'tissue',5:'tissue',9:'sample',26:'raw_file',27:'raw_file'}
+              require(all(k in role(h[i-1]) for i,k in expected.items()),'fixed TSV roles')
+              # Exact original strings, no trimming or extension transformation.
+              groups={i:collections.defaultdict(list) for i in (1,9,26,27)}
+              for row in body:
+                  for i,g in groups.items():
+                      if row[i-1]:g[row[i-1]].append(row)
+              summaries={}
+              for i,g in groups.items():
+                  summaries[str(i)]={'role':expected[i],'header_sha256':sha(h[i-1].encode()),'nonempty_rows':sum(len(v) for v in g.values()),'unique_values':len(g),'unique_once':sum(len(v)==1 for v in g.values()),'conflicting_tissue_3':sum(len({x[2] for x in v})>1 for v in g.values()),'conflicting_tissue_5':sum(len({x[4] for x in v})>1 for v in g.values())}
+              return groups,summaries,body
+          def header_xlsx(b):
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  require(len(z.infolist())<=2000 and sum(x.file_size for x in z.infolist())<=200_000_000,'xlsx cap')
+                  wb=ET.fromstring(z.read('xl/workbook.xml'))
+                  s=wb.find('m:sheets/m:sheet',ns)
+                  require(s is not None,'worksheet missing')
+                  rels=[x for x in ET.fromstring(z.read('xl/_rels/workbook.xml.rels')) if x.get('Id')==s.get(rn) and x.get('Type','').endswith('/worksheet') and x.get('TargetMode','Internal')=='Internal']
+                  require(len(rels)==1,'worksheet relation')
+                  p=rels[0].get('Target')
+                  p=p.lstrip('/') if p.startswith('/') else posixpath.normpath(posixpath.join('xl',p))
+                  require(re.fullmatch(r'xl/worksheets/sheet\d+\.xml',p) is not None,'worksheet path')
+                  shared=[]
+                  if 'xl/sharedStrings.xml' in z.namelist():
+                      shared=[''.join(x.itertext()) for x in ET.fromstring(z.read('xl/sharedStrings.xml')).findall('m:si',ns)]
+                  result={}
+                  with z.open(p) as stream:
+                      for event,row in ET.iterparse(stream,events=('end',)):
+                          if row.tag!='{'+ns['m']+'}row':continue
+                          require(row.get('r')=='1','header row')
+                          for cell in row.findall('m:c',ns):
+                              ref=cell.get('r','');m=re.fullmatch(r'([A-Z]+)1',ref)
+                              if not m:continue
+                              v=cell.findtext('m:v',default='',namespaces=ns)
+                              if cell.get('t')=='s':
+                                  require(v.isdigit() and int(v)<len(shared),'shared string')
+                                  v=shared[int(v)]
+                              elif cell.get('t')=='inlineStr':
+                                  x=cell.find('m:is',ns);v=''.join(x.itertext()) if x is not None else ''
+                              if v:result[m.group(1)]=v
+                          break
+                  require(result.get('A','').lower()=='peptide' and 'gene' in role(result.get('D','')),'fixed feature header')
+                  return result
+          def compare(headers,groups):
+              d=collections.Counter(headers.values());out={}
+              for i,g in groups.items():
+                  matches=[v for v in headers.values() if v in g]
+                  unique=set(matches)
+                  out[str(i)]={'matched_header_columns':len(matches),'distinct_matched_keys':len(unique),'one_to_one_rows':sum(d[v]==1 and len(g[v])==1 for v in unique),'unique_keys_with_single_tissue3':sum(len({x[2] for x in g[v]})==1 for v in unique),'unique_keys_with_single_tissue5':sum(len({x[4] for x in g[v]})==1 for v in unique)}
+              return {'header_columns':len(headers),'duplicate_header_values':sum(v>1 for v in d.values()),'exact_matches':out}
+          assert compare({'A':'x'},{1:{'x':[['x','','T','','T']]}})['exact_matches']['1']['one_to_one_rows']==1
           stage='listing'
           try:
               raw=get(root,8_000_000)
-              r['listing_sha256']=sha(raw)
-              r['prior_listing_sha256']='0b5da491bde3a9a1762fc40967217d7a415e469ddc0673fe34d9938cc7c1ab9d'
-              selected={sha(n.encode()):n for n in names(raw) if sha(n.encode()) in pins}
-              require(set(selected)==set(pins),'fixed file set mismatch')
-              r['matched_pins']=len(selected)
-              for pin,ext in pins.items():
-                  item={'name_sha256':pin,'extension':ext}
-                  r['files'].append(item)
-                  try:
-                      n=selected[pin]
-                      require(pathlib.PurePosixPath(n).suffix.lower()==ext,'extension mismatch')
-                      b=get(root+urllib.parse.quote(n,safe=''),40_000_000)
-                      item.update(bytes=len(b),sha256=sha(b),md5=hashlib.md5(b).hexdigest())
-                      item['schema']=xlsx(b) if ext=='.xlsx' else text_table(b,ext)
-                      item['status']='TECHNICAL_PASS_BYTES_AND_SCHEMA'
-                  except Exception as e:item.update(status='HOLD_FILE_OR_SCHEMA',error_type=type(e).__name__,http_status=getattr(e,'code',None))
-              r['files_passed']=sum(x['status']=='TECHNICAL_PASS_BYTES_AND_SCHEMA' for x in r['files'])
-              r['technical_status']='TECHNICAL_PASS_FIXED_TABLE_SCHEMA' if r['files_passed']==len(pins) else 'HOLD_PARTIAL_TABLE_SCHEMA'
-          except Exception as e:r.update(technical_status='HOLD_SOURCE',failed_stage=stage,error_type=type(e).__name__,http_status=getattr(e,'code',None))
-          r['limits']='Fixed filename hashes, public file bytes and lexical aggregate roles only. No original publisher checksum certification, patient IDs, individual values, raw spectra, inferred pairing or biological replication. Per-file 40 MB cap, no formulas executed.'
-          pathlib.Path('hcc-basel-phospho-schema.json').write_text(json.dumps(r,indent=2))
+              require(sha(raw)=='0b5da491bde3a9a1762fc40967217d7a415e469ddc0673fe34d9938cc7c1ab9d','listing bytes')
+              selected={sha(n.encode()):n for n in names(raw) if sha(n.encode()) in byte_pins}
+              require(set(selected)==set(byte_pins),'fixed file set')
+              def fixed(pin):
+                  b=get(root+urllib.parse.quote(selected[pin],safe=''),40_000_000)
+                  require(sha(b)==byte_pins[pin],'file bytes drift')
+                  return b
+              stage='sdrf'
+              groups,r['sdrf_columns'],body=read_sdrf(fixed(tsv_pin))
+              raw_names={n for n in names(raw) if n.lower().endswith('.raw')}
+              r['sdrf_rows']=len(body)
+              r['raw_listing_count']=len(raw_names)
+              r['raw_exact_overlap']={str(i):len(set(groups[i])&raw_names) for i in (26,27)}
+              stage='xlsx_headers'
+              for pin in byte_pins:
+                  if pin==tsv_pin:continue
+                  b=fixed(pin)
+                  h=header_xlsx(b)
+                  r['files'].append({'name_sha256':pin,'sha256':sha(b),**compare(h,groups)})
+              r['technical_status']='TECHNICAL_PASS_EXACT_KEY_AUDIT'
+          except Exception as e:
+              r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',failed_stage=stage,error_type=type(e).__name__,http_status=getattr(e,'code',None))
+              if isinstance(e,ValueError):r['reason']=str(e)[:100]
+          r['limits']='Exact unmodified header to SDRF strings only. No inferred prefix/suffix mapping, no patient or sample identifiers exported, no pairing or quantitative effect claim. Source digest pinned to prior bytes, not publisher checksum.'
+          pathlib.Path('hcc-basel-phospho-key-audit.json').write_text(json.dumps(r,indent=2))
           print(json.dumps(r,indent=2))
-          if r['technical_status']!='TECHNICAL_PASS_FIXED_TABLE_SCHEMA':raise SystemExit(1)
+          if r['technical_status']!='TECHNICAL_PASS_EXACT_KEY_AUDIT':raise SystemExit(1)
           PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: hcc-basel-phospho-schema
-          path: hcc-basel-phospho-schema.json
+          name: hcc-basel-phospho-key-audit
+          path: hcc-basel-phospho-key-audit.json
           if-no-files-found: error
