@@ -1,0 +1,105 @@
+name: MASTER fixed muscle LD correction 1140
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/master-muscle-ld-fix-20261130-1140.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  muscle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,urllib.error,xml.etree.ElementTree as ET,subprocess,zipfile,math,collections as C,time
+          out=pathlib.Path('evidence');out.mkdir()
+          def get(url,label,cap=8000000,headers=None):
+              h={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}
+              h.update(headers or {})
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(url,headers=h),timeout=60) as f:b=f.read(cap+1)
+              except urllib.error.HTTPError as exc:
+                  r['sources'][label]={'http_status':exc.code}
+                  raise
+              r['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest(),'md5':hashlib.md5(b).hexdigest()}
+              if not b or len(b)>cap:raise ValueError(label+' source cap or empty')
+              return b
+          def search(q,label):
+              return json.loads(get('https://www.ebi.ac.uk/europepmc/webservices/rest/search?'+urllib.parse.urlencode({'query':q,'format':'json','resultType':'core','pageSize':25}),label))
+          def geo(acc):
+              q=urllib.parse.urlencode({'db':'gds','term':acc+'[ACCN]','retmode':'json','retmax':10})
+              d=json.loads(get('https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?'+q,'esearch_'+acc))
+              ids=d['esearchresult']['idlist']
+              if not ids:return []
+              time.sleep(.5)
+              q=urllib.parse.urlencode({'db':'gds','id':','.join(ids),'retmode':'json'})
+              v=json.loads(get('https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?'+q,'esummary_'+acc))['result']
+              return [v[i] for i in ids if v[i].get('accession')==acc]
+          def article(pmc,label):
+              return ET.fromstring(get('https://www.ebi.ac.uk/europepmc/webservices/rest/'+pmc+'/fullTextXML',label,20000000))
+          def artifact(aid,sha,label):
+              p=pathlib.Path(label+'.zip')
+              subprocess.run(['curl','-fLsS','--max-time','90','--max-filesize','4000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/'+str(aid)+'/zip','-o',str(p)],check=True)
+              b=p.read_bytes();h=hashlib.sha256(b).hexdigest();r['sources'][label]={'id':aid,'sha256':h,'bytes':len(b)}
+              if h!=sha or len(b)>4000000:raise ValueError('artifact contract')
+              return zipfile.ZipFile(io.BytesIO(b))
+          def member(z,n):
+              ms=[m for m in z.infolist() if pathlib.PurePosixPath(m.filename).name==n and m.file_size<4000000]
+              if len(ms)!=1:raise ValueError('unique member')
+              return z.read(ms[0])
+          r={'task_id':'MUS-RT-EXPR-49','prior_run':46342171552,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          try:
+              with artifact(15340644146,'ba37b7fd28dc6cd2997ca8df3297cbf2e37ff71bd8b74bf97a6ff15b829d7010','lead_links') as z:d=json.loads(member(z,'result.json'))
+              if d['task_id']!='MUS-RT-EXPR-47' or len(d['lead_links'])!=2 or any(x['exact_matches']!=1 for x in d['lead_links']):raise ValueError('lead linkage')
+              fixed=['chr2_108576561_T_C','chr2_108656282_T_G']
+              if {x['variant'] for x in d['lead_links']}!=set(fixed):raise ValueError('frozen lead set')
+              root='https://rest.ensembl.org'
+              def ens(path,params,label):
+                  return json.loads(get(root+path+'?'+urllib.parse.urlencode({'content-type':'application/json',**params}),label,4000000,{'Accept':'application/json'}))
+              r['variants']=[]
+              for name in fixed:
+                  chrom,pos,ref,alt=name.split('_');chrom=chrom[3:];pos=int(pos)
+                  v=ens('/overlap/region/human/'+chrom+':'+str(pos)+'-'+str(pos),{'feature':'variation'},'overlap_'+str(pos))
+                  candidates=sorted({x['id'] for x in v if re.fullmatch(r'rs[0-9]+',x.get('id','')) and x.get('start')==pos and x.get('end')==pos})
+                  if len(candidates)>20:raise ValueError('candidate cap')
+                  hits=[]
+                  for rs in candidates:
+                      x=ens('/variation/human/'+rs,{},'variation_'+rs)
+                      for m in x.get('mappings',[]):
+                          if m.get('assembly_name')=='GRCh38' and str(m.get('seq_region_name'))==chrom and m.get('start')==pos and m.get('end')==pos and m.get('strand')==1 and sorted(m.get('allele_string','').split('/'))==sorted([ref,alt]):hits.append(rs)
+                  hits=sorted(set(hits))
+                  r['variants'].append({'source_variant':name,'assembly':'GRCh38','exact_forward_allele_rsids':hits,'status':'EXACT' if len(hits)==1 else 'HOLD_VARIANT'})
+              r['ld']=[]
+              if all(x['status']=='EXACT' for x in r['variants']):
+                  rs1,rs2=[x['exact_forward_allele_rsids'][0] for x in r['variants']]
+                  if rs1==rs2:raise ValueError('nonunique variant')
+                  for ancestry in ('EUR','EAS'):
+                      pop='1000GENOMES:phase_3:'+ancestry
+                      try:
+                          rows=ens('/ld/human/pairwise/'+rs1+'/'+rs2,{'population_name':pop},'ld_'+ancestry)
+                          exact=[x for x in rows if x.get('population_name')==pop and {x.get('variation1'),x.get('variation2')}=={rs1,rs2}]
+                          if len(exact)!=1:r['ld'].append({'ancestry':ancestry,'status':'HOLD_NO_UNIQUE_LD','rows':len(rows)});continue
+                          v=float(exact[0]['r2']);dp=float(exact[0]['d_prime'])
+                          if not(math.isfinite(v) and 0<=v<=1 and math.isfinite(dp) and -1<=dp<=1):raise ValueError('LD range')
+                          r['ld'].append({'ancestry':ancestry,'status':'EXACT_REFERENCE_LD','r2':v,'d_prime':dp})
+                      except Exception as exc:r['ld'].append({'ancestry':ancestry,'status':'HOLD_SOURCE','error_type':type(exc).__name__,'http_status':getattr(exc,'code',None)})
+              r['technical_status']='TECHNICAL_PASS_FIXED_LIMS1_LEAD_REFERENCE_LD' if len(r['ld'])==2 and all(x['status']=='EXACT_REFERENCE_LD' for x in r['ld']) else 'HOLD_REFERENCE_LD_INCOMPLETE'
+              r['limits']='Fixed two distinct splice-trait leads, exact GRCh38 forward allele sets, public EUR/EAS reference LD only. No signed LD, no training phenotype colocalization, no causal or independent signal claim. Missing LD is not zero.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:180] if not isinstance(e,subprocess.CalledProcessError) else 'artifact command failed; see curl status')
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-1140-muscle
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
