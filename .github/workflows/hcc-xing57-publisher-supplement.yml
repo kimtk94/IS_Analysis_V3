@@ -1,0 +1,268 @@
+name: HCC Xing57 publisher supplement content identity
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/hcc-xing57-publisher-supplement.yml'
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install data-only workbook reader
+        run: python -m pip install openpyxl==3.1.5 et-xmlfile==2.0.0
+      - name: Verify original article and exact public supplements
+        shell: bash
+        run: |
+          python -u - <<'PY'
+          import hashlib, io, json, re, stat, urllib.request, urllib.parse, zipfile, xml.etree.ElementTree as ET
+          from pathlib import Path, PurePosixPath
+          from collections import Counter
+          import openpyxl
+          report={'status':'HOLD','stage':'fixtures','limits':'Official public article supplements only; aggregate schema, fixed public gene token counts and lexical tissue-label candidates; no clinical values, patient labels, inferred pairing, effect estimates or controlled RNA access.'}
+          def check_url(u):
+              p=urllib.parse.urlsplit(u)
+              if p.scheme!='https' or p.hostname not in {'www.ebi.ac.uk','europepmc.org','www.europepmc.org','pmc.ncbi.nlm.nih.gov','ftp.ebi.ac.uk'} or p.username or p.password:
+                  raise ValueError('unexpected_host')
+          class Redirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  check_url(newurl)
+                  return super().redirect_request(req,fp,code,msg,headers,newurl)
+          opener=urllib.request.build_opener(Redirect())
+          def fetch(u,cap):
+              check_url(u)
+              with opener.open(urllib.request.Request(u,headers={'User-Agent':'HCC-public-supplement-audit/1.0','Accept-Encoding':'identity'}),timeout=120) as r:
+                  b=r.read(cap+1)
+              if not b or len(b)>cap:
+                  raise ValueError('source_size_cap')
+              return b
+          def safe_members(z,cap):
+              seen=set()
+              total=0
+              for x in z.infolist():
+                  p=PurePosixPath(x.filename)
+                  if p.is_absolute() or '..' in p.parts or '\\' in x.filename or re.match(r'^[A-Za-z]:',x.filename) or x.filename in seen or x.flag_bits&1 or stat.S_ISLNK(x.external_attr>>16):
+                      raise ValueError('unsafe_member')
+                  seen.add(x.filename)
+                  total+=x.file_size
+                  if total>cap or len(seen)>20000:
+                      raise ValueError('zip_cap')
+              return [x for x in z.infolist() if not x.is_dir()]
+          def digest(b):
+              return hashlib.sha256(b).hexdigest()
+          def locate(xml):
+              root=ET.fromstring(xml)
+              ids={}
+              for x in root.findall('./front/article-meta/article-id'):
+                  ids.setdefault(x.get('pub-id-type',''),set()).add(''.join(x.itertext()).strip())
+              if {v.lower() for v in ids.get('doi',set())}!={'10.1016/j.xcrm.2023.101315'} or {v.upper().removeprefix('PMC') for v in ids.get('pmc',set())|ids.get('pmcid',set())}!={'10783603'}:
+                  raise ValueError('article_identity')
+              out={}
+              for x in root.iter():
+                  for k,v in x.attrib.items():
+                      if k.rsplit('}',1)[-1]!='href':
+                          continue
+                      name=PurePosixPath(v).name
+                      for i in (2,3):
+                          if re.fullmatch(r'(?:[^/]+-)?mmc'+str(i)+r'\.xlsx',name,re.I):
+                              out.setdefault(i,set()).add(name)
+              if set(out)!={2,3} or any(len(v)!=1 for v in out.values()):
+                  raise ValueError('supplement_link_ambiguity')
+              return {i:next(iter(v)) for i,v in out.items()}
+          markers={'SQLE','ACACA','Q14534','Q13085','ENSG00000104549','ENSG00000278540'}
+          roles={'patient','patientid','sample','sampleid','specimen','specimenid','caseid','tissue','tissuetype','condition','tumor','normal','nontumor','protein','proteinid','uniprot','uniprotid','gene','geneid','genesymbol','subtype'}
+          def header_summary(values):
+              t=set(); n=set()
+              t_count=n_count=0
+              for v in values:
+                  if not isinstance(v,str):
+                      continue
+                  for pat in (r'(?i)([TN])[_-]?([0-9]+)',r'(?i)([0-9]+)[_-]([TN])'):
+                      m=re.fullmatch(pat,v.strip())
+                      if m:
+                          a,b=m.groups()
+                          kind,stem=(a.upper(),b) if a.upper() in {'T','N'} else (b.upper(),a)
+                          if kind=='T':
+                              t_count+=1;t.add(stem)
+                          else:
+                              n_count+=1;n.add(stem)
+                          break
+              return {'t_label_count':t_count,'n_label_count':n_count,'distinct_shared_stems':len(t&n),'lexical_only':True}
+          def physical_bounds(z, path):
+              from openpyxl.utils.cell import coordinate_from_string,column_index_from_string
+              ns='{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'
+              count=0; populated=0; lastrow=0; lastcol=0
+              with z.open(path) as stream:
+                  for event,el in ET.iterparse(stream,events=('end',)):
+                      if el.tag==ns+'c':
+                          count+=1
+                          if count>8_000_000:
+                              raise ValueError('physical_cell_cap')
+                          content=any(ch.tag in (ns+'v',ns+'is',ns+'f') for ch in el)
+                          if content:
+                              col,row=coordinate_from_string(el.attrib['r'])
+                              col=column_index_from_string(col)
+                              populated+=1;lastrow=max(lastrow,row);lastcol=max(lastcol,col)
+                          el.clear()
+                      elif el.tag==ns+'row':
+                          el.clear()
+              if lastrow>200000 or lastcol>12000 or lastrow*lastcol>8_000_000:
+                  raise ValueError('populated_rectangle_cap')
+              return {'physical_cells':count,'content_cells':populated,'last_content_row':lastrow,'last_content_column':lastcol}
+          def content_manifest(raw):
+              items=[]
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  for m in safe_members(z,450_000_000):
+                      h=hashlib.sha256()
+                      n=0
+                      with z.open(m) as stream:
+                          while True:
+                              chunk=stream.read(1024*1024)
+                              if not chunk:
+                                  break
+                              n+=len(chunk)
+                              if n>m.file_size:
+                                  raise ValueError('member_size_mismatch')
+                              h.update(chunk)
+                      if n!=m.file_size:
+                          raise ValueError('member_size_mismatch')
+                      items.append((m.filename,n,h.hexdigest()))
+              return sorted(items)
+          def manifest_hash(items):
+              return digest(json.dumps(items,ensure_ascii=True,separators=(',',':')).encode())
+          def inspect_workbook(raw):
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  safe_members(z,450_000_000)
+              w=openpyxl.load_workbook(io.BytesIO(raw),read_only=True,data_only=False,keep_links=False)
+              result=[]
+              for i,ws in enumerate(w.worksheets):
+                  if i>=40:
+                      raise ValueError('worksheet_cap')
+                  declared=[ws.max_row,ws.max_column]
+                  with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                      bounds=physical_bounds(z,ws._worksheet_path)
+                  ws.reset_dimensions()
+                  counts=Counter(); hits=Counter(); candidate_rows=[]; total=0; rowcount=0; width=0
+                  for j,row in enumerate(ws.iter_rows(min_row=1,min_col=1,max_row=bounds['last_content_row'],max_col=bounds['last_content_column'],values_only=True) if bounds['content_cells'] else [],1):
+                      total+=len(row)
+                      if total>8_000_000:
+                          raise ValueError('cell_cap')
+                      active=[v for v in row if v is not None]
+                      if not active:
+                          continue
+                      rowcount+=1;width=max(width,len(row))
+                      for v in active:
+                          if isinstance(v,str):
+                              if v in markers:
+                                  hits[v]+=1
+                              if v.startswith('='):
+                                  counts['formula']+=1
+                              else:
+                                  counts['string']+=1
+                          elif isinstance(v,(int,float)) and not isinstance(v,bool):
+                              counts['numeric']+=1
+                          else:
+                              counts['other']+=1
+                      if j<=12:
+                          recognized=sorted({re.sub(r'[^a-z0-9]','',v.lower()) for v in active if isinstance(v,str)}&roles)
+                          h=header_summary(active)
+                          if recognized or h['t_label_count'] or h['n_label_count']:
+                              candidate_rows.append({'row':j,'recognized_roles':recognized,**h})
+                  result.append({'sheet_ordinal':i+1,'declared_dimensions':declared,'physical_bounds':bounds,'sheet_name_sha256':digest(ws.title.encode()),'nonempty_rows':rowcount,'iterated_width':width,'cell_types':dict(counts),'fixed_public_marker_hits':dict(hits),'candidate_headers':candidate_rows})
+              w.close()
+              return result
+          try:
+              assert header_summary(['T01','N01','T02','X'])['distinct_shared_stems']==1
+              assert header_summary(['T01','N1'])['distinct_shared_stems']==0
+              fake=openpyxl.Workbook()
+              fake.active.append(['protein_id','T01','N01'])
+              fake.active.append(['Q14534',1.0,2.0])
+              b=io.BytesIO();fake.save(b)
+              check=inspect_workbook(b.getvalue())[0]
+              assert check['nonempty_rows']==2 and check['fixed_public_marker_hits']=={'Q14534':1}
+              assert check['candidate_headers'][0]['recognized_roles']==['proteinid']
+              fake.active.cell(row=1000,column=3000).number_format='0.00'
+              b=io.BytesIO();fake.save(b)
+              check=inspect_workbook(b.getvalue())[0]
+              assert check['declared_dimensions']==[1000,3000] and check['physical_bounds']['last_content_column']==3 and check['physical_bounds']['last_content_row']==2
+              def zip_fixture(stamp,payload):
+                  b=io.BytesIO()
+                  with zipfile.ZipFile(b,'w') as z:
+                      z.writestr(zipfile.ZipInfo('fixture.txt',date_time=stamp),payload)
+                  return b.getvalue()
+              a=zip_fixture((2020,1,1,0,0,0),b'abc')
+              b=zip_fixture((2021,1,1,0,0,0),b'abc')
+              c=zip_fixture((2021,1,1,0,0,0),b'abd')
+              assert digest(a)!=digest(b) and content_manifest(a)==content_manifest(b)
+              assert content_manifest(a)!=content_manifest(c)
+              report['synthetic_checks']=7
+              report['stage']='article'
+              base='https://www.ebi.ac.uk/europepmc/webservices/rest/PMC10783603/'
+              xml=fetch(base+'fullTextXML',4_000_000)
+              if digest(xml)!='785b1fe7c2a2eef8345637833a42c2102e3b744bb2c14d87411e317561fb9aaa':
+                  raise ValueError('article_drift')
+              report['article_sha256']=digest(xml)
+              targets=locate(xml)
+              report['stage']='supplement_bundle'
+              raw=fetch(base+'supplementaryFiles',180_000_000)
+              report['bundle_bytes']=len(raw)
+              report['bundle_sha256']=digest(raw)
+              report['historical_bundle_sha256']=['4926611430ffdede77e61d6f846ae41d15925f05b2e4f407da32bb67386d7bb1','e9fec1b0a2d1e0ac3daf71941225526a3b88727147cb012b0fe8a5e2121dfa40']
+              report['stage']='bundle_content_repeat'
+              first=content_manifest(raw)
+              repeat=fetch(base+'supplementaryFiles',180_000_000)
+              second=content_manifest(repeat)
+              report['repeat_bundle_bytes']=len(repeat)
+              report['repeat_bundle_sha256']=digest(repeat)
+              report['content_manifest_sha256']=manifest_hash(first)
+              report['repeat_manifest_sha256']=manifest_hash(second)
+              report['manifest_file_count']=len(first)
+              report['repeat_manifest_file_count']=len(second)
+              report['repeat_content_match']=first==second
+              report['repeat_container_match']=report['bundle_sha256']==report['repeat_bundle_sha256']
+              del repeat
+              if first!=second:
+                  raise ValueError('bundle_member_content_drift')
+              report['stage']='workbook_schema'
+              report['workbooks']={}
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  members=safe_members(z,450_000_000)
+                  for i,name in targets.items():
+                      matched=[m for m in members if PurePosixPath(m.filename).name==name]
+                      if len(matched)!=1:
+                          raise ValueError('bundle_member_ambiguity')
+                      m=matched[0]
+                      if m.file_size>(2_000_000 if i==2 else 30_000_000):
+                          raise ValueError('workbook_size_cap')
+                      b=z.read(m)
+                      entry={'bytes':len(b),'sha256':digest(b)}
+                      report['workbooks']['S'+str(i-1)]=entry
+                      if i==2 and entry['sha256']!='38e409ee57eae5621176bfd6a5538c1ff94751725f550f5472997b4cca08826b':
+                          raise ValueError('s1_drift')
+                      entry['sheets']=inspect_workbook(b)
+              report['stage']='complete'
+              report['technical_schema']='PASS'
+              report['historical_s2_identity']='UNKNOWN_NO_PRIOR_MEMBER_HASH'
+              report['historical_full_bundle_content_identity']='UNKNOWN_NO_PRIOR_MEMBER_MANIFEST'
+          except Exception as e:
+              report['error_type']=type(e).__name__
+              allowed={'unexpected_host','source_size_cap','unsafe_member','zip_cap','article_identity','supplement_link_ambiguity','worksheet_cap','cell_cap','article_drift','bundle_member_ambiguity','workbook_size_cap','physical_cell_cap','populated_rectangle_cap','bundle_drift','s1_drift','bundle_member_content_drift','member_size_mismatch'}
+              report['reason']=str(e) if str(e) in allowed else 'unclassified'
+          finally:
+              Path('hcc-xing57-publisher-supplement.json').write_text(json.dumps(report,indent=2,sort_keys=True))
+              print(json.dumps(report,indent=2,sort_keys=True))
+          if report['stage']!='complete':
+              raise SystemExit(1)
+          PY
+      - name: Upload aggregate schema
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hcc-xing57-publisher-supplement
+          path: hcc-xing57-publisher-supplement.json
+          if-no-files-found: error
+          retention-days: 30
