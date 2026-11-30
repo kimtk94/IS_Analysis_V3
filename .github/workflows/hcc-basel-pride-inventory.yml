@@ -1,4 +1,4 @@
-name: HCC Basel PRIDE quantitative file inventory
+name: HCC Basel fixed phosphoproteome table schema
 on:
   pull_request:
     paths: ['.github/workflows/hcc-basel-pride-inventory.yml']
@@ -7,107 +7,155 @@ permissions:
 jobs:
   audit:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
-    strategy:
-      fail-fast: false
-      matrix:
-        accession: [PXD025705, PXD025836]
+    timeout-minutes: 15
     steps:
-      - name: Verify public PRIDE project and bounded file metadata
-        env:
-          ACCESSION: ${{ matrix.accession }}
+      - name: Audit five fixed public processed files without exporting sample values
         run: |
           python -u - <<'PY'
-          import collections,hashlib,json,os,pathlib,re,urllib.request,urllib.parse,html.parser
-          acc=os.environ['ACCESSION']
-          assert acc in ('PXD025705','PXD025836')
-          base='https://www.ebi.ac.uk/pride/ws/archive/v2'
-          report={'task_id':'HCC-BASEL-03-R1','failed_prior_run':46418931725,'accession':acc,'prior_run':46418303099,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD_MATRIX_AND_SPECIMEN_LINKAGE','sources':{}}
-          def require(ok,reason):
-              if not ok:raise ValueError(reason)
-          def get(url,stage):
-              with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept':'application/json','User-Agent':'HCC-public-file-inventory'}),timeout=45) as f:
-                  require(urllib.parse.urlsplit(f.geturl()).hostname in ('www.ebi.ac.uk','proteomecentral.proteomexchange.org','ftp.pride.ebi.ac.uk'),'unexpected host')
-                  b=f.read(12_000_001)
-              require(0<len(b)<=12_000_000,'response cap')
-              report['sources'][stage]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
-              return json.loads(b)
-          def classify(name):
-              n=pathlib.PurePosixPath(name).name.lower()
-              e=pathlib.PurePosixPath(n).suffix
-              table=bool(re.search(r'\.(?:tsv|csv|txt|xlsx|xls|parquet|sdrf|mztab)(?:\.gz)?$',n))
-              archive=e in ('.zip','.gz','.tar','.7z')
-              quant=(table or archive) and bool(re.search(r'quant|abundan|intensit|matrix|protein.?group|report|peptide|phospho|spectronaut|swath|diann',n))
-              mapping=(table or archive) and bool(re.search(r'sdrf|sample|design|metadata|annotation|manifest|mapping|clinical',n))
-              return e or 'none',table,archive,quant,mapping
-          assert classify('proteinGroups.txt')[3]
-          assert classify('experiment_design.tsv')[4]
-          assert not classify('sample.raw')[3]
+          import collections,csv,hashlib,html.parser,io,json,math,os,pathlib,posixpath,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET,zipfile
+          root='https://ftp.pride.ebi.ac.uk/pride/data/archive/2022/03/PXD025836/'
+          pins={
+            '4e6a66b851f1f575de1073f9399201ef277da072b3004a623892c1ea8c53fdeb':'.xlsx',
+            '712db3414dad3b7b6a72a3bfa66d33d5113bb9538d62ca80130d17fb88397ea9':'.xlsx',
+            '50f0d78a0d17b9e2e5a897803a96ca32ea3695687f59b87fff519f503025b56f':'.xlsx',
+            'befd9fbdd0d34bea81d836518399199b158ad285ed1d56078b53638191838e41':'.tsv',
+            'b01eeed0ec6fc4f4799e44c7b4084e649d6eee4f1aca52ac935553ff82108398':'.txt'}
+          r={'task_id':'HCC-BASEL-04','prior_run':46419273800,'prior_artifact':15377788052,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'accession':'PXD025836','scientific_status':'HOLD_SPECIMEN_LINKAGE_AND_QUANTITATIVE_ELIGIBILITY','files':[]}
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def require(ok,msg):
+              if not ok:raise ValueError(msg)
+          def get(url,cap):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'HCC-fixed-public-table-audit'}),timeout=80) as f:
+                  require(urllib.parse.urlsplit(f.geturl()).hostname=='ftp.pride.ebi.ac.uk','host')
+                  require(urllib.parse.unquote(urllib.parse.urlsplit(f.geturl()).path)==urllib.parse.unquote(urllib.parse.urlsplit(url).path),'path')
+                  b=f.read(cap+1)
+              require(0<len(b)<=cap,'byte cap')
+              return b
           class Links(html.parser.HTMLParser):
               def __init__(self):super().__init__();self.href=[]
               def handle_starttag(self,tag,attrs):
-                  if tag=='a':
-                      for k,v in attrs:
-                          if k=='href' and v:self.href.append(v)
-          def directory(url,stage):
-              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'HCC-public-archive-listing'}),timeout=45) as f:
-                  require(urllib.parse.urlsplit(f.geturl()).hostname=='ftp.pride.ebi.ac.uk','unexpected directory host')
-                  require(urllib.parse.urlsplit(f.geturl()).path.rstrip('/')==urllib.parse.urlsplit(url).path.rstrip('/'),'directory redirect')
-                  raw=f.read(8_000_001)
-              require(0<len(raw)<=8_000_000,'listing cap')
-              report['sources'][stage]={'bytes':len(raw),'sha256':hashlib.sha256(raw).hexdigest()}
-              p=Links();p.feed(raw.decode('utf-8'))
-              names=set();dirs=set();root=urllib.parse.urlsplit(url)
-              for link in p.href:
-                  u=urllib.parse.urlsplit(urllib.parse.urljoin(url,link))
-                  if u.hostname!=root.hostname or u.query or u.fragment or not u.path.startswith(root.path):continue
-                  n=urllib.parse.unquote(u.path[len(root.path):])
-                  if not n or n in ('.','..') or '/' in n.rstrip('/') or '\\' in n:continue
-                  (dirs if n.endswith('/') else names).add(n.rstrip('/'))
-              return names,dirs
-          stage='proteomecentral_identity'
+                  if tag=='a':self.href.extend(v for k,v in attrs if k=='href' and v)
+          def names(raw):
+              p=Links();p.feed(raw.decode('utf-8'));out=set()
+              base=urllib.parse.urlsplit(root)
+              for h in p.href:
+                  u=urllib.parse.urlsplit(urllib.parse.urljoin(root,h))
+                  if u.hostname!=base.hostname or u.query or u.fragment or not u.path.startswith(base.path):continue
+                  n=urllib.parse.unquote(u.path[len(base.path):])
+                  if not n or n in ('.','..') or '/' in n or '\\' in n:continue
+                  out.add(n)
+              return out
+          def norm(s):return re.sub(r'[^a-z0-9]','',s.lower())
+          role_aliases={
+              'patient':{'patient','patientid','subject','subjectid','donor','donorid','case','caseid'},
+              'sample':{'sample','sampleid','samplename','specimen','specimenid','source name'.replace(' ',''),'assayname','biologicalreplicate'},
+              'tissue':{'tissue','tissuetype','sampletype','condition','group','disease','organismpart','characteristicsorganismpart','characteristicsdisease'},
+              'raw_file':{'rawfile','rawfilename','datafile','filename','commentdatafile','commenttechnicalreplicate'},
+              'protein':{'protein','proteinid','proteinaccession','proteins','uniprot','uniprotid','majorityproteinids','accession'},
+              'gene':{'gene','geneid','genesymbol','genenames','genename'},
+              'peptide':{'peptide','sequence','modifiedsequence','peptidesequence'},
+              'site':{'phosphosite','site','siteid','position','positionswithinproteins','aminoacid','localizationprob','localizationprobability','phosphorylation'},
+              'quant':{'intensity','abundance','quantity','area','lfqintensity','normalizedintensity','reporterintensity','ratio'},
+              'statistic':{'pvalue','padj','fdr','logfc','log2fc','qvalue','score'}
+          }
+          def role(v):
+              n=norm(v)
+              a=[k for k,s in role_aliases.items() if n in s]
+              if re.match(r'^(?:lfqintensity|intensity|abundance|quantity|normalizedintensity|reporterintensity)\w+',n) and 'quant' not in a:a.append('quant')
+              return a
+          def isnum(v):
+              try:return math.isfinite(float(v))
+              except (ValueError,TypeError):return False
+          def summarize(rows):
+              count=collections.Counter();widths=collections.Counter();headers=[];fixed=collections.Counter()
+              for i,row in enumerate(rows,1):
+                  vals=[(j,str(v).strip()) for j,v in enumerate(row,1) if v is not None and str(v).strip()]
+                  if not vals:continue
+                  count['rows']+=1;count['cells']+=len(vals);count['numeric']+=sum(isnum(v) for _,v in vals);widths[len(vals)]+=1
+                  if i<=15:
+                      h={str(j):role(v) for j,v in vals if role(v)}
+                      if h:headers.append({'row':i,'roles':h})
+                  for g,keys in {'SQLE':{'SQLE','Q14534','ENSG00000104549'},'ACACA':{'ACACA','Q13085','ENSG00000278540'}}.items():
+                      if any(v in keys for _,v in vals):fixed[g]+=1
+              return {'nonempty_rows':count['rows'],'nonempty_cells':count['cells'],'numeric_cells':count['numeric'],'width_counts':dict(widths.most_common(5)),'recognized_headers':headers,'fixed_gene_exact_rows':{g:fixed[g] for g in ('SQLE','ACACA')}}
+          assert role('comment[data file]')==['raw_file']
+          assert role('patient id')==['patient']
+          assert role('P001')==[]
+          assert summarize([['Gene','Intensity'],['SQLE','3']])['fixed_gene_exact_rows']['SQLE']==1
+          ns={'m':'http://schemas.openxmlformats.org/spreadsheetml/2006/main'}
+          rn='{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id'
+          def xlsx(b):
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  require(len(z.infolist())<=2000 and len(set(z.namelist()))==len(z.namelist()) and sum(x.file_size for x in z.infolist())<=200_000_000,'xlsx resource cap')
+                  wb=ET.fromstring(z.read('xl/workbook.xml'))
+                  rels={x.get('Id'):x.get('Target') for x in ET.fromstring(z.read('xl/_rels/workbook.xml.rels')) if x.get('Type','').endswith('/worksheet') and x.get('TargetMode','Internal')=='Internal'}
+                  shared=[]
+                  if 'xl/sharedStrings.xml' in z.namelist():
+                      shared=[''.join(s.itertext()) for s in ET.fromstring(z.read('xl/sharedStrings.xml')).findall('m:si',ns)]
+                  def rows(p):
+                      for row in ET.fromstring(z.read(p)).findall('.//m:sheetData/m:row',ns):
+                          vals={}
+                          for c in row.findall('m:c',ns):
+                              m=re.fullmatch(r'([A-Z]+)\d+',c.get('r',''))
+                              if not m:continue
+                              col=0
+                              for ch in m.group(1):col=26*col+ord(ch)-64
+                              require(col<=16384,'column cap')
+                              v=c.findtext('m:v',default='',namespaces=ns)
+                              if c.get('t')=='s':
+                                  require(v.isdigit() and int(v)<len(shared),'shared string')
+                                  v=shared[int(v)]
+                              elif c.get('t')=='inlineStr':
+                                  p2=c.find('m:is',ns);v=''.join(p2.itertext()) if p2 is not None else ''
+                              vals[col]=v
+                          yield [vals.get(i,'') for i in range(1,max(vals,default=0)+1)]
+                  out=[]
+                  for i,s in enumerate(wb.findall('m:sheets/m:sheet',ns),1):
+                      require(s.get(rn) in rels,'sheet relationship')
+                      p=rels[s.get(rn)]
+                      p=p.lstrip('/') if p.startswith('/') else posixpath.normpath(posixpath.join('xl',p))
+                      require(re.fullmatch(r'xl/worksheets/sheet\d+\.xml',p) is not None,'sheet path')
+                      out.append({'ordinal':i,'sheet_sha256':sha(z.read(p)),**summarize(rows(p))})
+                  require(bool(out),'empty xlsx')
+                  return out
+          def text_table(b,ext):
+              t=b.decode('utf-8-sig')
+              require('\0' not in t,'binary text')
+              if ext=='.tsv' or '\t' in t.partition('\n')[0]:d='\t'
+              elif ',' in t.partition('\n')[0]:d=','
+              else:return {'format':'unstructured_text','lines':len(t.splitlines()),'table_schema_certified':False}
+              csv.field_size_limit(2_000_000)
+              return {'format':'delimited','delimiter':'tab' if d=='\t' else 'comma','summary':summarize(csv.reader(io.StringIO(t),delimiter=d))}
+          stage='listing'
           try:
-              p=get('https://proteomecentral.proteomexchange.org/api/proxi/v0.1/datasets/'+acc,'proteomecentral')
-              def leaves(o):
-                  if isinstance(o,dict):
-                      for k,v in o.items():
-                          if isinstance(v,str):yield k,v
-                          else:yield from leaves(v)
-                  elif isinstance(o,list):
-                      for v in o:yield from leaves(v)
-              kv=list(leaves(p))
-              require(any(v==acc and k.lower() in ('accession','value','identifier','id','pxd','pxid','datasetaccession') for k,v in kv),'structured accession missing')
-              report['publication_doi_in_metadata']=any('10.1038/s41467-022-29960-8' in v.lower() for _,v in kv)
-              report['pride_host_metadata_present']=any('pride' in v.lower() for k,v in kv if k.lower() in ('hostingrepository','repository','name','value','url'))
-              # Exact archive paths are separately published in the ProteomeCentral accession records.
-              root='https://ftp.pride.ebi.ac.uk/pride/data/archive/2022/03/'+acc+'/'
-              expected=urllib.parse.urlsplit(root).path.rstrip('/')
-              report['archive_path_in_proxi']=any(urllib.parse.urlsplit(v).hostname=='ftp.pride.ebi.ac.uk' and urllib.parse.urlsplit(v).path.rstrip('/')==expected for _,v in kv if v.startswith(('ftp://','https://','http://')))
-              stage='archive_root'
-              names,dirs=directory(root,'archive_root')
-              require(bool(names or dirs),'empty or unrecognized listing')
-              # Directory entries are not assumed to be a complete repository manifest.
-              exts=collections.Counter();categories=collections.Counter();candidates=[]
-              for n in sorted(names):
-                  ext,table,archive,quant,mapping=classify(n)
-                  exts[ext]+=1
-                  for k,flag in [('table',table),('archive',archive),('quantitation_name_candidate',quant),('mapping_name_candidate',mapping)]:
-                      categories[k]+=int(flag)
-                  if table or quant or mapping:
-                      candidates.append({'name_sha256':hashlib.sha256(n.encode()).hexdigest(),'extension':ext,'table':table,'quantitation_name_candidate':quant,'mapping_name_candidate':mapping})
-              report.update(root_files=len(names),root_subdirectories=len(dirs),extensions=dict(exts),categories=dict(categories),candidate_records=candidates[:200],candidate_records_truncated=len(candidates)>200,inventory_exhausted=False)
-              report['technical_status']='TECHNICAL_PASS_PUBLIC_ARCHIVE_ROOT'
-          except Exception as e:
-              report.update(technical_status='HOLD_SOURCE_OR_CONTRACT',failed_stage=stage,error_type=type(e).__name__,http_status=getattr(e,'code',None))
-              if isinstance(e,ValueError):report['reason']=str(e)[:100]
-          report['limits']='Official public PROXI and archive root metadata only. Not recursive or complete inventory; no raw spectra or sample rows downloaded, no file names exported, no abundance matrix or specimen mapping claim.'
-          pathlib.Path('hcc-basel-pride-inventory.json').write_text(json.dumps(report,indent=2))
-          print(json.dumps(report,indent=2))
-          if report['technical_status']!='TECHNICAL_PASS_PUBLIC_ARCHIVE_ROOT':raise SystemExit(1)
+              raw=get(root,8_000_000)
+              r['listing_sha256']=sha(raw)
+              r['prior_listing_sha256']='0b5da491bde3a9a1762fc40967217d7a415e469ddc0673fe34d9938cc7c1ab9d'
+              selected={sha(n.encode()):n for n in names(raw) if sha(n.encode()) in pins}
+              require(set(selected)==set(pins),'fixed file set mismatch')
+              r['matched_pins']=len(selected)
+              for pin,ext in pins.items():
+                  item={'name_sha256':pin,'extension':ext}
+                  r['files'].append(item)
+                  try:
+                      n=selected[pin]
+                      require(pathlib.PurePosixPath(n).suffix.lower()==ext,'extension mismatch')
+                      b=get(root+urllib.parse.quote(n,safe=''),40_000_000)
+                      item.update(bytes=len(b),sha256=sha(b),md5=hashlib.md5(b).hexdigest())
+                      item['schema']=xlsx(b) if ext=='.xlsx' else text_table(b,ext)
+                      item['status']='TECHNICAL_PASS_BYTES_AND_SCHEMA'
+                  except Exception as e:item.update(status='HOLD_FILE_OR_SCHEMA',error_type=type(e).__name__,http_status=getattr(e,'code',None))
+              r['files_passed']=sum(x['status']=='TECHNICAL_PASS_BYTES_AND_SCHEMA' for x in r['files'])
+              r['technical_status']='TECHNICAL_PASS_FIXED_TABLE_SCHEMA' if r['files_passed']==len(pins) else 'HOLD_PARTIAL_TABLE_SCHEMA'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE',failed_stage=stage,error_type=type(e).__name__,http_status=getattr(e,'code',None))
+          r['limits']='Fixed filename hashes, public file bytes and lexical aggregate roles only. No original publisher checksum certification, patient IDs, individual values, raw spectra, inferred pairing or biological replication. Per-file 40 MB cap, no formulas executed.'
+          pathlib.Path('hcc-basel-phospho-schema.json').write_text(json.dumps(r,indent=2))
+          print(json.dumps(r,indent=2))
+          if r['technical_status']!='TECHNICAL_PASS_FIXED_TABLE_SCHEMA':raise SystemExit(1)
           PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: hcc-basel-pride-inventory-${{ matrix.accession }}
-          path: hcc-basel-pride-inventory.json
+          name: hcc-basel-phospho-schema
+          path: hcc-basel-phospho-schema.json
           if-no-files-found: error
