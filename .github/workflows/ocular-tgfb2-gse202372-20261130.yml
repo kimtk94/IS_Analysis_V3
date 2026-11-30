@@ -1,0 +1,73 @@
+name: Ocular GSE202372 source and design qualification
+on:
+  push:
+    branches: [research/ocular-tgfb2-gse202372-20261130]
+    paths: ['.github/workflows/ocular-tgfb2-gse202372-20261130.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify official GEO sources without guessing donor IDs
+        run: |
+          python -u - <<'PY'
+          import csv,gzip,hashlib,io,json,pathlib,re,urllib.request
+          out=pathlib.Path("evidence");out.mkdir(exist_ok=True)
+          r={"accession":"GSE202372","pmid":"35689009","scientific_status":"HOLD_EXACT_DONOR_AND_EXPRESSION_VALIDATION","technical_status":"HOLD","files":{}}
+          def need(b,msg):
+              if not b: raise ValueError(msg)
+          def fetch(name,url,cap):
+              with urllib.request.urlopen(url,timeout=45) as f:
+                  raw=f.read(cap+1)
+              need(0<len(raw)<=cap,"download size "+name)
+              need(raw[:2]==b"\x1f\x8b","not gzip "+name)
+              with gzip.GzipFile(fileobj=io.BytesIO(raw)) as g:
+                  plain=g.read(20_000_001)
+              need(len(plain)<=20_000_000,"decompression cap")
+              r["files"][name]={"url":url,"sha256":hashlib.sha256(raw).hexdigest(),"compressed_bytes":len(raw),"decompressed_bytes":len(plain)}
+              return plain.decode("utf-8-sig")
+          base="https://ftp.ncbi.nlm.nih.gov/geo/series/GSE202nnn/GSE202372/"
+          try:
+              soft=fetch("family_soft",base+"soft/GSE202372_family.soft.gz",5_000_000)
+              need("!Series_geo_accession = GSE202372" in soft,"series identity")
+              samples={}
+              for block in re.split(r"(?m)^\^SAMPLE = ",soft)[1:]:
+                  gsm=block.splitlines()[0].strip()
+                  titles=re.findall(r"(?m)^!Sample_title = (.*)$",block)
+                  need(len(titles)==1 and gsm not in samples,"sample title cardinality")
+                  samples[gsm]=titles[0].strip()
+              expected={f"GSM{6112147+i}":("CK_Control" if i%2==0 else "TK_Treated")+";"+chr(65+i//2) for i in range(10)}
+              need(samples==expected,"GEO sample contract mismatch")
+              r["sample_titles"]=samples
+              r["matched_label_pairs"]=5
+              for suffix in ("Sample_mapping","Call_rates","Differentially_Expressed_Gene_list"):
+                  name="GSE202372_"+suffix+".txt.gz"
+                  plain=fetch(suffix,base+"suppl/"+name,2_000_000)
+                  rows=[line for line in plain.splitlines() if line.strip()]
+                  need(len(rows)>1,"empty table "+suffix)
+                  delimiter="\t" if "\t" in rows[0] else ("," if "," in rows[0] else ";")
+                  parsed=list(csv.reader(rows,delimiter=delimiter))
+                  r["files"][suffix].update({"header":parsed[0],"nonempty_lines":len(rows),"row_widths":sorted(set(map(len,parsed)))})
+                  if suffix!="Differentially_Expressed_Gene_list":
+                      r["files"][suffix]["table_preview"]=parsed[:15]
+              r["technical_status"]="TECHNICAL_PASS_SOURCE_TABLES_AND_FIXED_SAMPLE_LABELS"
+              r["limits"]="Five matched labels are not certified unique donors. Published differential expression table is not a sample-level count matrix. No new DEG, paired test, specificity, or cross-study independence claim."
+          except Exception as e:
+              r["error"]=str(e);raise
+          finally:
+              (out/"report.json").write_text(json.dumps(r,indent=2)+"\n")
+              print(json.dumps(r,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ocular-gse202372-source-qualification
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
