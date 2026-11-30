@@ -1,0 +1,90 @@
+name: IS G0014 fixed two lead score sensitivity
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/is-g0014-fixed-two-lead-score-sensitivity.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install numpy==2.2.6
+      - name: Retrieve existing regional GWAS and signed LD artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api repos/kimtk94/IS_Analysis_V3/actions/artifacts/15319398363/zip > ld.zip || exit 1
+          gh api repos/kimtk94/IS_Analysis_V3/actions/artifacts/14998202102/zip > gwas.zip || exit 1
+          gh api repos/kimtk94/IS_Analysis_V3/actions/artifacts/15319754320/zip > gate.zip || exit 1
+      - name: Conditional Gaussian score sensitivity, not conditional association
+        run: |
+          python - <<'PY'
+          import csv,hashlib,io,json,math,zipfile
+          from pathlib import Path
+          import numpy as np
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          pins={'ld':(15319398363,'32e50f457f14c8bf8f799c06938d31c56bc0ce2f0378a9d0a41b91452e1d10af'),'gwas':(14998202102,'6553d594e883a5edc57a8533ff8e6b37432b3df8d6227e7838d22afd90874226'),'gate':(15319754320,'de34ba7233b32954d7dc9fba6d79889489a72a0bf090b0371879ef760f6df553')}
+          def openzip(k):
+              p=Path(k+'.zip');assert p.stat().st_size<20000000 and sha(p.read_bytes())==pins[k][1]
+              z=zipfile.ZipFile(p);assert sum(x.file_size for x in z.infolist())<30000000
+              return z
+          with openzip('gate') as z:
+              members=[i for i in z.namelist() if i.endswith('.json')]
+              assert len(members)==1
+              gate=json.loads(z.read(members[0]))
+          assert gate['status']=='CROSS_ARTIFACT_ROW_PARITY_VERIFIED' and gate['fine_mapping_readiness']=='HOLD_GWAS_LD_MATCH_AND_PER_SNP_INFORMATION'
+          with openzip('ld') as z:
+              order=z.read('variant-order.tsv');raw=z.read('signed-dosage-ld.npz');prior=json.loads(z.read('signed-ld-audit.json'))
+          assert prior['status']=='REFERENCE_SIGNED_LD_MATRIX_QC_PASS'
+          assert sha(order)==prior['order_sha256']=='2c751f88bede1645891eb97e7e9b55f074a1a0278ace106080e3c4937b00a0df'
+          assert sha(raw)==prior['matrix_file_sha256']=='0acc745c79ece590e9277a1770fc0fc78d5718b96ebbd3f9b5d831e554c8ec0a'
+          with openzip('gwas') as z:g=json.loads(z.read('las-region.json'))
+          assert g['status']=='DESCRIPTIVE_POST_READOUT_LAS_REGION' and g['region']=='10:35333363-36333363'
+          order=list(csv.DictReader(io.StringIO(order.decode()),delimiter='\t'))
+          ids=[x['rsid'] for x in order];assert len(ids)==len(set(ids))==1094
+          rows={x['rsid']:x for x in g['rows']};assert len(rows)==1099
+          for x in order:
+              v=rows[x['rsid']];assert int(x['GRCh38_pos'])==int(v['pos']) and x['effect_allele']==v['effect_allele'] and x['other_allele']==v['other_allele']
+          leads=['rs2767060','rs994544']; i,j=[ids.index(x) for x in leads]
+          assert rows[leads[0]]['effect_allele']=='T' and rows[leads[0]]['other_allele']=='C'
+          def resid(za,zb,r):
+              assert abs(r)<1
+              return (za-r*zb)/math.sqrt(1-r*r)
+          # Independent precision identity for both directions on a synthetic matrix.
+          toy=np.array([[1.,.3],[.3,1.]]);v=np.array([2.,-1.]);p=np.linalg.inv(toy)
+          assert np.allclose((p@v)/np.sqrt(np.diag(p)),[resid(v[0],v[1],.3),resid(v[1],v[0],.3)],atol=1e-12)
+          result=[]
+          with np.load(io.BytesIO(raw),allow_pickle=False) as mat:
+              for pop in ('EAS','EUR'):
+                  R=mat[pop];assert R.shape==(1094,1094) and np.isfinite(R).all() and np.max(np.abs(R-R.T))<1e-12 and np.max(np.abs(np.diag(R)-1))<1e-10
+                  r=float(R[i,j]);assert abs(r)<1
+                  z=[rows[x][pop+'_beta']/rows[x][pop+'_se'] for x in leads];assert all(math.isfinite(x) for x in z)
+                  for offset in (-.10,-.05,0.,.05,.10):
+                      rho=r+offset
+                      assert abs(rho)<1
+                      for a,b in ((0,1),(1,0)):
+                          v=rows[leads[a]];u=rows[leads[b]]
+                          result.append({'ancestry':pop,'target':leads[a],'condition_on':leads[b],'target_ea':v['effect_allele'],'condition_ea':u['effect_allele'],'marginal_beta':v[pop+'_beta'],'marginal_se':v[pop+'_se'],'marginal_z':z[a],'conditioning_z':z[b],'reference_signed_r':r,'reference_r2':r*r,'hypothetical_r_offset':offset,'scenario_r':rho,'conditional_gaussian_score':resid(z[a],z[b],rho),'association_inference':'HOLD'})
+          assert len(result)==20
+          with Path('two_lead_score_sensitivity.tsv').open('w',newline='') as f:
+              w=csv.DictWriter(f,fieldnames=list(result[0]),delimiter='\t');w.writeheader();w.writerows(result)
+          out={'status':'REFERENCE_CONDITIONAL_SCORE_SENSITIVITY','scientific_validation':False,'fine_mapping_readiness':gate['fine_mapping_readiness'],'fixed_leads':leads,'fixed_gwas_family':192,'regional_order_count':1094,'rows':result,'source_artifacts':pins,'output_sha256':sha(Path('two_lead_score_sensitivity.tsv').read_bytes()),'limits':['Conditional Gaussian score assumes common standardized score covariance equal to scenario LD. GWAS-matched LD and per-SNP information unestablished.','Offsets are hypothetical perturbations, not confidence bounds. No calibrated conditional p-value, conditional beta, causal independence, COJO, PIP or credible set claim.','Discovery-selected fixed pair; same-release exploratory diagnostic; no new hypothesis test or change to 192 contrasts.']}
+          Path('audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: is-g0014-fixed-two-lead-score-sensitivity
+          path: |
+            audit.json
+            two_lead_score_sensitivity.tsv
+          if-no-files-found: error
