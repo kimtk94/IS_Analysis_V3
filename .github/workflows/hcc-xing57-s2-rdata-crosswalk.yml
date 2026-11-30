@@ -1,0 +1,363 @@
+name: HCC Xing57 S2 RData exact crosswalk audit
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/hcc-xing57-s2-rdata-crosswalk.yml'
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install pinned data-only readers
+        run: python -m pip install openpyxl==3.1.5 et-xmlfile==2.0.0 rdata==1.1.0 numpy==2.2.6 pandas==2.2.3 xarray==2025.1.2
+      - name: Audit exact source-bound crosswalk
+        shell: bash
+        run: |
+          python -u - <<'PY'
+          import hashlib,io,json,re,stat,urllib.request,urllib.parse,zipfile,xml.etree.ElementTree as ET,gzip,tempfile,math,time,urllib.error,http.client
+          from pathlib import Path,PurePosixPath
+          from collections import Counter
+          import openpyxl,numpy as np,rdata
+          from rdata.parser import RObjectType as T
+          def check_url(u):
+              p=urllib.parse.urlsplit(u)
+              if p.scheme!='https' or p.hostname not in {'www.ebi.ac.uk','europepmc.org','www.europepmc.org','pmc.ncbi.nlm.nih.gov','ftp.ebi.ac.uk','zenodo.org'} or p.username or p.password:
+                  raise ValueError('unexpected_host')
+          class Redirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  check_url(newurl)
+                  return super().redirect_request(req,fp,code,msg,headers,newurl)
+          opener=urllib.request.build_opener(Redirect())
+          def retry_delay(code,attempt,retry_after=None):
+              if code not in (408,429,500,502,503,504) or attempt>=3:
+                  return None
+              if retry_after is not None:
+                  if not re.fullmatch(r'[0-9]{1,6}',retry_after):
+                      return None
+                  delay=int(retry_after)
+                  return delay if delay<=60 else None
+              return (5,15)[attempt-1]
+          def fetch(u,cap):
+              check_url(u)
+              label=report['stage']
+              for attempt in range(1,4):
+                  try:
+                      with opener.open(urllib.request.Request(u,headers={'User-Agent':'HCC-public-supplement-audit/1.0','Accept-Encoding':'identity'},),timeout=120) as r:
+                          b=r.read(cap+1)
+                      if not b or len(b)>cap:
+                          raise ValueError('source_size_cap')
+                      report.setdefault('transfer_log',[]).append({'stage':label,'attempt':attempt,'bytes':len(b),'status':'success'})
+                      return b
+                  except urllib.error.HTTPError as e:
+                      delay=retry_delay(e.code,attempt,e.headers.get('Retry-After') if e.headers else None)
+                      report.setdefault('transfer_log',[]).append({'stage':label,'attempt':attempt,'http_status':e.code,'retry_delay_seconds':delay})
+                      e.close()
+                      if delay is None: raise
+                  except (urllib.error.URLError,TimeoutError,ConnectionResetError,http.client.IncompleteRead) as e:
+                      delay=(5,15)[attempt-1] if attempt<3 else None
+                      report.setdefault('transfer_log',[]).append({'stage':label,'attempt':attempt,'transport_error':type(e).__name__,'retry_delay_seconds':delay})
+                      if delay is None: raise
+                  time.sleep(delay)
+          def safe_members(z,cap):
+              seen=set()
+              total=0
+              for x in z.infolist():
+                  p=PurePosixPath(x.filename)
+                  if p.is_absolute() or '..' in p.parts or '\\' in x.filename or re.match(r'^[A-Za-z]:',x.filename) or x.filename in seen or x.flag_bits&1 or stat.S_ISLNK(x.external_attr>>16):
+                      raise ValueError('unsafe_member')
+                  seen.add(x.filename)
+                  total+=x.file_size
+                  if total>cap or len(seen)>20000:
+                      raise ValueError('zip_cap')
+              return [x for x in z.infolist() if not x.is_dir()]
+          def digest(b):
+              return hashlib.sha256(b).hexdigest()
+          def locate(xml):
+              root=ET.fromstring(xml)
+              ids={}
+              for x in root.findall('./front/article-meta/article-id'):
+                  ids.setdefault(x.get('pub-id-type',''),set()).add(''.join(x.itertext()).strip())
+              if {v.lower() for v in ids.get('doi',set())}!={'10.1016/j.xcrm.2023.101315'} or {v.upper().removeprefix('PMC') for v in ids.get('pmc',set())|ids.get('pmcid',set())}!={'10783603'}:
+                  raise ValueError('article_identity')
+              out={}
+              for x in root.iter():
+                  for k,v in x.attrib.items():
+                      if k.rsplit('}',1)[-1]!='href':
+                          continue
+                      name=PurePosixPath(v).name
+                      for i in (2,3):
+                          if re.fullmatch(r'(?:[^/]+-)?mmc'+str(i)+r'\.xlsx',name,re.I):
+                              out.setdefault(i,set()).add(name)
+              if set(out)!={2,3} or any(len(v)!=1 for v in out.values()):
+                  raise ValueError('supplement_link_ambiguity')
+              return {i:next(iter(v)) for i,v in out.items()}
+          def physical_bounds(z, path):
+              from openpyxl.utils.cell import coordinate_from_string,column_index_from_string
+              ns='{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'
+              count=0; populated=0; lastrow=0; lastcol=0
+              with z.open(path) as stream:
+                  for event,el in ET.iterparse(stream,events=('end',)):
+                      if el.tag==ns+'c':
+                          count+=1
+                          if count>8_000_000:
+                              raise ValueError('physical_cell_cap')
+                          content=any(ch.tag in (ns+'v',ns+'is',ns+'f') for ch in el)
+                          if content:
+                              col,row=coordinate_from_string(el.attrib['r'])
+                              col=column_index_from_string(col)
+                              populated+=1;lastrow=max(lastrow,row);lastcol=max(lastcol,col)
+                          el.clear()
+                      elif el.tag==ns+'row':
+                          el.clear()
+              if lastrow>200000 or lastcol>12000 or lastrow*lastcol>8_000_000:
+                  raise ValueError('populated_rectangle_cap')
+              return {'physical_cells':count,'content_cells':populated,'last_content_row':lastrow,'last_content_column':lastcol}
+          
+          def deref(x):
+              for _ in range(16):
+                  if x is None or x.info.type!=T.REF:
+                      return x
+                  x=x.referenced_object
+              raise ValueError('reference_depth')
+          def symbol(x):
+              x=deref(x)
+              if x is not None and x.info.type==T.SYM:
+                  y=deref(x.value)
+                  if y is not None and y.info.type==T.CHAR and isinstance(y.value,bytes):
+                      return y.value
+              return b''
+          def pairs(x):
+              seen=set()
+              while x is not None:
+                  x=deref(x)
+                  if x is None or x.info.type in (T.NIL,T.NILVALUE):
+                      break
+                  if x.info.type!=T.LIST or id(x) in seen or len(seen)>=100000:
+                      raise ValueError('unexpected_pairlist')
+                  seen.add(id(x))
+                  a,b=x.value
+                  yield symbol(x.tag),deref(a)
+                  x=b
+          def string_values(x):
+              x=deref(x)
+              if x is None or x.info.type!=T.STR:
+                  return None
+              out=[]
+              for q in x.value:
+                  v=deref(q)
+                  out.append(v.value if v is not None and v.info.type==T.CHAR and isinstance(v.value,bytes) else None)
+              return out
+          
+          report={'status':'HOLD','stage':'fixtures','prior_runs':[46455999370,46454327841,46458234659,46459145731,46459480444],'limits':'Exact source-bound labels only. No patient identifiers, row labels, clinical or individual measurements exported. No inferred tissue/patient crosswalk or RNA access.'}
+          def require(ok,reason):
+              if not ok: raise ValueError(reason)
+          def key(v):
+              return v if isinstance(v,str) and v and not v.startswith('=') else None
+          def exact_index(values):
+              out={}
+              for i,v in enumerate(values):
+                  k=key(v)
+                  if k is not None: out.setdefault(k,[]).append(i)
+              return out
+          def overlap(a,b):
+              return len(set(a)&set(b))
+          def compare(x,y):
+              x=np.asarray(x,dtype=float);y=np.asarray(y,dtype=float)
+              xf=np.isfinite(x);yf=np.isfinite(y);both=xf&yf
+              return {'cells':int(x.size),'both_finite':int(both.sum()),'both_nan':int((np.isnan(x)&np.isnan(y)).sum()),'finite_mask_disagreement':int((xf!=yf).sum()),'exact_finite_matches':int((x[both]==y[both]).sum()),'close_finite_matches_rtol_1e_8_atol_1e_10':int(np.isclose(x[both],y[both],rtol=1e-8,atol=1e-10).sum()),'infinite_cells':int((np.isinf(x)|np.isinf(y)).sum())}
+          def discrepancy_profile(x,y):
+              x=np.asarray(x,dtype=float);y=np.asarray(y,dtype=float)
+              both=np.isfinite(x)&np.isfinite(y)
+              a=x[both];b=y[both]
+              if a.size==0: return {'finite_pairs':0}
+              d=np.abs(a-b)
+              unequal=d[d>0]
+              return {'finite_pairs':int(a.size),'exact_matches':int((d==0).sum()),'s2_greater':int((a>b).sum()),'rdata_greater':int((a<b).sum()),'absolute_delta_bins':{'zero':int((d==0).sum()),'gt0_le1e-8':int(((d>0)&(d<=1e-8)).sum()),'gt1e-8_le1e-6':int(((d>1e-8)&(d<=1e-6)).sum()),'gt1e-6_le1e-4':int(((d>1e-6)&(d<=1e-4)).sum()),'gt1e-4_le1e-2':int(((d>1e-4)&(d<=1e-2)).sum()),'gt1e-2':int((d>1e-2).sum())},'round_both_equal_counts':{str(p):int((np.round(a,p)==np.round(b,p)).sum()) for p in (2,4,6,8,10)},'nonzero_absolute_delta_quantiles':([float(v) for v in np.quantile(unequal,[0.25,0.5,0.75,0.95])] if unequal.size else [])}
+          def axis_classes(x,y,axis):
+              both=np.isfinite(x)&np.isfinite(y)
+              n=both.sum(axis=axis)
+              exact=(both&(x==y)).sum(axis=axis)
+              near=(both&np.isclose(x,y,rtol=1e-8,atol=1e-10)).sum(axis=axis)
+              return {'no_finite':int((n==0).sum()),'all_exact':int(((n>0)&(exact==n)).sum()),'all_close_not_all_exact':int(((n>0)&(near==n)&(exact<n)).sum()),'some_outside_tolerance':int(((n>0)&(near<n)).sum())}
+          def role(v):
+              if not isinstance(v,str): return ''
+              return re.sub(r'[^a-z0-9]','',v.lower())
+          def workbook_bytes(raw,targets,i,sha):
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  ms=[m for m in safe_members(z,450_000_000) if PurePosixPath(m.filename).name==targets[i]]
+                  require(len(ms)==1 and ms[0].file_size<=30_000_000,'workbook_member')
+                  b=z.read(ms[0])
+              require(digest(b)==sha,'workbook_sha256')
+              return b
+          def s1_roles(b):
+              w=openpyxl.load_workbook(io.BytesIO(b),read_only=True,data_only=False,keep_links=False)
+              roles={'patient','patientid','sample','sampleid','specimen','specimenid','tissue','tissuetype','condition','tumor','normal','nontumor','proteomicsid','rnaid'}
+              out=[]
+              for i,s in enumerate(w.worksheets,1):
+                  require(i<=4 and s.max_column<=33 and s.max_row<=163,'s1_schema')
+                  for j,row in enumerate(s.iter_rows(max_row=min(12,s.max_row),values_only=True),1):
+                      hit=[role(v) for v in row if role(v) in roles]
+                      if hit: out.append({'sheet':i,'row':j,'roles':sorted(set(hit)),'role_count':len(hit)})
+              w.close()
+              return out
+          try:
+              assert overlap(exact_index(['A','B','B']),{'B':0,'C':1})==1
+              assert exact_index(['A','A'])['A']==[0,1]
+              assert key('=1+1') is None and key(123) is None
+              assert compare([1,np.nan,2],[1,np.nan,3])['exact_finite_matches']==1
+              assert compare([1,np.nan],[1,2])['finite_mask_disagreement']==1
+              assert len(set(['A','B'])-set(['A','C']))==1
+              assert compare([1,np.nan],[1,np.nan])['both_nan']==1
+              assert compare([1,np.inf],[1,np.inf])['infinite_cells']==1
+              assert compare([1,2],[1,2.0000000001])['exact_finite_matches']==1
+              assert retry_delay(503,1)==5 and retry_delay(503,2)==15 and retry_delay(503,3) is None
+              assert retry_delay(404,1) is None and retry_delay(403,1) is None
+              assert retry_delay(429,1,'30')==30 and retry_delay(429,1,'120') is None
+              assert retry_delay(503,1,'Tue, 01 Dec 2026 00:00:00 GMT') is None
+              assert discrepancy_profile([1,2,np.nan],[1,2.001,np.nan])['absolute_delta_bins']['gt1e-4_le1e-2']==1
+              assert discrepancy_profile([1,np.nan],[1,2])['finite_pairs']==1
+              assert discrepancy_profile([np.nan],[np.nan])=={'finite_pairs':0}
+              assert axis_classes(np.array([[1.,2.],[np.nan,3.]]),np.array([[1.,2.],[np.nan,4.]]),0)=={'no_finite':0,'all_exact':1,'all_close_not_all_exact':0,'some_outside_tolerance':1}
+              report['synthetic_checks']=17
+              report['stage']='publisher_article_xml'
+              base='https://www.ebi.ac.uk/europepmc/webservices/rest/PMC10783603/'
+              xml=fetch(base+'fullTextXML',4_000_000)
+              require(digest(xml)=='785b1fe7c2a2eef8345637833a42c2102e3b744bb2c14d87411e317561fb9aaa','article_drift')
+              targets=locate(xml)
+              report['stage']='publisher_supplement_bundle'
+              raw=fetch(base+'supplementaryFiles',180_000_000)
+              report['stage']='publisher_workbook_identity'
+              s1=workbook_bytes(raw,targets,2,'38e409ee57eae5621176bfd6a5538c1ff94751725f550f5472997b4cca08826b')
+              s2=workbook_bytes(raw,targets,3,'7da732a933eba7a84936b8033d37564fd27125e29d059f9d7e306cf456965e17')
+              del raw
+              report['s1_sha256']=digest(s1);report['s2_sha256']=digest(s2)
+              report['s1_explicit_role_headers']=s1_roles(s1)
+              report['stage']='author_archive'
+              report['stage']='zenodo_metadata'
+              metadata=fetch('https://zenodo.org/api/records/10053446',4_000_000)
+              require(digest(metadata)=='4fc87055932e6744314e6d86d5d88ca0259a0a9800bb52bb800147c551fa2c4d','zenodo_metadata_drift')
+              d=json.loads(metadata);require(str(d['id'])=='10053446' and len(d['files'])==1,'record_contract')
+              f=d['files'][0];require(f['size']==190115758 and re.fullmatch(r'md5:[a-fA-F0-9]{32}',f['checksum']),'archive_contract')
+              url=f['links']['self'];require(urllib.parse.urlsplit(url).hostname=='zenodo.org','archive_host')
+              report['stage']='zenodo_archive_transfer'
+              raw=fetch(url,190115758)
+              require(len(raw)==190115758 and hashlib.md5(raw).hexdigest()==f['checksum'][4:].lower() and digest(raw)=='05f1e1851f35c3c620a52a06b733764803aeb4097fe7b818d42922f1409c422d','archive_integrity')
+              report['archive_sha256']=digest(raw)
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  ms=[m for m in safe_members(z,2_000_000_000) if digest(m.filename.encode())=='0d0a444d672e92983d42d60d0dca99a11c04653eea25071e0d2dc0ad2050f45d']
+                  require(len(ms)==1 and ms[0].file_size<=120_000_000,'workspace_member')
+                  with tempfile.TemporaryDirectory() as td:
+                      p=Path(td)/'data.rda';h=hashlib.sha256();n=0
+                      with z.open(ms[0]) as a,gzip.GzipFile(fileobj=a) as b,p.open('wb') as o:
+                          while True:
+                              q=b.read(1024*1024)
+                              if not q: break
+                              n+=len(q);require(n<=600_000_000,'workspace_cap');h.update(q);o.write(q)
+                      require(h.hexdigest()=='ccaa9c94d5782094072c80cc6e0a72815393da86f131255f33653e56582c550b','workspace_drift')
+                      report['workspace_sha256']=h.hexdigest()
+                      data=rdata.parser.parse_file(p,expand_altrep=False)
+              del raw
+              report['stage']='exact_labels'
+              objs=[x for name,x in pairs(data.object) if digest(name)=='162d676254b4130a169933854fff18eacaa656bff7944082d8a71d528d0ea979']
+              require(len(objs)==1,'object_identity')
+              obj=objs[0];attrs=dict(pairs(obj.attributes));rn=string_values(attrs.get(b'row.names'));cn=string_values(attrs.get(b'names'))
+              require(rn is not None and cn is not None and len(rn)==6512 and len(cn)==304 and None not in rn and None not in cn,'rdata_schema')
+              rr=[v.decode('utf-8',errors='strict') for v in rn];cc=[v.decode('utf-8',errors='strict') for v in cn]
+              require(len(set(rr))==6512 and len(set(cc))==304,'rdata_duplicate')
+              cols=[deref(q) for q in obj.value]
+              require(len(cols)==304 and all(q.info.type==T.REAL and len(q.value)==6512 for q in cols),'rdata_numeric_schema')
+              w=openpyxl.load_workbook(io.BytesIO(s2),read_only=True,data_only=False,keep_links=False)
+              require(len(w.worksheets)==5,'s2_sheet_count')
+              ws=w.worksheets[1];require(digest(ws.title.encode())=='72bbfc2394c9f873e1f893c2fe158b7dde8c9641f5f8cdb8957bcf0377be1fc5','s2_sheet_identity')
+              with zipfile.ZipFile(io.BytesIO(s2)) as z: bounds=physical_bounds(z,ws._worksheet_path)
+              require(bounds['last_content_row']==6514 and bounds['last_content_column']==307,'s2_bounds')
+              ws.reset_dimensions()
+              rows=list(ws.iter_rows(min_row=1,min_col=1,max_row=6514,max_col=307,values_only=True))
+              w.close()
+              # Fixed two documented header rows; no trimming, suffix stripping or fuzzy matching.
+              header_candidates=[]
+              for j in (0,1):
+                  idx=exact_index(rows[j])
+                  header_candidates.append({'row':j+1,'exact_overlap':overlap(idx,cc),'duplicated_matching_labels':sum(len(idx[k])>1 for k in set(idx)&set(cc))})
+              rolecols=[i for i,v in enumerate(rows[1]) if role(v)=='uniprotid']
+              require(len(rolecols)==1,'uniprot_column_ambiguous')
+              ri=exact_index([r[rolecols[0]] for r in rows[2:]])
+              report['header_candidates']=header_candidates
+              report['row_exact_overlap']=overlap(ri,rr)
+              report['duplicate_matching_row_labels']=sum(len(ri[k])>1 for k in set(ri)&set(rr))
+              good=[x['row'] for x in header_candidates if x['exact_overlap']==304 and x['duplicated_matching_labels']==0]
+              # Preserve original full-bijection gate; a subset is a separate technical diagnostic.
+              rset=set(rr); sset=set(ri)
+              matched=[(i,r) for i,r in enumerate(rr) if r in ri and len(ri[r])==1]
+              report['rdata_only_unique_labels']=len(rset-sset)
+              report['s2_only_unique_labels']=len(sset-rset)
+              report['s2_missing_or_nontext_key_rows']=sum(key(r[rolecols[0]]) is None for r in rows[2:])
+              report['s2_duplicate_key_count']=sum(len(v)>1 for v in ri.values())
+              def label_classes(keys):
+                  return dict(Counter('blank' if not k.strip() else 'surrounding_whitespace' if k!=k.strip() else 'contains_semicolon' if ';' in k else 'contains_pipe' if '|' in k else 'contains_dash' if '-' in k else 'other' for k in keys))
+              report['unmatched_label_format_counts']={'rdata':label_classes(rset-sset),'s2':label_classes(sset-rset)}
+              report['full_matrix_equivalence']='HOLD_NO_FULL_BIJECTION'
+              report['exact_subset_comparison']='NOT_RUN'
+              report['fixed_accessions_exact_subset']={k:k in rset and k in ri and len(ri[k])==1 for k in ('Q14534','Q13085')}
+              if len(good)==1 and len(matched) in (6506,6512) and report['duplicate_matching_row_labels']==0:
+                  idx=exact_index(rows[good[0]-1])
+                  require(len(matched)==len(set(k for _,k in matched)),'subset_duplicate')
+                  xv=[];yv=[];other=0
+                  for j,c in enumerate(cc):
+                      for i,r in matched:
+                          v=rows[ri[r][0]+2][idx[c][0]]
+                          if v is None: v=float('nan')
+                          elif not isinstance(v,(float,int)) or isinstance(v,bool):
+                              other+=1;continue
+                          xv.append(v);yv.append(cols[j].value[i])
+                  report['subset_rows']=len(matched)
+                  report['subset_columns']=len(cc)
+                  report['subset_expected_cells']=len(matched)*len(cc)
+                  report['non_numeric_nonblank_cells']=other
+                  if other==0:
+                      require(len(xv)==report['subset_expected_cells'],'subset_cell_count')
+                      result=compare(xv,yv)
+                      report['exact_subset_comparison']=result
+                      # Require the prior observed exact aggregate before a distinct discrepancy audit.
+                      require(len(matched)==6506 and len(cc)==304 and result=={'cells':1977824,'both_finite':1310194,'both_nan':667630,'finite_mask_disagreement':0,'exact_finite_matches':858260,'close_finite_matches_rtol_1e_8_atol_1e_10':884598,'infinite_cells':0},'prior_aggregate_drift')
+                      a=np.asarray(xv,dtype=float).reshape(304,6506)
+                      b=np.asarray(yv,dtype=float).reshape(304,6506)
+                      report['discrepancy_profile']=discrepancy_profile(a,b)
+                      report['axis_discrepancy_counts']={'protein_rows':axis_classes(a,b,0),'specimen_columns':axis_classes(a,b,1)}
+                      rowpos={k:j for j,(_,k) in enumerate(matched)}
+                      report['fixed_accession_discrepancy']={k:discrepancy_profile(a[:,rowpos[k]],b[:,rowpos[k]]) for k in ('Q14534','Q13085') if k in rowpos}
+                      report['interpretation']='Diagnostic rounding comparison only; no transformation, scale certification, tissue assignment or biological inference.'
+                      complete_agreement=(result['both_finite']+result['both_nan']==result['cells'] and result['exact_finite_matches']==result['both_finite'] and result['infinite_cells']==0)
+                      report['exact_subset_value_identity']='PASS' if complete_agreement else 'HOLD_VALUE_DIFFERENCES'
+                      if len(matched)==6512 and len(sset)==6512:
+                          report['full_matrix_equivalence']='PASS_EXACT_LABEL_AND_VALUE_IDENTITY' if complete_agreement else 'HOLD_VALUE_DIFFERENCES'
+                  else: report['exact_subset_comparison']='HOLD_NONNUMERIC_NONBLANK'
+              report['tissue_patient_pairing']='UNKNOWN_NOT_CERTIFIED'
+              report['rna_protein_pairing']='UNKNOWN_NOT_CERTIFIED'
+              report['scale']='UNKNOWN_NO_TRANSFORMATION_INFERRED'
+              report['stage']='complete';report['technical_audit']='PASS'
+          except Exception as e:
+              report['error_type']=type(e).__name__
+              allowed={'article_drift','workbook_member','workbook_sha256','s1_schema','zenodo_metadata_drift','record_contract','archive_contract','archive_host','archive_integrity','workspace_member','workspace_cap','workspace_drift','object_identity','rdata_schema','rdata_duplicate','rdata_numeric_schema','s2_sheet_count','s2_sheet_identity','s2_bounds','uniprot_column_ambiguous','unexpected_host','source_size_cap','unsafe_member','zip_cap','article_identity','supplement_link_ambiguity','physical_cell_cap','populated_rectangle_cap','subset_duplicate','subset_cell_count','prior_aggregate_drift'}
+              report['reason']=str(e) if str(e) in allowed else 'unclassified'
+          finally:
+              Path('hcc-xing57-crosswalk.json').write_text(json.dumps(report,indent=2,sort_keys=True))
+              print(json.dumps(report,indent=2,sort_keys=True))
+          if report['stage']!='complete': raise SystemExit(1)
+          PY
+      - name: Upload aggregate audit
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hcc-xing57-crosswalk
+          path: hcc-xing57-crosswalk.json
+          if-no-files-found: error
+          retention-days: 30
