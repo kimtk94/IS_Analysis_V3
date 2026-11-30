@@ -1,0 +1,103 @@
+name: Oral GSE198315 fixed first pair processed matrix prefix audit
+on:
+  push:
+    branches: [research/oral-gse198315-cell-labels-20261130]
+    paths: ['.github/workflows/oral-gse198315-pair-prefix.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Validate first fixed paired sample source headers and barcode namespaces
+        run: |
+          python -u - <<'PY'
+          import urllib.request,hashlib,gzip,io,zlib,csv,collections,re,json,pathlib
+          out=pathlib.Path("evidence");out.mkdir(exist_ok=True)
+          r={"accession":"GSE198315","technical_status":"HOLD","scientific_status":"HOLD_INDEPENDENT_CELL_ANNOTATION_AND_EXPRESSION","samples":{}}
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          def pinned(url,sha,cap):
+              with urllib.request.urlopen(url,timeout=60) as f:b=f.read(cap+1)
+              need(len(b)<=cap and hashlib.sha256(b).hexdigest()==sha,"source pin")
+              return gzip.decompress(b).decode("utf-8-sig")
+          base="https://ftp.ncbi.nlm.nih.gov/geo/series/GSE198nnn/GSE198315/"
+          try:
+              mat=pinned(base+"matrix/GSE198315_series_matrix.txt.gz","0c1fc954d1abc4d942a2e1facb8dc0c32f8bfbc5268db377d0b51e6ce1086339",4_000_000)
+              lines=[next(csv.reader([x],delimiter="\t")) for x in mat.splitlines() if x.startswith("!Sample_")]
+              ids=next(x[1:] for x in lines if x[0]=="!Sample_geo_accession")
+              titles=next(x[1:] for x in lines if x[0]=="!Sample_title")
+              need(len(ids)==len(titles)==36 and len(set(ids))==36,"36 fixed GSM")
+              samples=dict(zip(ids,titles))
+              bars=pinned(base+"suppl/GSE198315_barcodes.tsv.gz","1ee3b0f85f983524b1b4d49fe04032f212029ecde0038ec96ffd4dfc441cdf44",4_000_000).splitlines()
+              need(len(bars)==len(set(bars))==268131,"global barcodes")
+              features=[x.split("\t") for x in pinned(base+"suppl/GSE198315_features.tsv.gz","45a4916fa87ab8dbc06499836f1b1a19f141c3e8877542018dde32706354801c",4_000_000).splitlines() if x.strip()]
+              need(len(features)==33694 and all(len(x)==3 for x in features),"global feature contract")
+              r["feature_anchor_rows"]={g:sum(g in x for x in features) for g in ("CXCR4","SPP1","CD3D","CD3E","TRAC","PTPRC","LST1","TYROBP","EPCAM","KRT19","MS4A1","NKG7")}
+              for gsm,title,site in [("GSM5944923","P01-TC","Tumor core of OSCC"),("GSM5944924","P01-mLN","Lymph node metastasis of OSCC")]:
+                  i=ids.index(gsm)+1
+                  chars=[x[i] for x in lines if x[0]=="!Sample_characteristics_ch1"]
+                  need(samples[gsm]==title and "patient id: P01" in chars and "tissue: "+site in chars,"explicit patient site")
+                  report={};r["samples"][site]=report
+                  keys={gsm,title}
+                  global_keys=set()
+                  for b in bars:
+                      for k in keys:
+                          for sep in ("_",":"):
+                              if b.startswith(k+sep):global_keys.add(b[len(k+sep):])
+                              if b.endswith(sep+k):global_keys.add(b[:-len(sep+k)])
+                  need(global_keys,"global sample barcode namespace")
+                  url=f"https://ftp.ncbi.nlm.nih.gov/geo/samples/GSM5944nnn/{gsm}/suppl/{gsm}_{title}_UMI_count_matrix.txt.gz"
+                  report.update(url=url,global_sample_barcode_count=len(global_keys))
+                  req=urllib.request.Request(url,headers={"Range":"bytes=0-2097151","Accept-Encoding":"identity","User-Agent":"public-research-audit/1.0"})
+                  with urllib.request.urlopen(req,timeout=60) as f:
+                      report.update(http_status=f.status,content_range=f.headers.get("Content-Range"))
+                      need(f.status==206 and re.fullmatch(r"bytes 0-2097151/\d+",report["content_range"] or ""),"exact bounded range")
+                      b=f.read(2097153)
+                  need(len(b)==2097152 and b[:2]==b"\x1f\x8b","gzip prefix contract")
+                  report["prefix_sha256"]=hashlib.sha256(b).hexdigest()
+                  dec=zlib.decompressobj(31)
+                  plain=dec.decompress(b,32_000_000).decode("utf-8",errors="strict")
+                  rows=plain.split("\n")[:-1]
+                  need(len(rows)>=3,"complete header and rows")
+                  header=rows[0].rstrip("\r").split("\t")
+                  report["header_width"]=len(header)
+                  report["first_header_field"]=header[0] if len(header[0])<30 and not re.search(r"[ACGT]{12}",header[0]) else "REDACTED"
+                  report["first_data_width"]=len(rows[1].rstrip("\r").split("\t"))
+                  # Preserve both possible header conventions, require exact width relationship.
+                  width=report["first_data_width"]
+                  need(width in (len(header),len(header)+1),"header/data width")
+                  cells=header[1:] if width==len(header) else header
+                  cells=[x.strip('"') for x in cells]
+                  need(len(cells)==len(set(cells)),"unique local cells")
+                  report["local_cells"]=len(cells)
+                  report["exact_global_barcode_matches"]=sum(x in global_keys for x in cells)
+                  report["global_overlap_full"]=set(cells)==global_keys
+                  # Require integer nonnegative counts only for complete sampled rows; no whole matrix claim.
+                  widths=collections.Counter();integer=0;checked=0
+                  for line in rows[1: min(len(rows),21)]:
+                      rr=line.rstrip("\r").split("\t");widths[len(rr)]+=1
+                      need(len(rr)==width,"sample row width")
+                      vals=rr[1:];checked+=len(vals)
+                      integer+=sum(bool(re.fullmatch(r"\d+",x)) for x in vals)
+                  report.update(prefix_rows_checked=min(len(rows)-1,20),prefix_count_fields_checked=checked,prefix_integer_fields=integer,prefix_row_widths=dict(widths))
+                  need(integer==checked,"integer prefix")
+              r["technical_status"]="TECHNICAL_PASS_BOUNDED_PAIRED_SOURCE_PREFIX"
+              r["limits"]="First fixed patient pair only, gzip prefix not full file checksum. Local/global overlap is diagnostic, not an inferred mapping. No target expression, cell typing, QC pass or full matrix analysis. No patient/cell-level output."
+          except Exception as e:r["error"]=str(e);raise
+          finally:
+              (out/"summary.json").write_text(json.dumps(r,indent=2)+"\n")
+              print(json.dumps(r,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-gse198315-pair-prefix
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
