@@ -1,0 +1,58 @@
+name: glaucoma-biosample-biological-source-20261130-0842c
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/glaucoma-biosample-biological-source-20261130-0842c.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,math,os,pathlib,re,statistics,urllib.request,urllib.parse,xml.etree.ElementTree as ET
+          out=pathlib.Path('evidence');out.mkdir()
+          r={'task_id':'GLAU-EXT-26','prior_run':46325868256,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap,sha=None):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0'}),timeout=90) as f:b=f.read(cap+1)
+              h=hashlib.sha256(b).hexdigest();r['sources'][label]={'bytes':len(b),'sha256':h}
+              if len(b)>cap or (sha and h!=sha):raise ValueError(label+' source contract')
+              return b
+          try:
+              ids=['SAMN'+str(x) for x in range(41775563,41775569)]
+              r['records']=[];donor_values=C.defaultdict(list)
+              for sid in ids:
+                  q=urllib.parse.urlencode({'db':'biosample','term':sid+'[Accession]','retmode':'json'})
+                  s=json.loads(get('https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?'+q,sid+'_search',1000000))['esearchresult']['idlist']
+                  if len(s)!=1:raise ValueError('unique BioSample search')
+                  q=urllib.parse.urlencode({'db':'biosample','id':s[0],'retmode':'xml'})
+                  root=ET.fromstring(get('https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?'+q,sid+'_xml',2000000))
+                  bio=[x for x in root.iter('BioSample') if x.get('accession')==sid]
+                  if len(bio)!=1:raise ValueError('BioSample accession')
+                  attrs=C.defaultdict(set)
+                  for a in bio[0].iter('Attribute'):
+                      k=(a.get('harmonized_name') or a.get('attribute_name') or '').strip().casefold()
+                      if k and a.text:attrs[k].add(a.text.strip())
+                  dkeys=[k for k in attrs if re.fullmatch(r'(?:donor|patient|individual|subject)(?:[ _-]?(?:id|identifier|number|code))?',k)]
+                  for k in dkeys:
+                      if len(attrs[k])==1:donor_values[k].append(next(iter(attrs[k])))
+                  r['records'].append({'accession':sid,'attribute_keys':sorted(attrs),'explicit_donor_keys':dkeys,'treatment_fields':sorted(k for k in attrs if re.search('treatment|drug|compound',k)),'source_fields':sorted(k for k in attrs if re.search('tissue|cell|source|passage|strain',k))})
+              r['donor_key_coverage']={k:{'samples':len(v),'distinct_values':len(set(v))} for k,v in donor_values.items()}
+              r['technical_status']='TECHNICAL_PASS_BIOSAMPLE_DONOR_ATTRIBUTE_AUDIT'
+              r['limits']='Official attribute keys and aggregate donor counts, no inferred identities from accessions, no donor labels exported, no DE.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:180])
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glaucoma-biosample-biological-source-20261130-0842c
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
