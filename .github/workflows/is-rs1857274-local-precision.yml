@@ -1,0 +1,96 @@
+name: IS rs1857274 local relative precision
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-rs1857274-local-precision.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-rs1857274-local-precision-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Compute frozen regional precision ranks and frequency-matched descriptive strata
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import csv,hashlib,io,json,math,statistics,subprocess,zipfile
+          from pathlib import Path
+          pins={'region':(14998202102,'6553d594e883a5edc57a8533ff8e6b37432b3df8d6227e7838d22afd90874226'),'eaf':(15320039436,'5c933f2cc8ca70318fba1af668aa71d2ae73d8230f3a7fd66265d4ff8da3787a'),'readback':(15347711860,'2b448273cd442d12d11f6d3f3bd100c0e119cd362c62ea240500746009a2021b'),'qc':(15344550214,'334d41b51b4b00870e5e0b5e5ef0cef4ae7b6db339047e25e1fd31dd0537b40d'),'methods':(15318508553,'62a72e8b993811172183a88eed536630136a2eea458ede6959d9264e029c6282')}
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def load(k):
+              aid,h=pins[k]
+              raw=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/'+str(aid)+'/zip'],timeout=90)
+              assert len(raw)<20000000 and sha(raw)==h
+              z=zipfile.ZipFile(io.BytesIO(raw));assert sum(i.file_size for i in z.infolist())<30000000
+              return z
+          def obj(z,n):return json.loads(z.read(n))
+          def tab(z,n):return list(csv.DictReader(io.StringIO(z.read(n).decode()),delimiter='\t'))
+          def precision(f,se):
+              assert math.isfinite(f) and math.isfinite(se) and 0<f<1 and se>0
+              return 1/(2*f*(1-f)*se**2)
+          assert math.isclose(precision(.2,1),precision(.8,1))
+          assert precision(.5,1)==2
+          zz={k:load(k) for k in pins}
+          g=obj(zz['region'],'las-region.json'); src={x['rsid']:x for x in g['rows']}
+          assert g['status']=='DESCRIPTIVE_POST_READOUT_LAS_REGION' and len(src)==len(g['rows'])==1099
+          order=zz['eaf'].read('variant-order.tsv')
+          assert sha(order)=='2c751f88bede1645891eb97e7e9b55f074a1a0278ace106080e3c4937b00a0df'
+          ids=[x['rsid'] for x in tab(zz['eaf'],'variant-order.tsv')]
+          assert len(ids)==len(set(ids))==1094 and set(ids)<=set(src)
+          rb=obj(zz['readback'],'readback.json');assert rb['status']=='EXACT_HARMONISED_SOURCE_READBACK_VERIFIED' and rb['control_pass']
+          targets=['rs1857274','rs2891526','rs5001994','rs2767060']
+          assert {x['rsid'] for x in rb['rows']}==set(targets)
+          q=obj(zz['qc'],'audit.json'); m=obj(zz['methods'],'is_methods_estimand.json')
+          assert q['status']=='CONDITIONAL_QC_REFERENCE_SENSITIVITY' and q['actual_qc_causes_confirmed']==0
+          assert m['status']=='SOURCE_METHODS_INVENTORY_PASS' and m['article']['fixed_effect_ivw_metal_verified']
+          assert (q['family'],q['evaluable'])==(192,158)
+          for r in rb['rows']:
+              v=src[r['rsid']]
+              assert int(v['pos'])==r['pos_grch38'] and all(math.isclose(v['EUR_'+k],r['oriented'][k],rel_tol=1e-10,abs_tol=1e-12) for k in ('beta','se','p','eaf'))
+          rows=[]; variantrows=[]
+          for pop in ('EAS','EUR'):
+              er=tab(zz['eaf'],pop+'-eaf.tsv')
+              assert [x['rsid'] for x in er]==ids
+              ed={x['rsid']:x for x in er}
+              allrows={}
+              for rs,v in src.items():
+                  f=v[pop+'_eaf'];se=v[pop+'_se'];b=v[pop+'_beta'];p=v[pop+'_p']
+                  assert math.isfinite(b) and 0<=p<=1
+                  info=precision(f,se)
+                  if rs in ed:
+                      e=ed[rs]
+                      assert math.isclose(float(e['gwas_eaf']),f,abs_tol=1e-12) and math.isclose(float(e['se']),se,abs_tol=1e-12) and math.isclose(float(e['precision_proxy_not_N']),info,rel_tol=1e-10)
+                  allrows[rs]={'rsid':rs,'pos':int(v['pos']),'maf':min(f,1-f),'se':se,'precision_proxy_not_N':info,'source_p':p}
+              for universe,uu in [('ALL_1099',set(src)),('LD_MATCHED_1094',set(ids))]:
+                  for rs in targets:
+                      x=allrows[rs]; assert rs in uu
+                      for label,w,fband in [('ALL',None,None),('LOCAL_50KB',50000,None),('LOCAL_100KB',100000,None),('MAF_0.025',None,.025),('MAF_0.05',None,.05),('LOCAL_100KB_MAF_0.025',100000,.025)]:
+                          peers=[allrows[k] for k in sorted(uu) if k!=rs and (w is None or abs(allrows[k]['pos']-x['pos'])<=w) and (fband is None or abs(allrows[k]['maf']-x['maf'])<=fband)]
+                          rec={'ancestry':pop,'universe':universe,'target':rs,'stratum':label,'peer_n':len(peers),'target_maf':x['maf'],'target_se':x['se'],'target_precision_proxy_not_N':x['precision_proxy_not_N']}
+                          if peers:
+                              ss=[v['se'] for v in peers];pp=[v['precision_proxy_not_N'] for v in peers]
+                              rec.update(peer_median_se=statistics.median(ss),peer_median_precision=statistics.median(pp),target_se_over_peer_median=x['se']/statistics.median(ss),target_precision_over_peer_median=x['precision_proxy_not_N']/statistics.median(pp),se_peers_strictly_higher=sum(s>x['se'] for s in ss),se_peers_equal=sum(s==x['se'] for s in ss),precision_peers_strictly_lower=sum(p<x['precision_proxy_not_N'] for p in pp),precision_peers_equal=sum(p==x['precision_proxy_not_N'] for p in pp))
+                          rows.append(rec)
+              for v in allrows.values():variantrows.append({'ancestry':pop,**v,'matched_ld':v['rsid'] in ed})
+          assert len(rows)==96 and len(variantrows)==2198
+          assert all(x['peer_n']==(1098 if x['universe']=='ALL_1099' else 1093) for x in rows if x['stratum']=='ALL')
+          out={'status':'LOCAL_PRECISION_DESCRIPTIVE_VERIFIED','scientific_validation':False,'family':192,'evaluable':158,'sources':pins,'qc_context':q['limits'][0],'methods_context':{'additive_logistic_cox':m['article']['additive_logistic_cox_verified'],'fixed_effect_ivw_metal':m['article']['fixed_effect_ivw_metal_verified']},'actual_qc_cause':'HOLD','rows':rows,'limits':['Post-readout fixed target and descriptive bands; no independent observations, calibrated outlier tests or P values. Target excluded from peer medians. LD-correlated peers retained.','Precision proxy is not N or N_eff; EAF from summary meta-analysis is not cohort MAF. No cohort INFO/EAC values or QC inclusion claims.','No SNP removal, new hypothesis tests, conditional association or fine-mapping.']}
+          for name,data in [('precision-strata.tsv',rows),('regional-precision.tsv',variantrows)]:
+              fields=list(dict.fromkeys(k for x in data for k in x))
+              with open(name,'w',newline='') as f:
+                  w=csv.DictWriter(f,fieldnames=fields,delimiter='\t');w.writeheader();w.writerows(data)
+          Path('precision-audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: is-rs1857274-local-precision
+          path: |
+            precision-audit.json
+            precision-strata.tsv
+            regional-precision.tsv
+          if-no-files-found: error
