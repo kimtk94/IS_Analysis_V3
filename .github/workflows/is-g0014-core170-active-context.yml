@@ -1,0 +1,94 @@
+name: IS G0014 active cCRE source context
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-g0014-core170-active-context.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-g0014-core170-active-context-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Independently read pinned 850-cell profile and qualify exact three tracks
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import csv, hashlib, io, json, re, subprocess, time, zipfile
+          from collections import Counter
+          from pathlib import Path
+          from urllib.request import Request, urlopen
+          from urllib.error import HTTPError
+          from urllib.parse import urlsplit
+          def sha(b): return hashlib.sha256(b).hexdigest()
+          aid=15354744259
+          digest='2cff845d3d70d9eba14b51b1e15b8100a97bdc2d5980f1f233e5b5bab7813d74'
+          b=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{aid}/zip'],timeout=40)
+          assert len(b)<1000000 and sha(b)==digest
+          with zipfile.ZipFile(io.BytesIO(b)) as z:
+              assert sum(x.file_size for x in z.infolist())<5000000 and z.testzip() is None
+              a=json.loads(z.read('audit.json'))
+              rows=list(csv.DictReader(io.StringIO(z.read('profile.tsv').decode()),delimiter='\t'))
+              inv=list(csv.DictReader(io.StringIO(z.read('inventory.tsv').decode()),delimiter='\t'))
+          fixed={'rs495369','rs582921','rs2804819','rs1475385','rs2767051'}
+          tracks={x['track']:x for x in inv}
+          assert (a['family'],a['evaluable'],a['regional_family'],a['verified_cells'])==(192,158,1094,850)
+          assert a['status']=='CORE170_PROFILE_VERIFIED' and len(inv)==len(tracks)==170
+          assert len(rows)==850 and {(x['track'],x['rsid']) for x in rows}=={(t,s) for t in tracks for s in fixed}
+          assert all(x['status']=='EXACT_ELEMENT_CLASS_VERIFIED' and x['label']==tracks[x['track']]['label'] for x in rows)
+          counts=Counter((x['rsid'],x['class']) for x in rows)
+          active=[x for x in rows if x['class']!='Low-DNase']
+          assert len(active)==3 and {x['rsid'] for x in active}=={'rs1475385'}
+          assert Counter(x['class'] for x in active)=={'Distal enhancer':2,'CA-only':1}
+          assert {x['track'] for x in active}=={x['track'] for x in rows if float(x['DNase_Z_score'])>1.64}
+          def safe_label(s):
+              s=str(s or '')
+              s=re.split(r',\s*(?:female|male|adult|child|newborn|fetal)\b',s,flags=re.I)[0]
+              return re.sub(r'ENCDO[0-9A-Z]+','',s).strip()[:180]
+          def get(path):
+              assert re.fullmatch(r'/files/ENCFF[0-9]{3}[A-Z]{3}/',path)
+              url='https://www.encodeproject.org'+path+'?format=json'
+              with urlopen(Request(url,headers={'Accept':'application/json','User-Agent':'IS-public-metadata-audit/1.0'}),timeout=10) as f:
+                  assert f.status==200 and urlsplit(f.geturl()).hostname=='www.encodeproject.org'
+                  b=f.read(3000001)
+              assert len(b)<=3000000
+              return json.loads(b),sha(b)
+          output=[];cache={};denied=False
+          for x in sorted(active,key=lambda r:r['track']):
+              track=x['track']; ids=track.split('_')
+              assert len(ids)==4 and all(re.fullmatch(r'ENCFF[0-9]{3}[A-Z]{3}',i) for i in ids)
+              report={'rsid':x['rsid'],'element_id':x['element_id'],'track':track,'ucsc_label':safe_label(x['label']),'class':x['class'],'dnase_z':float(x['DNase_Z_score']),'assay_files':[]}
+              for acc in ids:
+                  if acc not in cache:
+                      r={'accession':acc,'status':'HOLD_SOURCE'}
+                      if denied:r['status']='NOT_RUN_ACCESS_DENIED'
+                      else:
+                          try:
+                              time.sleep(1.05)
+                              d,h=get('/files/'+acc+'/')
+                              assert d['accession']==acc
+                              ds=d.get('dataset')
+                              if isinstance(ds,dict):ds=ds.get('@id')
+                              assert isinstance(ds,str) and ds.startswith('/')
+                              r.update(status='FILE_METADATA_VERIFIED',sha256=h,dataset=ds,assay_title=d.get('assay_title'),output_type=d.get('output_type'),assembly=d.get('assembly'))
+                          except HTTPError as e:
+                              r['http_status']=e.code
+                              if e.code in (401,403,429):denied=True
+                          except Exception as e:r['error_type']=type(e).__name__
+                      cache[acc]=r
+                  report['assay_files'].append(cache[acc])
+              output.append(report)
+          verified=sum(x['status']=='FILE_METADATA_VERIFIED' for x in cache.values())
+          result={'status':'PINNED_PROFILE_READBACK_VERIFIED','source_metadata_status':'FILE_METADATA_VERIFIED' if verified==len(cache) else 'HOLD_SOURCE','scientific_validation':False,'family':192,'evaluable':158,'regional_family':1094,'artifact_id':aid,'artifact_sha256':digest,'profile_cells':len(rows),'active_cells':len(active),'counts':[{'rsid':s,'class':c,'n':n} for (s,c),n in sorted(counts.items())],'distinct_file_accessions':len(cache),'verified_file_accessions':verified,'tracks':output,'limits':['UCSC labels and public file metadata are descriptive; not donor independence, tissue-specific causality, or allele-specific activity.','Same fixed post-readout profile; no new association, enrichment, replication, fine-mapping or colocalization.','403/429 stops further requests; no retries or alternative routes.']}
+          p=Path('evidence');p.mkdir()
+          (p/'audit.json').write_text(json.dumps(result,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(result,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-g0014-core170-active-context
+          path: evidence/
+          if-no-files-found: error
