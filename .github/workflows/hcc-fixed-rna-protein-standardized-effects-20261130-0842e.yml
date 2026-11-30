@@ -1,0 +1,69 @@
+name: hcc-fixed-rna-protein-standardized-effects-20261130-0842e
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/hcc-fixed-rna-protein-standardized-effects-20261130-0842e.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install scipy==1.15.3
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,math,os,pathlib,re,statistics,urllib.request,urllib.parse,zipfile,subprocess,xml.etree.ElementTree as ET
+          out=pathlib.Path('evidence');out.mkdir()
+          r={'task_id':'HCC-EXT-27','prior_run':46327559389,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap,sha=None):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0'}),timeout=90) as f:b=f.read(cap+1)
+              h=hashlib.sha256(b).hexdigest();r['sources'][label]={'bytes':len(b),'sha256':h}
+              if len(b)>cap or (sha and h!=sha):raise ValueError(label+' source contract')
+              return b
+          def artifact(aid,label,sha=None):
+              p=pathlib.Path(label+'.zip')
+              subprocess.run(['curl','-fLsS','--max-time','90','--max-filesize','4000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/'+str(aid)+'/zip','-o',str(p)],check=True)
+              b=p.read_bytes();h=hashlib.sha256(b).hexdigest();r['sources'][label]={'id':aid,'bytes':len(b),'sha256':h}
+              if sha and h!=sha:raise ValueError(label+' digest')
+              return zipfile.ZipFile(io.BytesIO(b))
+          def member(z,n):
+              m=[x for x in z.infolist() if pathlib.PurePosixPath(x.filename).name==n and x.file_size<4000000]
+              if len(m)!=1:raise ValueError('artifact member '+n)
+              return z.read(m[0])
+          try:
+              from scipy.stats import t
+              with artifact(15336104981,'rna') as z:a=json.loads(member(z,'result.json'))
+              with artifact(15327515428,'protein') as z:b=json.loads(member(z,'result.json'))
+              if a['task_id']!='HCC-EXT-26' or str(a['run_id'])!='46327559389' or a['technical_status']!='TECHNICAL_PASS_FIXED_PAIRED_PROBE_ANALYSIS' or a['pair_count']!=58:raise ValueError('RNA source')
+              if b['task_id']!='HCC-GCT-JOIN-14' or str(b['run_id'])!='46303478530' or b['summary_consistency_gate']!='PASS' or b['p_mismatches']!=0 or b['author_fdr_vs_recomputed_bh_mismatch']!=0:raise ValueError('protein source')
+              if a['sources']['full_matrix']['sha256']!='e448ab8003e707e75f90b0922374f500c95e1b900d5ad6e70e6ecbd9d9ad9045' or b['sources']['archive']['sha256']!='58623d261104507a2419446c12c0bc194a9a03bd91d57389e7a407d6cf111e9d':raise ValueError('input provenance')
+              r['comparisons']=[]
+              for v in a['paired_results']:
+                  gene=v['gene'];w=b['fixed_candidates'][gene];n=v['n_pairs'];beta=v['mean_author_scale_delta'];lo,hi=v['mean_delta_ci95']
+                  if n!=58 or w['pairs']!=165 or abs((lo+hi)/2-beta)>1e-9:raise ValueError('effect contract')
+                  se=(hi-lo)/(2*float(t.ppf(.975,n-1)))
+                  if se<=0:raise ValueError('SE')
+                  dz=beta/(se*math.sqrt(n));pdz=w['paired_standardized_effect_dz']
+                  r['comparisons'].append({'gene':gene,'probe':v['probe'],'rna_pairs':n,'rna_mean':beta,'rna_dz_reconstructed':dz,'rna_holm_sign_p':v['holm_p'],'protein_pairs':w['pairs'],'protein_mean':w['author_mean_difference'],'protein_dz_report_reconstructed':pdz,'protein_fdr':w['author_fdr'],'protein_ci95':w['reconstructed_95ci'],'direction_agreement':dz*pdz>0,'both_adjusted_below_0_05':v['holm_p']<.05 and w['author_fdr']<.05})
+              if len(r['comparisons'])!=3 or {v['gene'] for v in r['comparisons']}!={'SQLE','ACACA'}:raise ValueError('fixed family')
+              r['gene_level']={g:{'all_probes_direction_concordant':all(v['direction_agreement'] for v in r['comparisons'] if v['gene']==g),'all_probes_both_adjusted_below_0_05':all(v['both_adjusted_below_0_05'] for v in r['comparisons'] if v['gene']==g)} for g in ('SQLE','ACACA')}
+              r['technical_status']='TECHNICAL_PASS_FIXED_CROSS_OMICS_SUMMARY_COMPARISON'
+              r['limits']='Cross-cohort descriptive summary comparison, standardized paired dz reconstructed from reported CI/t. Different assays and populations, no matched RNA-protein correlations, no formal between-omic effect test, no verified PDC aliquot mapping or independence. ACACA discordance retained.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:180])
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hcc-fixed-rna-protein-standardized-effects-20261130-0842e
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
