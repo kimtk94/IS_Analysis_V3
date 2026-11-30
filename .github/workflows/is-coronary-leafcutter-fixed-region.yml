@@ -1,0 +1,119 @@
+name: IS coronary LeafCutter fixed region
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-coronary-leafcutter-fixed-region.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-coronary-leafcutter-fixed-region-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: a1e73db8beda7c34e7311d58559c5d9ce304c678
+          persist-credentials: false
+      - name: Query only the listed coronary LeafCutter regional source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import csv,hashlib,io,json,math,subprocess,zipfile,time
+          from collections import Counter,defaultdict
+          from pathlib import Path
+          from urllib.request import urlopen
+          from urllib.error import HTTPError
+          from urllib.parse import urlsplit
+          from importlib import import_module
+          reader=import_module('scripts.is.qtl_original_indexed_http_range')
+          cols=import_module('scripts.is.audit_p3a_indexed_qtl_real_chr10').OFFICIAL_COLUMN_ORDER
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def pin(aid,digest,name):
+              b=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{aid}/zip'],timeout=50)
+              assert len(b)<10000000 and sha(b)==digest
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  names=[n for n in z.namelist() if Path(n).name==name]
+                  assert len(names)==1 and z.getinfo(names[0]).file_size<15000000
+                  return json.loads(z.read(names[0]))
+          out={'status':'HOLD_SOURCE_OR_SCHEMA','scientific_validation':False,'formal_coloc':'HOLD','family':192,'evaluable':158,'regional_gwas_denominator':1099,'dataset':'QTD000140','cells':[],'stage':'prior_inputs'}
+          Path('evidence').mkdir(exist_ok=True)
+          try:
+              failed=pin(15364450024,'a97466bacae5bfaf610d6abd436d8156c56590255180a048bda5069b62d313cc','audit.json')
+              assert failed['status']=='HOLD_SOURCE_OR_SCHEMA' and failed['sheets']==[]
+              q=pin(15260872320,'87ee1eeca0a436ee8a08b70effea80a31d7627a9aef2dc76126becc90b124256','profiles.json')
+              g=pin(14998202102,'6553d594e883a5edc57a8533ff8e6b37432b3df8d6227e7838d22afd90874226','las-region.json')
+              genes={x['gene_id']:x['gene'] for x in q['cells']}
+              assert len(genes)==9 and set(genes.values())==set(failed['fixed_genes']) and len(g['rows'])==1099
+              targets=set(failed['fixed_rsids']); assert len(targets)==3
+              def pair(pos,a,b):return int(pos),''.join(sorted(a+b))
+              gw={pair(x['pos'],x['effect_allele'],x['other_allele']):x for x in g['rows']}
+              assert len(gw)==1099 and {x['rsid'] for x in g['rows']}>=targets
+              out['stage']='manifest'
+              url='https://raw.githubusercontent.com/eQTL-Catalogue/eQTL-Catalogue-resources/db4ae125d83878fb2e7e714423a21dc1543107d4/tabix/tabix_ftp_paths.tsv'
+              with urlopen(url,timeout=20) as res:raw=res.read(4000001)
+              assert len(raw)<=4000000
+              rows=[x for x in csv.DictReader(io.StringIO(raw.decode()),delimiter='\t') if x['dataset_id']=='QTD000140']
+              assert len(rows)==1
+              x=rows[0]
+              assert (x['study_id'],x['study_label'],x['sample_group'],x['sample_size'],x['quant_method'])==('QTS000015','GTEx','artery_coronary','213','leafcutter')
+              path='/pub/databases/spot/eQTL/sumstats/QTS000015/QTD000140/QTD000140.cc.tsv.gz'
+              assert x['ftp_path']=='ftp://ftp.ebi.ac.uk'+path
+              out.update(manifest_sha256=sha(raw),manifest_row=x,source_scope='catalog-listed cc file only; not proven full nominal cis')
+              reader.ALLOWED_ORIGINAL_QTL_PATHS=frozenset((path,))
+              reader.MAX_BGZF_COMPRESSED_SPAN=16000000
+              reader.MAX_BGZF_UNCOMPRESSED=100000000
+              out['stage']='indexed_region'
+              time.sleep(3)
+              lines,m=reader.source_indexed_range('https://ftp.ebi.ac.uk'+path,{'start':35333363,'end':36333363})
+              out['stage']='parse'
+              total=Counter(); excluded=Counter(); rec={}; conflicts=set(); allregional=0; anchors=[]
+              for line in lines:
+                  if not line.strip() or line.startswith('#'):continue
+                  c=line.rstrip('\r\n').split('\t')
+                  if tuple(c)==cols:continue
+                  assert len(c)==len(cols)
+                  v=dict(zip(cols,c));pos=int(v['position'])
+                  if v['chromosome'].removeprefix('chr')!='10' or not 35333363<=pos<=36333363:continue
+                  allregional+=1;gid=v['gene_id'].split('.')[0]
+                  if gid not in genes:continue
+                  total[gid]+=1
+                  a,b=v['ref'],v['alt']; event=v['molecular_trait_id']; obj=v['molecular_trait_object_id']
+                  if not (len(a)==len(b)==1 and a in 'ACGT' and b in 'ACGT' and a!=b and {a,b} not in ({'A','T'},{'C','G'}) and v['type']=='SNP' and v['variant']==f'chr10_{pos}_{a}_{b}' and event not in ('','NA','.')):
+                      excluded[gid]+=1;continue
+                  beta,se,p=map(float,(v['beta'],v['se'],v['pvalue']))
+                  assert all(math.isfinite(t) for t in (beta,se,p)) and se>0 and 0<=p<=1
+                  k=(gid,event,obj,pair(pos,a,b))
+                  row={'gene_id':gid,'gene':genes[gid],'molecular_trait_id':event,'molecular_trait_object_id':obj,'position':pos,'ref':a,'alt':b,'rsid':v['rsid'],'beta_source':beta,'se':se,'pvalue':p}
+                  if k in rec and rec[k]!=row:conflicts.add(k)
+                  rec[k]=row
+              assert allregional>0
+              for k in conflicts:rec.pop(k,None)
+              matches=[]
+              for k,row in rec.items():
+                  h=gw.get(k[3])
+                  if h and row['rsid']==h['rsid']:
+                      row=dict(row,gwas_effect_allele=h['effect_allele'],gwas_other_allele=h['other_allele'])
+                      matches.append(row)
+              for gid,gene in genes.items():
+                  x=[v for v in matches if v['gene_id']==gid]
+                  a=[v for v in x if v['rsid'] in targets]
+                  out['cells'].append({'gene_id':gid,'gene':gene,'regional_rows':total[gid],'excluded_rows':excluded[gid],'conflicting_keys':sum(k[0]==gid for k in conflicts),'exact_matched_event_variant_rows':len(x),'unique_matched_variants':len({v['rsid'] for v in x}),'unique_events':len({(v['molecular_trait_id'],v['molecular_trait_object_id']) for v in x}),'anchors':a})
+              assert len(out['cells'])==9
+              Path('evidence/matched-events.json').write_text(json.dumps(matches,indent=2,allow_nan=False)+'\n')
+              out.update(status='CORONARY_LEAFCUTTER_CC_REGION_VERIFIED',regional_rows=allregional,matched_rows=len(matches),matched_sha256=sha(Path('evidence/matched-events.json').read_bytes()),index_sha256=m['tabix_index_SHA256'],range_sha256=m['raw_source_metadata']['publisher_compressed_range_SHA256'])
+          except HTTPError as e:out.update(status='HOLD_HTTP',http=e.code)
+          except Exception as e:out.update(error_type=type(e).__name__,error=str(e)[:250])
+          out['limits']=['Separate GTEx coronary LeafCutter catalogue source, not recovery of PLOS workbook or independent replication. cc file scope not assumed full cis. Preserve distinct splicing events, no gene-level collapse or best-event selection. Source beta recorded without claiming validated allele coding, no formal coloc or new association tests. Missing not null.']
+          Path('evidence/audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          if out['status']!='CORONARY_LEAFCUTTER_CC_REGION_VERIFIED':raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: is-coronary-leafcutter-fixed-region
+          path: evidence/
+          if-no-files-found: error
