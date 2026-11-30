@@ -1,0 +1,95 @@
+name: IS coronary LeafCutter event readback
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-coronary-leafcutter-event-readback.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-coronary-leafcutter-event-readback-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Verify pinned event rows and fixed GWAS membership
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import csv, hashlib, io, json, math, subprocess, zipfile
+          from collections import defaultdict
+          from pathlib import Path
+          outdir=Path('evidence');outdir.mkdir(exist_ok=True)
+          out={'status':'HOLD','family':192,'evaluable':158,'regional_denominator':1099,'scientific_validation':False,'formal_coloc':'HOLD','independent_replication':'HOLD','stage':'pin'}
+          def sha(x): return hashlib.sha256(x).hexdigest()
+          def pin(aid,digest,names):
+              raw=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{aid}/zip'],timeout=60)
+              assert len(raw)<10000000 and sha(raw)==digest
+              result={}
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  for name in names:
+                      n=[i for i in z.infolist() if Path(i.filename).name==name]
+                      assert len(n)==1 and n[0].file_size<15000000
+                      result[name]=z.read(n[0])
+              return result
+          def tsv(name,rows):
+              assert rows
+              with (outdir/name).open('w',newline='') as f:
+                  w=csv.DictWriter(f,fieldnames=list(rows[0]),delimiter='\t');w.writeheader();w.writerows(rows)
+              return sha((outdir/name).read_bytes())
+          try:
+              sq=pin(15365510493,'0d2e63585295bf126e50dd1eddf2a8c2196d25355460b9221ddd3cf39025a8b0',['audit.json','matched-events.json'])
+              gw=pin(14998202102,'6553d594e883a5edc57a8533ff8e6b37432b3df8d6227e7838d22afd90874226',['las-region.json'])
+              a=json.loads(sq['audit.json']); rows=json.loads(sq['matched-events.json']); g=json.loads(gw['las-region.json'])['rows']
+              assert a['status']=='CORONARY_LEAFCUTTER_CC_REGION_VERIFIED' and a['dataset']=='QTD000140' and (a['family'],a['evaluable'],a['regional_gwas_denominator'])==(192,158,1099)
+              assert sha(sq['matched-events.json'])==a['matched_sha256']=='fdf847814fb722635f260c333a1832f257d51d9d3bda36b3505495d9cb6e369a'
+              assert len(rows)==a['matched_rows']==2157 and len(g)==1099 and len(a['cells'])==9
+              targets=('rs2767060','rs2767061','rs994544')
+              gm={x['rsid']:x for x in g}; assert len(gm)==1099 and set(targets)<=gm.keys()
+              genes={x['gene_id']:x for x in a['cells']};assert len(genes)==9
+              out['stage']='event_identity'
+              groups=defaultdict(dict)
+              for x in rows:
+                  gid=x['gene_id']; rs=x['rsid']; h=gm[rs]
+                  assert gid in genes and x['gene']==genes[gid]['gene']
+                  assert int(x['position'])==int(h['pos'])
+                  assert (x['gwas_effect_allele'],x['gwas_other_allele'])==(h['effect_allele'],h['other_allele'])
+                  assert {x['ref'],x['alt']}=={h['effect_allele'],h['other_allele']}
+                  assert {x['ref'],x['alt']} not in ({'A','T'},{'C','G'})
+                  assert all(math.isfinite(x[k]) for k in ('beta_source','se','pvalue')) and x['se']>0 and 0<=x['pvalue']<=1
+                  key=(gid,x['molecular_trait_id'],x['molecular_trait_object_id'])
+                  assert rs not in groups[key];groups[key][rs]=x
+              for gid,cell in genes.items():
+                  sub=[x for x in rows if x['gene_id']==gid]
+                  assert len(sub)==cell['exact_matched_event_variant_rows']
+                  assert len({x['rsid'] for x in sub})==cell['unique_matched_variants']
+                  assert sum(k[0]==gid for k in groups)==cell['unique_events']
+                  assert sorted((x for x in sub if x['rsid'] in targets),key=lambda x:(x['molecular_trait_id'],x['rsid']))==sorted(cell['anchors'],key=lambda x:(x['molecular_trait_id'],x['rsid']))
+              out['stage']='descriptive_event_grid'
+              inventory=[]; grid=[]; anchors=[]
+              for key,rr in sorted(groups.items()):
+                  gid,event,obj=key; n=len(rr)
+                  inventory.append(dict(gene_id=gid,gene=genes[gid]['gene'],event=event,object_id=obj,matched=n,missing=1099-n,coverage=n/1099))
+                  for rs,h in gm.items():
+                      x=rr.get(rs)
+                      grid.append(dict(gene_id=gid,event=event,object_id=obj,rsid=rs,position=h['pos'],effect_allele=h['effect_allele'],other_allele=h['other_allele'],status='MATCHED' if x else 'UNAVAILABLE',beta_source=x['beta_source'] if x else '',se=x['se'] if x else '',p_source=x['pvalue'] if x else ''))
+                  for rs in targets:
+                      x=rr.get(rs)
+                      anchors.append(dict(gene_id=gid,gene=genes[gid]['gene'],event=event,object_id=obj,rsid=rs,status='MATCHED' if x else 'UNAVAILABLE',p_source=x['pvalue'] if x else '',rank_min=1+sum(y['pvalue']<x['pvalue'] for y in rr.values()) if x else '',rank_max=sum(y['pvalue']<=x['pvalue'] for y in rr.values()) if x else '',rank_denominator=n))
+              assert len(grid)==1099*len(groups) and sum(x['status']=='MATCHED' for x in grid)==2157
+              gene_inventory=[dict(gene_id=k,gene=v['gene'],observed_events=v['unique_events'],matched_rows=v['exact_matched_event_variant_rows'],status='OBSERVED' if v['unique_events'] else 'NO_MATCHED_EVENT_IN_SOURCE') for k,v in sorted(genes.items())]
+              out.update(status='PINNED_EVENT_GRID_VERIFIED',events=len(groups),matched_rows=2157,grid_rows=len(grid),missing_rows=len(grid)-2157,anchor_rows=len(anchors),inventory=inventory,anchors=anchors,files={n:tsv(n,v) for n,v in [('events.tsv',inventory),('event-grid.tsv',grid),('anchors.tsv',anchors),('genes.tsv',gene_inventory)]})
+          except Exception as e:
+              out.update(error_type=type(e).__name__,error=str(e)[:250])
+          out['limits']=['Ranks are descriptive within available cc event rows; no new tests, no best-event selection, no allele effect direction inference, no full cis coverage assertion, no causal or colocalization claim. Unavailable rows are not null results.']
+          (outdir/'audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          if out['status']!='PINNED_EVENT_GRID_VERIFIED':raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: is-coronary-leafcutter-event-readback
+          path: evidence/
+          if-no-files-found: error
