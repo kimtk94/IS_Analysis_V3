@@ -1,0 +1,104 @@
+name: IS LAS depositor source schema audit
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/is-las-depositor-source-schema.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - name: Retrieve verified harmonised schema
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api repos/kimtk94/IS_Analysis_V3/actions/artifacts/15344920649/zip > prior.zip
+      - name: Qualify depositor files through bounded read only
+        run: |
+          python - <<'PY'
+          import hashlib,json,re,time,zipfile,zlib
+          from pathlib import Path
+          from html.parser import HTMLParser
+          from urllib.request import Request,urlopen
+          from urllib.parse import urlsplit,urljoin,unquote
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          need(sha(Path('prior.zip').read_bytes())=='825a1e2b28e9d630b19b4478a03eb44a7513349f91960e52e6ac3c6e7969c213','Prior artifact mismatch')
+          with zipfile.ZipFile('prior.zip') as z:
+              files=[i for i in z.infolist() if Path(i.filename).name=='audit.json']
+              need(len(files)==1 and files[0].file_size<1000000,'Prior member')
+              p=json.loads(z.read(files[0]))
+          need(p['status']=='LAS_SOURCE_SCHEMA_AUDIT' and p['family']==192 and p['evaluable']==158,'Prior gate')
+          class Links(HTMLParser):
+              def __init__(self):super().__init__();self.links=[]
+              def handle_starttag(self,tag,attrs):
+                  if tag=='a':
+                      self.links.extend(v for k,v in attrs if k=='href' and v)
+          def get(url,cap,span=False):
+              need(urlsplit(url).scheme=='https' and urlsplit(url).hostname=='ftp.ebi.ac.uk','Endpoint')
+              h={'Accept-Encoding':'identity','User-Agent':'IS-depositor-source-audit/1.0'}
+              if span:h['Range']='bytes=0-65535'
+              with urlopen(Request(url,headers=h),timeout=30) as r:
+                  need(urlsplit(r.geturl()).hostname=='ftp.ebi.ac.uk' and r.status==(206 if span else 200),'HTTP status or redirect')
+                  cr=r.headers.get('Content-Range','')
+                  if span:need(re.fullmatch(r'bytes 0-65535/\d+',cr) is not None,'Range contract')
+                  b=r.read(cap+1)
+              need(0<len(b)<=cap and (not span or len(b)==65536),'Bounded read')
+              return b,cr
+          def firstline(b,name):
+              if name.endswith(('.gz','.bgz')):
+                  need(b[:2]==bytes.fromhex('1f8b'),'gzip magic')
+                  d=zlib.decompressobj(31)
+                  raw=d.decompress(b,1048576)
+              else:raw=b
+              need(b'\n' in raw,'No complete first line in bounded prefix')
+              line=raw.split(b'\n',1)[0].decode('utf-8-sig').rstrip('\r')
+              need(0<len(line)<16384,'Header size')
+              h=re.split(r'\s+',line.lstrip('#').strip())
+              need(len(h)>3 and len(h)==len(set(h)),'Unresolved header')
+              return h
+          alias={'sample_n':{'n','n_total','sample_size','n_samples','n_analyzed','total_n','num_samples','n_obs','obs_ct','n_complete_samples','total_sample_size','samplesize','n_total_samples','n_analyzed_total'},'cases':{'n_cases','n_case','num_cases','cases','case_n','ncase','n_cas'},'controls':{'n_controls','n_control','num_controls','controls','control_n','ncontrol','n_con'},'effective_n':{'n_eff','neff','effective_n','effective_sample_size','n_effective'},'info':{'info','info_score','imputation_info','imputation_quality','imputation_r2','r2','mach_r2','rsq'},'allele_count':{'ac','allele_count','effect_allele_count','minor_allele_count','mac','eac','effective_allele_count'}}
+          results=[];Path('raw').mkdir(exist_ok=True)
+          for s in p['results']:
+              acc=s['accession'];study=s['study']
+              need((study,acc) in [('EAS_LAS','GCST90104547'),('EUR_LAS','GCST90104542')],'Study identity')
+              root=s['source'].split('/harmonised/',1)[0]+'/'
+              r={'study':study,'accession':acc,'directory':root,'status':'HOLD','files':[]}
+              try:
+                  html,_=get(root,500000)
+                  Path('raw',study+'-listing.html').write_bytes(html)
+                  links=Links();links.feed(html.decode())
+                  entries=sorted(set(unquote(x) for x in links.links if re.fullmatch(r'[A-Za-z0-9_.-]+',unquote(x)) and unquote(x) not in ('.','..')))
+                  r.update(listing_sha256=sha(html),direct_file_entries=entries)
+                  candidates=[x for x in entries if x.lower().endswith(('.tsv.gz','.txt.gz','.csv.gz','.tsv.bgz','.txt.bgz','.tsv','.txt','.csv','.gz','.bgz')) and not re.search(r'(readme|md5|checksum|meta|\.h\.tsv)',x,re.I)]
+                  need(0<len(candidates)<=3,'No unique bounded depositor candidate set')
+                  for name in candidates:
+                      x={'name':name,'url':urljoin(root,name),'status':'HOLD'}
+                      try:
+                          time.sleep(4)
+                          b,cr=get(x['url'],65536,True)
+                          h=firstline(b,name)
+                          norm={k:re.sub(r'[^a-z0-9]+','_',k.lower()).strip('_') for k in h}
+                          c={k:[a for a,v in norm.items() if v in aliases] for k,aliases in alias.items()}
+                          other=[a for a,v in norm.items() if re.search(r'(^|_)(sample|case|control|info|imput|count|effective|n|mac|ac|rsq|r2)(_|$)',v) and not any(a in q for q in c.values())]
+                          x.update(status='DEPOSITOR_HEADER_OBSERVED',header=h,header_prefix_sha256=sha(b),content_range=cr,candidate_fields=c,other_potential_fields=other)
+                          Path('raw',study+'-'+name+'-header.tsv').write_text('\t'.join(h)+'\n')
+                      except (OSError,ValueError,TypeError,UnicodeError,zlib.error) as e:x['reason']=str(e)[:250]
+                      r['files'].append(x)
+                  r['status']='DEPOSITOR_HEADERS_OBSERVED' if all(x['status']=='DEPOSITOR_HEADER_OBSERVED' for x in r['files']) else 'HOLD_PARTIAL'
+              except (OSError,ValueError,TypeError,UnicodeError) as e:r['reason']=str(e)[:250]
+              results.append(r);time.sleep(4)
+          out={'status':'DEPOSITOR_SCHEMA_DIAGNOSTIC','scientific_validation':False,'conditional_association':'HOLD','fine_mapping':'HOLD','family':192,'evaluable':158,'prior_artifact':15344920649,'results':results,'limits':['Direct depositor file entries within exact GWAS Catalog accession directories only; no full downloads. A candidate header is not verified column semantics or per-variant values.','Absence from these files does not establish absence from all original consortium data. No study-level N substitution, imputation, or new tests.']}
+          Path('audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: is-las-depositor-source-schema
+          path: |
+            audit.json
+            raw/
+          if-no-files-found: error
