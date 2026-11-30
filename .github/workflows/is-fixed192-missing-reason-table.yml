@@ -1,0 +1,84 @@
+name: IS fixed192 missing reason supplement
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/is-fixed192-missing-reason-table.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Retrieve exact original and lineage artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api repos/kimtk94/IS_Analysis_V3/actions/artifacts/14987743346/zip > source.zip
+          gh api repos/kimtk94/IS_Analysis_V3/actions/artifacts/15339094282/zip > lineage.zip
+      - name: Verify source error reasons and create supplementary tables
+        run: |
+          python - <<'PY'
+          import csv,hashlib,json,zipfile,io
+          from collections import Counter
+          from pathlib import Path
+          def readzip(path,sha):
+              assert hashlib.sha256(Path(path).read_bytes()).hexdigest()==sha
+              return zipfile.ZipFile(path)
+          def get(z,name):
+              rows=[i for i in z.infolist() if Path(i.filename).name==name]
+              assert len(rows)==1 and rows[0].file_size<20_000_000
+              return z.read(rows[0])
+          with readzip("source.zip","41fc1002cf10b3ac7ab94c7af945822b73dbdd4072b04e549a28eba156f09690") as z:
+              d=json.loads(get(z,"contrasts.json"))
+          with readzip("lineage.zip","d50d59fb064d24adddfe59a256fe92000f325c1ecfcbce0c2291d501bda60d10") as z:
+              lineage=json.loads(get(z,"audit.json"))
+              cell=get(z,"cell_lineage.tsv")
+              assert hashlib.sha256(cell).hexdigest()==lineage["output_sha256"]["cell_lineage.tsv"]
+          assert (d["family"],d["matched_cells"],d["matched_contrasts"])==(192,170,158)
+          old={(x["region_id"],x["study"]):x for x in csv.DictReader(io.StringIO(cell.decode()),delimiter="\t")}
+          assert len(old)==192
+          rows=[]; missing=[]; reasons=Counter(); study_reason={}
+          for s,v in sorted(d["studies"].items()):
+              counts=Counter()
+              for m,marker in sorted(d["manifest"]["rows"].items()):
+                  x=v["rows"][m]; status=x["status"]; reason=x.get("reason","")
+                  assert old[m,s]["status"]==status and old[m,s]["rsid"]==marker["rsid"]
+                  assert isinstance(reason,str)
+                  if status=="MATCHED_HARMONISED_ROW":
+                      code="MATCHED"
+                  else:
+                      assert status=="HOLD_VARIANT"
+                      if reason=="No unique exact allele-pair row":code="NO_UNIQUE_EXACT_ALLELE_PAIR"
+                      elif reason=="No indexed chunk":code="NO_INDEXED_CHUNK"
+                      elif reason=="rsID drift from EAS AIS anchor":code="RSID_DRIFT"
+                      elif reason=="No exact rsID":code="NO_EXACT_RSID"
+                      else:code="OTHER_RECORDED_FAILURE"
+                      reasons[code]+=1
+                  r={"region_id":m,"rsid":marker["rsid"],"study":s,"accession":v["accession"],"chr":marker["chr"],"pos_GRCh38":marker["pos"],"ref":marker["ref"],"alt":marker["alt"],"status":status,"reason_code":code,"recorded_reason":reason}
+                  rows.append(r);counts[code]+=1
+                  if code!="MATCHED":missing.append(r)
+              study_reason[s]=dict(counts)
+          assert len(rows)==192 and len(missing)==22 and all(r["study"].startswith("EUR_") for r in missing)
+          for name,items in (("supplement_all_192_cells.tsv",rows),("supplement_22_missing_cells.tsv",missing)):
+              with Path(name).open("w",newline="") as f:
+                  w=csv.DictWriter(f,fieldnames=list(rows[0]),delimiter="\t")
+                  w.writeheader();w.writerows(items)
+          summary=["# Supplementary note: availability of fixed marker-study cells","","All 192 planned marker-study cells and 192 planned contrasts retained. 170 cells matched; 158 contrasts evaluable; 34 unavailable.","","|Study|Matched|Unavailable|","|---|---:|---:|"]
+          for s,c in study_reason.items():summary.append(f"|{s}|{c.get('MATCHED',0)}|{24-c.get('MATCHED',0)}|")
+          summary.extend(["","Recorded extraction reasons (not biological absence):"]+[f"- {k}: {n}" for k,n in sorted(reasons.items())]+["","All markers historically EAS-selected. Missingness is ancestry-asymmetric; MAR is not established. Exact-match failures can reflect absent rows, duplicates, mismatched alleles, or extraction limitations. No imputation, no changed denominator, no new hypothesis test."])
+          Path("supplement_note.md").write_text("\n".join(summary)+"\n")
+          out={"status":"FROZEN_MISSING_REASON_SUPPLEMENT","scientific_validation":False,"original_artifact":14987743346,"lineage_artifact":15339094282,"family":192,"matched_cells":170,"missing_cells":22,"evaluable":158,"unavailable":34,"recorded_reason_counts":dict(reasons),"study_reason_counts":study_reason,"missing_rows":missing,"files":{p:hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in ("supplement_all_192_cells.tsv","supplement_22_missing_cells.tsv","supplement_note.md")},"limits":["Recorded source error messages only; no fresh variant extraction or inference of biological absence.","Historically EAS-selected markers; MAR not established. No denominator reduction or scientific promotion."]}
+          Path("audit.json").write_text(json.dumps(out,indent=2,allow_nan=False)+"\n")
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: is-fixed192-missing-reason-supplement
+          path: |
+            audit.json
+            supplement_all_192_cells.tsv
+            supplement_22_missing_cells.tsv
+            supplement_note.md
+          if-no-files-found: error
