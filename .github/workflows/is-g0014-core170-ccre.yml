@@ -1,0 +1,150 @@
+name: IS G0014 ENCODE core170 profile
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-g0014-core170-ccre.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-g0014-core170-ccre-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Freeze official 170-track inventory and query fixed local intervals
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import csv,hashlib,io,json,math,re,subprocess,time,zipfile
+          from html.parser import HTMLParser
+          from pathlib import Path
+          from urllib.request import Request,urlopen
+          from urllib.parse import urlencode,urlsplit
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def pin(aid,digest):
+              b=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{aid}/zip'],timeout=45)
+              assert len(b)<5000000 and sha(b)==digest
+              z=zipfile.ZipFile(io.BytesIO(b));assert z.testzip() is None and sum(x.file_size for x in z.infolist())<20000000
+              return z
+          with pin(15354762223,'a7614b4ded1c4b5130a510146ad4710bff7867159e2312b83ec38b7fa8790000') as z:
+              a=json.loads(z.read('audit.json'));elements=json.loads(z.read('element_matches.json'))
+          with pin(15355315859,'f652e86406ad908f05de5dfa32a226fcb878bf24079a6a630cc90021c079db3a') as z:v=json.loads(z.read('audit.json'))
+          assert a['status']=='CCRE_RELEASE_OVERLAP_VERIFIED' and v['status']=='VASCULAR_CCRE_CONTEXT_VERIFIED' and v['verified_cells']==20
+          assert (a['family'],a['evaluable'],a['regional_family'])==(192,158,1094)
+          fixed={x['rsid']:x for x in a['tracks']['cCREregistry']['proxies']['EAS']['overlapping_rows']}
+          geo={x['rsid']:x for x in elements if x['track']=='cCREregistry' and x['rsid'] in fixed}
+          assert len(fixed)==len(geo)==5
+          prev={x['track']:x['biosample'] for x in v['reports']}
+          assert len(prev)==4
+          fields=['DNase_Z_score','H3K4me3_Z_score','H3K27ac_Z_score','CTCF_Z_score']
+          pattern=r'ENCFF[0-9]{3}[A-Z]{3}(?:_ENCFF[0-9]{3}[A-Z]{3}){3}'
+          def get(url,host,cap):
+              with urlopen(Request(url,headers={'Accept-Encoding':'identity','User-Agent':'IS-public-core-ccre/1.0'}),timeout=12) as f:
+                  assert f.status==200 and urlsplit(f.geturl()).scheme=='https' and urlsplit(f.geturl()).hostname==host
+                  b=f.read(cap+1)
+              assert 0<len(b)<=cap
+              return b
+          class Rows(HTMLParser):
+              def __init__(self):super().__init__();self.active=False;self.buf=[];self.rows=[]
+              def handle_starttag(self,tag,attrs):
+                  if tag=='tr':self.active=True;self.buf=[]
+              def handle_data(self,s):
+                  if self.active:self.buf.append(s)
+              def handle_endtag(self,tag):
+                  if tag=='tr' and self.active:
+                      self.rows.append(' '.join(' '.join(self.buf).split()));self.active=False
+          p=Path('evidence');p.mkdir()
+          out={'status':'HOLD_INVENTORY','scientific_validation':False,'family':192,'evaluable':158,'regional_family':1094,'expected_tracks':170,'expected_cells':850,'prior_artifacts':[15354762223,15355315859],'verified_cells':0,'reports':[]}
+          inventory=[];rows=[]
+          try:
+              url='https://api.genome.ucsc.edu/list/tracks?genome=hg38'
+              b=get(url,'api.genome.ucsc.edu',40000000);d=json.loads(b)
+              def locate(node,key):
+                  hits=[]
+                  if isinstance(node,dict):
+                      for k,val in node.items():
+                          if k==key and isinstance(val,dict):hits.append(val)
+                          elif isinstance(val,(dict,list)):hits.extend(locate(val,key))
+                  elif isinstance(node,list):
+                      for val in node:hits.extend(locate(val,key))
+                  return hits
+              core=locate(d,'coreCcres')
+              assert len(core)==1, 'coreCcres hierarchy missing or ambiguous'
+              def leaves(node):
+                  for key,val in node.items():
+                      if not isinstance(val,dict):continue
+                      if re.fullmatch(pattern,key):
+                          yield key,val
+                      else:yield from leaves(val)
+              candidates=list(leaves(core[0]));ids={x[0] for x in candidates}
+              for track,meta in candidates:
+                  label=str(meta.get('longLabel') or meta.get('shortLabel') or '')
+                  # Do not export donor IDs, age or sex. Use only general pre-demographic label.
+                  label=re.split(r',\s*(?:female|male|adult|child|newborn|fetal)\b|\s*:\s*\(1\)',label,flags=re.I)[0]
+                  label=re.sub(r'ENCDO[0-9A-Z]+','',label).strip()
+                  organ=str(meta.get('organ') or meta.get('organTissue') or 'UNKNOWN')
+                  kind=str(meta.get('biosampleType') or 'UNKNOWN')
+                  inventory.append({'track':track,'organ':organ,'kind':kind,'label':label})
+              assert len(ids)==170 and len(inventory)==170 and set(prev)<=ids, 'expected 170 distinct core cCRE tracks'
+              out['inventory']={'url':url,'sha256':sha(b),'bytes':len(b),'track_count':len(inventory),'metadata_keys':sorted(candidates[0][1])}
+          except Exception as e:
+              out['inventory_error']={'type':type(e).__name__,'message':str(e)[:160],'parsed_tracks':len(inventory),'unique_track_tokens':len(locals().get('ids',[]))}
+              inventory=[]
+          if inventory:
+              inventory.sort(key=lambda x:x['track'])
+              # One request per second or slower per UCSC REST API guidance; no parallel fanout or retries.
+              start,end=35830000,35846000
+              began=time.monotonic()
+              for k,item in enumerate(inventory):
+                  track=item['track'];q={**item,'status':'HOLD_SOURCE'};rr=[]
+                  try:
+                      if track in prev:
+                          old=[x for x in v['rows'] if x['biosample']==prev[track]]
+                          assert len(old)==5 and {x['rsid'] for x in old}==set(fixed) and all(x['status']=='EXACT_ELEMENT_CLASS_VERIFIED' for x in old)
+                          for x in old:rr.append({**item,'rsid':x['rsid'],'element_id':x['element_id'],'status':x['status'],'class':x['class'],**{f:x[f] for f in fields}})
+                          q['status']='PINNED_PREVIOUS_TRACK'
+                      elif time.monotonic()-began>540:
+                          q['status']='NOT_RUN_TIME_BUDGET'
+                      else:
+                          time.sleep(1.05)
+                          url='https://api.genome.ucsc.edu/getData/track?'+urlencode({'genome':'hg38','track':track,'chrom':'chr10','start':start,'end':end,'maxItemsOutput':1000})
+                          b=get(url,'api.genome.ucsc.edu',2000000);d=json.loads(b);data=d[track]
+                          assert d['genome']=='hg38' and d['chrom']=='chr10' and int(d['start'])==start and int(d['end'])==end
+                          assert not d.get('error') and not d.get('maxItemsOutput') and len(data)==int(d['itemsReturned'])<1000
+                          for rs,x in fixed.items():
+                              g=geo[rs];hit=[y for y in data if y['name']==g['element_id']]
+                              assert len(hit)==1
+                              y=hit[0];s,e=int(y['chromStart']),int(y['chromEnd'])
+                              assert y['chrom']=='chr10' and (s,e)==(g['start0'],g['end0']) and s<=x['pos38']-1<e
+                              vals={f:float(y[f]) for f in fields};assert all(math.isfinite(t) for t in vals.values()) and y['cCRE_class']
+                              rr.append({**item,'rsid':rs,'element_id':g['element_id'],'status':'EXACT_ELEMENT_CLASS_VERIFIED','class':y['cCRE_class'],**vals})
+                          q.update(status='TRACK_VERIFIED',url=url,sha256=sha(b),bytes=len(b))
+                  except Exception as e:
+                      q.update(error_type=type(e).__name__,error=str(e)[:150]);rr=[]
+                  if not rr:rr=[{**item,'rsid':rs,'element_id':geo[rs]['element_id'],'status':'UNKNOWN_SOURCE','class':None,**{f:None for f in fields}} for rs in fixed]
+                  assert len(rr)==5
+                  rows.extend(rr);out['reports'].append(q)
+                  if (k+1)%25==0:print('Processed',k+1,'of 170 tracks',flush=True)
+              assert len(rows)==850 and len({(x['track'],x['rsid']) for x in rows})==850
+              n=sum(x['status']=='EXACT_ELEMENT_CLASS_VERIFIED' for x in rows);out['verified_cells']=n
+              out['status']='CORE170_PROFILE_VERIFIED' if n==850 else 'PARTIAL_CORE170_PROFILE'
+              out['summary']=[]
+              for rs in fixed:
+                  obs=[x for x in rows if x['rsid']==rs and x['status']=='EXACT_ELEMENT_CLASS_VERIFIED']
+                  active=[x for x in obs if x['class']!='Low-DNase']
+                  from collections import Counter
+                  out['summary'].append({'rsid':rs,'verified':len(obs),'non_low_dnase_class_count':len(active),'classes':dict(Counter(x['class'] for x in obs)),'dnase_gt_1_64':sum(x['DNase_Z_score']>1.64 for x in obs),'non_low_dnase_organ_counts':dict(Counter(x['organ'] for x in active)),'max_dnase':max((x['DNase_Z_score'] for x in obs),default=None)})
+          out['limits']=['Descriptive post-readout annotation; not allele-specific effects or population-specific activity. Biosamples may share donors, no independent donor count.','Non-Low-DNase class is source classification, not universally active enhancer. Missing sources are unknown. No causal prioritization or association test.','No full genome files, no formal coloc or independent replication.']
+          (p/'audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          for name,data,cols in [('inventory.tsv',inventory,['track','organ','kind','label']),('profile.tsv',rows,['track','organ','kind','label','rsid','element_id','status','class',*fields])]:
+              with (p/name).open('w',newline='') as f:
+                  w=csv.DictWriter(f,fieldnames=cols,delimiter='\t');w.writeheader();w.writerows(data)
+          print(json.dumps({k:v for k,v in out.items() if k!='reports'},indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-g0014-core170-ccre
+          path: evidence/
+          if-no-files-found: error
