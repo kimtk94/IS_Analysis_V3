@@ -1,0 +1,144 @@
+name: MASTER HCC and PSD3 source methods evidence
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/master-hcc-psd3-source-methods.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  source:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        track: [hcc, muscle]
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install openpyxl==3.1.5
+      - name: Verify exact publication and extract fixed source evidence
+        env:
+          TRACK: ${{ matrix.track }}
+        run: |
+          python -u - <<'PY'
+          import os, json, hashlib, urllib.request, urllib.parse, xml.etree.ElementTree as ET, re, io, zipfile
+          from pathlib import Path
+          import openpyxl
+          track=os.environ['TRACK']
+          config={
+              'hcc':('HCC-NOVELTY-10','PMC13705115.1','ijms-27-08977-s001.zip','fd748d618ce222ef9ee6a2eecfd7a730a4934522cf2484216f3465bc31138972'),
+              'muscle':('MUS-RT-EXPR-79','PMC13371584.1','JCSM-17-e70347-s002.xlsx','2d5698c75a7276e7826344720648cd9b325acd3bba538bca1471f0918fd032b9')
+          }
+          task,version,supplement,pin=config[track]
+          host='https://pmc-oa-opendata.s3.amazonaws.com/'
+          out={'task_id':task,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'prior_run':46370237415 if track=='hcc' else 46370237409,'sources':{},'scientific_status':'HOLD'}
+          def digest(x): return hashlib.sha256(x).hexdigest()
+          def get(url,label,cap):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'MASTER-research-source-audit/1.0'}),timeout=60) as res:
+                  data=res.read(cap+1)
+              if len(data)>cap: raise ValueError('source size exceeds bound')
+              out['sources'][label]={'url':url,'bytes':len(data),'sha256':digest(data)}
+              return data
+          def obj(key,label,cap): return get(host+urllib.parse.quote(key,safe='/'),label,cap)
+          def local(tag): return tag.split('}')[-1]
+          def clean(e): return ' '.join(' '.join(e.itertext()).split())
+          def find_all(root,name): return [e for e in root.iter() if local(e.tag)==name]
+          def require(x,msg):
+              if not x: raise ValueError(msg)
+          try:
+              listing=get(host+'?'+urllib.parse.urlencode({'list-type':2,'prefix':version+'/','max-keys':1000}),'listing',2_000_000)
+              lx=ET.fromstring(listing)
+              require([x.text for x in find_all(lx,'IsTruncated')]==['false'],'listing incomplete')
+              keys=[x.text for x in find_all(lx,'Key') if x.text]
+              xmlkeys=[k for k in keys if k.endswith(('.xml','.nxml')) and '/' not in k[len(version)+1:]]
+              require(len(xmlkeys)==1,'exact article XML ambiguous or absent')
+              data=obj(xmlkeys[0],'article',15_000_000)
+              root=ET.fromstring(data)
+              pmc=version.split('.')[0]
+              ids=[clean(e) for e in find_all(root,'article-id') if e.attrib.get('pub-id-type') in ('pmc','pmcid')]
+              require(any(x.upper().removeprefix('PMC')==pmc[3:] for x in ids),'article accession mismatch')
+              key=version+'/'+supplement
+              require(keys.count(key)==1,'pinned supplement not uniquely listed')
+              raw=obj(key,'supplement',20_000_000)
+              require(digest(raw)==pin,'supplement checksum mismatch')
+              patterns=(
+                {'tissue_role':r'normal tissue|non.tumou?r|adjacent|healthy liver|control tissue',
+                 'pairing':r'\bpaired\b|\bmatched\b|same patient|same individual|corresponding',
+                 'replicate':r'technical replicat|biological replicat|triplicat|three replicat',
+                 'scale':r'log2|log.2|normaliz|intensity|abundance|label.free|quantification',
+                 'sample_count':r'five patients|five samples|5 patients|5 samples|ten patients|10 patients'}
+                if track=='hcc' else
+                {'index':r'rs2131183|rs75968146|PSD3',
+                 'strand':r'forward strand|positive strand|reference allele|effect allele|tested allele|palindrom',
+                 'frequency':r'allele frequency|minor allele|effect allele frequency|\bMAF\b',
+                 'ld':r'linkage disequilibrium|\br\s*2\b|lead SNP|index SNP',
+                 'build':r'GRCh37|GRCh38|hg19|hg38|genome build'}
+              )
+              # No clinical or sample rows are exported. Only short public article excerpts.
+              paragraphs=[]
+              for sec in find_all(root,'sec'):
+                  title=next((clean(e) for e in sec if local(e.tag)=='title'),'')
+                  for p in sec:
+                      if local(p.tag)=='p':
+                          paragraphs.append((title,clean(p)))
+              require(paragraphs,'no article section paragraphs')
+              hits={}
+              for label,pat in patterns.items():
+                  rows=[]
+                  for section,p in paragraphs:
+                      for m in re.finditer(pat,p,re.I):
+                          before=p[:m.start()].split()[-7:]
+                          after=p[m.end():].split()[:7]
+                          snippet=' '.join(before+[m.group()]+after)
+                          rows.append({'section':section,'paragraph_sha256':digest(p.encode()),'excerpt':snippet})
+                          break
+                  hits[label]={'matched_paragraphs':len(rows),'examples':rows[:5]}
+              out['article_evidence']=hits
+              if track=='hcc':
+                  with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                      workbooks=[x for x in z.namelist() if x.lower().endswith('.xlsx')]
+                      matches=[x for x in workbooks if digest(z.read(x))=='9b36d450e24cf758b723ae20ce5082e504999442ac21df925702e831588aaf43']
+                      require(len(matches)==1,'exact workbook unavailable')
+                      workbook=z.read(matches[0])
+                  out['workbook_sha256']=digest(workbook)
+                  wb=openpyxl.load_workbook(io.BytesIO(workbook),read_only=True,data_only=True)
+                  out['sheet_names_verified']=all(x in wb.sheetnames for x in ['Table S1','Table S3'])
+                  require(out['sheet_names_verified'],'fixed layers missing')
+                  out['gate']='HOLD_SOURCE_DOCUMENTED_TISSUE_PAIR_AND_SCALE'
+              else:
+                  wb=openpyxl.load_workbook(io.BytesIO(raw),read_only=True,data_only=True)
+                  # Only report whether frequency/build/allele columns and exact variant rows are present, never assume frequency orientation.
+                  audit=[]
+                  for ws in wb:
+                      rows=list(ws.iter_rows(values_only=True))
+                      candidates=[]
+                      for idx,row in enumerate(rows[:20]):
+                          labels=[str(v).strip() if v is not None else '' for v in row]
+                          cols=[(n+1,v) for n,v in enumerate(labels) if re.search(r'frequency|\bEAF\b|\bMAF\b|allele|strand|build|chromosome|position|\bSNP\b|\brsID\b',v,re.I)]
+                          if cols: candidates.append({'row':idx+1,'fields':cols})
+                      variants={rs:sum(any(str(v).strip()==rs for v in row) for row in rows) for rs in ('rs2131183','rs75968146')}
+                      if any(variants.values()): audit.append({'sheet':ws.title,'header_candidates':candidates,'exact_variant_row_counts':variants})
+                  require(audit,'fixed variants absent from workbook')
+                  out['supplement_field_evidence']=audit
+                  out['gate']='HOLD_PALINDROMIC_STRAND_AND_INDEX_RECONCILIATION'
+              out['technical_status']='TECHNICAL_PASS_EXACT_ARTICLE_EVIDENCE'
+              out['limits']='Search hits are evidence candidates, not adjudicated pairing, orientation, independence, or replication. No association tests or clinical rows exported.'
+          except Exception as exc:
+              out['technical_status']='HOLD_SOURCE_OR_CONTRACT'
+              out['error']=type(exc).__name__+': '+str(exc)
+              raise
+          finally:
+              Path('evidence').mkdir(exist_ok=True)
+              Path('evidence/source.json').write_text(json.dumps(out,indent=2,ensure_ascii=False))
+              print(json.dumps(out,indent=2,ensure_ascii=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-source-methods-${{ matrix.track }}
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
