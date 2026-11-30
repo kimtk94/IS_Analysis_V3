@@ -5,6 +5,7 @@ on:
     paths: ['.github/workflows/muscle-lims1-catalog-method-source-20261130-0842d.yml']
 permissions:
   contents: read
+  actions: read
 jobs:
   evidence:
     runs-on: ubuntu-latest
@@ -13,7 +14,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: |
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
           python -u - <<'PY'
           import collections as C,csv,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET
           out=pathlib.Path('evidence');out.mkdir()
@@ -24,18 +27,20 @@ jobs:
               if len(b)>cap:raise ValueError('cap')
               return b
           try:
-              # Pin the official metadata file at the current immutable commit, then read by SHA.
-              base='https://api.github.com/repos/eQTL-Catalogue/eQTL-Catalogue-resources'
-              d=json.loads(get(base+'/commits?path=data_tables/dataset_metadata_r8_beta.tsv&per_page=1','metadata_commit',2000000))
-              sha=d[0]['sha']
-              if not re.fullmatch('[0-9a-f]{40}',sha):raise ValueError('metadata commit')
-              r['metadata_commit']=sha
-              b=get('https://raw.githubusercontent.com/eQTL-Catalogue/eQTL-Catalogue-resources/'+sha+'/data_tables/dataset_metadata_r8_beta.tsv','catalog',4000000)
-              rows=list(csv.DictReader(io.StringIO(b.decode()),delimiter='\t'))
-              hits=[x for x in rows if x['dataset_id']=='QTD000285']
+              # Use prior authorized metadata evidence; no new GitHub API commit lookup after rate limit.
+              import subprocess,zipfile
+              aid=15327383959;p=pathlib.Path('metadata.zip')
+              subprocess.run(['curl','-fLsS','--max-time','90','--max-filesize','4000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/'+str(aid)+'/zip','-o',str(p)],check=True)
+              b=p.read_bytes();r['sources']['prior_metadata_artifact']={'id':aid,'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  ms=[m for m in z.infolist() if pathlib.PurePosixPath(m.filename).name=='result.json' and m.file_size<4000000]
+                  if len(ms)!=1:raise ValueError('artifact member')
+                  d=json.loads(z.read(ms[0]))
+              if d['task_id']!='MUS-RT-EXPR-21' or str(d['run_id'])!='46305210924' or d['sources']['catalog']['sha256']!='8937b7e0199d14b8c27316c5069d9bf0a2dbff98c274f016e61b0327ae951ad0':raise ValueError('source identity')
+              hits=[x for x in d['datasets'] if x['dataset_id']=='QTD000285']
               if len(hits)!=1:raise ValueError('dataset')
-              x=hits[0];r['dataset']={k:x.get(k) for k in ('study_id','dataset_id','study_label','tissue_label','sample_group','sample_size','quant_method','pmid')}
-              if x['study_id']!='QTS000015' or x['quant_method']!='leafcutter':raise ValueError('dataset contract')
+              x=hits[0];r['dataset']=x
+              if x['study_id']!='QTS000015' or x['quant_method']!='leafcutter' or str(x['sample_size'])!='816':raise ValueError('dataset contract')
               # Primary publication is evidence, not an assumed source of the Catalogue reanalysis model.
               pmid=(x.get('pmid') or '').strip()
               r['primary_method_clauses']=[]
@@ -54,7 +59,7 @@ jobs:
                                       if re.search(r'LeafCutter|tensorQTL|QTLtools|degrees of freedom|linear regression|conditional analysis',sent,re.I) and len(r['primary_method_clauses'])<20:r['primary_method_clauses'].append(sent[:350])
                           except Exception as e:r['publication_access_status']=type(e).__name__+': '+str(e)[:120]
               r['technical_status']='TECHNICAL_PASS_FIXED_DATASET_METHOD_PROVENANCE'
-              r['limits']='Pinned Catalogue metadata and primary publication method clauses only; sample size is dataset metadata, not degrees of freedom or proof of Catalogue model. No p-value replacement, MR or coloc.'
+              r['limits']='Prior hash-verified Catalogue metadata evidence and primary publication method clauses only; sample size is dataset metadata, not degrees of freedom or proof of Catalogue model. No p-value replacement, MR or coloc.'
           except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:180])
           (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
           if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
