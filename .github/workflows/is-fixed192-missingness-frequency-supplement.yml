@@ -1,0 +1,98 @@
+name: IS fixed192 integrated missingness and frequency supplement
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/is-fixed192-missingness-frequency-supplement.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Retrieve six frozen artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api repos/kimtk94/IS_Analysis_V3/actions/artifacts/14987743346/zip > source.zip || exit 1
+          gh api repos/kimtk94/IS_Analysis_V3/actions/artifacts/15343550671/zip > EUR_AIS.zip || exit 1
+          gh api repos/kimtk94/IS_Analysis_V3/actions/artifacts/15342704609/zip > EUR_LAS.zip || exit 1
+          gh api repos/kimtk94/IS_Analysis_V3/actions/artifacts/15343382259/zip > EUR_CES.zip || exit 1
+          gh api repos/kimtk94/IS_Analysis_V3/actions/artifacts/15343132411/zip > EUR_SVS.zip || exit 1
+          gh api repos/kimtk94/IS_Analysis_V3/actions/artifacts/15343751784/zip > reference.zip || exit 1
+      - name: Cross-check all fixed missing cells and create supplementary TSV
+        run: |
+          python - <<'PY'
+          import csv, hashlib, json, zipfile
+          from pathlib import Path
+          from collections import Counter
+          def sha(p):return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+          pins={
+              'source':(14987743346,'41fc1002cf10b3ac7ab94c7af945822b73dbdd4072b04e549a28eba156f09690'),
+              'EUR_AIS':(15343550671,'a3d6812990ea9ddd5269d7acdf3d2cdee79e58b30f2062bf3f67f2ab89a9a3b0'),
+              'EUR_LAS':(15342704609,'bed6a09416938681f1dcbc6486de2da76ab88c3e1323a3a064d99fc40f3ea91e'),
+              'EUR_CES':(15343382259,'e6d0cc8d3db5a03957eff8594462362c800ce78e606b624766592d79588f8c38'),
+              'EUR_SVS':(15343132411,'61421ccf3666b38108c138e91bceb9e4eecfd4b140576b6ce650f3bfa3bca47c'),
+              'reference':(15343751784,'288fa1ee450caeb0ef1252ef01144621e6c5cc8955b1b9b3f86c4f3f1d7b76f8')}
+          def load(k,name):
+              p=k+'.zip'
+              assert sha(p)==pins[k][1],k+' digest mismatch'
+              with zipfile.ZipFile(p) as z:
+                  files=[i for i in z.infolist() if Path(i.filename).name==name]
+                  assert len(files)==1 and files[0].file_size<20000000
+                  return json.loads(z.read(files[0]))
+          d=load('source','contrasts.json'); assert (d['family'],d['matched_cells'],d['matched_contrasts'])==(192,170,158)
+          markers=d['manifest']['rows']; studies=d['studies']
+          expected={(k,s) for s,v in studies.items() for k,r in v['rows'].items() if r['status']!='MATCHED_HARMONISED_ROW'}
+          assert len(expected)==22 and len({k for k,s in expected})==6
+          ref=load('reference','audit.json')
+          assert ref['control_pass'] and ref['family']==192 and ref['evaluable']==158
+          by={r['region_id']:r for r in ref['results'] if r['role']=='MISSING'}
+          assert set(by)=={k for k,s in expected}
+          assert all(r['status']=='BOTH_REFERENCE_POPULATIONS_VERIFIED' for r in by.values())
+          rows=[]; mr=[]
+          for k,r in sorted(by.items()):
+              m=markers[k]; assert (r['rsid'],r['historical_ref_label'],r['historical_alt_label'])==(m['rsid'],m['ref'],m['alt'])
+              assert set(r['missing_studies'])=={s for j,s in expected if j==k}
+              e,u=[r['populations'][p] for p in ('EAS','EUR')]
+              assert all(x['status']=='REFERENCE_FREQUENCY_VERIFIED' and x['other_allele_count']==0 and x['population_pair_complete'] for x in (e,u))
+              assert (e['allele_n'],u['allele_n'])==(1008,1006)
+              v={'region_id':k,'rsid':r['rsid'],'chr':m['chr'],'pos_GRCh38':m['pos'],'historical_ref':m['ref'],'historical_alt':m['alt'],'mapping_status':r['mapping_status'],'EAS_ALT_count':e['historical_alt_count'],'EAS_allele_n':e['allele_n'],'EAS_ALT_frequency':e['historical_alt_frequency'],'EAS_MAF':e['pair_only_maf'],'EUR_ALT_count':u['historical_alt_count'],'EUR_allele_n':u['allele_n'],'EUR_ALT_frequency':u['historical_alt_frequency'],'EUR_MAF':u['pair_only_maf'],'EUR_reference_MAF_lt_1pct':u['pair_only_maf']<.01,'missing_cell_count':len(r['missing_studies'])}
+              for s,study in sorted(studies.items()):
+                  x=study['rows'][k]
+                  val=x['alt_eaf'] if x['status']=='MATCHED_HARMONISED_ROW' else None
+                  assert r['observed_gwas_alt_eaf'].get(s)==val
+                  v[s+'_GWAS_ALT_EAF']=val
+              mr.append(v)
+          by_m={v['region_id']:v for v in mr}
+          for s in ('EUR_AIS','EUR_LAS','EUR_CES','EUR_SVS'):
+              a=load(s,'audit.json')
+              assert a['positive_control_pass'] and a['fixed_family']==192 and a['frozen_matched']==158
+              assert a.get('study',s)==s and a['source']==studies[s]['source']
+              for r in a['results']:
+                  if r['role']!='MISSING':continue
+                  k=r['region_id']; m=markers[k]; v=by_m[k]
+                  assert (k,s) in expected and (r['rsid'],r['chr'],r['pos'],r['ref'],r['alt'])==(m['rsid'],m['chr'],m['pos'],m['ref'],m['alt'])
+                  assert r['exact_coordinate_count']==r['exact_pair_count']==r['nearby_rsid_count']==0
+                  status=r['status']
+                  # AIS predecessor did not classify empty windows separately; retain original and mark uncertainty.
+                  coverage='EMPTY_WINDOW_HOLD' if r['window_rows']==0 else 'ONE_SIDED_WINDOW_HOLD' if status=='ONE_SIDED_OBSERVED_WINDOW_HOLD' else 'TWO_SIDED_OBSERVED' if r.get('window_rows_before',0)>0 and r.get('window_rows_after',0)>0 else 'SIDES_NOT_RECORDED'
+                  rows.append({**{j:v[j] for j in ('region_id','rsid','chr','pos_GRCh38','historical_ref','historical_alt','EAS_MAF','EUR_MAF','EUR_reference_MAF_lt_1pct')},'study':s,'accession':studies[s]['accession'],'original_status':studies[s]['rows'][k]['status'],'original_reason':studies[s]['rows'][k]['reason'],'diagnostic_status':status,'window_coverage':coverage,'observed_window_rows':r['window_rows'],'before':r.get('window_rows_before'),'after':r.get('window_rows_after'),'range_sha256':r['range_sha256'],'diagnostic_artifact':pins[s][0],'reference_artifact':pins['reference'][0],'cause_confirmed':False})
+          assert len(rows)==22 and {(r['region_id'],r['study']) for r in rows}==expected
+          assert sum(r['EUR_reference_MAF_lt_1pct'] for r in rows)==12
+          for name,items in [('missing_cell_supplement.tsv',rows),('marker_reference_frequency.tsv',mr)]:
+              with Path(name).open('w',newline='') as f:
+                  w=csv.DictWriter(f,fieldnames=list(items[0]),delimiter='\t');w.writeheader();w.writerows(items)
+          out={'status':'FROZEN_MISSINGNESS_REFERENCE_SUPPLEMENT','scientific_validation':False,'family':192,'evaluable':158,'missing_cells':22,'unique_markers':6,'reference_maf_lt_1pct_cells':12,'other_cells':10,'coverage_counts':dict(Counter(r['window_coverage'] for r in rows)),'recovered_cells':0,'confirmed_causes':0,'source_artifacts':{k:{'id':v[0],'sha256':v[1]} for k,v in pins.items()},'output_sha256':{n:sha(n) for n in ('missing_cell_supplement.tsv','marker_reference_frequency.tsv')},'limits':['1 percent is a descriptive reference threshold, not verified GIGASTROKE QC threshold.','Reference MAF does not establish missingness causation. Same-parser windows, no independent extraction; blank EAF is missing, not zero.','No new tests, imputation, or denominator change.']}
+          Path('audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: is-fixed192-missingness-frequency-supplement
+          path: |
+            audit.json
+            missing_cell_supplement.tsv
+            marker_reference_frequency.tsv
+          if-no-files-found: error
