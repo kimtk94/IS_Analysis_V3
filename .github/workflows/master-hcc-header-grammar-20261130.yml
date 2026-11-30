@@ -1,0 +1,102 @@
+name: MASTER HCC explicit two-layer header grammar
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/master-hcc-header-grammar-20261130.yml']
+permissions:
+  contents: read
+jobs:
+  hcc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install openpyxl==3.1.5
+      - run: |
+          python -u - <<'PY'
+          import hashlib,io,json,os,pathlib,re,time,urllib.error,urllib.request,urllib.parse,zipfile,openpyxl,collections,math
+          out=pathlib.Path('evidence');out.mkdir(exist_ok=True)
+          r={'task_id':'HCC-NOVELTY-09','prior_run':46367805821,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          try:
+              url='https://www.ebi.ac.uk/europepmc/webservices/rest/PMC13705115/supplementaryFiles'
+              r['attempts']=[]
+              for attempt in range(1,4):
+                  try:
+                      with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept-Encoding':'identity','User-Agent':'master-public-evidence/1.0'}),timeout=90) as f:
+                          if urllib.parse.urlsplit(f.geturl()).hostname!='www.ebi.ac.uk':raise ValueError('source host')
+                          b=f.read(150000001)
+                      r['attempts'].append({'attempt':attempt,'status':200});break
+                  except urllib.error.HTTPError as e:
+                      r['attempts'].append({'attempt':attempt,'status':e.code})
+                      if e.code not in (429,500,502,503,504) or attempt==3:raise
+                      wait=e.headers.get('Retry-After')
+                      if wait and (not wait.isdigit() or int(wait)>60):raise
+                      time.sleep(max(5*attempt,int(wait or 0)))
+                  except (TimeoutError,ConnectionError) as e:
+                      r['attempts'].append({'attempt':attempt,'status':type(e).__name__})
+                      if attempt==3:raise
+                      time.sleep(5*attempt)
+              if len(b)>150000000:raise ValueError('outer cap')
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  hits=[x for x in z.infolist() if pathlib.PurePosixPath(x.filename).name=='ijms-27-08977-s001.zip']
+                  if len(hits)!=1 or hits[0].file_size>100000000:raise ValueError('exact archive')
+                  inner=z.read(hits[0])
+              if hashlib.sha256(inner).hexdigest()!='fd748d618ce222ef9ee6a2eecfd7a730a4934522cf2484216f3465bc31138972':raise ValueError('inner digest')
+              with zipfile.ZipFile(io.BytesIO(inner)) as z:
+                  hits=[x for x in z.infolist() if pathlib.PurePosixPath(x.filename).name=='Supplementary Table.xlsx']
+                  if len(hits)!=1 or hits[0].file_size>50000000:raise ValueError('workbook member')
+                  raw=z.read(hits[0])
+              if hashlib.sha256(raw).hexdigest()!='9b36d450e24cf758b723ae20ce5082e504999442ac21df925702e831588aaf43':raise ValueError('workbook digest')
+              r['sources']['workbook']={'bytes':len(raw),'sha256':hashlib.sha256(raw).hexdigest()}
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  if sum(x.file_size for x in z.infolist())>150000000:raise ValueError('workbook expansion cap')
+              wb=openpyxl.load_workbook(io.BytesIO(raw),read_only=True,data_only=True)
+              if wb.sheetnames!=['Table S'+str(i) for i in range(1,8)]:raise ValueError('sheet contract')
+              r['sheets']=[]
+              # Read only the fixed data-column headers. Parse alphabetic/numeric token structure;
+              # never infer participant identity from a number. Export known tissue-role terms and counts only.
+              r['sheets']=[]
+              role={'hcc':'tumor','tumor':'tumor','tumour':'tumor','t':'tumor','n':'adjacent_candidate','nt':'adjacent_candidate','nat':'adjacent_candidate','nonhcc':'adjacent_candidate','non-hcc':'adjacent_candidate','normal':'adjacent_candidate','adjacent':'adjacent_candidate','control':'adjacent_candidate','non':'adjacent_candidate','nontumor':'adjacent_candidate','nontumour':'adjacent_candidate','non-tumor':'adjacent_candidate','non-tumour':'adjacent_candidate','non-tumorous':'adjacent_candidate','nc':'adjacent_candidate','paracancer':'adjacent_candidate','paratumor':'adjacent_candidate','nhcc':'adjacent_candidate'}
+              rep_words={'r','rep','replicate','inj','injection','run','tech','technical'}
+              keys={};rawsets={}
+              for name,width,lo in [('Table S1',48,19),('Table S3',61,32)]:
+                  sh=wb[name]
+                  if sh.max_column!=width:raise ValueError('header width')
+                  header=next(sh.iter_rows(min_row=2,max_row=2,values_only=True))
+                  selected=[str(v or '').strip() for v in header[lo-1:]]
+                  if len(selected)!=30 or len(set(selected))!=30:raise ValueError('30 unique quant headers')
+                  rawsets[name]=set(selected)
+                  parsed=[];unmatched=0
+                  for v in selected:
+                      m=re.fullmatch(r'([A-Za-z][A-Za-z _-]*?)[ _-]*(\d+)[ _-]*([A-Za-z][A-Za-z _-]*?)[ _-]*(\d+)(?:\.raw)?',v)
+                      if not m:unmatched+=1;continue
+                      first=re.sub(r'[ _-]+','',m[1].lower());second=re.sub(r'[ _-]+','',m[3].lower())
+                      parsed.append((first,int(m[2]),second,int(m[4])))
+                  prefixes=collections.Counter(x[0] for x in parsed);suffixes=collections.Counter(x[2] for x in parsed)
+                  groups=collections.defaultdict(set)
+                  for first,n,second,k in parsed:groups[first,n,second].add(k)
+                  candidates={p:len({n for f,n,s in groups if f==p}) for p in prefixes}
+                  firsts=sorted(prefixes)
+                  intersection=set.intersection(*({n for f,n,s in groups if f==p} for p in firsts)) if firsts else set()
+                  keys[name]=set(parsed)
+                  def safe_token(t,allowed):return t if t in allowed else 'unclassified_'+hashlib.sha256(t.encode()).hexdigest()[:12]
+                  r['sheets'].append({'sheet':name,'parsed_headers':len(parsed),'unmatched_headers':unmatched,'unique_parsed_headers':len(set(parsed)),'prefix_classes':[{'token':safe_token(p,role),'role':role.get(p,'UNKNOWN'),'columns':prefixes[p],'distinct_numeric_groups':candidates[p]} for p in firsts],'suffix_classes':[{'token':safe_token(p,rep_words),'columns':n,'explicit_replicate_word':p in rep_words} for p,n in sorted(suffixes.items())],'same_numeric_keys_across_prefixes':len(intersection),'group_sizes':sorted(len(v) for v in groups.values())})
+              wb.close()
+              r['cross_layer_exact_raw_header_matches']=len(rawsets['Table S1']&rawsets['Table S3'])
+              r['cross_layer_exact_parsed_matches']=len(keys['Table S1']&keys['Table S3'])
+              r['technical_status']='TECHNICAL_PASS_PINNED_TWO_LAYER_HEADER_GRAMMAR'
+              r['gate']='HOLD_SOURCE_DOCUMENTED_TISSUE_PAIR_AND_SCALE'
+              r['limits']='Exact header token structure only; repeated numeric keys and matching layers do not prove patient pairing or technical replicate identity. No patient identifiers, raw header text, sample measurements, or S7 clinical data exported.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,http_status=getattr(e,'code',None),reason=str(e)[:150] if isinstance(e,ValueError) else 'source failure')
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-hcc-header-grammar
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
