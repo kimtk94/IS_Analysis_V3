@@ -1,0 +1,97 @@
+name: IS G0014 vascular biosample cCRE
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-g0014-vascular-ccre.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-g0014-vascular-ccre-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Match five frozen cCRE proxies to four vascular biosample tracks
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import csv,hashlib,io,json,math,subprocess,zipfile
+          from concurrent.futures import ThreadPoolExecutor
+          from pathlib import Path
+          from urllib.request import Request,urlopen
+          from urllib.parse import urlencode,urlsplit
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          b=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/15354762223/zip'],timeout=45)
+          assert len(b)<5000000 and sha(b)=='a7614b4ded1c4b5130a510146ad4710bff7867159e2312b83ec38b7fa8790000'
+          with zipfile.ZipFile(io.BytesIO(b)) as z:
+              assert z.testzip() is None and sum(i.file_size for i in z.infolist())<20000000
+              a=json.loads(z.read('audit.json'));matches=json.loads(z.read('element_matches.json'))
+          assert a['status']=='CCRE_RELEASE_OVERLAP_VERIFIED' and (a['family'],a['evaluable'],a['regional_family'],a['row_count'])==(192,158,1094,2188)
+          p=a['tracks']['cCREregistry']['proxies']['EAS']['overlapping_rows']
+          fixed={'rs495369':'EH38E1462648','rs582921':'EH38E4006515','rs2804819':'EH38E2896221','rs1475385':'EH38E1462650','rs2767051':'EH38E4006518'}
+          assert {x['rsid']:x['element_ids'] for x in p}==fixed
+          geometry={}
+          for x in matches:
+              if x['track']=='cCREregistry' and x['rsid'] in fixed:
+                  assert x['rsid'] not in geometry and x['element_id']==fixed[x['rsid']]
+                  geometry[x['rsid']]=x
+          assert len(geometry)==5
+          # Fixed public UCSC Core Collection assay accessions, ordered DNase/H3K4me3/H3K27ac/CTCF.
+          # Two aorta tracks and coronary track include one shared donor; not independent subjects.
+          samples=[
+              ('aorta_1','Ascending aorta','tissue','ENCFF707HLC_ENCFF935CPK_ENCFF557HHH_ENCFF880CZK'),
+              ('aorta_2','Ascending aorta','tissue','ENCFF022SDS_ENCFF132YWJ_ENCFF118EKX_ENCFF857NIC'),
+              ('coronary','Coronary artery','tissue','ENCFF383WYK_ENCFF811RQX_ENCFF130NUG_ENCFF341RAH'),
+              ('endothelial','Endothelial cell','in vitro differentiated cells','ENCFF706PFS_ENCFF543KTX_ENCFF708DDX_ENCFF084YDG')]
+          start,end=35830000,35846000
+          fields=['DNase_Z_score','H3K4me3_Z_score','H3K27ac_Z_score','CTCF_Z_score']
+          def run(sample):
+              label,tissue,kind,track=sample
+              q={'biosample':label,'tissue':tissue,'kind':kind,'track':track,'status':'HOLD_SOURCE'}
+              result=[]
+              try:
+                  url='https://api.genome.ucsc.edu/getData/track?'+urlencode({'genome':'hg38','track':track,'chrom':'chr10','start':start,'end':end,'maxItemsOutput':1000})
+                  with urlopen(Request(url,headers={'Accept':'application/json','Accept-Encoding':'identity','User-Agent':'IS-public-vascular-ccre/1.0'}),timeout=25) as f:
+                      assert f.status==200 and urlsplit(f.geturl()).hostname=='api.genome.ucsc.edu' and urlsplit(f.geturl()).scheme=='https'
+                      data=f.read(2000001)
+                  assert 0<len(data)<=2000000
+                  d=json.loads(data);rr=d[track]
+                  assert d['genome']=='hg38' and d['chrom']=='chr10' and int(d['start'])==start and int(d['end'])==end
+                  assert not d.get('error') and not d.get('maxItemsOutput') and 0<len(rr)<1000 and len(rr)==int(d['itemsReturned'])
+                  q.update(url=url,sha256=sha(data),bytes=len(data),regional_elements=len(rr),schema=sorted(rr[0]))
+                  assert all(x['chrom']=='chr10' and int(x['chromStart'])<int(x['chromEnd']) for x in rr)
+                  for x in p:
+                      g=geometry[x['rsid']];pos=x['pos38']
+                      hits=[y for y in rr if y['name']==fixed[x['rsid']]]
+                      assert len(hits)<=1
+                      row={'biosample':label,'tissue':tissue,'kind':kind,'rsid':x['rsid'],'element_id':fixed[x['rsid']],'pos38':pos,'EAS_reference_r2':x['EAS_reference_r2'],'EUR_reference_r2':x['EUR_reference_r2'],'status':'ELEMENT_NOT_RETURNED','class':None,**{k:None for k in fields}}
+                      if hits:
+                          y=hits[0];s,e=int(y['chromStart']),int(y['chromEnd'])
+                          assert (s,e)==(g['start0'],g['end0']) and s<=pos-1<e
+                          vals={k:float(y[k]) for k in fields}
+                          assert all(math.isfinite(v) for v in vals.values()) and y['cCRE_class']
+                          row.update(status='EXACT_ELEMENT_CLASS_VERIFIED',**{'class':y['cCRE_class']},**vals)
+                      result.append(row)
+                  q['status']='BIOSAMPLE_TRACK_VERIFIED';q['matched']=sum(x['status']=='EXACT_ELEMENT_CLASS_VERIFIED' for x in result)
+              except Exception as e:
+                  q.update(error_type=type(e).__name__,error=str(e)[:180])
+                  result=[{'biosample':label,'tissue':tissue,'kind':kind,'rsid':x['rsid'],'element_id':fixed[x['rsid']],'pos38':x['pos38'],'EAS_reference_r2':x['EAS_reference_r2'],'EUR_reference_r2':x['EUR_reference_r2'],'status':'UNKNOWN_SOURCE','class':None,**{k:None for k in fields}} for x in p]
+              return q,result
+          with ThreadPoolExecutor(max_workers=2) as ex:res=list(ex.map(run,samples))
+          reports=[q for q,r in res];rows=[x for q,r in res for x in r]
+          assert len(rows)==20 and len({(x['biosample'],x['rsid']) for x in rows})==20
+          n=sum(x['status']=='EXACT_ELEMENT_CLASS_VERIFIED' for x in rows)
+          out={'status':'VASCULAR_CCRE_CONTEXT_VERIFIED' if n==20 else 'PARTIAL_VASCULAR_CCRE_CONTEXT','scientific_validation':False,'family':192,'evaluable':158,'regional_family':1094,'prior_artifact':15354762223,'expected_cells':20,'verified_cells':n,'reports':reports,'rows':rows,'limits':['Five post-readout high-LD cCRE proxies, descriptive context only; no new hypothesis tests or causal prioritization.','Public source-reported classes and assay Z scores, not allele-specific activity, ATAC-seq, eQTL or enhancer-gene assignments. Low-DNase classification is biosample-specific, not universal inactivity.','Two aorta samples, one coronary sample and one in-vitro differentiated endothelial sample; aorta_2 and coronary share a donor. No population or independent biological replication inference.','No new variant exclusions, fine-mapping, colocalization or direct replication.']}
+          path=Path('evidence');path.mkdir()
+          (path/'audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          with (path/'vascular_context.tsv').open('w',newline='') as fh:
+              w=csv.DictWriter(fh,fieldnames=list(rows[0]),delimiter='\t');w.writeheader();w.writerows(rows)
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-g0014-vascular-ccre
+          path: evidence/
+          if-no-files-found: error
