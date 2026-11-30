@@ -1,0 +1,88 @@
+name: IS GENESIS-K alternate public source
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-genesis-k-alternate-source.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-genesis-k-alternate-source-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Audit alternate official abstract sources and new study metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import hashlib,io,json,re,subprocess,zipfile
+          from html.parser import HTMLParser
+          from pathlib import Path
+          from urllib.request import Request,urlopen
+          from urllib.parse import urlsplit
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          raw=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/15352594939/zip'],timeout=40)
+          assert sha(raw)=='98283fc8e60442d5d8385da1ce3660093f02e2e8c985b4abd20e18f59995d289'
+          with zipfile.ZipFile(io.BytesIO(raw)) as z: prior=json.loads(z.read('audit.json'))
+          assert prior['status']=='HOLD_ABSTRACT_SOURCE' and (prior['family'],prior['evaluable'])==(192,158)
+          out={'status':'PARTIAL_SOURCE_HOLD','scientific_validation':False,'family':192,'evaluable':158,'prior_artifact':15352594939,'checks':['prior_artifact_identity'],'sources':{},'errors':[],'direct_las_replication':'HOLD'}
+          def fetch(url,cap):
+              with urlopen(Request(url,headers={'User-Agent':'IS-public-metadata-audit/1.0','Accept-Encoding':'identity'}),timeout=25) as f:
+                  assert f.status==200 and urlsplit(f.geturl()).scheme=='https'
+                  assert urlsplit(f.geturl()).hostname in ('pmc.ncbi.nlm.nih.gov','academic.oup.com','api.openalex.org','kbds.re.kr','www.kbds.re.kr')
+                  b=f.read(cap+1)
+              assert 0<len(b)<=cap
+              return b
+          class Text(HTMLParser):
+              def __init__(self):super().__init__();self.parts=[]
+              def handle_data(self,s):self.parts.append(s)
+          def plain(b):
+              p=Text();p.feed(b.decode('utf-8',errors='replace'));return ' '.join(' '.join(p.parts).split())
+          doi='10.1093/esj/aakag023.789'
+          pat={'enrolled':r'5,328\s+patients','ischemic':r'99%\s+ischemic stroke','centers':r'30\s+centers','random':r'57%\s+by random allocation','target':r'10,000\s+patients','window':r'Oct\s+2023\s*[-–−]\s*Nov\s+2025','selection':r'investigator selection','failure':r'antithrombotic failure','array':r'Infinium Asian Screening Array'}
+          for label,url in [('pmc','https://pmc.ncbi.nlm.nih.gov/articles/PMC13146107/'),('publisher','https://academic.oup.com/esj/article/11/Supplement_1/i452/8669192'),('openalex','https://api.openalex.org/works/W7160439553')]:
+              try:
+                  b=fetch(url,2500000)
+                  if label=='openalex':
+                      d=json.loads(b)
+                      assert d['doi'].lower().endswith(doi)
+                      inv=d['abstract_inverted_index']
+                      toks={i:w for w,idx in inv.items() for i in idx}
+                      assert set(toks)==set(range(len(toks)))
+                      t=' '.join(toks[i] for i in range(len(toks)))
+                  else:
+                      t=plain(b)
+                      assert doi.lower() in t.lower()
+                  hits={k:bool(re.search(v,t,re.I)) for k,v in pat.items()}
+                  out['sources'][label]={'url':url,'sha256':sha(b),'bytes':len(b),'feature_checks':hits}
+                  if all(hits.values()):
+                      out['checks'].append('nine_abstract_features')
+                      out['reported']={'enrolled':5328,'ischemic_pct_rounded':99,'random_allocation_pct_rounded':57,'centers':30,'target_min':10000}
+                      break
+              except Exception as e:out['errors'].append({'source':label,'type':type(e).__name__})
+          url='https://kbds.re.kr/KSE102978'
+          try:
+              b=fetch(url,12000000);t=plain(b)
+              # Only study/protocol metadata before first experiment entry; no participant content exported.
+              cut=re.search(r'\bKAX\d{8}\b',t)
+              assert cut
+              study=t[:cut.start()]
+              assert 'KSE102978' in study
+              hits={k:bool(re.search(v,study,re.I)) for k,v in {'registry':r'Korean Stroke Registry','array_v2':r'Asian Screening Array v2\.0','gwas':r'genome-wide association studies','pharmacogenomics':r'drug response'}.items()}
+              out['sources']['KSE102978']={'url':url,'sha256':sha(b),'study_prefix_sha256':sha(study.encode()),'feature_checks':hits,'target_mentions':{rs:bool(re.search(r'\b'+rs+r'\b',study,re.I)) for rs in ('rs2767060','rs7203740','rs2129981')}}
+              if all(hits.values()):out['checks'].append('new_study_protocol_features')
+          except Exception as e:out['errors'].append({'source':'KSE102978','type':type(e).__name__})
+          if len(out['checks'])==3:out['status']='ABSTRACT_AND_NEW_PROTOCOL_METADATA_VERIFIED'
+          out['eligibility']={'actual_LAS_count':'UNKNOWN','post_QC_LAS_count':'UNKNOWN','exact_custom_manifest':'NOT_VERIFIED','summary_statistics':'NOT_VERIFIED','registry_identity_link':'NOT_VERIFIED','discovery_overlap':'UNKNOWN','data_access_approval':'NOT_VERIFIED'}
+          out['limits']=['No individual or sample-level content retained, no genotype files accessed.','Protocol array version does not resolve exact custom manifest or registered assay discrepancy.','Public abstract and study metadata do not demonstrate clinical LAS count, target effects or nonoverlap. No access request or contact.']
+          p=Path('evidence');p.mkdir()
+          (p/'audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-genesis-k-alternate-source
+          path: evidence/
+          if-no-files-found: error
