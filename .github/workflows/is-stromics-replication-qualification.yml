@@ -1,0 +1,80 @@
+name: IS STROMICS subtype replication source qualification
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/is-stromics-replication-qualification.yml'
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - name: Inspect primary study cohort and phenotype evidence
+        run: |
+          python - <<'PY'
+          import hashlib,json,re,urllib.request,urllib.error
+          from xml.etree import ElementTree as ET
+          from pathlib import Path
+          from urllib.parse import urlparse
+          source="https://www.ebi.ac.uk/europepmc/webservices/rest/PMC10362040/fullTextXML"
+          out={"status":"STROMICS_REPLICATION_SOURCE_AUDIT","scientific_validation":False,"prior_pr":663,"prior_run":46334249495,"prior_artifact":15339182072,"OMIX014471_05":"HOLD_TRANSFER_TIMEOUT","fixed192_unchanged":True,"fixed_targets":["rs2767060","rs7203740","rs2129981"],"independent_LAS":"HOLD","direct_SVS_CES":"HOLD","source":source}
+          def text(x):return " ".join("".join(x.itertext()).split()) if x is not None else ""
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          try:
+              opener=urllib.request.build_opener(NoRedirect)
+              with opener.open(urllib.request.Request(source,headers={"User-Agent":"IS-public-source-audit/1.0"}),timeout=25) as response:
+                  raw=response.read(5_000_001)
+                  out.update(http_status=response.status,bytes_read=len(raw),content_type=response.headers.get("Content-Type"))
+              if not raw or len(raw)>5_000_000:raise ValueError("empty or oversized XML")
+              out["sha256"]=hashlib.sha256(raw).hexdigest()
+              root=ET.fromstring(raw)
+              ids={x.get("pub-id-type",""):text(x) for x in root.findall("./front/article-meta/article-id")}
+              title=text(root.find("./front/article-meta/title-group/article-title"))
+              out.update(article_ids=ids,title=title)
+              if ids.get("pmc") not in ("10362040","PMC10362040") and ids.get("pmcid") not in ("10362040","PMC10362040"):raise ValueError("PMCID not verified")
+              if "STROMICS" not in title:raise ValueError("article identity mismatch")
+              terms={"phenotype":r"TOAST|large.artery|small.vessel|small.artery|cardioembol|atherosclero|sEICAS|sICAS|etiolog","design":r"case.only|case.control|control group|healthy control|CNSR|China National Stroke Registry|enroll|recruit","genetics":r"SAIGE|GRCh3[78]|hg19|hg38|genome.wide association|summary statistics","independence":r"GIGASTROKE|MEGASTROKE|ISGC|overlap","availability":r"data availability|controlled access|accession|summary statistics|GWAS Catalog|download|request"}
+              out["evidence"]={k:[] for k in terms}
+              for sec in root.findall(".//body//sec")+root.findall(".//back//sec"):
+                  h=text(sec.find("title"))
+                  for p in sec.findall("p"):
+                      t=text(p)
+                      for k,pat in terms.items():
+                          if re.search(pat,h+" "+t,re.I) and len(out["evidence"][k])<12:
+                              # Capture bounded sentences around matched terms; not raw full article.
+                              sentences=re.split(r"(?<=[.!?])\s+",t)
+                              matches=[s[:550] for s in sentences if re.search(pat,s,re.I)][:3]
+                              if matches:out["evidence"][k].append({"section":h,"sentences":matches})
+              out["phenotype_table_rows"]=[]
+              for table in root.findall(".//table-wrap"):
+                  caption=text(table.find("caption"))
+                  for tr in table.findall(".//tr"):
+                      cells=[text(c) for c in list(tr) if c.tag in ("td","th")]
+                      if any(re.search(terms["phenotype"],c,re.I) for c in cells):
+                          out["phenotype_table_rows"].append({"table":table.get("id"),"caption":caption[:220],"cells":cells[:12]})
+              out["phenotype_table_rows"]=out["phenotype_table_rows"][:40]
+              out["public_link_candidates"]=[]
+              for sec in root.findall(".//body//sec")+root.findall(".//back//sec"):
+                  h=text(sec.find("title"))
+                  if not re.search(r"data availability|code availability|data access",h,re.I):continue
+                  for e in sec.findall(".//ext-link"):
+                      href=e.get("{http://www.w3.org/1999/xlink}href","")
+                      u=urlparse(href)
+                      if u.scheme in ("https","http") and u.hostname and not (u.username or u.password or u.query or u.fragment):
+                          out["public_link_candidates"].append({"label":text(e)[:180],"url":href})
+              out["target_mentions"]={s:sum(1 for p in root.findall(".//p") if s in text(p)) for s in out["fixed_targets"]}
+              out["identity_verified"]=True
+          except (OSError,ValueError,ET.ParseError) as e:
+              out.update(error_type=type(e).__name__,error_reason=str(e)[:200],identity_verified=False)
+              if isinstance(e,urllib.error.HTTPError):out["http_status"]=e.code
+          out["limits"]=["One exact public primary article XML; no individual genomic data, external contact, or guessed data URLs.","A case-only imaging or stenosis phenotype is not LAS case-control replication. Registry enrolment does not establish genetic N or independent non-overlap.","No SNP association testing, no scientific gate promotion. Missing article mention is not a negative association."]
+          Path("stromics_replication_qualification.json").write_text(json.dumps(out,indent=2,allow_nan=False)+"\n")
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: is-stromics-replication-qualification
+          path: stromics_replication_qualification.json
+          if-no-files-found: error
