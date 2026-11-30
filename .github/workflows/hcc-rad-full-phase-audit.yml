@@ -1,4 +1,4 @@
-name: HCC radiomics full archive first-case phase audit
+name: HCC radiomics fixed 17-case eligibility and phase audit
 on:
   pull_request:
     branches: [main]
@@ -9,14 +9,14 @@ permissions:
 jobs:
   radiomics:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - run: python -m pip install pydicom==3.0.1 openpyxl==3.1.5 nibabel==5.3.2 numpy==2.2.6
       - run: sudo apt-get update && sudo apt-get install -y dcm2niix
-      - name: Verify full archive and fixed first matched case phase metadata
+      - name: Verify fixed 17-case ROI RNA and matched phase eligibility
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -25,7 +25,7 @@ jobs:
           import pydicom, zipfile, struct, openpyxl, nibabel as nib, numpy as np, tempfile, subprocess, time, urllib.error
           out = pathlib.Path("evidence")
           out.mkdir()
-          report = {"task_id":"RAD-PHASE-05","prior_run":46383782889,"commit":os.environ["GITHUB_SHA"],
+          report = {"task_id":"RAD-ELIGIBILITY-01","prior_run":46412169766,"commit":os.environ["GITHUB_SHA"],
                     "run_id":os.environ["GITHUB_RUN_ID"],"python":sys.version,
                     "scientific_status":"HOLD_DICOM_REFERENCE_GEOMETRY_AND_POWER","sources":{}}
           def read(url, params, label, post=False):
@@ -65,7 +65,10 @@ jobs:
               if frozen_case['task_id']!='RAD-MASK-15' or frozen_case['unique_whole_volume_match_cases']!=1 or full['task_id']!='RAD-MASK-32' or full['sources']['dicoms']['md5']!='1ff9f35e77d2892909dd2c67eea196b3':raise ValueError('prior lineage')
               fifth=prior(15347196369,'ed08c3fecbb8333e043ee2664ce7c76272fd06e5d9ddaa84bef701c2051bc5e8','radiomics_liverhccseg_uid.json')
               if fifth['task_id']!='RAD-MASK-33' or fifth['technical_status']!='TECHNICAL_PASS_INDEPENDENT_CONVERTER_PILOT' or len(fifth['converter_results'])!=1:raise ValueError('prior converter contract')
-              report['prior_artifacts']=[15327391828,15344593393,15347196369]
+              phase_prior=prior(15375799114,'88b30285bbcff28d2184952f2f87bf8907eeab86220e5c363c63ecc80b61a480','radiomics_liverhccseg_uid.json')
+              roi_prior=prior(15353209136,'69cebebebde53c44206623c3f05c077071769bd44f1ed2a3cd7e0f09ac2e0340','geometry.json')
+              if phase_prior['task_id']!='RAD-PHASE-05' or phase_prior['unique_whole_volume_match_cases']!=1 or roi_prior['task_id']!='RAD-MASK-43' or roi_prior['counts']['valid_paired_roi']!=16 or roi_prior['counts']['cases_with_valid_paired_roi']!=14:raise ValueError('prior phase/ROI contract')
+              report['prior_artifacts']=[15327391828,15344593393,15347196369,15375799114,15353209136]
               report['converter_results']=[];report['matched_series_phase']=[]
               base="https://services.cancerimagingarchive.net/nbia-api/services/v1/"
               all_ids=ids(read(base+"getPatient",{"Collection":"TCGA-LIHC"},"tcia_all"))
@@ -135,8 +138,10 @@ jobs:
               eligible=ids&exact
               report["segmentation_cohort"]={"workbook_cases":len(ids),"exact_mri_rna_overlap":len(eligible)}
               if len(eligible)!=17:raise ValueError("fixed 17-case cohort drift")
-              # Frozen first eligible case; source-defined arterial NIfTI, not chosen by results.
-              selected=sorted(eligible)[:1]
+              # Fixed full cohort, never selected by outcome, phase labels or feature values.
+              selected=sorted(eligible)
+              report['primary_rna_unique_file_cases']=sum(len(linked[c,'Primary Tumor'])==1 for c in selected)
+              roi_cases=set();roi_pair_count=0
               niiurl="https://zenodo.org/records/8179129/files/nifti_and_segms.zip?download=1"
               nii=pathlib.Path("nifti_and_segms.zip");hm=hashlib.md5();hs=hashlib.sha256();nb=0
               with urllib.request.urlopen(niiurl,timeout=90) as response,nii.open("wb") as f:
@@ -148,7 +153,7 @@ jobs:
                       hm.update(block);hs.update(block);f.write(block)
               if hm.hexdigest()!="4382ae1301b68ab60c05de306a1e43ec":raise ValueError("NIfTI publisher MD5")
               report["sources"]["publisher_nifti_archive"]={"bytes":nb,"md5":hm.hexdigest(),"sha256":hs.hexdigest()}
-              geometry=collections.defaultdict(list)
+              geometry=collections.defaultdict(list);geometry_bytes=0
               with zipfile.ZipFile(nii) as z:
                   if sum(x.file_size for x in z.infolist())>5_000_000_000:raise ValueError("NIfTI expansion cap")
                   for info in z.infolist():
@@ -164,7 +169,36 @@ jobs:
                           if len(im.shape)!=3 or np.prod(im.shape)>80_000_000:raise ValueError("arterial dimension cap")
                           af=np.array(im.affine,dtype=float);vec=af[:3,:3];scale=np.linalg.norm(vec,axis=0)
                           if not np.all(np.isfinite(af)) or np.any(scale<=0):raise ValueError("NIfTI affine")
-                          geometry[hits[0]].append((tuple(im.shape),scale,vec/scale,af,np.asarray(im.dataobj,dtype=np.float32)))
+                          volume=np.asarray(im.dataobj,dtype=np.float32)
+                          geometry_bytes+=volume.nbytes
+                          if geometry_bytes>3_500_000_000:raise ValueError('aggregate volume memory cap')
+                          geometry[hits[0]].append((tuple(im.shape),scale,vec/scale,af,volume))
+                          # Replay the exact paired-ROI geometry and binary-mask gate from RAD-MASK-43.
+                          members={}
+                          for member in z.infolist():
+                              q=pathlib.PurePosixPath(member.filename)
+                              if q.parent!=p.parent:continue
+                              m=re.fullmatch(r'rater([12])_tumor([0-9]+)\.nii\.gz',q.name)
+                              if not m:continue
+                              key=(m[2],m[1])
+                              if key in members:raise ValueError('duplicate ROI member')
+                              members[key]=member
+                          for lesion in sorted({k[0] for k in members}):
+                              if not all((lesion,k) in members for k in ('1','2')):continue
+                              ok=True
+                              for k in ('1','2'):
+                                  member=members[lesion,k]
+                                  if member.file_size>250_000_000:raise ValueError('mask cap')
+                                  maskpath=pathlib.Path(temp)/('mask'+k+'.nii.gz')
+                                  with z.open(member) as src,maskpath.open('wb') as dst:
+                                      while block:=src.read(1024*1024):dst.write(block)
+                                  mask=nib.load(maskpath)
+                                  if mask.shape!=im.shape or not np.isfinite(mask.affine).all() or not np.allclose(mask.affine,af,rtol=0,atol=1e-4):ok=False;break
+                                  v=np.asarray(mask.dataobj)
+                                  if not np.isfinite(v).all() or not np.all((v==0)|(v==1)) or not np.any(v):ok=False;break
+                              if ok:roi_cases.add(hits[0]);roi_pair_count+=1
+              report['roi_replay']={'valid_paired_roi':roi_pair_count,'cases_with_valid_paired_roi':len(roi_cases),'volume_memory_bytes':geometry_bytes}
+              if roi_pair_count!=16 or len(roi_cases)!=14:raise ValueError('prior ROI denominator drift')
               nii.unlink()
               report["arterial_nifti_unique_cases"]=sum(len(geometry[k])==1 for k in selected)
               archive="https://zenodo.org/records/8179129/files/dicoms.zip?download=1"
@@ -206,8 +240,8 @@ jobs:
                       if pathlib.PurePosixPath(info.filename).suffix.lower() not in (".dcm",".ima",""):continue
                       groups[(pp[0],parts[ix+1],parts[ix+2])].append(info)
                   report["candidate_path_groups"]=len(groups)
-                  # Fixed first eligible case, not chosen by phase or outcomes.
-                  selected=sorted(eligible)[:1]
+                  # Fixed entire cohort, all cases included in the phase audit.
+                  if len(selected)!=17:raise ValueError('fixed phase denominator')
                   chosen=[k for k in sorted(groups) if k[0] in selected]
                   report["selected_case_count"]=len(selected)
                   report["selected_groups"]=len(chosen)
@@ -327,12 +361,12 @@ jobs:
                                   c["whole_volume_rescaled_match"]+=int(scaled_ok)
                                   c["whole_volume_match"]+=int(raw_ok or scaled_ok)
                                   if raw_ok or scaled_ok:
-                                      report['matched_series_phase'].append({'case_ordinal':1,'slice_count':len(indices),'explicit_phase_counts':dict(phase_counts),'phase_label_sets':[list(x) for x in sorted(label_sets)],'timing_field_presence':dict(timing)})
+                                      report['matched_series_phase'].append({'case_ordinal':selected.index(pid)+1,'slice_count':len(indices),'explicit_phase_counts':dict(phase_counts),'phase_label_sets':[list(x) for x in sorted(label_sets)],'timing_field_presence':dict(timing)})
                                       # Only the prior fixed matched volume; independent implementation, not original dcm2nii version.
                                       proc=subprocess.run(['dcm2niix','-b','n','-z','y','-f','converted','-o',str(outdir),str(indir)],capture_output=True,timeout=300)
                                       v=subprocess.run(['dcm2niix','--version'],capture_output=True,text=True,timeout=15)
                                       ver=re.search(r'v[0-9]+(?:\.[0-9]+)+',v.stdout+v.stderr)
-                                      result={'converter':'dcm2niix','version':ver.group(0) if ver else None,'exit_code':proc.returncode,'outputs':len(list(outdir.glob('*.nii.gz'))),'input_slices':len(sops)}
+                                      result={'case_ordinal':selected.index(pid)+1,'converter':'dcm2niix','version':ver.group(0) if ver else None,'exit_code':proc.returncode,'outputs':len(list(outdir.glob('*.nii.gz'))),'input_slices':len(sops)}
                                       report['converter_results'].append(result)
                                       files=list(outdir.glob('*.nii.gz'))
                                       if proc.returncode==0 and len(files)==1:
@@ -362,22 +396,37 @@ jobs:
               report["unique_whole_volume_match_cases"]=sum(c["whole_volume_match"]==1 and c["volume_group_failure"]==0 for c in per_case.values())
               report["parse_error_types"]=dict(parse_reasons)
               report.update(technical_status="TECHNICAL_PASS_WHOLE_VOLUME_AUDIT" if matched==len(chosen) and not(conflict or missing or errors) and all(c['volume_groups_complete']==1 and c['volume_group_failure']==0 and c['whole_volume_match']==1 for c in per_case.values()) else "HOLD_PARTIAL_GEOMETRY_INVENTORY",counts={"matched":matched,"conflicts":conflict,"missing_official_uid":missing,"parse_errors":errors},scientific_status="HOLD_ARTERIAL_NIFTI_VOXEL_LINEAGE")
-              if report["technical_status"]=="TECHNICAL_PASS_WHOLE_VOLUME_AUDIT" and len(report["converter_results"])==1 and len(report["matched_series_phase"])==1:
-                  report["technical_status"]="TECHNICAL_PASS_FULL_ARCHIVE_MATCHED_PHASE_METADATA" if all(c.get("voxel_equal_0_001") and c.get("affine_equal_0_01mm") and c.get("version") and c.get("shape_equal") for c in report["converter_results"]) else "HOLD_CONVERTER_PARITY"
+              if report["technical_status"]=="TECHNICAL_PASS_WHOLE_VOLUME_AUDIT" and len(report["converter_results"])==17 and len(report["matched_series_phase"])==17 and len({x['case_ordinal'] for x in report['matched_series_phase']})==17 and len({x['case_ordinal'] for x in report['converter_results']})==17:
+                  report["technical_status"]="TECHNICAL_PASS_FIXED_COHORT_ELIGIBILITY_AUDIT" if all(c.get("voxel_equal_0_001") and c.get("affine_equal_0_01mm") and c.get("version") and c.get("shape_equal") for c in report["converter_results"]) else "HOLD_CONVERTER_PARITY"
               else:report["technical_status"]="HOLD_CONVERTER_LINEAGE"
-              report["limitations"]="Independent dcm2niix pilot, not original dcm2nii version; fixed first case, prior final six converter parity checked separately; MD5-verified arterial NIfTI archive, representative DICOM in-plane shape, spacing and orientation compatibility only. All slices of unique representative-matching candidates from full checksum-verified DICOM archive within prior 2.2 GB archive cap. Exact raw or consistently rescaled comparison, no phase timing certainty or pixel export. Current full DICOM ZIP MD5/SHA256 verified; all previous fifth-case range hashes compared. No patient IDs, UIDs, free-text labels or pixels exported."
+              phase_by_case={selected[x['case_ordinal']-1]:x for x in report['matched_series_phase']}
+              parity_by_case={selected[x['case_ordinal']-1]:x for x in report['converter_results']}
+              def phase_gate(x):
+                  return x['slice_count']>0 and x['phase_label_sets']==[['arterial']] and x['explicit_phase_counts'].get('arterial',0)==x['slice_count']
+              def timing_gate(x):
+                  t=x['timing_field_presence'];n=x['slice_count']
+                  return n>0 and t.get('AcquisitionTime_present',0)==n and t.get('ContrastBolusStartTime_present',0)==n
+              whole={c for c,x in per_case.items() if x['whole_volume_match']==1 and x['volume_group_failure']==0}
+              parity={c for c,x in parity_by_case.items() if x.get('voxel_equal_0_001') and x.get('affine_equal_0_01mm') and x.get('shape_equal') and x.get('version')}
+              arterial={c for c,x in phase_by_case.items() if phase_gate(x)}
+              timing={c for c,x in phase_by_case.items() if timing_gate(x)}
+              unique_rna={c for c in eligible if len(linked[c,'Primary Tumor'])==1}
+              base_eligible=eligible&roi_cases&whole&parity
+              report['eligibility_intersection']={'MRI_primary_RNA':len(exact),'segmentation_MRI_RNA':len(eligible),'valid_paired_ROI':len(roi_cases),'ROI_whole_volume_converter':len(base_eligible),'explicit_matched_arterial_label_all_slices':len(arterial),'ROI_and_explicit_arterial':len(base_eligible&arterial),'ROI_arterial_and_unique_primary_RNA_file':len(base_eligible&arterial&unique_rna),'ROI_arterial_unique_RNA_and_timing_fields_present':len(base_eligible&arterial&unique_rna&timing),'certified_pretreatment_phase_timing_and_analysis_ready_patients':None}
+              report['scientific_status']='HOLD_PHASE_TIMING_AND_ANALYSIS_READY_COHORT'
+              report["limitations"]="Fixed 17-case lineage and paired binary ROI replay, aggregate eligibility counts only. Matched series explicit labels are not independent contrast phase certification; timing-field presence is not verified contrast timing, scan-to-treatment or RNA sampling date. Unique RNA file is conservative eligibility, not proof of independence or correct aliquot. No expression or model fitting; no patient IDs, UIDs, raw times, labels or pixels exported."
           except Exception as exc:
               report.update({"technical_status":"HOLD","scientific_status":"HOLD_SOURCE_OR_MAPPING",
                              "error_type":type(exc).__name__,"error_category":"source_or_contract_failure"})
           finally:
               (out/"radiomics_liverhccseg_uid.json").write_text(json.dumps(report,indent=2,sort_keys=True))
               print(json.dumps(report,indent=2,sort_keys=True))
-          if report["technical_status"]!="TECHNICAL_PASS_FULL_ARCHIVE_MATCHED_PHASE_METADATA": sys.exit(1)
+          if report["technical_status"]!="TECHNICAL_PASS_FIXED_COHORT_ELIGIBILITY_AUDIT": sys.exit(1)
           PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: hcc-rad-full-phase-first
+          name: hcc-rad-eligibility
           path: evidence/radiomics_liverhccseg_uid.json
           if-no-files-found: error
           retention-days: 30
