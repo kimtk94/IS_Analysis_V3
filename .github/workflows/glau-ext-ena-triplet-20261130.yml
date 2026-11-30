@@ -1,0 +1,99 @@
+name: Glaucoma ENA triplet role qualification
+on:
+  push:
+    branches: [research/glau-ext-ena-triplet-20261130]
+    paths: ['.github/workflows/glau-ext-ena-triplet-20261130.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  manifest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Qualify fixed cohort FASTQ file roles and bounded prefixes
+        run: |
+          python -u - <<'PY'
+          import csv, hashlib, io, json, pathlib, re, urllib.request, zlib
+          from urllib.parse import urlparse
+          out = pathlib.Path("evidence")
+          out.mkdir(exist_ok=True)
+          missing = {"SRR14535078","SRR14535085","SRR14535088"}
+          expected = {f"SRR145350{i}" for i in range(77,93)}
+          pin = "2f7c06ad02e52bce1e070a909f7fbb28a7d580d2faaab396d497ba155f9f18e6"
+          def require(condition, message):
+              if not condition:
+                  raise ValueError(message)
+          def roles(row):
+              run = row["run_accession"]
+              require(row["library_layout"] == "PAIRED", "layout "+run)
+              paths, md5s, sizes = [row[k].split(";") for k in ("fastq_ftp","fastq_md5","fastq_bytes")]
+              require(len(paths)==len(md5s)==len(sizes) and len(paths) in (2,3), "cardinality "+run)
+              names = {run+"_1.fastq.gz":"R1",run+"_2.fastq.gz":"R2",run+".fastq.gz":"unpaired"}
+              found = {}
+              for path, md5, size in zip(paths, md5s, sizes):
+                  u = urlparse("https://"+path)
+                  require(u.hostname=="ftp.sra.ebi.ac.uk" and not u.query and not u.fragment, "unexpected source host")
+                  role = names.get(path.rsplit("/",1)[-1])
+                  require(role is not None and role not in found, "unexpected or duplicate file "+run)
+                  require(re.fullmatch("[0-9a-f]{32}",md5) and int(size)>0, "invalid declaration "+run)
+                  found[role] = {"url":"https://"+path,"md5":md5,"bytes":int(size)}
+              require({"R1","R2"}.issubset(found), "missing paired mate "+run)
+              return found
+          # Synthetic contract checks; never infer roles by array order or size.
+          s="SRR000001"
+          sample={"run_accession":s,"library_layout":"PAIRED","fastq_ftp":"ftp.sra.ebi.ac.uk/x/"+s+".fastq.gz;ftp.sra.ebi.ac.uk/x/"+s+"_2.fastq.gz;ftp.sra.ebi.ac.uk/x/"+s+"_1.fastq.gz","fastq_md5":";".join(["a"*32,"b"*32,"c"*32]),"fastq_bytes":"1;2;3"}
+          require(roles(sample)["R1"]["bytes"]==3 and roles(sample)["unpaired"]["bytes"]==1,"synthetic role test")
+          try:
+              roles({**sample,"fastq_ftp":sample["fastq_ftp"].replace("_1.fastq.gz","_2.fastq.gz")})
+          except ValueError:
+              pass
+          else:
+              raise AssertionError("duplicate accepted")
+          report={"task_id":"GLAU-EXT-ENA-TRIPLET","scientific_status":"HOLD_RAW_REQUANTIFICATION","technical_status":"HOLD","missing_runs":sorted(missing),"prior_manifest_sha256":pin,"source":"https://ena-docs.readthedocs.io/en/latest/retrieval/file-download/archive-generated-files.html","limits":"Prefix checks only; not full MD5, read synchronization, quantification or replication. Unpaired reads excluded uniformly in future paired-only analysis, not silently discarded."}
+          try:
+              url="https://www.ebi.ac.uk/ena/portal/api/filereport?accession=PRJNA729873&result=read_run&fields=run_accession,library_layout,fastq_ftp,fastq_md5,fastq_bytes&format=tsv"
+              with urllib.request.urlopen(url,timeout=45) as f:
+                  raw=f.read(100001)
+              require(len(raw)<=100000,"manifest size cap")
+              report["manifest_sha256"]=hashlib.sha256(raw).hexdigest()
+              require(report["manifest_sha256"]==pin,"manifest differs from archived bytes; review before acceptance")
+              rows=list(csv.DictReader(io.StringIO(raw.decode()),delimiter="\t"))
+              require(len(rows)==16 and {r["run_accession"] for r in rows}==expected,"fixed cohort mismatch")
+              found={r["run_accession"]:roles(r) for r in rows}
+              report["runs"]=found
+              report["paired_role_runs"]=len(found)
+              report["unpaired_role_runs"]=sum("unpaired" in x for x in found.values())
+              report["paired_bytes"]=sum(x[k]["bytes"] for x in found.values() for k in ("R1","R2"))
+              report["unpaired_bytes"]=sum(x.get("unpaired",{}).get("bytes",0) for x in found.values())
+              report["prefixes"]=[]
+              for run in sorted(missing):
+                  for role,obj in sorted(found[run].items()):
+                      n=min(65536,obj["bytes"])
+                      req=urllib.request.Request(obj["url"],headers={"Range":f"bytes=0-{n-1}","Accept-Encoding":"identity"})
+                      with urllib.request.urlopen(req,timeout=45) as f:
+                          require(f.status==206 and f.headers.get("Content-Range")==f"bytes 0-{n-1}/{obj['bytes']}","range response "+run+" "+role)
+                          block=f.read(n+1)
+                      require(len(block)==n and block[:2]==b"\x1f\x8b","gzip prefix "+run+" "+role)
+                      decoded=zlib.decompressobj(16+zlib.MAX_WBITS).decompress(block,8192)
+                      lines=decoded.splitlines()
+                      require(len(lines)>=4 and lines[0].startswith(("@"+run+".").encode()) and lines[2].startswith(b"+") and len(lines[1])==len(lines[3]),"FASTQ first record "+run+" "+role)
+                      report["prefixes"].append({"run":run,"role":role,"bytes":n,"sha256":hashlib.sha256(block).hexdigest(),"status":"PASS_PREFIX"})
+              report["technical_status"]="TECHNICAL_PASS_FIXED_TRIPLET_ROLE_AND_PREFIX"
+          except Exception as e:
+              report["error"]=str(e)
+              raise
+          finally:
+              (out/"report.json").write_text(json.dumps(report,indent=2)+"\n")
+              print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glaucoma-ena-triplet-qualification
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
