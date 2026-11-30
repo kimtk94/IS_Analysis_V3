@@ -1,0 +1,230 @@
+name: MASTER muscle release policy, oral decoy index and skin instrument strength 1210
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/master-muscle-oral-skin-20261130-1210.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  muscle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import hashlib,io,json,os,pathlib,urllib.request,urllib.parse,re,subprocess,zipfile,gzip,struct,html
+          out=pathlib.Path('evidence');out.mkdir()
+          r={'task_id':'MUS-RT-EXPR-53','prior_run':46344595836,'commit':os.environ['GITHUB_SHA'],'run_id':os.environ['GITHUB_RUN_ID'],'scientific_status':'HOLD','sources':{},'policy_candidates':[]}
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def get(url,label,cap=2000000,range_header=None):
+              h={'User-Agent':'master-release-policy/1.0','Accept-Encoding':'identity'}
+              if range_header:h['Range']=range_header
+              with urllib.request.urlopen(urllib.request.Request(url,headers=h),timeout=60) as f:
+                  if urllib.parse.urlsplit(f.geturl()).hostname not in ('ftp.1000genomes.ebi.ac.uk','www.ebi.ac.uk'):raise ValueError('redirect host')
+                  if range_header and (f.status!=206 or not f.headers.get('Content-Range','').startswith('bytes 0-1048575/')):raise ValueError('range contract')
+                  b=f.read(cap+1)
+              if not b or len(b)>cap:raise ValueError('transfer cap')
+              r['sources'][label]={'url':url,'sha256':sha(b),'bytes':len(b)}
+              return b
+          try:
+              subprocess.run(['curl','-fLsS','--max-time','60','--max-filesize','100000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/15343487937/zip','-o','prior.zip'],check=True)
+              raw=pathlib.Path('prior.zip').read_bytes()
+              if sha(raw)!='4a473d140a03869db21c96f89e603836168fed817cf8075351a27215470aeb32':raise ValueError('prior digest')
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  m=[x for x in z.infolist() if pathlib.PurePosixPath(x.filename).name=='result.json' and x.file_size<100000]
+                  if len(m)!=1:raise ValueError('prior member')
+                  prior=json.loads(z.read(m[0]))
+              if prior['task_id']!='MUS-RT-EXPR-52' or len(prior['loci'])!=2 or any(len(x['exact_coordinate_rows'])!=1 or x['exact_coordinate_rows'][0]['filter']!='.' for x in prior['loci']):raise ValueError('prior contract')
+              url=prior['sources']['vcf']['url'];base=url.rsplit('/',1)[0]+'/'
+              b=get(url,'vcf_header',1048576,'bytes=0-1048575')
+              if sha(b)!=prior['sources']['vcf']['range_requests'][0]['sha256']:raise ValueError('header range drift')
+              data=[];p=0
+              while p+18<=len(b):
+                  xl=struct.unpack_from('<H',b,p+10)[0];j=p+12;size=None
+                  while j+4<=p+12+xl:
+                      tag=b[j:j+2];sl=struct.unpack_from('<H',b,j+2)[0]
+                      if tag==b'BC' and sl==2:size=struct.unpack_from('<H',b,j+4)[0]+1
+                      j+=4+sl
+                  if not size or size>65536:raise ValueError('BGZF block')
+                  if p+size>len(b):break
+                  data.append(gzip.decompress(b[p:p+size]));p+=size
+              lines=b''.join(data).splitlines();h=[x for x in lines if x.startswith(b'#')]
+              if sha(b'\n'.join(h))!=prior['sources']['vcf']['header_sha256']:raise ValueError('header digest')
+              r['header']={'fileformat':[x.decode() for x in h if x.startswith(b'##fileformat=')],'filter_definitions':[x.decode()[:300] for x in h if x.startswith(b'##FILTER=')],'source_tags':[x.decode()[:300] for x in h if x.startswith((b'##source=',b'##reference='))],'observed_complete_data_rows':sum(not x.startswith(b'#') and len(x.split(b'\t'))==len(next(y for y in h if y.startswith(b'#CHROM')).split(b'\t')) for x in lines),'header_filter_counts':{}}
+              from collections import Counter
+              n=len(next(y for y in h if y.startswith(b'#CHROM')).split(b'\t'))
+              r['header']['header_filter_counts']=dict(Counter(x.split(b'\t')[6].decode() for x in lines if not x.startswith(b'#') and len(x.split(b'\t'))==n))
+              for k,folder in [('release',base),('parent',base.rsplit('/',2)[0]+'/')]:
+                  try:
+                      body=get(folder,k+'_listing').decode('utf-8',errors='replace')
+                      links=re.findall(r'href=["\']([^"\']+)["\']',body,re.I)
+                      candidates=sorted(set(x for x in links if re.search(r'readme|release.note|method|filter',x,re.I) and not x.endswith('/')))
+                      for j,link in enumerate(candidates[:8]):
+                          u=urllib.parse.urljoin(folder,link)
+                          if not u.startswith(folder) or not re.search(r'\.(txt|md|html?)$|README[^/]*$',u,re.I):continue
+                          try:
+                              t=get(u,k+'_doc_'+str(j),500000).decode('utf-8',errors='replace')
+                              text=html.unescape(re.sub('<[^>]*>',' ',t))
+                              excerpts=[re.sub(r'\s+',' ',x).strip()[:350] for x in text.splitlines() if re.search(r'\bFILTER\b|\bPASS\b|filtering|filtered|phasing',x,re.I)]
+                              r['policy_candidates'].append({'url':u,'relevant_lines':excerpts[:15]})
+                          except Exception as e:r['policy_candidates'].append({'url':u,'error_type':type(e).__name__})
+                  except Exception as e:r['sources'][k+'_listing_error']={'error_type':type(e).__name__,'http_status':getattr(e,'code',None)}
+              r['technical_status']='TECHNICAL_PASS_RELEASE_HEADER_AND_POLICY_EVIDENCE'
+              r['filter_acceptance']='HOLD_MANUAL_RELEASE_POLICY_REVIEW'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:150] if isinstance(e,ValueError) else 'source failure')
+          r['limits']='Exact release and header provenance. Dot not reclassified as PASS; no LD calculated, no genotypes exported. Documentation candidate excerpts are not automatic certification.'
+          (out/'result.json').write_text(json.dumps(r,indent=2));print(json.dumps(r,indent=2))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-1210-muscle
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
+  oral:
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: sudo apt-get update && sudo apt-get install -y salmon
+      - run: |
+          python -u - <<'PY'
+          import hashlib,os,pathlib,json,urllib.request,urllib.parse,re,gzip,shutil,subprocess
+          out=pathlib.Path('evidence');out.mkdir()
+          r={'task_id':'ORAL-EXT-49','prior_run':46339414926,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{},'stage':'reference'}
+          def transfer(url,path,cap):
+              h=hashlib.sha256();n=0
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept-Encoding':'identity','User-Agent':'oral-reference-index/1.0'}),timeout=90) as f,open(path,'wb') as w:
+                  if urllib.parse.urlsplit(f.geturl()).hostname!='ftp.ensembl.org':raise ValueError('source redirect')
+                  while True:
+                      b=f.read(1048576)
+                      if not b:break
+                      n+=len(b)
+                      if n>cap:raise ValueError('transfer cap')
+                      w.write(b);h.update(b)
+              if n==0:raise ValueError('empty')
+              return {'url':url,'bytes':n,'sha256':h.hexdigest()}
+          try:
+              r['available_disk_bytes']=shutil.disk_usage('.').free
+              if r['available_disk_bytes']<12_000_000_000:raise ValueError('disk budget')
+              root='https://ftp.ensembl.org/pub/release-113/fasta/homo_sapiens/'
+              files=[('cdna/','Homo_sapiens.GRCh38.cdna.all.fa.gz',600000000),('dna/','Homo_sapiens.GRCh38.dna.primary_assembly.fa.gz',1400000000)]
+              for folder,name,cap in files:
+                  label=folder.rstrip('/');manifest=label+'.CHECKSUMS'
+                  r['sources'][label+'_manifest']=transfer(root+folder+'CHECKSUMS',manifest,1000000)
+                  lines=[x.split() for x in pathlib.Path(manifest).read_text().splitlines()]
+                  hits=[x for x in lines if len(x)==3 and x[2].removeprefix('./')==name and x[0].isdigit() and x[1].isdigit()]
+                  if len(hits)!=1:raise ValueError('publisher checksum entry '+label)
+                  r['sources'][label]=transfer(root+folder+name,name,cap)
+                  observed=subprocess.check_output(['sum','-r',name],text=True).split()[:2]
+                  if list(map(int,observed))!=list(map(int,hits[0][:2])):raise ValueError('publisher BSD checksum mismatch '+label)
+                  r['sources'][label]['publisher_bsd_sum_verified']=True
+              if r['sources']['cdna']['sha256']!='34f848e2dd9c2a4e30d6ff2c7918a3e06c51fe1716c1e955e71e0c36ce28d5ad':raise ValueError('pilot transcriptome drift')
+              r['stage']='gentrome'
+              names=set();counts={}
+              with open('gentrome.fa','wb') as w,open('decoys.txt','w') as dec:
+                  for folder,name,cap in files:
+                      n=0
+                      with gzip.open(name,'rb') as f:
+                          for line in f:
+                              if line.startswith(b'>'):
+                                  ident=line[1:].split()[0].decode()
+                                  if ident in names:raise ValueError('duplicate FASTA ID')
+                                  names.add(ident);n+=1
+                                  if folder=='dna/':dec.write(ident+'\n')
+                              w.write(line if line.endswith(b'\n') else line+b'\n')
+                      counts[folder]=n
+              if counts['cdna/']<100000 or counts['dna/']<24:raise ValueError('reference target count')
+              r['reference_counts']=counts
+              r['decoy_list_sha256']=hashlib.sha256(pathlib.Path('decoys.txt').read_bytes()).hexdigest()
+              r['stage']='index'
+              with open('index.log','wb') as log:
+                  p=subprocess.run(['salmon','index','-t','gentrome.fa','-d','decoys.txt','-i','idx','-p','2','-k','31'],stdout=log,stderr=log,timeout=5000)
+              r['index_exit_code']=p.returncode
+              r['salmon_version']=subprocess.check_output(['salmon','--version'],text=True).strip()
+              if p.returncode:raise ValueError('salmon index nonzero')
+              info=json.loads(pathlib.Path('idx/versionInfo.json').read_text())
+              r['index_version_info']=info
+              r['index_file_count']=sum(x.is_file() for x in pathlib.Path('idx').rglob('*'))
+              r['index_bytes']=sum(x.stat().st_size for x in pathlib.Path('idx').rglob('*') if x.is_file())
+              if r['index_bytes']<=0:raise ValueError('empty index')
+              r['technical_status']='TECHNICAL_PASS_DECOY_AWARE_REFERENCE_INDEX'
+          except Exception as e:r.update(technical_status='HOLD_REFERENCE_OR_INDEX',error_type=type(e).__name__,reason=str(e)[:150] if isinstance(e,ValueError) else 'see stage and exit code')
+          r['limits']='Publisher BSD checksum plus recorded SHA256, same cDNA as pilot; full primary-assembly decoys. No reads re-downloaded, no quantification or clinical inference, index itself not exported due storage. Index recipe and aggregate QC retained.'
+          (out/'result.json').write_text(json.dumps(r,indent=2));print(json.dumps(r,indent=2))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-1210-oral
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
+  skin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import hashlib,io,json,math,os,pathlib,subprocess,zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          r={'task_id':'SKIN-QTL-51','prior_run':46341682169,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{},'tissues':{}}
+          def artifact(aid,pin,label):
+              path=pathlib.Path(label+'.zip')
+              subprocess.run(['curl','-fLsS','--max-time','90','--max-filesize','4000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/'+str(aid)+'/zip','-o',str(path)],check=True)
+              b=path.read_bytes();h=hashlib.sha256(b).hexdigest()
+              if h!=pin or len(b)>4000000:raise ValueError('artifact drift '+label)
+              r['sources'][label]={'id':aid,'sha256':h,'bytes':len(b)}
+              return zipfile.ZipFile(io.BytesIO(b))
+          def member(z,name):
+              hits=[x for x in z.infolist() if pathlib.PurePosixPath(x.filename).name==name and x.file_size<10000000]
+              if len(hits)!=1:raise ValueError('member '+name)
+              return json.loads(z.read(hits[0]))
+          try:
+              with artifact(15342019213,'931b8216ad3619158d49ae9a53844f2d3aa32d895483846fc00228ea2bce707c','outcome') as z:d=member(z,'result.json')
+              if d['task_id']!='SKIN-QTL-50' or set(d['points'])!={'gwas_top','qtl_top','anchor'}:raise ValueError('prior task')
+              fixed={'gwas_top':'2_108922974_A_G','qtl_top':'2_108483409_A_G','anchor':'2_108872562_C_T'}
+              for key,p in d['points'].items():
+                  if fixed[key]!='2_'+str(p['position'])+'_'+'_'.join(sorted(p['allele_pair'])):raise ValueError('frozen point')
+              for tissue,aid,pin in [('Skin_Sun_Exposed_Lower_leg',15324143190,'9fb5c0eeb684ec29f06cd94bf02f2bb449fcb47bf7daa7ed8891f24fb36ffeb2'),('Skin_Not_Sun_Exposed_Suprapubic',15323958575,'4109d9b7f72e266d8c7f7cb280de486d176eba573842e9560a9f48fc5f062403')]:
+                  with artifact(aid,pin,tissue) as z:
+                      p=member(z,'profile.json');q=member(z,'qtl-rows.json')
+                  if p['task_id']!='SKIN-QTL-09' or p['gene']!='ENSG00000135968' or p['tissue']!=tissue or p['anchor']!=q[fixed['anchor']]:raise ValueError('exposure provenance')
+                  result={}
+                  for label,k in fixed.items():
+                      x=q.get(k);y=d['points'][label]
+                      if x is None:result[label]={'exposure_status':'HOLD_MISSING','outcome_status':y['status']};continue
+                      beta,se,prob,maf,an=[x[f] for f in ('beta_second','se','p','maf','an')]
+                      if not all(math.isfinite(v) for v in (beta,se,prob,maf,an)) or se<=0 or not 0<=prob<=1 or not 0<maf<=.5:raise ValueError('effect contract')
+                      f=(beta/se)**2
+                      result[label]={'effect_allele':k.split('_')[-1],'beta':beta,'se':se,'p':prob,'maf':maf,'an':an,'F_approx':f,'conventional_strength_gate':f>=10 and prob<=5e-8 and maf>=.01,'outcome_status':y['status'],'ancestry_gate':'HOLD','ld_gate':'HOLD'}
+                  r['tissues'][tissue]=result
+              r['technical_status']='TECHNICAL_PASS_FIXED_EXPOSURE_STRENGTH_AUDIT'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:150] if isinstance(e,ValueError) else 'source failure')
+          r['limits']='Approximate single-variant F=(beta/SE)^2, frozen three points only; not independent instruments or ancestry-matched; GTEx tissues may share donors. No clumping, MR or causal claim. Missing never recoded.'
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-1210-skin
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
