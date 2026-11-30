@@ -1,0 +1,85 @@
+name: IS rs1857274 fixed dbSNP identity
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-rs1857274-dbsnp-identity.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-rs1857274-dbsnp-identity-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Verify three fixed SNPs in independent public variant registries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import hashlib,io,json,subprocess,time,zipfile
+          from pathlib import Path
+          from urllib.request import Request,urlopen
+          from urllib.parse import urlsplit
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          raw=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/15348406367/zip'],timeout=90)
+          assert len(raw)<1000000 and sha(raw)=='36efa850512cb033e21ba80994c454bc1372385257f0cb1a1a9654605026eb4b'
+          with zipfile.ZipFile(io.BytesIO(raw)) as z:
+              assert z.namelist()==['population-ld.json'] and z.getinfo('population-ld.json').file_size<1000000
+              d=json.loads(z.read('population-ld.json'))
+          assert d['status']=='FIXED_REFERENCE_SUBPOPULATION_LD_DIAGNOSTIC' and (d['family'],d['evaluable'])==(192,158)
+          ids=['rs1857274','rs2891526','rs5001994']
+          assert set(d['variants'])==set(ids)
+          out={'status':'HOLD_SOURCE_OR_MAPPING','scientific_validation':False,'family':192,'evaluable':158,'source_artifact':15348406367,'variants':[],'sources':{},'fine_mapping':'HOLD'}
+          Path('evidence').mkdir()
+          def get(url,label,cap):
+              host=urlsplit(url).hostname
+              assert urlsplit(url).scheme=='https' and host in ('api.ncbi.nlm.nih.gov','rest.ensembl.org','grch37.rest.ensembl.org')
+              time.sleep(1)
+              with urlopen(Request(url,headers={'Accept':'application/json','Accept-Encoding':'identity','User-Agent':'IS-fixed-variant-audit/1.0'}),timeout=35) as f:
+                  assert f.status==200 and urlsplit(f.geturl()).hostname==host
+                  b=f.read(cap+1)
+              assert 0<len(b)<=cap
+              out['sources'][label]={'url':url,'bytes':len(b),'sha256':sha(b)}
+              Path('evidence',label+'.json').write_bytes(b)
+              return json.loads(b)
+          for rs in ids:
+              v=d['variants'][rs]; rec={'rsid':rs,'status':'HOLD','builds':{}}
+              try:
+                  nc=get('https://api.ncbi.nlm.nih.gov/variation/v0/refsnp/'+rs[2:],'ncbi-'+rs,16000000)
+                  rec['returned_refsnp_id']=str(nc.get('refsnp_id'))
+                  rec['last_update_build_id']=nc.get('last_update_build_id')
+                  rec['last_update_date']=nc.get('last_update_date')
+                  rec['dbsnp_root_record_types']=[k for k in ('primary_snapshot_data','merged_snapshot_data','withdrawn_snapshot_data') if k in nc]
+                  rec['dbsnp_merges']=nc.get('dbsnp1_merges',[])
+                  assert rec['returned_refsnp_id']==rs[2:] and rec['dbsnp_root_record_types']==['primary_snapshot_data']
+                  pl=nc['primary_snapshot_data']['placements_with_allele']
+                  for build,seq,host,key in [('GRCh37','NC_000010.10','grch37.rest.ensembl.org','grch37_pos'),('GRCh38','NC_000010.11','rest.ensembl.org','grch38_pos')]:
+                      pos=v[key]; alleles={v['ref'],v['alt']}
+                      em=get('https://'+host+'/variation/human/'+rs+'?content-type=application/json',build+'-'+rs,4000000)
+                      assert em.get('name')==rs
+                      maps=[{k:m.get(k) for k in ('assembly_name','seq_region_name','start','end','strand','allele_string')} for m in em.get('mappings',[]) if m.get('assembly_name')==build and str(m.get('seq_region_name'))=='10']
+                      exact=[m for m in maps if m['start']==m['end']==pos and m['strand']==1 and alleles<=set(m['allele_string'].split('/'))]
+                      spdis=[]
+                      for p in pl:
+                          if p.get('seq_id')!=seq:continue
+                          for a in p.get('alleles',[]):
+                              s=a.get('allele',{}).get('spdi',{})
+                              if s.get('seq_id')==seq:spdis.append(s)
+                      forward=[s for s in spdis if s.get('position')==pos-1 and s.get('deleted_sequence')==v['ref'] and s.get('inserted_sequence')==v['alt']]
+                      # Reference may differ between assemblies; do not silently flip or substitute.
+                      rec['builds'][build]={'position_1based':pos,'reference_expected':v['ref'],'alternate_expected':v['alt'],'ensembl_mappings':maps,'ensembl_exact_pair':len(exact)==1,'dbsnp_spdi':spdis,'dbsnp_exact_forward_substitution':len(forward)==1,'ensembl_synonyms':em.get('synonyms',[]),'additional_alleles':sorted({a for m in exact for a in m['allele_string'].split('/')}-alleles)}
+                  if all(x['ensembl_exact_pair'] and x['dbsnp_exact_forward_substitution'] for x in rec['builds'].values()):rec['status']='EXACT_DUAL_REGISTRY_DUAL_BUILD_PAIR'
+              except (OSError,ValueError,AssertionError,KeyError,TypeError) as e:rec['reason']=str(e)[:300] or type(e).__name__
+              out['variants'].append(rec)
+          out['verified']=sum(v['status']=='EXACT_DUAL_REGISTRY_DUAL_BUILD_PAIR' for v in out['variants'])
+          if out['verified']==3:out['status']='FIXED_DUAL_REGISTRY_IDENTITY_VERIFIED'
+          out['limits']=['Current registry snapshot and recorded merge history only; absence of history in the response is not proof that no historical identifier changes ever occurred.','The GRCh37 reference allele is required in both assemblies for this fixed gate; reference changes are HOLD, not automatically corrected. Additional registered alleles are retained; no assertion of global biallelicity.','No independent cohort, GWAS-matched LD, N, INFO, association tests, conditional regression or fine-mapping.']
+          Path('evidence/audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: is-rs1857274-dbsnp-identity
+          path: evidence/
+          if-no-files-found: error
