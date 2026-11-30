@@ -1,0 +1,101 @@
+name: IS EAS127 phenotype source eligibility
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-eas127-phenotype-source.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-eas127-phenotype-source-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Audit exact DOI and public linked phenotype inventory
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import hashlib,io,json,re,subprocess,zipfile
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          from urllib.request import Request,urlopen
+          from urllib.parse import urlencode,urlsplit,urljoin
+          from html.parser import HTMLParser
+          doi='10.64898/2026.06.18.730290'
+          out={'status':'HOLD_PHENOTYPE_INVENTORY','scientific_validation':False,'family':192,'evaluable':158,'doi':doi,'sources':{},'attempts':[],'direct_las_replication':'HOLD','overlap':'UNKNOWN'}
+          Path('evidence').mkdir()
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def fetch(label,url,cap):
+              allowed={'api.biorxiv.org','www.biorxiv.org','biorxiv.org','www.ebi.ac.uk','api.crossref.org'}
+              assert urlsplit(url).scheme=='https' and urlsplit(url).hostname in allowed
+              try:
+                  with urlopen(Request(url,headers={'User-Agent':'IS-public-metadata-audit/1.0','Accept-Encoding':'identity'}),timeout=22) as f:
+                      assert f.status==200 and urlsplit(f.geturl()).hostname in allowed
+                      b=f.read(cap+1)
+                  assert 0<len(b)<=cap
+                  out['sources'][label]={'url':url,'sha256':sha(b),'bytes':len(b)}
+                  return b
+              except Exception as e:
+                  out['attempts'].append({'label':label,'url':url,'error':type(e).__name__+': '+str(e)[:180]})
+                  return None
+          raw=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/15351199326/zip'],timeout=90)
+          assert len(raw)<20000000 and sha(raw)=='45d067c78ba10d33b01c97e5c06555a007a3b45f582dd8ae032f8f53ed6bb564'
+          with zipfile.ZipFile(io.BytesIO(raw)) as z:
+              assert z.namelist()==['eligibility.json']; prior=json.loads(z.read('eligibility.json'))
+          assert prior['metadata_verified']==3 and prior['direct_las_qualified']==0 and (prior['family'],prior['evaluable'])==(192,158)
+          out['prior_artifact']=15351199326
+          url='https://api.biorxiv.org/details/biorxiv/'+doi
+          b=fetch('biorxiv_metadata',url,2000000)
+          records=[]
+          if b:
+              try:
+                  records=[x for x in json.loads(b).get('collection',[]) if x.get('doi','').lower()==doi]
+                  assert records
+                  records.sort(key=lambda x:int(x.get('version',0)))
+                  out['versions']=[{k:x.get(k) for k in ('doi','version','date','title','category','jatsxml','published')} for x in records]
+              except Exception as e:out['attempts'].append({'label':'biorxiv_parse','error':str(e)[:200]})
+          ep=fetch('europepmc_metadata','https://www.ebi.ac.uk/europepmc/webservices/rest/search?'+urlencode({'query':'DOI:'+doi,'format':'json','resultType':'core','pageSize':10}),2000000)
+          if ep:
+              try:
+                  hits=[r for r in json.loads(ep)['resultList']['result'] if r.get('doi','').lower()==doi]
+                  out['europepmc_records']=[{k:r.get(k) for k in ('id','source','title','doi','pmcid','firstPublicationDate','isOpenAccess')} for r in hits]
+              except Exception as e:out['attempts'].append({'label':'europepmc_parse','error':str(e)[:200]})
+          cr=fetch('crossref_metadata','https://api.crossref.org/works/'+doi,2000000)
+          if cr:
+              try:
+                  x=json.loads(cr)['message'];assert x['DOI'].lower()==doi
+                  out['crossref']={k:x.get(k) for k in ('DOI','title','type','posted','link','relation')}
+              except Exception as e:out['attempts'].append({'label':'crossref_parse','error':str(e)[:200]})
+          patterns={'LAS':r'large[- ]artery(?: atherosclerotic| atherosclerosis| isch[a]?emic)?[- ](?:stroke|infarction)|\bLAA\b|\bLAS\b','AIS':r'isch[a]?emic stroke|cerebral infarction|\bI63\b','STROKE':r'\bstroke\b|cerebrovascular','DATA':r'summary statistics|data availability|data access|download','COHORT':r'biobank japan|\bBBJ\b|\bKoGES\b|\bKCPS2\b|taiwan biobank|china kadoorie|\bCKB\b'}
+          def text(e):return ' '.join(''.join(e.itertext()).split())
+          xml=None
+          for x in records[-1:]:
+              link=x.get('jatsxml')
+              if isinstance(link,str) and urlsplit(link).scheme=='https' and urlsplit(link).hostname in ('www.biorxiv.org','biorxiv.org','api.biorxiv.org'):
+                  xml=fetch('linked_jats',link,12000000)
+          if xml:
+              try:
+                  root=ET.fromstring(xml)
+                  assert any(text(e).lower()==doi for e in root.iter('article-id') if e.get('pub-id-type')=='doi')
+                  out['article_title']=next(text(e) for e in root.iter('article-title'))
+                  pars=[text(e) for e in root.iter('p')]
+                  out['paragraph_count']=len(pars)
+                  out['feature_hits']={k:[{'paragraph':i+1,'sha256':sha(t.encode())} for i,t in enumerate(pars) if re.search(p,t,re.I)] for k,p in patterns.items()}
+                  out['tables']=[{'label':text(e.find('label')) if e.find('label') is not None else '', 'row_count':len(list(e.iter('tr'))),'features':[k for k,p in patterns.items() if re.search(p,text(e),re.I)]} for e in root.iter('table-wrap')]
+                  out['supplement_links']=[{'id':e.get('id'),'hrefs':[v for x in e.iter() for k,v in x.attrib.items() if k.endswith('href')]} for e in root.iter('supplementary-material')]
+                  out['status']='ARTICLE_INVENTORY_VERIFIED_PHENOTYPE_HOLD'
+              except Exception as e:out['attempts'].append({'label':'jats_parse','error':type(e).__name__+': '+str(e)[:180]})
+          # No inferred completeness from article text, no guessed supplement or bulk GWAS URL.
+          out['phenotype_inventory_complete']=False
+          out['exact_las_summary_statistics_verified']=False
+          out['limits']=['Preprint metadata and linked article XML only; no complete 127-phenotype inventory unless a verified dedicated table is retrieved. Text matches are not phenotype certification.','No automatic retrieval of guessed supplement links or bulk GWAS, no contact or controlled data access.','Biobank names are not proof of independent samples; no target association or replication.']
+          Path('evidence/eligibility.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: is-eas127-phenotype-source
+          path: evidence/
+          if-no-files-found: error
