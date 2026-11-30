@@ -20,14 +20,15 @@ jobs:
           import collections,csv,gzip,hashlib,json,math,pathlib,re,urllib.request,warnings
           import numpy as np
           out=pathlib.Path("evidence");out.mkdir()
-          r={"accession":"GSE103322","scientific_status":"HOLD_CROSS_PLATFORM_AND_TARGET_COHORT_LABELS","technical_status":"HOLD","source":"https://ftp.ncbi.nlm.nih.gov/geo/series/GSE103nnn/GSE103322/suppl/GSE103322_HNSCC_all_data.txt.gz","reference_scale":"published log2(TPM/10+1); natural-log conversion, no UMI QC","reference_scale_citation":"https://pmc.ncbi.nlm.nih.gov/articles/PMC11116554/","pilot_run":46413891903}
+          r={"accession":"GSE103322","scientific_status":"HOLD_CROSS_PLATFORM_AND_TARGET_COHORT_LABELS","technical_status":"HOLD","source":"https://ftp.ncbi.nlm.nih.gov/geo/series/GSE103nnn/GSE103322/suppl/GSE103322_HNSCC_all_data.txt.gz","reference_scale":"published log2(TPM/10+1); convert to log1p(TPM/100), TPM-based scale not UMI-equivalent; no UMI QC","reference_scale_citation":"https://pmc.ncbi.nlm.nih.gov/articles/PMC7176728/","pilot_run":46413891903}
           markers={"T_cell":["CD3D","CD3E","TRAC"],"Macrophage_like":["LST1","TYROBP","CD68"],"Epithelial_like":["EPCAM","KRT19","KRT8"],"B_cell":["MS4A1","CD79A","CD79B"],"NK_like":["NKG7","GNLY","KLRD1"],"Fibroblast_like":["COL1A1","DCN","LUM"],"Endothelial_like":["PECAM1","VWF","CLDN5"]}
           names=list(markers);panel=set(sum(markers.values(),[]))
           def need(ok,msg):
               if not ok:raise ValueError(msg)
-          def classify(v):
-              scores=np.vstack([np.mean([v[g] for g in markers[k]],axis=0) for k in names])
-              supports=np.vstack([np.sum([v[g]>0 for g in markers[k]],axis=0) for k in names])
+          def classify(v, active=None):
+              active=markers if active is None else active
+              scores=np.vstack([np.mean([v[g] for g in active[k]],axis=0) for k in names])
+              supports=np.vstack([np.sum([v[g]>0 for g in active[k]],axis=0) for k in names])
               rank=np.argsort(scores,axis=0);top=rank[-1];cols=np.arange(scores.shape[1])
               good=(supports[top,cols]>=2)&(scores[top,cols]>=1)&((scores[top,cols]-scores[rank[-2],cols])>=0.5)
               return np.where(good,np.array(names)[top],"unclassified")
@@ -68,19 +69,32 @@ jobs:
                       if not a:continue
                       n+=1;need(n<=30000 and len(a)==5903,"expression row contract")
                       expanded+=sum(map(len,a))+len(a);need(expanded<=1_500_000_000,"expanded cap")
-                      g=a[0];seen[g]+=1
+                      raw_gene=a[0]
+                      g=raw_gene[1:-1] if len(raw_gene)>=2 and raw_gene[0]==raw_gene[-1]=="'" else raw_gene
+                      need(bool(g),"empty normalized gene")
+                      seen[g]+=1
                       if g in panel:
                           with warnings.catch_warnings():
                               warnings.simplefilter("error")
                               x=np.array(a[1:],dtype=float)
                           need(np.all(np.isfinite(x)) and np.all(x>=0),"marker numeric domain")
-                          vectors[g]=x*math.log(2)
+                          need(np.all(x<=math.log2(100001)+1e-6),"TPM transform domain")
+                          vectors[g]=np.log1p(np.expm1(x*math.log(2))/10)
                   r.update(observed_gene_rows=n,unique_gene_symbols=len(seen),duplicate_gene_rows=sum(k-1 for k in seen.values()),marker_exact_counts={g:seen[g] for g in sorted(panel)},marker_casefold_candidates={g:sorted(k for k in seen if k.casefold()==g.casefold()) for g in sorted(panel) if seen[g]!=1},full_gzip_read=True)
               r["source_identifier_examples"]=list(seen)[:12]
               r["source_identifier_marker_candidates"]={g:[k for k in seen if g in re.split(r"[^A-Za-z0-9]+",k)] for g in sorted(panel)}
               need(n==23686 and len(seen)==23686,"pinned GEO processed source row inventory")
-              need(all(seen[g]==1 for g in panel),"reference marker identity")
-              pred=classify(vectors)
+              missing=sorted(g for g in panel if seen[g]!=1)
+              r["missing_fixed_markers"]=missing
+              r["TRAC_alias_candidates"]={g:seen[g] for g in ["TRAC","TRCA","TCRA","TRA","TRA@","IMD7"]}
+              r["TRAC_alias_source"]="https://www.ncbi.nlm.nih.gov/gene/28755; TCRA also occurs for locus GeneID 6955; no alias substitution"
+              need(missing in ([],["TRAC"]),"unexpected marker absence or ambiguity")
+              r["full_fixed_panel_status"]="HOLD_MISSING_TRAC" if missing else "AVAILABLE"
+              active={k:list(v) for k,v in markers.items()}
+              if missing:active["T_cell"]=["CD3D","CD3E"]
+              r["diagnostic_panel"]=active
+              r["diagnostic_scope"]="20-marker secondary sensitivity, not original classifier validation" if missing else "21-marker fixed classifier cross-platform diagnostic"
+              pred=classify(vectors,active)
               cross={"T cell":"T_cell","B cell":"B_cell","Macrophage":"Macrophage_like","Fibroblast":"Fibroblast_like","-Fibroblast":"Fibroblast_like","Endothelial":"Endothelial_like"}
               true=np.array([cross.get(l,"other_or_unmapped") if ca=="0" and no=="1" else "other_or_unmapped" for l,ca,no in zip(labels,cancer,non)])
               # Cancer flag is not epithelial truth; no independent NK label.
@@ -98,8 +112,8 @@ jobs:
                   r["metrics"][k]={"true_positive":tp,"reference_n":den,"predicted_n_all_cells":called,"recall":tp/den,"precision_conservative_all_cells":tp/called if called else None}
               r["mapped_accuracy_including_abstention"]=float(np.mean(pred[eligible]==true[eligible]))
               r["mapped_coverage"]=float(np.mean(pred[eligible]!="unclassified"))
-              r["technical_status"]="TECHNICAL_PASS_EXTERNAL_LABEL_DIAGNOSTIC"
-              r["limits"]="Published labels are reference annotations not gold truth; Smart-seq2 log TPM differs from SoupX UMI, no count QC applied, no threshold tuning, no donor independence or patient-level metrics, no claims of NK or malignant validation, no CXCR4/SPP1 expression tested."
+              r["technical_status"]="TECHNICAL_PASS_REDUCED_PANEL_SENSITIVITY" if missing else "TECHNICAL_PASS_EXTERNAL_LABEL_DIAGNOSTIC"
+              r["limits"]="Published labels are reference annotations not gold truth; Smart-seq2 log TPM differs from SoupX UMI, no count QC applied, TRAC-missing sensitivity retains two observed T markers without imputation or threshold tuning; original 21-marker classifier remains HOLD if missing, no donor independence or patient-level metrics, no claims of NK or malignant validation, no CXCR4/SPP1 expression tested."
           except Exception as e:r["error"]=str(e)
           finally:
               (out/"summary.json").write_text(json.dumps(r,indent=2,allow_nan=False)+"\n")
