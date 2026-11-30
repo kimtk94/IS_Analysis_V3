@@ -1,0 +1,109 @@
+name: IS G0014 ENCODE cCRE overlap audit
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-g0014-ccre-overlap.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-g0014-ccre-overlap-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install numpy==2.2.6
+      - name: Join fixed regional GWAS and signed reference LD to ENCODE3 and ENCODE4
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import csv,hashlib,io,json,math,subprocess,zipfile,re
+          from pathlib import Path
+          from urllib.request import Request,urlopen
+          from urllib.parse import urlencode,urlsplit
+          import numpy as np
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def pinned(aid,digest):
+              b=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{aid}/zip'],timeout=45)
+              assert len(b)<20000000 and sha(b)==digest
+              z=zipfile.ZipFile(io.BytesIO(b));assert sum(x.file_size for x in z.infolist())<30000000 and z.testzip() is None
+              return z
+          with pinned(15354671489,'56adbc418a966669dfb297861064cbba32ab3259c978b906cbeaa98a6b548045') as z:
+              prior=json.loads(z.read('audit.json'))
+          assert prior['status']=='SOURCE_AUDITS_VERIFIED' and (prior['family'],prior['evaluable'])==(192,158)
+          assert prior['vep']['most_severe_consequence']=='intergenic_variant'
+          with pinned(15319398363,'32e50f457f14c8bf8f799c06938d31c56bc0ce2f0378a9d0a41b91452e1d10af') as z:
+              orderraw=z.read('variant-order.tsv');matraw=z.read('signed-dosage-ld.npz');audit=json.loads(z.read('signed-ld-audit.json'))
+          assert audit['status']=='REFERENCE_SIGNED_LD_MATRIX_QC_PASS' and sha(orderraw)==audit['order_sha256'] and sha(matraw)==audit['matrix_file_sha256']
+          order=list(csv.DictReader(io.StringIO(orderraw.decode()),delimiter='\t'))
+          ids=[x['rsid'] for x in order];assert len(ids)==len(set(ids))==1094
+          i=ids.index('rs2767060');assert int(order[i]['GRCh38_pos'])==35833363 and order[i]['effect_allele']=='T' and order[i]['other_allele']=='C'
+          mats=np.load(io.BytesIO(matraw),allow_pickle=False)
+          for pop in ('EAS','EUR'):
+              R=mats[pop];assert R.shape==(1094,1094) and np.isfinite(R).all() and np.allclose(R,R.T,atol=1e-12) and abs(R[i,i]-1)<1e-10
+          start,end=35333362,36333363
+          assert all(start<=int(x['GRCh38_pos'])-1<end for x in order)
+          def get(track):
+              url='https://api.genome.ucsc.edu/getData/track?'+urlencode({'genome':'hg38','track':track,'chrom':'chr10','start':start,'end':end,'maxItemsOutput':10000})
+              with urlopen(Request(url,headers={'Accept':'application/json','Accept-Encoding':'identity','User-Agent':'IS-public-cCRE-audit/1.0'}),timeout=30) as f:
+                  assert f.status==200 and urlsplit(f.geturl()).hostname=='api.genome.ucsc.edu' and urlsplit(f.geturl()).scheme=='https'
+                  b=f.read(10000001)
+              assert 0<len(b)<=10000000
+              d=json.loads(b)
+              assert d['genome']=='hg38' and d['chrom']=='chr10' and int(d['start'])==start and int(d['end'])==end
+              assert not d.get('error') and not d.get('maxItemsOutput')
+              a=d[track];assert isinstance(a,list) and 0<len(a)<10000 and int(d['itemsReturned'])==len(a)
+              rows=[]
+              for x in a:
+                  s,e=int(x['chromStart']),int(x['chromEnd'])
+                  assert x['chrom']=='chr10' and 0<=s<e and s<end and e>start
+                  rows.append((s,e,x['name'],x))
+              assert len({(s,e,n) for s,e,n,x in rows})==len(rows)
+              return rows,{'url':url,'sha256':sha(b),'bytes':len(b),'regional_elements':len(rows),'schema':sorted(a[0])}
+          # Unit tests: half-open BED intervals; 1-based SNP p maps to [p-1,p).
+          def overlaps(p,s,e):return s<=p-1<e
+          assert overlaps(101,100,200) and overlaps(200,100,200) and not overlaps(100,100,200) and not overlaps(201,100,200)
+          out={'status':'HOLD_SOURCE','scientific_validation':False,'family':192,'evaluable':158,'regional_family':1094,'prior_artifact':15354671489,'tracks':{},'limits':['ENCODE cCRE is a candidate regulatory annotation aggregated across biosamples, not artery-specific activity or a causal target.','External reference r2 is descriptive, not GWAS-matched LD. No SNP exclusions or new tests.','ENCODE3 and ENCODE4 are overlapping releases, not independent molecular replication; no enrichment or colocalization.']}
+          results=[];elements=[]
+          for track in ('encodeCcreCombined','cCREregistry'):
+              q={'status':'HOLD_SOURCE'}
+              try:
+                  rr,m=get(track);q.update(m)
+                  for j,x in enumerate(order):
+                      pos=int(x['GRCh38_pos']);matches=[(s,e,n,a) for s,e,n,a in rr if overlaps(pos,s,e)]
+                      row={'track':track,'rsid':x['rsid'],'pos38':pos,'effect_allele':x['effect_allele'],'other_allele':x['other_allele'],'EAS_reference_r2':float(mats['EAS'][i,j]**2),'EUR_reference_r2':float(mats['EUR'][i,j]**2),'overlap_count':len(matches),'element_ids':';'.join(sorted(n for s,e,n,a in matches))}
+                      results.append(row)
+                      for s,e,n,a in matches:elements.append({'track':track,'rsid':x['rsid'],'element_id':n,'start0':s,'end0':e,'source_fields':a})
+                  rows=[x for x in results if x['track']==track]
+                  assert len(rows)==1094 and {x['rsid'] for x in rows}==set(ids)
+                  q['anchor']=next(x for x in rows if x['rsid']=='rs2767060')
+                  q['overlap_snps']=sum(x['overlap_count']>0 for x in rows)
+                  q['proxies']={}
+                  for pop in ('EAS','EUR'):
+                      pp=[x for x in rows if x['rsid']!='rs2767060' and x[pop+'_reference_r2']>=.8]
+                      q['proxies'][pop]={'fixed_high_ld_count':len(pp),'overlapping_high_ld_count':sum(x['overlap_count']>0 for x in pp),'overlapping_rows':[x for x in pp if x['overlap_count']>0]}
+                  q['status']='REGIONAL_CCRE_OVERLAP_VERIFIED'
+              except Exception as e:
+                  q.update(error_type=type(e).__name__,error=str(e)[:200])
+                  results=[x for x in results if x['track']!=track];elements=[x for x in elements if x['track']!=track]
+              out['tracks'][track]=q
+          out['completed_tracks']=sum(q['status']=='REGIONAL_CCRE_OVERLAP_VERIFIED' for q in out['tracks'].values())
+          out['status']='CCRE_RELEASE_OVERLAP_VERIFIED' if out['completed_tracks']==2 else ('PARTIAL_SOURCE' if out['completed_tracks'] else 'HOLD_SOURCE')
+          out['row_count']=len(results);assert len(results)==1094*out['completed_tracks']
+          p=Path('evidence');p.mkdir()
+          (p/'audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          (p/'element_matches.json').write_text(json.dumps(elements,indent=2,allow_nan=False)+'\n')
+          fields=['track','rsid','pos38','effect_allele','other_allele','EAS_reference_r2','EUR_reference_r2','overlap_count','element_ids']
+          with (p/'variant_overlap.tsv').open('w',newline='') as f:
+              w=csv.DictWriter(f,fieldnames=fields,delimiter='\t');w.writeheader();w.writerows(results)
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-g0014-ccre-overlap
+          path: evidence/
+          if-no-files-found: error
