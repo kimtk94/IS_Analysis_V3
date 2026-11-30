@@ -1,0 +1,93 @@
+name: IS EAS127 supplementary phenotype inventory
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-eas127-supplement-phenotypes.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-eas127-supplement-phenotypes-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install openpyxl==3.1.5
+      - name: Verify publisher-linked workbook and inventory phenotype sheets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import hashlib,io,json,re,subprocess,zipfile,xml.etree.ElementTree as ET
+          from pathlib import Path
+          from urllib.request import Request,urlopen
+          from urllib.parse import urlsplit,urljoin
+          from openpyxl import load_workbook
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          out={'status':'HOLD_SUPPLEMENT_SOURCE','scientific_validation':False,'family':192,'evaluable':158,'direct_las_replication':'HOLD','overlap':'UNKNOWN','attempts':[],'sheets':[]}
+          Path('evidence').mkdir()
+          raw=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/15351746639/zip'],timeout=90)
+          assert len(raw)<20000000 and sha(raw)=='71be205e86eb6d535c2c36679f930b54de036f0378f62aeffc8ef6dfd9cb5ac2'
+          with zipfile.ZipFile(io.BytesIO(raw)) as z:
+              prior=json.loads(z.read('eligibility.json'))
+          assert prior['status']=='ARTICLE_INVENTORY_VERIFIED_PHENOTYPE_HOLD' and (prior['family'],prior['evaluable'])==(192,158)
+          assert prior['doi']=='10.64898/2026.06.18.730290'
+          assert prior['supplement_links']==[{'id':None,'hrefs':['supplements/730290_file03.xlsx']}]
+          out['prior_artifact']=15351746639
+          # Publisher JATS href is relative. Resolve against the verified article source and canonical content root, not an invented file name.
+          rel=prior['supplement_links'][0]['hrefs'][0]
+          article=prior['sources']['linked_jats']['url']
+          urls=list(dict.fromkeys([urljoin(article,rel),urljoin('https://www.biorxiv.org/content/10.64898/2026.06.18.730290v1/',rel),'https://www.biorxiv.org/content/biorxiv/early/2026/06/23/2026.06.18.730290/DC1/embed/media-1.xlsx']))
+          # The final URL is only a candidate publisher attachment route, not confirmed provenance; never accept unless exact linked filename is established.
+          urls=urls[:2]
+          workbook=None
+          for url in urls:
+              try:
+                  with urlopen(Request(url,headers={'User-Agent':'IS-public-supplement-audit/1.0','Accept-Encoding':'identity'}),timeout=35) as f:
+                      assert f.status==200 and urlsplit(f.geturl()).hostname in ('www.biorxiv.org','biorxiv.org','api.biorxiv.org')
+                      b=f.read(30_000_001)
+                  assert 0<len(b)<=30_000_000 and b[:4]==b'PK\x03\x04'
+                  with zipfile.ZipFile(io.BytesIO(b)) as z:
+                      assert '[Content_Types].xml' in z.namelist() and 'xl/workbook.xml' in z.namelist()
+                      assert sum(i.file_size for i in z.infolist())<200_000_000
+                  workbook=load_workbook(io.BytesIO(b),read_only=True,data_only=True,keep_links=False)
+                  out['source']={'url':url,'sha256':sha(b),'bytes':len(b),'linked_href':rel}
+                  break
+              except Exception as e:out['attempts'].append({'url':url,'reason':type(e).__name__+': '+str(e)[:200]})
+          patterns={'LAS':r'large[- ]artery(?: atherosclerotic| atherosclerosis| isch[a]?emic)?[- ](?:stroke|infarction)|\bLAA\b|\bLAS\b','AIS':r'isch[a]?emic stroke|cerebral infarction|\bI63\b','STROKE':r'\bstroke\b|cerebrovascular','TARGET':r'\brs2767060\b|\brs7203740\b|\brs2129981\b'}
+          if workbook is not None:
+              for ws in workbook.worksheets:
+                  rec={'sheet':ws.title,'declared_rows':ws.max_row,'declared_columns':ws.max_column,'scanned_rows':0,'match_counts':{k:0 for k in patterns},'hits':[],'phenotype_column_candidates':[]}
+                  if (ws.max_row or 0)>200000 or (ws.max_column or 0)>300:
+                      rec['status']='HOLD_SHEET_CAP';out['sheets'].append(rec);continue
+                  for i,row in enumerate(ws.iter_rows(values_only=True),1):
+                      rec['scanned_rows']=i
+                      if i>200000:rec['status']='HOLD_SHEET_CAP';break
+                      vals=[str(x).strip() if x is not None else '' for x in row]
+                      if i<=12:
+                          for j,v in enumerate(vals):
+                              if re.fullmatch(r'phenotype(?: name| label)?|trait(?: name| label)?|disease(?: name)?',v,re.I):
+                                  rec['phenotype_column_candidates'].append({'row':i,'column':j+1,'header':v})
+                      for j,v in enumerate(vals):
+                          for key,pat in patterns.items():
+                              if re.search(pat,v,re.I):
+                                  rec['match_counts'][key]+=1
+                                  if len(rec['hits'])<200:rec['hits'].append({'row':i,'column':j+1,'feature':key,'cell_text':v[:180]})
+                  rec.setdefault('status','SCANNED')
+                  out['sheets'].append(rec)
+              workbook.close()
+              out['status']='WORKBOOK_INVENTORY_VERIFIED'
+          out['phenotype_inventory_complete']=False
+          out['exact_las_summary_statistics_verified']=False
+          out['limits']=['Workbook inventory is not a certified 127-trait list unless a dedicated phenotype column with unique count and definitions is verified. No keyword absence interpreted as absence of full data.','Only publisher-linked workbook routes tested; no guessed bulk GWAS, controlled data or contact.','No independent replication, target association or overlap certification.']
+          Path('evidence/eligibility.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: is-eas127-supplement-phenotypes
+          path: evidence/
+          if-no-files-found: error
