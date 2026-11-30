@@ -1,0 +1,144 @@
+name: MASTER HCC bounded workbook headers and muscle Catalog v2 correction
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/master-hcc-header-muscle-v2-20261130.yml']
+permissions:
+  contents: read
+jobs:
+  hcc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install openpyxl==3.1.5
+      - run: |
+          python -u - <<'PY'
+          import collections,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET
+          out=pathlib.Path('evidence');out.mkdir()
+          def get(url,label,cap,hosts):
+              r['sources'][label]={'url':url}
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept-Encoding':'identity','User-Agent':'master-public-evidence/1.0'}),timeout=75) as f:
+                  if urllib.parse.urlsplit(f.geturl()).hostname not in hosts:raise ValueError('redirect host')
+                  b=f.read(cap+1)
+              if not b or len(b)>cap:raise ValueError('size cap '+label)
+              r['sources'][label].update(bytes=len(b),sha256=hashlib.sha256(b).hexdigest())
+              return b
+          def tx(node):return ' '.join(' '.join(node.itertext()).split())
+          def xml(raw):
+              root=ET.fromstring(raw)
+              for node in root.iter():node.tag=node.tag.rsplit('}',1)[-1]
+              return root
+          def keyhash(v):return hashlib.sha256(v.encode()).hexdigest()
+          r={'task_id':'HCC-GCT-JOIN-23-R1','prior_run':46353518023,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          import zipfile,openpyxl
+          try:
+              b=get('https://www.ebi.ac.uk/europepmc/webservices/rest/PMC13641348/fullTextXML','article',1000000,('www.ebi.ac.uk',))
+              if hashlib.sha256(b).hexdigest()!='71918d9006c7b0368402bb59baeabc81d6c4c6fa3f1374b049140d506c8d0685':raise ValueError('article digest')
+              root=xml(b);matches=set()
+              for e in root.findall('.//supplementary-material'):
+                  label=e.find('label')
+                  if label is None or tx(label)!='S2 File':continue
+                  for m in e.findall('.//media'):
+                      href=m.get('{http://www.w3.org/1999/xlink}href','')
+                      if re.fullmatch(r'[A-Za-z0-9_.-]+\.xlsx',href):matches.add(href)
+              if len(matches)!=1:raise ValueError('unique exact S2 XLSX member')
+              name=next(iter(matches))
+              # Europe PMC's documented supplementaryFiles service returns the source article's public files.
+              url='https://www.ebi.ac.uk/europepmc/webservices/rest/PMC13641348/supplementaryFiles'
+              zraw=get(url,'supplementary_archive',40000000,('www.ebi.ac.uk',))
+              with zipfile.ZipFile(io.BytesIO(zraw)) as z:
+                  members=[m for m in z.infolist() if pathlib.PurePosixPath(m.filename).name==name and not m.is_dir()]
+                  if len(members)!=1 or members[0].file_size>20000000:raise ValueError('fixed supplement member')
+                  workbook=z.read(members[0])
+              r['sources']['s2_workbook']={'member':name,'bytes':len(workbook),'sha256':hashlib.sha256(workbook).hexdigest()}
+              if hashlib.sha256(workbook).hexdigest()!='9698f14ba007fa2943a566bd4c15117b16147d700c4c78cf4787c1b153553b6a':raise ValueError('prior workbook digest')
+              with zipfile.ZipFile(io.BytesIO(workbook)) as zz:
+                  if sum(m.file_size for m in zz.infolist())>120000000:raise ValueError('xlsx expanded cap')
+              w=openpyxl.load_workbook(io.BytesIO(workbook),read_only=True,data_only=True)
+              r['sheets']=[]
+              for ws in w.worksheets:
+                  # Declared dimension may reflect formatting rather than actual populated cells.
+                  # Never traverse entire sheet; restrict to first 20 rows and 200 columns.
+                  # Expanded ZIP cap remains unchanged. No full worksheet coverage claim.
+                  if ws.max_row is None or ws.max_column is None:raise ValueError('missing declared worksheet dimensions')
+                  candidates=[]
+                  for idx,row in enumerate(ws.iter_rows(min_row=1,max_row=min(20,ws.max_row or 20),max_col=min(200,ws.max_column or 200),values_only=True),1):
+                      hits=collections.Counter()
+                      for v in row:
+                          if not isinstance(v,str) or len(v)>120:continue
+                          for k,p in {'aliquot':r'\baliquot\b|aliquot_id','case':r'\bcase\b|case_id','sample':r'\bsample\b|sample_id','channel':r'\bchannel\b|reporter ion','protein':r'\bprotein\b','phosphosite':r'phosphosite|phosphorylation site','gene':r'\bgene\b'}.items():
+                              if re.search(p,v,re.I):hits[k]+=1
+                      if hits:candidates.append({'row':idx,'field_term_counts':dict(hits)})
+                  r['sheets'].append({'sheet_name_sha256':keyhash(ws.title),'rows':ws.max_row,'columns':ws.max_column,'scan_rows_cap':20,'scan_columns_cap':200,'truncated':ws.max_row>20 or ws.max_column>200,'candidate_header_rows':candidates})
+              w.close()
+              r['gate']='HOLD_NO_OFFICIAL_ALIQUOT_BIJECTION_CERTIFIED'
+              r['technical_status']='TECHNICAL_PASS_BOUNDED_S2_HEADER_PREFIX'
+              r['limits']='Only declared sheet dimensions and bounded header-prefix candidate field term counts; not full sheet coverage; no patient rows exported, no linkage inferred, no alternate restricted source.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,http_status=getattr(e,'code',None),reason=str(e)[:160] if isinstance(e,ValueError) else 'source failure')
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-hcc-bounded-s2-header
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
+
+  muscle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET
+          out=pathlib.Path('evidence');out.mkdir()
+          def get(url,label,cap,hosts):
+              r['sources'][label]={'url':url}
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept-Encoding':'identity','User-Agent':'master-public-evidence/1.0'}),timeout=75) as f:
+                  if urllib.parse.urlsplit(f.geturl()).hostname not in hosts:raise ValueError('redirect host')
+                  b=f.read(cap+1)
+              if not b or len(b)>cap:raise ValueError('size cap '+label)
+              r['sources'][label].update(bytes=len(b),sha256=hashlib.sha256(b).hexdigest())
+              return b
+          def tx(node):return ' '.join(' '.join(node.itertext()).split())
+          def xml(raw):
+              root=ET.fromstring(raw)
+              for node in root.iter():node.tag=node.tag.rsplit('}',1)[-1]
+              return root
+          def keyhash(v):return hashlib.sha256(v.encode()).hexdigest()
+          r={'task_id':'MUS-RT-EXPR-61-R1','prior_run':46353518023,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          try:
+              url='https://www.ebi.ac.uk/gwas/rest/api/v2/studies?pubmed_id=38881426&page=0&size=100'
+              d=json.loads(get(url,'catalog',3000000,('www.ebi.ac.uk',)))
+              page=d.get('page');studies=d.get('content')
+              if not isinstance(page,dict) or not isinstance(studies,list):raise ValueError('catalog v2 response schema')
+              if not isinstance(studies,list) or page.get('total_elements')!=len(studies) or page.get('total_pages') not in (0,1) or page.get('number')!=0:raise ValueError('catalog pagination incomplete')
+              r['study_count']=len(studies);r['studies']=[]
+              for s in studies:
+                  acc=s.get('accession_id')
+                  if str(s.get('pubmed_id'))!='38881426' or not re.fullmatch(r'GCST\d+',acc or ''):raise ValueError('publication identity')
+                  r['studies'].append({'accession':acc,'trait':s.get('disease_trait'),'summary_statistics_flag':s.get('full_pvalue_set'),'summary_statistics_url_present':bool(s.get('summary_statistics_file'))})
+              if len({x['accession'] for x in r['studies']})!=len(studies):raise ValueError('duplicate study accession')
+              r['gate']='HOLD_ORIGINAL_REGIONAL_EFFECTS_NOT_CERTIFIED'
+              r['technical_status']='TECHNICAL_PASS_EXACT_PMID_CATALOG_STUDY_INVENTORY'
+              r['limits']='Exact original PMID only; a zero or absent study is not proof the data do not exist. No alternative phenotype, no download or colocalization.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,http_status=getattr(e,'code',None),reason=str(e)[:160] if isinstance(e,ValueError) else 'source failure')
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-muscle-v2-catalog
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
+
