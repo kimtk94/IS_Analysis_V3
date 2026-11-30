@@ -1,0 +1,66 @@
+name: HCC Basel independent cohort source qualification
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/hcc-basel-source-qualification.yml']
+permissions:
+  contents: read
+jobs:
+  source-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.16'
+      - name: Verify article identity and public supplementary inventory
+        run: |
+          python -u - <<'PY'
+          import collections, hashlib, json, os, pathlib, re, urllib.request, xml.etree.ElementTree as ET
+          URL='https://www.ebi.ac.uk/europepmc/webservices/rest/PMC9068765/fullTextXML'
+          report={'task_id':'HCC-BASEL-01','run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],
+                  'scientific_status':'HOLD_QUANTITATIVE_SOURCE_AND_SPECIMEN_IDENTITY','source':URL}
+          def req(ok,reason):
+              if not ok: raise ValueError(reason)
+          def inspect(raw):
+              tree=ET.fromstring(raw)
+              meta=tree.find('./front/article-meta')
+              req(meta is not None,'missing article metadata')
+              ids={x.get('pub-id-type'):''.join(x.itertext()).strip() for x in meta.findall('./article-id')}
+              req(ids.get('doi')=='10.1038/s41467-022-29960-8' and ids.get('pmid')=='35508466','article identity mismatch')
+              ns='{http://www.w3.org/1999/xlink}href'
+              links=[]
+              for el in tree.iter():
+                  if el.tag.split('}')[-1] not in ('supplementary-material','media'): continue
+                  href=el.get(ns)
+                  if not href: continue
+                  # Publish only source file names with an allowlisted grammar, never arbitrary URLs.
+                  name=pathlib.PurePosixPath(href).name
+                  if not re.fullmatch(r'[A-Za-z0-9_.-]+',name): continue
+                  label=' '.join(el.findtext('label',default='').split())
+                  if not re.fullmatch(r'(Supplementary (Data|Information|Table|Figure|Fig\.)\s*\d*|Source Data|Peer Review File)',label,re.I): label='unclassified'
+                  links.append((name,label))
+              unique=sorted(set(links))
+              text=' '.join(' '.join(tree.itertext()).split())
+              return {'article_ids':{k:ids[k] for k in ('doi','pmid')},'supplementary_members':[{'filename':n,'label':l,'extension':pathlib.PurePosixPath(n).suffix.lower()} for n,l in unique],
+                      'accession_presence':{a:a in text for a in ('PXD025705','PXD025836','EGAS00001005073','EGAS00001005074')}}
+          try:
+              with urllib.request.urlopen(urllib.request.Request(URL,headers={'User-Agent':'HCC-research-source-audit/1.0'}),timeout=60) as r:
+                  raw=r.read(8_000_001)
+              req(0<len(raw)<=8_000_000,'article byte cap')
+              report.update(bytes=len(raw),sha256=hashlib.sha256(raw).hexdigest(),**inspect(raw))
+              report['technical_status']='TECHNICAL_PASS_PUBLIC_ARTICLE_SUPPLEMENT_INVENTORY'
+              report['limits']='Published article metadata only. No workbook data, controlled EGA access, fixed gene effects, patient linkage or independence certification. No sample identifiers exported.'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__)
+              if isinstance(e,ValueError) and str(e) in ('article byte cap','article identity mismatch','missing article metadata'): report['reason']=str(e)
+          pathlib.Path('hcc-basel-source.json').write_text(json.dumps(report,indent=2,sort_keys=True))
+          print(json.dumps(report,indent=2,sort_keys=True))
+          if report['technical_status']!='TECHNICAL_PASS_PUBLIC_ARTICLE_SUPPLEMENT_INVENTORY': raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hcc-basel-source-qualification
+          path: hcc-basel-source.json
+          retention-days: 30
