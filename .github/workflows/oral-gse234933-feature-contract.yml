@@ -1,0 +1,147 @@
+name: Oral GSE234933 frozen model feature contract
+on:
+  push:
+    branches: [research/oral-gse234933-metadata-20261130]
+    paths: [.github/workflows/oral-gse234933-feature-contract.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  archive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: oral-gse181919-frozen-model
+          run-id: 46434093290
+          github-token: ${{ github.token }}
+          path: frozen
+      - name: Pin annotation and scan official archive without extracting arbitrary paths
+        shell: bash
+        run: |
+          python - <<'PY'
+          import collections,csv,gzip,hashlib,io,json,pathlib,re,tarfile,urllib.request
+          out=pathlib.Path("oral-archive-audit");out.mkdir()
+          tmp=pathlib.Path("oral-archive-local");tmp.mkdir()
+          root="https://ftp.ncbi.nlm.nih.gov/geo/series/GSE234nnn/GSE234933/suppl/"
+          r={"technical_status":"HOLD","scientific_status":"HOLD_DONOR_DISJOINTNESS_AND_EXTERNAL_TRANSFER","limits":"Series-level public count archive, not FASTQ. Exact sample token only, no guessed patient suffix mapping. One preselected lexicographic annotation sample, no expression-based selection. Only aggregate results uploaded."}
+          def annotation(kind,digest,cap):
+              with urllib.request.urlopen(root+"GSE234933_MGH_HNSCC_"+kind+"_annotation.txt.gz",timeout=90) as f:b=f.read(cap+1)
+              assert len(b)<=cap and hashlib.sha256(b).hexdigest()==digest,"annotation digest"
+              with gzip.GzipFile(fileobj=io.BytesIO(b)) as g: raw=g.read(100_000_001)
+              assert len(raw)<=100_000_000
+              return list(csv.DictReader(io.StringIO(raw.decode("utf-8-sig")),delimiter="\t"))
+          def token(name):
+              m=re.fullmatch(r"(?:GSE234933_)?(.+)_gex_raw_counts\.rds",pathlib.PurePosixPath(name).name)
+              return m.group(1) if m else None
+          assert token("data/HN1_gex_raw_counts.rds")=="HN1"
+          assert token("HN1_totalseq_raw_counts.rds") is None
+          try:
+              sr=annotation("sample","53e3c6daa8092c875a166a54b374019bbbfd3cf382f3b12c1cbfa183e99c964a",128*1024)
+              cr=annotation("cell","b292d020d1388973785427ad50ed7cea7a77c0843b0753c4f2639788b3e307f9",8*1024*1024)
+              assert len(sr)==52 and len(cr)==187399
+              allkeys={x["Sample"] for x in sr}
+              elig={x["Sample"] for x in sr if x["Original anatomic site"]=="Oral cavity" and x["HPV-Status"]=="Negative" and x["Anatomic location of scRNA-seq specimen"]=="Primary"}
+              assert len(elig)==11
+              selected=sorted(elig)[0]
+              url=root+"GSE234933_MGH_HNSCC_gex_raw_counts.tar.gz"
+              r["archive_url"]=url
+              cap=1400*1024*1024;h=hashlib.sha256();n=0
+              local=tmp/"gex.tar.gz"
+              with urllib.request.urlopen(url,timeout=120) as f,local.open("wb") as o:
+                  assert f.status==200
+                  if f.headers.get("Content-Length"):assert int(f.headers["Content-Length"])<=cap,"archive size cap"
+                  while True:
+                      b=f.read(2*1024*1024)
+                      if not b:break
+                      n+=len(b);assert n<=cap,"archive size cap"
+                      h.update(b);o.write(b)
+              r.update(archive_bytes=n,archive_sha256=h.hexdigest())
+              assert n==1090860145 and h.hexdigest()=="07350517bef9b5d7e1606f78abf072329630cfc1cb49e1a3c73442abf467bcf6","archive digest"
+              counts=collections.Counter();total=0;expanded=0;selected_hash=None;selected_size=None;regular=0
+              with tarfile.open(local,"r|gz") as tar:
+                  for member in tar:
+                      total+=1;assert total<=300,"member cap"
+                      if not member.isfile():continue
+                      regular+=1;expanded+=member.size
+                      assert expanded<=4*1024**3,"expanded cap"
+                      k=token(member.name)
+                      if k is None:continue
+                      counts[k]+=1
+                      if k==selected:
+                          assert counts[k]==1 and 0<member.size<=300*1024**2,"selected member size/duplicate"
+                          f=tar.extractfile(member);hh=hashlib.sha256();written=0
+                          with (tmp/"counts.rds").open("wb") as o:
+                              while True:
+                                  b=f.read(1024*1024)
+                                  if not b:break
+                                  written+=len(b);assert written<=member.size
+                                  hh.update(b);o.write(b)
+                          assert written==member.size
+                          selected_hash=hh.hexdigest();selected_size=written
+              r.update(tar_members=total,regular_members=regular,gex_members=sum(counts.values()),distinct_gex_tokens=len(counts),all_exact_sample_matches=len(allkeys&counts.keys()),eligible_exact_sample_matches=len(elig&counts.keys()),eligible_unique_matches=sum(counts[k]==1 for k in elig),selected_member_bytes=selected_size,selected_member_sha256=selected_hash)
+              assert selected_hash=="cd237cb588a11d8a4f27a99ec98c1821ed0f3745808105830faef1049d81eed8","fixed member digest"
+              if not selected_hash or counts[selected]!=1:
+                  r["technical_status"]="HOLD_FIXED_SAMPLE_MEMBER_NOT_EXACT"
+              else:
+                  keys=[x["sample_barcode"] for x in cr if x["sample"]==selected]
+                  assert len(keys)==len(set(keys)) and keys
+                  r["expected_annotated_cells"]=len(keys)
+                  (tmp/"keys.txt").write_text("\n".join(keys)+"\n")
+                  (tmp/"sample.txt").write_text(selected)
+                  r["technical_status"]="TECHNICAL_PASS_FIXED_MEMBER_EXTRACTION"
+          except Exception as e:
+              r["error_type"]=type(e).__name__
+              r["error"]=str(e)[:160] if isinstance(e,AssertionError) else "source/archive processing failure"
+          (out/"archive.json").write_text(json.dumps(r,indent=2)+"\n");print(json.dumps(r,indent=2))
+          if not r["technical_status"].startswith("TECHNICAL_PASS"):raise SystemExit(1)
+          PY
+      - name: Inspect selected sparse RDS and exact cell key coverage
+        shell: bash
+        run: |
+          if ! command -v Rscript >/dev/null || ! Rscript -e 'quit(status=if(requireNamespace("Matrix",quietly=TRUE)) 0 else 1)'; then
+            sudo apt-get update && sudo apt-get install -y r-base r-cran-matrix || exit 1
+          fi
+          ulimit -v 6000000
+          Rscript - <<'RS'
+          suppressPackageStartupMessages(library(Matrix))
+          x <- readRDS("oral-archive-local/counts.rds")
+          stopifnot(inherits(x,"sparseMatrix"),nrow(x)==33514,!anyDuplicated(rownames(x)),all(nzchar(rownames(x))))
+          writeLines(rownames(x),"oral-archive-local/features.txt")
+          RS
+      - name: Verify frozen model hash and exact gene namespace contract
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib,json,pathlib,re
+          p=pathlib.Path("frozen/frozen_model.json")
+          raw=p.read_bytes()
+          assert hashlib.sha256(raw).hexdigest()=="5fc0650362e0669f742382ddbd717663a70356525d38c5549c2ff5aa50a3bfe9","frozen model digest"
+          m=json.loads(raw)
+          assert len(m["features"])==175 and len(m["normalization_universe"])==19998 and len(m["full_qc_universe"])==20000
+          genes=pathlib.Path("oral-archive-local/features.txt").read_text().splitlines()
+          assert len(genes)==len(set(genes))==33514
+          assert not set(m["excluded_endpoints"])&set(m["normalization_universe"])
+          target=set(genes)
+          metrics={}
+          for name in ("features","normalization_universe","full_qc_universe"):
+              expected=set(m[name]);missing=expected-target
+              metrics[name]={"expected":len(expected),"exact_match":len(expected&target),"missing":len(missing),"missing_gene_examples":sorted(missing)[:20]}
+          full=all(v["missing"]==0 for v in metrics.values())
+          r={"technical_status":"TECHNICAL_PASS_EXACT_FEATURE_CONTRACT" if full else "HOLD_INCOMPLETE_EXACT_FEATURE_CONTRACT","scientific_status":"HOLD_EXTERNAL_TRANSFER_AND_DONOR_DISJOINTNESS","frozen_model_sha256":hashlib.sha256(raw).hexdigest(),"target_feature_count":len(genes),"target_ensembl_style_count":sum(bool(re.fullmatch(r"ENSG[0-9]+(?:[.][0-9]+)?",x)) for x in genes),"target_mt_prefix_count":sum(x.startswith("MT-") for x in genes),"metrics":metrics,"limits":"One pinned matrix feature inventory, previous all-11 audit established identical feature order. Exact string matches only, no inferred aliases, zero imputation, scoring, refit or threshold tuning."}
+          pathlib.Path("oral-archive-audit/feature_contract.json").write_text(json.dumps(r,indent=2)+"\n")
+          print(json.dumps(r,indent=2))
+          if not full:raise SystemExit(1)
+          PY
+      - name: Preserve aggregate results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: oral-gse234933-feature-contract
+          path: oral-archive-audit/
+          if-no-files-found: error
+          retention-days: 30
