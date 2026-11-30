@@ -1,0 +1,84 @@
+name: IS G0014 SCREEN linked gene inventory
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-g0014-screen-linked-gene.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-g0014-screen-linked-gene-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Query exact cCRE linked-gene records and documented control
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import hashlib,io,json,re,subprocess,zipfile,csv
+          from pathlib import Path
+          from urllib.request import Request,urlopen
+          from urllib.parse import urlsplit
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def pin(aid,digest):
+              b=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{aid}/zip'],timeout=40)
+              assert len(b)<5000000 and sha(b)==digest
+              z=zipfile.ZipFile(io.BytesIO(b));assert z.testzip() is None
+              return z
+          with pin(15354762223,'a7614b4ded1c4b5130a510146ad4710bff7867159e2312b83ec38b7fa8790000') as z:
+              a=json.loads(z.read('audit.json')); geo=json.loads(z.read('element_matches.json'))
+          with pin(15344843146,'0374aef48357a610987d1789576c1a869552b20d1664f5f435c43169c2d54c1f') as z:
+              q=json.loads(z.read('audit.json'))
+          assert a['status']=='CCRE_RELEASE_OVERLAP_VERIFIED' and (a['family'],a['evaluable'],a['regional_family'])==(192,158,1094)
+          assert q['status']=='CROSS_TISSUE_DESCRIPTIVE_QTL_EVIDENCE'
+          genes={x['gene_id']:x['historical_gene_label'] for x in q['rows']}
+          assert len(genes)==9
+          fixed={x['element_ids']:x['rsid'] for x in a['tracks']['cCREregistry']['proxies']['EAS']['overlapping_rows']}
+          assert len(fixed)==5 and set(fixed)=={'EH38E1462648','EH38E4006515','EH38E2896221','EH38E1462650','EH38E4006518'}
+          out={'status':'HOLD_SOURCE','scientific_validation':False,'family':192,'evaluable':158,'formal_coloc':0,'prior_artifacts':[15354762223,15344843146],'expected_elements':5,'verified_elements':0,'queries':[],'rows':[]}
+          url='https://screen.api.wenglab.org/graphql'
+          def request(ids):
+              # Exact documented read-only GraphQL query, bounded response, no fallback endpoint guessing.
+              assert all(re.fullmatch(r'EH38E[0-9]+',x) for x in ids)
+              query='query { linkedGenesQuery(assembly: "grch38", accession: '+json.dumps(ids)+') { accession gene geneid genetype method assay celltype experiment_accession tissue variantid source p_val slope score effectsize displayname } }'
+              payload=json.dumps({'query':query}).encode()
+              with urlopen(Request(url,data=payload,headers={'Content-Type':'application/json','Accept':'application/json','Accept-Encoding':'identity','User-Agent':'IS-public-SCREEN-links/1.0'}),timeout=25) as f:
+                  assert f.status==200 and urlsplit(f.geturl()).hostname=='screen.api.wenglab.org' and urlsplit(f.geturl()).scheme=='https'
+                  b=f.read(3000001)
+              assert 0<len(b)<=3000000
+              d=json.loads(b);assert not d.get('errors'),str(d.get('errors'))[:180]
+              rows=d['data']['linkedGenesQuery'];assert isinstance(rows,list)
+              assert all(x['accession'] in ids and x['gene'] and x['method'] for x in rows)
+              return rows,{'url':url,'sha256':sha(b),'bytes':len(b),'returned_rows':len(rows),'accessions':ids}
+          control='EH38E1516972';positive=False
+          for role,ids in [('documented_control',[control]),('fixed_elements',sorted(fixed))]:
+              report={'role':role,'status':'HOLD_SOURCE'}
+              try:
+                  rows,meta=request(ids);report.update(meta)
+                  if role=='documented_control':
+                      positive=bool(rows);report['status']='POSITIVE_CONTROL_VERIFIED' if positive else 'HOLD_CONTROL_EMPTY'
+                  else:
+                      report['status']='SOURCE_RESPONSE_VERIFIED' if positive else 'HOLD_CONTROL'
+                      if positive:
+                          for x in rows:
+                              gid=str(x.get('geneid') or '').split('.')[0]
+                              out['rows'].append({'rsid':fixed[x['accession']],**x,'fixed_gene':gid in genes})
+                          out['verified_elements']=len(fixed)
+              except Exception as e:report.update(error_type=type(e).__name__,error=str(e)[:220])
+              out['queries'].append(report)
+          out['inventory']=[{'element_id':c,'rsid':rs,'status':'RECORD_PRESENT' if any(x['accession']==c for x in out['rows']) else ('NO_LINK_RETURNED' if out['verified_elements']==5 else 'UNKNOWN_SOURCE'),'link_records':sum(x['accession']==c for x in out['rows']) if out['verified_elements']==5 else None,'fixed_gene_records':sum(x['accession']==c and x['fixed_gene'] for x in out['rows']) if out['verified_elements']==5 else None} for c,rs in sorted(fixed.items())]
+          if out['verified_elements']==5:out['status']='SCREEN_LINK_INVENTORY_VERIFIED'
+          out['limits']=['Public SCREEN reported associations and functional annotations are heterogeneous across methods and biosamples. No new tests, allele-specific activity, gene causality or independent replication.','Absent links are not evidence of absence. Positive control required; no interpretation if source fails.','Post-readout five-element set is descriptive, not a new test family. Keep all fixed nine genes and 192 discovery comparisons unchanged.']
+          p=Path('evidence');p.mkdir()
+          (p/'audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          with (p/'inventory.tsv').open('w',newline='') as f:
+              w=csv.DictWriter(f,fieldnames=list(out['inventory'][0]),delimiter='\t');w.writeheader();w.writerows(out['inventory'])
+          print(json.dumps({k:v for k,v in out.items() if k!='rows'},indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-g0014-screen-linked-gene
+          path: evidence/
+          if-no-files-found: error
