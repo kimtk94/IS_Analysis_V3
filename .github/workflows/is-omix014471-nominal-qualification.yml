@@ -1,0 +1,91 @@
+name: IS OMIX014471 nominal eQTL source qualification
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/is-omix014471-nominal-qualification.yml'
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify public accession rows and article methods
+        run: |
+          python - <<'PY'
+          import hashlib,json,re,urllib.request,urllib.error
+          from urllib.parse import urljoin,urlparse
+          from html.parser import HTMLParser
+          from xml.etree import ElementTree as ET
+          from pathlib import Path
+          source="https://ngdc.cncb.ac.cn/omix/release/OMIX014471"
+          article="https://www.ebi.ac.uk/europepmc/webservices/rest/PMC13558674/fullTextXML"
+          cap=4_000_000
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          opener=urllib.request.build_opener(NoRedirect)
+          def fetch(url):
+              rec={"url":url}
+              try:
+                  with opener.open(urllib.request.Request(url,headers={"User-Agent":"IS-public-source-audit/1.0"}),timeout=25) as r:
+                      raw=r.read(cap+1)
+                      rec.update(http_status=r.status,bytes_read=len(raw),content_type=r.headers.get("Content-Type"))
+                  if not raw or len(raw)>cap:raise ValueError("empty or oversized response")
+                  rec["sha256"]=hashlib.sha256(raw).hexdigest()
+                  return rec,raw
+              except (OSError,ValueError) as e:
+                  rec["error_type"]=type(e).__name__
+                  if isinstance(e,urllib.error.HTTPError):rec["http_status"]=e.code
+                  return rec,b""
+          class Rows(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.rows=[];self.row=None;self.parts=[]
+              def handle_starttag(self,tag,attrs):
+                  if tag=="tr":self.row={"text":[],"links":[]}
+                  if tag=="a" and self.row is not None:
+                      u=urlparse(urljoin(source,dict(attrs).get("href","")))
+                      if u.scheme in ("https","ftp") and u.hostname in ("download.cncb.ac.cn","ngdc.cncb.ac.cn") and not (u.username or u.password or u.query or u.fragment):
+                          self.row["links"].append(u.geturl())
+              def handle_data(self,d):
+                  if d.strip():
+                      self.parts.append(d.strip())
+                      if self.row is not None:self.row["text"].append(d.strip())
+              def handle_endtag(self,tag):
+                  if tag=="tr" and self.row is not None:
+                      self.rows.append({"text":" ".join(self.row["text"]),"links":self.row["links"]})
+                      self.row=None
+          meta,raw=fetch(source)
+          expected={"OMIX014471-01":225,"OMIX014471-05":164,"OMIX014471-07":61}
+          if raw:
+              p=Rows();p.feed(raw.decode("utf-8",errors="strict"))
+              txt=" ".join(p.parts)
+              meta["open_access_label"]=bool(re.search(r"Open-access",txt,re.I))
+              meta["accession_rows"]=[r for r in p.rows if re.search(r"OMIX014471-0[1-9]",r["text"])]
+              meta["nominal_candidates"]=[r for r in meta["accession_rows"] if any(k in r["text"] for k in expected) and re.search(r"cis nominal",r["text"],re.I)]
+              meta["nominal_expected_id_count"]=sum(any(k in x["text"] for x in meta["nominal_candidates"]) for k in expected)
+          paper,raw=fetch(article)
+          if raw:
+              try:
+                  root=ET.fromstring(raw)
+                  paper["pmcid_match"]=any("".join(x.itertext()).strip() in ("PMC13558674","13558674") for x in root.findall(".//article-id"))
+                  paper["doi_match"]=any("".join(x.itertext()).strip()=="10.1038/s42003-026-10840-6" for x in root.findall(".//article-id"))
+                  evidence=[]
+                  for sec in root.findall(".//sec"):
+                      title=" ".join("".join(sec.find("title").itertext()).split()) if sec.find("title") is not None else ""
+                      for para in sec.findall("p"):
+                          t=" ".join("".join(para.itertext()).split())
+                          if re.search(r"nominal|tensorqtl|fastqtl|QTLtools|GRCh3[78]|hg19|hg38|Han Chinese|Tibetan|acclimatized newcomers|native highlanders|OMIX014471|permutation",t,re.I):
+                              evidence.append({"section":title,"text":t[:1600]})
+                  paper["method_evidence"]=evidence[:40]
+              except ET.ParseError:
+                  paper["error_type"]="XML_PARSE_ERROR"
+          out={"status":"OMIX014471_SOURCE_QUALIFICATION_ONLY","scientific_validation":False,"prior_pr":658,"prior_run":46333258299,"prior_artifact":15338663826,"fixed192_unchanged":True,"fixed_region_GRCh38":"10:35333363-36333363","metadata":meta,"article":paper,"full_nominal":"HOLD_PENDING_ACTUAL_ROWS_AND_SELECTION_CHECK","formal_coloc":"HOLD","limits":["Only two public metadata/text endpoints, no archive or genotype download.","Nominal file labels do not establish unfiltered SNP-gene coverage, ancestry homogeneity, beta/SE or build.","No association inference or scientific gate promotion."]}
+          Path("omix014471_qualification.json").write_text(json.dumps(out,indent=2,allow_nan=False)+"\n")
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: is-omix014471-source-qualification
+          path: omix014471_qualification.json
+          if-no-files-found: error
