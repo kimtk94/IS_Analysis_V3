@@ -1,0 +1,67 @@
+name: Oral GSE198315 author cell annotation source audit
+on:
+  push:
+    branches: [research/oral-gse198315-cell-labels-20261130]
+    paths: ['.github/workflows/oral-gse198315-cell-labels.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Inventory original article supplementary annotation sources
+        run: |
+          python -u - <<'PY'
+          import xml.etree.ElementTree as E,urllib.request,urllib.parse,hashlib,json,pathlib,re
+          out=pathlib.Path("evidence");out.mkdir(exist_ok=True)
+          r={"accession":"GSE198315","pmid":"41054545","pmcid":"PMC12496189","scientific_status":"HOLD_EXACT_CELL_LABELS_AND_EXPRESSION","technical_status":"HOLD","sources":{}}
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          def get(url,label,cap):
+              with urllib.request.urlopen(url,timeout=50) as f:b=f.read(cap+1)
+              need(0<len(b)<=cap,"size cap "+label)
+              r["sources"][label]={"url":url,"bytes":len(b),"sha256":hashlib.sha256(b).hexdigest()}
+              return b
+          def tx(el):return " ".join(" ".join(el.itertext()).split())
+          try:
+              url="https://www.ebi.ac.uk/europepmc/webservices/rest/MED/41054545/fullTextXML"
+              # Europe PMC full-text endpoint uses the exact PMC accession.
+              url="https://www.ebi.ac.uk/europepmc/webservices/rest/PMC12496189/fullTextXML"
+              root=E.fromstring(get(url,"jats",8_000_000))
+              ids={x.attrib.get("pub-id-type"):tx(x) for x in root.findall("./front/article-meta/article-id")}
+              need(ids.get("pmid")=="41054545" and ids.get("pmc","").removeprefix("PMC")=="12496189","publication identity")
+              need("GSE198315" in tx(root),"accession context")
+              r["article_ids"]=ids
+              r["annotation_clauses"]=[]
+              for p in root.findall(".//p"):
+                  t=tx(p)
+                  if re.search(r"SingleR|231,442|cell type annotation|cell-type annotation|cell barcodes|data and code availability",t,re.I) and len(t)<4000:
+                      r["annotation_clauses"].append(t[:900])
+              r["annotation_clauses"]=r["annotation_clauses"][:15]
+              href="{http://www.w3.org/1999/xlink}href"
+              supplements=[]
+              for s in root.findall(".//supplementary-material"):
+                  links=[x.attrib[href] for x in s.iter() if href in x.attrib]
+                  supplements.append({"id":s.attrib.get("id"),"label":tx(s.find("label")) if s.find("label") is not None else None,"caption":tx(s.find("caption"))[:600] if s.find("caption") is not None else None,"links":links})
+              r["supplements"]=supplements
+              r["annotation_link_candidates"]=[x for x in supplements if re.search(r"cell|annotat|cluster|metadata",str(x),re.I)]
+              r["data_links"]=sorted({x.attrib[href] for x in root.iter() if href in x.attrib and re.search(r"github|zenodo|figshare|GSE198315|cellxgene|cellx|osf\.io",x.attrib[href],re.I)})[:40]
+              r["technical_status"]="TECHNICAL_PASS_ARTICLE_SUPPLEMENT_INVENTORY"
+              r["limits"]="Article inventory only; no author cell-level mapping verified. Original GEO 268131 cells precede published QC 231442; no inference that all cells passed QC. No count download, differential expression, or cell type certification."
+          except Exception as e:r["error"]=str(e);raise
+          finally:
+              (out/"summary.json").write_text(json.dumps(r,indent=2)+"\n")
+              print(json.dumps(r,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-gse198315-cell-labels
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
