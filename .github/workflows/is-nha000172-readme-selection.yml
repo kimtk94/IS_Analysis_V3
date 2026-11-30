@@ -1,0 +1,83 @@
+name: IS NHA000172 release dictionary and selection gate
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/is-nha000172-readme-selection.yml'
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify exact public release documents and extraction contract
+        run: |
+          python - <<'PY'
+          import hashlib,json,re,urllib.request,urllib.error
+          from urllib.parse import urljoin,urlparse
+          from pathlib import Path
+          ROOT="https://humandbs-production.ddbj.nig.ac.jp"
+          sources={
+              "readme":ROOT+"/files/hum0343/taskforce_rna_releasedata_readme.txt",
+              "manifest":ROOT+"/dataset/NHA000172/files.txt",
+          }
+          expected_archive=ROOT+"/files/hum0343/hum0343.v2.qtl.v1.zip"
+          cap=1000000
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          opener=urllib.request.build_opener(NoRedirect)
+          def fetch(url):
+              rec={"published_url":url,"redirects":[]}
+              try:
+                  for hop in range(4):
+                      u=urlparse(url)
+                      if u.scheme!="https" or u.hostname!="humandbs-production.ddbj.nig.ac.jp" or u.port not in (None,443) or u.username or u.password or u.query or u.fragment or re.search(r"login|auth|controlled",u.path,re.I):
+                          raise ValueError("redirect outside exact public host policy")
+                      try:
+                          q=urllib.request.Request(url,headers={"User-Agent":"IS-public-source-audit/1.0","Accept":"text/plain"})
+                          with opener.open(q,timeout=20) as response:
+                              raw=response.read(cap+1)
+                              rec.update(http_status=response.status,bytes_read=len(raw),content_type=response.headers.get("Content-Type"),final_url=url)
+                          break
+                      except urllib.error.HTTPError as exc:
+                          rec["http_status"]=exc.code
+                          if exc.code not in (301,302,303,307,308) or not exc.headers.get("Location") or hop==3:raise
+                          url=urljoin(url,exc.headers["Location"])
+                          rec["redirects"].append(urlparse(url).hostname)
+                  if not raw or len(raw)>cap:raise ValueError("empty or oversized document")
+                  rec["sha256"]=hashlib.sha256(raw).hexdigest()
+                  if raw.lstrip().lower().startswith((b"<!doctype html",b"<html")) or b"\x00" in raw:raise ValueError("not a plain-text release document")
+                  lines=raw.decode("utf-8-sig",errors="strict").splitlines()
+                  rec.update(line_count=len(lines),verified_plain_text=True)
+                  return rec,lines
+              except (OSError,ValueError,UnicodeError) as exc:
+                  rec.update(verified_plain_text=False,error_type=type(exc).__name__)
+                  return rec,[]
+          result={"status":"PUBLIC_RELEASE_DOCUMENT_AUDIT","scientific_validation":False,"prior_pr":640,"prior_run":46328600187,"prior_job":141552986658,"prior_artifact":15336603908,"fixed192_unchanged":True,"fixed_region_GRCh38":"10:35333363-36333363","formal_coloc":"HOLD","full_nominal":"HOLD","documents":{}}
+          for label,url in sources.items():
+              rec,lines=fetch(url)
+              if label=="readme":
+                  terms={"cis_eqtl":r"cis[-_ ]?eQTL","trans_eqtl":r"trans[-_ ]?eQTL","sqtl":r"sQTL","selection":r"nominal|significan|p[-_ ]?value|PIP|threshold|filter|permutation|all pairs","build":r"GRCh3[78]|hg19|hg38|genome build","schema":r"allele|\bbeta\b|standard error|\bSE\b|\bAF\b|sample size|\bN\b"}
+                  rec["evidence"]={k:[{"line":i+1,"text":line[:500]} for i,line in enumerate(lines) if re.search(p,line,re.I)][:30] for k,p in terms.items()}
+                  rec["nonempty_evidence_categories"]=[k for k,v in rec["evidence"].items() if v]
+              else:
+                  urls=[x.strip() for line in lines for x in re.findall(r"https?://[^\s<>]+",line)]
+                  safe=[]
+                  for x in urls:
+                      u=urlparse(x)
+                      if u.scheme=="https" and u.hostname=="humandbs-production.ddbj.nig.ac.jp" and not u.query and not u.fragment and not u.username and not u.password:safe.append(x)
+                  rec["public_url_count"]=len(safe)
+                  rec["exact_archive_listed"]=expected_archive in safe
+                  rec["exact_readme_listed"]=sources["readme"] in safe
+                  rec["file_extensions"]=sorted(set(Path(urlparse(x).path).suffix for x in safe))
+                  rec["indexed_file_count"]=sum(x.endswith((".tbi",".csi")) for x in safe)
+              result["documents"][label]=rec
+          result["limits"]=["Only two exact publisher-linked text documents, at most 1 MB each; no ZIP transfer or controlled access.","Text evidence does not prove unfiltered regional data or per-variant sample size; keep formal coloc HOLD.","No scientific association, causal gene assignment, or gate promotion."]
+          Path("nha000172_release_selection.json").write_text(json.dumps(result,indent=2,allow_nan=False)+"\n")
+          print(json.dumps(result,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: is-nha000172-release-selection
+          path: nha000172_release_selection.json
+          if-no-files-found: error
