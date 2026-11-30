@@ -20,7 +20,7 @@ jobs:
           import urllib.request,urllib.parse,urllib.error,hashlib,zipfile,io,re,json,stat,time,xml.etree.ElementTree as ET
           from pathlib import Path,PurePosixPath
           from collections import Counter
-          report={'task':'RAD-EXT-CT41-02','status':'HOLD','stage':'fixtures','doi':'10.1186/s12967-025-07627-4','prior_author_commit':'0011f3c6d1ea994617563f1a14f1fcc2e71eb805','limits':'Public publisher supplements; aggregate textual and package evidence only, no identifiers or source text exported, no certified cohort membership or phase.'}
+          report={'task':'RAD-EXT-CT41-02-R1','prior_run':46462212989,'prior_artifact':15399202634,'status':'HOLD','stage':'fixtures','doi':'10.1186/s12967-025-07627-4','prior_author_commit':'0011f3c6d1ea994617563f1a14f1fcc2e71eb805','limits':'Public publisher supplements; aggregate textual and package evidence only, no identifiers or source text exported, no certified cohort membership or phase.'}
           BASE='https://static-content.springer.com/esm/art%3A10.1186%2Fs12967-025-07627-4/MediaObjects/'
           targets={'pptx':BASE+'12967_2025_7627_MOESM1_ESM.pptx','docx':BASE+'12967_2025_7627_MOESM2_ESM.docx'}
           def require(ok,why):
@@ -38,9 +38,18 @@ jobs:
               for attempt in range(1,4):
                   try:
                       with opener.open(urllib.request.Request(u,headers={'User-Agent':'HCC-public-supplement-audit/1.0','Accept-Encoding':'identity'}),timeout=90) as r:
+                          declared=r.headers.get('Content-Length')
+                          length=int(declared) if declared and re.fullmatch(r'[0-9]{1,15}',declared) else None
+                          obs={'kind':kind,'attempt':attempt,'http_status':r.status,'declared_content_length':length,'content_type':r.headers.get_content_type()}
+                          report.setdefault('transfers',[]).append(obs)
+                          require(length is None or length<=50000000,'declared_transfer_size_cap')
                           b=r.read(50000001)
-                      require(0<len(b)<=50000000,'transfer_size_cap')
-                      report.setdefault('transfers',[]).append({'kind':kind,'attempt':attempt,'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()})
+                          obs['observed_bytes']=len(b)
+                          obs['size_capped']=len(b)>50000000
+                          obs['sha256_observed_bytes']=hashlib.sha256(b).hexdigest()
+                      require(len(b)>0,'empty_body')
+                      require(len(b)<=50000000,'transfer_size_cap')
+                      require(length is None or len(b)==length,'transfer_length_mismatch')
                       return b
                   except urllib.error.HTTPError as e:
                       ra=e.headers.get('Retry-After') if e.headers else None
@@ -94,15 +103,18 @@ jobs:
               assert profile(fixture('docx','ordinary text'),'docx')['term_paragraph_counts']['case_membership']==0
               report['synthetic_checks']=3
               report['files']={}
-              for kind,u in targets.items():
-                  report['stage']='publisher_'+kind
-                  raw=fetch(u,kind)
-                  report['files'][kind]={'sha256':hashlib.sha256(raw).hexdigest(),'bytes':len(raw),'profile':profile(raw,kind)}
-              report['stage']='complete';report['technical_status']='PASS'
+              # DOCX independent of the failed PPTX. No PPTX body redownload.
+              kind='docx'
+              report['stage']='publisher_docx'
+              raw=fetch(targets[kind],kind)
+              report['stage']='docx_package'
+              report['files'][kind]={'sha256':hashlib.sha256(raw).hexdigest(),'bytes':len(raw),'profile':profile(raw,kind)}
+              report['stage']='complete';report['technical_status']='PASS_DOCX_ONLY'
+              report['pptx_status']='HOLD_PRIOR_SIZE_CAP_NOT_RETRIED'
           except Exception as e:
               report['error_type']=type(e).__name__
               if isinstance(e,urllib.error.HTTPError):report['http_status']=e.code
-              allowed={'unexpected_host','transfer_size_cap','unsafe_package','package_size_cap','not_ooxml','no_text_parts','xml_part_cap','unsafe_xml'}
+              allowed={'unexpected_host','transfer_size_cap','declared_transfer_size_cap','empty_body','transfer_length_mismatch','unsafe_package','package_size_cap','not_ooxml','no_text_parts','xml_part_cap','unsafe_xml'}
               report['reason']=str(e) if str(e) in allowed else 'unclassified'
           finally:
               Path('hcc-rad-ct41-supplement.json').write_text(json.dumps(report,indent=2,sort_keys=True))
