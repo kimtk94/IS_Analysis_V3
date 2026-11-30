@@ -20,13 +20,13 @@ jobs:
           import csv,gzip,io,hashlib,json,re,urllib.request,urllib.parse,urllib.error,html.parser
           from collections import Counter
           from pathlib import Path
-          report={'task':'HCC-JIANG-SDRF-01','verified_run':46468175341,'status':'HOLD','stage':'fixtures','prior_run':46467635881,'limits':'Exact listed SDRF and pinned GEO metadata only. Aggregate evidence, no identifiers, clinical values, raw spectra, inferred joins or patient-level claims.'}
+          report={'task':'HCC-JIANG-SDRF-02','failed_run':46468647592,'verified_run':46468175341,'status':'HOLD','stage':'fixtures','prior_run':46467635881,'limits':'Exact listed SDRF and pinned GEO metadata only. Aggregate evidence, no identifiers, clinical values, raw spectra, inferred joins or patient-level claims.'}
           sources={'PXD006512':'https://ftp.pride.ebi.ac.uk/pride/data/archive/2019/05/PXD006512/','PXD008373':'https://ftp.pride.ebi.ac.uk/pride/data/archive/2019/03/PXD008373/'}
           def require(ok,reason):
               if not ok:raise ValueError(reason)
           def check(u):
               p=urllib.parse.urlsplit(u)
-              require(p.scheme=='https' and ((p.hostname=='ftp.pride.ebi.ac.uk' and p.path.startswith('/pride/data/archive/')) or (p.hostname=='ftp.ncbi.nlm.nih.gov' and p.path.startswith('/geo/'))) and not p.username and not p.password,'host')
+              require(p.scheme=='https' and ((p.hostname=='ftp.pride.ebi.ac.uk' and p.path.startswith('/pride/data/archive/')) or (p.hostname=='ftp.ncbi.nlm.nih.gov' and p.path.startswith('/geo/')) or (p.hostname=='www.ebi.ac.uk' and p.path.startswith('/pride/ws/archive/v2/'))) and not p.username and not p.password,'host')
           class Redirect(urllib.request.HTTPRedirectHandler):
               def redirect_request(self,req,fp,code,msg,headers,newurl):
                   check(newurl)
@@ -110,6 +110,20 @@ jobs:
                   if k=='commentdatafile':c.update({'exact_raw_rows':rawhits[i],'exact_unique_raw':len(vals[i]&raw)})
                   cols.append(c)
               return {'rows':count,'columns':len(h),'recognized_roles':cols,'explicit_patient_columns':sum(k in patient for k in keys),'unrecognized_columns':sum(k not in recognized for k in keys)}
+          def api_files(doc):
+              require(isinstance(doc,dict),'api_schema')
+              embedded=doc.get('_embedded',{})
+              require(isinstance(embedded,dict),'api_schema')
+              groups=[v for v in embedded.values() if isinstance(v,list)]
+              require(len(groups)==1,'api_schema')
+              rows=groups[0];page=doc.get('page',{})
+              require(isinstance(page,dict) and isinstance(page.get('totalPages'),int) and isinstance(page.get('totalElements'),int),'api_page')
+              return rows,page
+          def file_record(r):
+              require(isinstance(r,dict),'api_record')
+              name=r.get('fileName','')
+              require(isinstance(name,str) and name and '/' not in name and '\\' not in name and name not in {'.','..'},'api_name')
+              return name
           try:
               u=sources['PXD006512']
               assert listed_names('<a href="../">x</a><a href="a.raw">x</a><a href="x.sdrf.tsv">z</a>',u)=={'a.raw','x.sdrf.tsv'}
@@ -121,25 +135,50 @@ jobs:
               try:profile(b'source name\tcomment[data file]\nx\n',set(),g)
               except ValueError as e:assert str(e)=='sdrf_width'
               else:raise AssertionError('bad width accepted')
-              report['synthetic_checks']=4
-              report['stage']='global_directory_replay'
-              b,meta=fetch(u,8000000);report['directory']=meta
-              require(meta['sha256']=='9ab8a7a76b21af38307e3ffda52531dec181414720c88a5adf0dd32e2326622e','directory_drift')
-              names=listed_names(b.decode('utf-8'),u)
-              require(len(names)==1492 and sum(n.lower().endswith('.raw') for n in names)==1488,'directory_contract')
-              sdrf=[n for n in names if re.search(r'(^|[._-])sdrf([._-]|$)',n.lower()) and n.lower().endswith('.tsv')]
+              assert api_files({'_embedded':{'files':[{'fileName':'a.raw'}]},'page':{'totalPages':1,'totalElements':1}})[0]==[{'fileName':'a.raw'}]
+              try:file_record({'fileName':'../a.raw'})
+              except ValueError as e:assert str(e)=='api_name'
+              else:raise AssertionError('path accepted')
+              report['synthetic_checks']=6
+              report['stage']='pride_project_files_api'
+              api='https://www.ebi.ac.uk/pride/ws/archive/v2/projects/PXD006512/files'
+              names=set();records=[];pages=[];expected=None
+              for page_number in range(20):
+                  payload,meta=fetch(api+'?'+urllib.parse.urlencode({'page':page_number,'pageSize':100}),8000000)
+                  rr,pg=api_files(json.loads(payload))
+                  pages.append({'page':page_number,'rows':len(rr),**meta});report['api_pages']=pages
+                  if expected is None:expected=(pg['totalPages'],pg['totalElements'])
+                  require(expected==(pg['totalPages'],pg['totalElements']) and pg.get('number')==page_number and 1<=expected[0]<=20,'api_page')
+                  for r in rr:
+                      name=file_record(r);require(name not in names,'api_duplicate')
+                      names.add(name);records.append(r)
+                  if page_number+1==expected[0]:break
+              require(expected is not None and len(pages)==expected[0] and len(names)==expected[1],'api_count')
+              report['api_inventory']={'files':len(names),'raw':sum(n.lower().endswith('.raw') for n in names)}
+              sdrf=[r for r in records if re.search(r'(^|[._-])sdrf([._-]|$)',file_record(r).lower()) and file_record(r).lower().endswith('.tsv')]
+              report['api_inventory']['sdrf_candidates']=len(sdrf)
               require(len(sdrf)==1,'sdrf_candidate_contract')
+              loc=sdrf[0].get('publicFileLocations',[])
+              require(isinstance(loc,list),'api_location')
+              urls=[]
+              for x in loc:
+                  if isinstance(x,dict):x=x.get('value')
+                  if not isinstance(x,str):continue
+                  p=urllib.parse.urlsplit(x)
+                  if p.scheme in {'ftp','https'} and p.hostname=='ftp.pride.ebi.ac.uk' and not p.username and not p.password and not p.query and not p.fragment and p.path.startswith('/pride/data/archive/') and '/PXD006512/' in p.path and urllib.parse.unquote(p.path.rsplit('/',1)[-1])==file_record(sdrf[0]):
+                      urls.append(urllib.parse.urlunsplit(('https',p.netloc,p.path,'','')))
+              urls=sorted(set(urls));require(len(urls)==1,'api_location')
               report['stage']='pinned_geo_metadata'
               b,meta=fetch('https://ftp.ncbi.nlm.nih.gov/geo/series/GSE124nnn/GSE124535/matrix/GSE124535_series_matrix.txt.gz',1000000)
               report['geo_source']=meta;geo=geo_keys(b)
               report['stage']='sdrf_profile'
-              b,meta=fetch(u+urllib.parse.quote(sdrf[0],safe=''),30000000)
+              b,meta=fetch(urls[0],30000000)
               report['sdrf_source']=meta;report['profile']=profile(b,names,geo)
               report['stage']='complete';report['technical_status']='PASS_SDRF_SCHEMA_ONLY'
           except Exception as e:
               report['error_type']=type(e).__name__
               if isinstance(e,urllib.error.HTTPError):report['http_status']=e.code
-              report['reason']=str(e) if str(e) in {'host','size','geo_drift','geo_contract','directory_drift','directory_contract','sdrf_candidate_contract','sdrf_header','sdrf_width','sdrf_empty','row_cap'} else 'unclassified'
+              report['reason']=str(e) if str(e) in {'host','size','geo_drift','geo_contract','directory_drift','directory_contract','sdrf_candidate_contract','sdrf_header','sdrf_width','sdrf_empty','row_cap','api_schema','api_page','api_record','api_name','api_duplicate','api_count','api_location'} else 'unclassified'
           finally:
               Path('hcc-jiang-pride-manifest.json').write_text(json.dumps(report,indent=2,sort_keys=True))
               print(json.dumps(report,indent=2,sort_keys=True))
