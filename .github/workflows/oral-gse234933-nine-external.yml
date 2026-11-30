@@ -1,0 +1,192 @@
+name: Oral nine source-linked external frozen-model benchmark
+on:
+  push:
+    branches: [research/oral-explicit-subject-crosswalk-20261201]
+    paths: ['.github/workflows/oral-gse234933-nine-external.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: oral-shared-universe-model-v2
+          run-id: 46435086736
+          github-token: ${{ github.token }}
+          path: frozen
+      - name: Re-derive nine exact links and extract pinned matrices
+        run: |
+          python - <<'PY'
+          import collections,csv,gzip,hashlib,io,json,pathlib,re,tarfile,urllib.request
+          out=pathlib.Path("oral-archive-audit");out.mkdir()
+          tmp=pathlib.Path("oral-archive-local");tmp.mkdir()
+          root="https://ftp.ncbi.nlm.nih.gov/geo/series/GSE234nnn/GSE234933/suppl/"
+          r={"technical_status":"HOLD","scientific_status":"HOLD_DONOR_DISJOINTNESS_AND_EXTERNAL_TRANSFER","limits":"Series-level public count archive, not FASTQ. Exact sample token only, no guessed patient suffix mapping. Nine exact subject-code linked primary annotation samples, no expression-based selection. Only aggregate results uploaded."}
+          def annotation(kind,digest,cap):
+              with urllib.request.urlopen(root+"GSE234933_MGH_HNSCC_"+kind+"_annotation.txt.gz",timeout=90) as f:b=f.read(cap+1)
+              assert len(b)<=cap and hashlib.sha256(b).hexdigest()==digest,"annotation digest"
+              with gzip.GzipFile(fileobj=io.BytesIO(b)) as g: raw=g.read(100_000_001)
+              assert len(raw)<=100_000_000
+              return list(csv.DictReader(io.StringIO(raw.decode("utf-8-sig")),delimiter="\t"))
+          def token(name):
+              m=re.fullmatch(r"(?:GSE234933_)?(.+)_gex_raw_counts\.rds",pathlib.PurePosixPath(name).name)
+              return m.group(1) if m else None
+          assert token("data/HN1_gex_raw_counts.rds")=="HN1"
+          assert token("HN1_totalseq_raw_counts.rds") is None
+          try:
+              sr=annotation("sample","53e3c6daa8092c875a166a54b374019bbbfd3cf382f3b12c1cbfa183e99c964a",128*1024)
+              cr=annotation("cell","b292d020d1388973785427ad50ed7cea7a77c0843b0753c4f2639788b3e307f9",8*1024*1024)
+              assert len(sr)==52 and len(cr)==187399
+              allkeys={x["Sample"] for x in sr}
+              elig={x["Sample"] for x in sr if x["Original anatomic site"]=="Oral cavity" and x["HPV-Status"]=="Negative" and x["Anatomic location of scRNA-seq specimen"]=="Primary"}
+              assert len(elig)==11
+              # Re-derive the exact nine from pinned SOFT and original annotation; no suffix guesses.
+              with urllib.request.urlopen(root.replace("suppl/","soft/")+"GSE234933_family.soft.gz",timeout=90) as f:z=f.read(16*1024*1024+1)
+              assert hashlib.sha256(z).hexdigest()=="83664fe60240cadc5b4b43a692d78bb64a425b5a0a8b63a5b283e5bbd7d31e68"
+              records={};cur=None
+              for line in gzip.decompress(z).decode().splitlines():
+                  if line.startswith("^SAMPLE = "):
+                      cur=line.split(" = ",1)[1];assert cur not in records;records[cur]=collections.defaultdict(list)
+                  elif line.startswith("^"):cur=None
+                  elif cur and line.startswith("!Sample_") and " = " in line:
+                      k,v=line.split(" = ",1);records[cur][k].append(v)
+              assert len(records)==52
+              index={}
+              for gsm,row in records.items():
+                  title=re.search(r"\bpatient (HN[0-9]+)\b",row["!Sample_title"][0],re.I)
+                  chars=collections.defaultdict(set)
+                  for s in row["!Sample_characteristics_ch1"]:
+                      k,sep,v=s.partition(":")
+                      if sep:chars[re.sub(r"[^a-z0-9]","",k.lower())].add(v.strip())
+                  assert title and chars["subject"]=={"patient "+title.group(1)}
+                  donor=title.group(1);assert donor not in index;index[donor]=chars
+              selected=sorted(k for k in elig if re.fullmatch(r"HN[0-9]+",k) and k in index and all(index[k][f]=={v} for f,v in [("originalanatomicsite","Oral cavity"),("hpvstatus","Negative"),("anatomiclocationofscrnaseqspecimen","Primary")]))
+              assert len(selected)==9
+              elig=set(selected)
+              url=root+"GSE234933_MGH_HNSCC_gex_raw_counts.tar.gz"
+              r["archive_url"]=url
+              cap=1400*1024*1024;h=hashlib.sha256();n=0
+              local=tmp/"gex.tar.gz"
+              with urllib.request.urlopen(url,timeout=120) as f,local.open("wb") as o:
+                  assert f.status==200
+                  if f.headers.get("Content-Length"):assert int(f.headers["Content-Length"])<=cap,"archive size cap"
+                  while True:
+                      b=f.read(2*1024*1024)
+                      if not b:break
+                      n+=len(b);assert n<=cap,"archive size cap"
+                      h.update(b);o.write(b)
+              r.update(archive_bytes=n,archive_sha256=h.hexdigest())
+              assert n==1090860145 and h.hexdigest()=="07350517bef9b5d7e1606f78abf072329630cfc1cb49e1a3c73442abf467bcf6","archive identity"
+              counts=collections.Counter();total=0;expanded=0;regular=0;manifest=[]
+              with tarfile.open(local,"r|gz") as tar:
+                  for member in tar:
+                      total+=1;assert total<=300,"member cap"
+                      if not member.isfile():continue
+                      regular+=1;expanded+=member.size
+                      assert expanded<=4*1024**3,"expanded cap"
+                      k=token(member.name)
+                      if k is None:continue
+                      counts[k]+=1
+                      if k not in elig:continue
+                      assert counts[k]==1 and 0<member.size<=300*1024**2,"member size/duplicate"
+                      idx=selected.index(k)+1
+                      f=tar.extractfile(member);hh=hashlib.sha256();written=0
+                      with (tmp/f"{idx:02d}.rds").open("wb") as o:
+                          while True:
+                              b=f.read(1024*1024)
+                              if not b:break
+                              written+=len(b);assert written<=member.size
+                              hh.update(b);o.write(b)
+                      assert written==member.size
+                      
+                      keys=[x["sample_barcode"] for x in cr if x["sample"]==k]
+                      assert keys and len(keys)==len(set(keys))
+                      (tmp/f"{idx:02d}.keys").write_text("\n".join(keys)+"\n")
+                      labels=[x["major_state"] for x in cr if x["sample"]==k]
+                      assert len(labels)==len(keys) and all("\n" not in x and "\t" not in x for x in labels)
+                      (tmp/f"{idx:02d}.labels").write_text("\n".join(labels)+"\n")
+                      manifest.append({"index":idx,"bytes":written,"sha256":hh.hexdigest(),"annotated_cells":len(keys)})
+              assert len(counts)==52 and set(counts)==allkeys and all(v==1 for v in counts.values()),"archive member bijection"
+              assert len(manifest)==9 and sum(x["annotated_cells"] for x in manifest)<45638,"eligible annotation coverage"
+              r.update(tar_members=total,regular_members=regular,gex_members=sum(counts.values()),eligible_exact_sample_matches=9,manifest=sorted(manifest,key=lambda x:x["index"]))
+              r["technical_status"]="TECHNICAL_PASS_PINNED_COHORT_EXTRACTION"
+          except Exception as e:
+              r["error_type"]=type(e).__name__
+              r["error"]=str(e)[:160] if isinstance(e,AssertionError) else "source/archive processing failure"
+          (out/"archive.json").write_text(json.dumps(r,indent=2)+"\n");print(json.dumps(r,indent=2))
+          if not r["technical_status"].startswith("TECHNICAL_PASS"):raise SystemExit(1)
+          PY
+      - name: Apply fixed model without external tuning
+        shell: bash
+        run: |
+          if ! command -v Rscript >/dev/null || ! Rscript -e 'quit(status=if(requireNamespace("Matrix",quietly=TRUE)&&requireNamespace("jsonlite",quietly=TRUE)) 0 else 1)'; then
+            sudo apt-get update && sudo apt-get install -y r-base r-cran-matrix r-cran-jsonlite || exit 1
+          fi
+          printf '%s  %s\n' 39a4fac6c109e212cee0a4abb31aa566cc0a315ccd5587c6e0a2f23751197c90 frozen/frozen_model.json | sha256sum -c || exit 1
+          Rscript - <<'RS'
+          suppressPackageStartupMessages(library(Matrix))
+          suppressPackageStartupMessages(library(jsonlite))
+          m <- fromJSON("frozen/frozen_model.json")
+          stopifnot(length(m$features)==174,length(m$normalization_universe)==16820,length(m$full_qc_universe)==16822,length(m$classes)==6,
+                    !any(c("SPP1","CXCR4") %in% c(m$features,m$normalization_universe)),all(m$features %in% m$normalization_universe),
+                    identical(dim(m$unit_centroids),c(6L,174L)))
+          mapping <- c(T_cells="T_cell",Macrophages="Macrophage_like",Tumor="Epithelial_like",NormalEpith="Epithelial_like",B_cells="B_Plasma",Fibroblasts="Fibroblast_like",Endothelial_cells="Endothelial_like")
+          open <- c("Dendritic_cells","Mast_cells","Monocytes","Neutrophils")
+          levels_truth <- c(m$classes,"open_set","unresolved")
+          levels_pred <- c(m$classes,"unclassified")
+          all_conf <- matrix(0L,nrow=length(levels_truth),ncol=length(levels_pred),dimnames=list(levels_truth,levels_pred))
+          by <- list(); confs <- list()
+          div <- function(a,b) if(b>0) a/b else NA_real_
+          for(i in 1:9){
+            prefix <- sprintf("oral-archive-local/%02d",i)
+            x <- readRDS(paste0(prefix,".rds"))
+            stopifnot(inherits(x,"sparseMatrix"),nrow(x)==33514,!anyDuplicated(rownames(x)),!anyDuplicated(colnames(x)),all(m$full_qc_universe %in% rownames(x)))
+            keys <- readLines(paste0(prefix,".keys"))
+            lab <- readLines(paste0(prefix,".labels"))
+            idx <- match(keys,colnames(x))
+            stopifnot(!anyNA(idx),!anyDuplicated(idx),length(lab)==length(idx),all(lab %in% c(names(mapping),open,"NA","")))
+            x <- x[m$full_qc_universe,idx,drop=FALSE]
+            stopifnot(all(is.finite(x@x)),all(x@x>=0),all(x@x==floor(x@x)))
+            tot <- colSums(x);det <- colSums(x>0)
+            mt <- colSums(x[startsWith(rownames(x),"MT-"),,drop=FALSE])
+            qc <- det>=m$qc_min_detected & tot>=m$qc_min_total & mt/pmax(tot,1)<m$qc_max_mt_fraction_exclusive
+            denom <- pmax(colSums(x[m$normalization_universe,,drop=FALSE]),1)
+            a <- t(as.matrix(x[m$features,,drop=FALSE]))
+            a <- log1p(a/denom*m$normalization_scale)
+            a <- sweep(a,2,m$center,"-")
+            a <- a/pmax(sqrt(rowSums(a*a)),1e-12)
+            scores <- a %*% t(m$unit_centroids)
+            top <- max.col(scores,ties.method="first")
+            first <- scores[cbind(seq_len(nrow(scores)),top)]
+            second <- apply(scores,1,function(v) sort(v,decreasing=TRUE)[2])
+            pred <- ifelse(first>=m$min_similarity & first-second>=m$min_margin,m$classes[top],"unclassified")
+            truth <- unname(mapping[lab])
+            truth[lab %in% open] <- "open_set"
+            truth[is.na(truth)] <- "unresolved"
+            known <- qc & truth %in% m$classes; unknown <- qc & truth=="open_set"
+            tab <- table(factor(truth[qc],levels=levels_truth),factor(pred[qc],levels=levels_pred))
+            all_conf <- all_conf+tab
+            by[[i]] <- data.frame(index=i,annotated=length(keys),qc=sum(qc),known=sum(known),known_correct=sum(known & pred==truth),known_called=sum(known & pred!="unclassified"),open_set=sum(unknown),open_rejected=sum(unknown & pred=="unclassified"),unresolved=sum(qc & truth=="unresolved"),accuracy=div(sum(known & pred==truth),sum(known)),coverage=div(sum(known & pred!="unclassified"),sum(known)),open_rejection=div(sum(unknown & pred=="unclassified"),sum(unknown)))
+            confs[[i]] <- as.data.frame(tab)
+            rm(x,a,scores);gc()
+          }
+          b <- do.call(rbind,by);stopifnot(nrow(b)==9,all(b$known>0),sum(all_conf)==sum(b$qc))
+          per_class <- do.call(rbind,lapply(m$classes,function(k) data.frame(class=k,truth=sum(all_conf[k,]),predicted=sum(all_conf[,k]),correct=all_conf[k,k],recall=div(all_conf[k,k],sum(all_conf[k,])),conservative_precision=div(all_conf[k,k],sum(all_conf[,k])))))
+          summary <- list(technical_status="TECHNICAL_PASS_FIXED_EXTERNAL_BENCHMARK",scientific_status="HOLD_OPEN_SET_AND_COHORT_INDEPENDENCE",model_sha256="39a4fac6c109e212cee0a4abb31aa566cc0a315ccd5587c6e0a2f23751197c90",source_linked_specimens=9,excluded_unlinked=2,annotated=sum(b$annotated),qc=sum(b$qc),known=sum(b$known),open_set=sum(b$open_set),unresolved=sum(b$unresolved),known_accuracy=div(sum(b$known_correct),sum(b$known)),known_coverage=div(sum(b$known_called),sum(b$known)),macro_specimen_accuracy=mean(b$accuracy,na.rm=TRUE),open_set_rejection=div(sum(b$open_rejected),sum(b$open_set)),macro_specimen_open_rejection=mean(b$open_rejection,na.rm=TRUE),limits="No external tuning or effect estimates; QC frozen including endpoints, features and denominator exclude endpoints; B cells compared to pooled B/plasma, tumor/normal epithelium pooled, NA unresolved not treated as known unknown. Cross-cohort individual disjointness unverified. No prespecified clinical acceptance threshold.")
+          write.table(b,"oral-archive-audit/specimen_metrics.tsv",sep="\t",row.names=FALSE,quote=FALSE)
+          write.table(as.data.frame(all_conf),"oral-archive-audit/confusion.tsv",sep="\t",row.names=FALSE,quote=FALSE)
+          write.table(per_class,"oral-archive-audit/class_metrics.tsv",sep="\t",row.names=FALSE,quote=FALSE)
+          write_json(summary,"oral-archive-audit/benchmark.json",pretty=TRUE,auto_unbox=TRUE,na="null")
+          print(toJSON(summary,pretty=TRUE,auto_unbox=TRUE,na="null"));print(b);print(per_class)
+          RS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-nine-fixed-external-benchmark
+          path: oral-archive-audit/
+          retention-days: 30
+          if-no-files-found: error
