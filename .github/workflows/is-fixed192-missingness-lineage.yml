@@ -1,0 +1,83 @@
+name: IS fixed192 missingness lineage
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/is-fixed192-missingness-lineage.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Retrieve original pinned contrast artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: kimtk94/IS_Analysis_V3
+        run: |
+          gh api repos/kimtk94/IS_Analysis_V3/actions/artifacts/14987743346/zip > source.zip
+      - name: Reconstruct all missingness causes and fixed denominator
+        run: |
+          python - <<'PY'
+          import csv, hashlib, json, zipfile
+          from collections import Counter
+          from pathlib import Path
+          raw=Path("source.zip").read_bytes()
+          expected="41fc1002cf10b3ac7ab94c7af945822b73dbdd4072b04e549a28eba156f09690"
+          assert hashlib.sha256(raw).hexdigest()==expected, "original artifact hash mismatch"
+          with zipfile.ZipFile("source.zip") as z:
+              matches=[i for i in z.infolist() if Path(i.filename).name=="contrasts.json"]
+              assert len(matches)==1 and matches[0].file_size<20_000_000
+              d=json.loads(z.read(matches[0]))
+          assert (d["family"],d["anchor_verified"],d["matched_cells"],d["matched_contrasts"])==(192,24,170,158)
+          studies=d["studies"]; markers=d["manifest"]["rows"]
+          pairs=[("EAS_"+t,"EUR_"+t) for t in ("AIS","CES","LAS","SVS")]+[(a+"_SVS",a+"_"+t) for a in ("EUR","EAS") for t in ("CES","LAS")]
+          assert len(markers)==24 and len(studies)==8
+          expected_keys={(m,a,b) for m in markers for a,b in pairs}
+          actual={(v["region_id"],v["first"],v["second"]):v for v in d["contrasts"]}
+          assert len(d["contrasts"])==len(actual)==192 and set(actual)==expected_keys
+          matched="MATCHED_HARMONISED_ROW"; valid="CONDITIONAL_REPORTED_BETA_CONTRAST"
+          cell_rows=[]; contrast_rows=[]; summary={}
+          for s,study in sorted(studies.items()):
+              assert set(study["rows"])==set(markers)
+              cnt=Counter()
+              for m,marker in sorted(markers.items()):
+                  v=study["rows"][m]; status=v["status"];cnt[status]+=1
+                  cell_rows.append({"region_id":m,"rsid":marker.get("rsid"),"study":s,"status":status})
+              assert cnt[matched]==d["study_counts"][s]
+              summary[s]=dict(cnt)
+          assert len(cell_rows)==192 and sum(x["status"]==matched for x in cell_rows)==170
+          pair_summary={}; missing_by_marker=Counter(); complete_markers=[]
+          for a,b in pairs:
+              count=Counter()
+              for m,marker in sorted(markers.items()):
+                  u=studies[a]["rows"][m]["status"];v=studies[b]["rows"][m]["status"]
+                  row=actual[m,a,b]; ok=(u==v==matched)
+                  assert (row["status"]==valid)==ok
+                  cause="COMPLETE" if ok else "BOTH_MISSING" if u!=matched and v!=matched else "FIRST_MISSING" if u!=matched else "SECOND_MISSING"
+                  count[cause]+=1
+                  if not ok:missing_by_marker[m]+=1
+                  contrast_rows.append({"region_id":m,"rsid":marker.get("rsid"),"first":a,"second":b,"first_status":u,"second_status":v,"contrast_status":row["status"],"missing_side":cause})
+              pair_summary[a+" vs "+b]=dict(count)
+          assert sum(missing_by_marker.values())==34
+          complete_markers=[m for m in sorted(markers) if m not in missing_by_marker]
+          target_rows=[v for v in contrast_rows if v["rsid"] in {"rs2767060","rs7203740","rs2129981"}]
+          assert len(target_rows)==24
+          missing_cells=Counter(v["status"] for v in cell_rows if v["status"]!=matched)
+          assert sum(missing_cells.values())==22
+          for fn,rows in (("cell_lineage.tsv",cell_rows),("contrast_lineage.tsv",contrast_rows)):
+              with Path(fn).open("w",newline="") as f:
+                  w=csv.DictWriter(f,fieldnames=list(rows[0]),delimiter="\t");w.writeheader();w.writerows(rows)
+          out={"status":"FROZEN_ARTIFACT_MISSINGNESS_LINEAGE","scientific_validation":False,"source_run":45534891070,"source_artifact":14987743346,"source_zip_sha256":expected,"family":192,"matched_cells":170,"missing_cells":22,"evaluable":158,"unavailable":34,"study_status_counts":summary,"missing_cell_status_counts":dict(missing_cells),"contrast_missingness":pair_summary,"complete_marker_count":len(complete_markers),"incomplete_markers":[{"region_id":m,"rsid":markers[m].get("rsid"),"unavailable_contrasts":n} for m,n in sorted(missing_by_marker.items())],"target_rows":target_rows,"output_sha256":{f:hashlib.sha256(Path(f).read_bytes()).hexdigest() for f in ("cell_lineage.tsv","contrast_lineage.tsv")},"limits":["Original frozen aggregate artifact only, not re-extraction or external validation.","Statuses are recorded failure lineage, not biological absence or missing-at-random certification.","No imputation, no denominator reduction, no new association test or scientific gate promotion."]}
+          Path("audit.json").write_text(json.dumps(out,indent=2,allow_nan=False)+"\n")
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: is-fixed192-missingness-lineage
+          path: |
+            audit.json
+            cell_lineage.tsv
+            contrast_lineage.tsv
+          if-no-files-found: error
