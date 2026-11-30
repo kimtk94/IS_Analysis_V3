@@ -1,4 +1,4 @@
-name: HCC Xing57 static analysis input audit
+name: HCC Xing57 R workspace structural audit
 on:
   pull_request:
     paths:
@@ -8,16 +8,21 @@ permissions:
 jobs:
   audit:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
-      - name: Verify public archive and inventory without extraction
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install pinned data parser
+        run: python -m pip install rdata==1.1.0 numpy==2.2.6 pandas==2.2.3 xarray==2025.1.2
+      - name: Verify public archive and inspect data-only workspace structures
         shell: bash
         run: |
           python -u - <<'PY'
-          import hashlib, io, json, re, stat, gzip, bz2, lzma, urllib.request, urllib.parse, zipfile
+          import hashlib, io, json, re, stat, gzip, bz2, lzma, urllib.request, urllib.parse, zipfile, subprocess, sys, tempfile
           from pathlib import Path, PurePosixPath
           from collections import Counter
-          report={'status':'HOLD','stage':'fixtures','prior_evidence':{'xing_run':46451082127,'xing_artifact':15394022553,'xing_xml_sha256':'785b1fe7c2a2eef8345637833a42c2102e3b744bb2c14d87411e317561fb9aaa','wee1_run':46450673800,'wee1_artifact':15393073824},'limits':'Pinned public archive static source text, CSV header roles, and bounded R serialization magic only; no R deserialization, author code execution, sample identifiers, matrix values or crosswalk certification.'}
+          report={'status':'HOLD','stage':'fixtures','prior_evidence':{'xing_run':46451082127,'xing_artifact':15394022553,'xing_xml_sha256':'785b1fe7c2a2eef8345637833a42c2102e3b744bb2c14d87411e317561fb9aaa','wee1_run':46450673800,'wee1_artifact':15393073824},'limits':'Pinned public author archive data-only Python parser, aggregate top-level object dimensions and types; no R runtime, conversion callbacks, ALTREP expansion, author code execution, raw object names, sample identifiers, matrix values or crosswalk certification.'}
           def check_url(u):
               p=urllib.parse.urlsplit(u)
               if p.scheme!='https' or p.hostname!='zenodo.org' or p.username or p.password:
@@ -114,6 +119,110 @@ jobs:
                           base['literal_data_refs']=len(literal_refs)
                           out['code'].append(base)
               return out
+          CHILD = r"""
+          import sys, json, hashlib, re, resource, warnings
+          resource.setrlimit(resource.RLIMIT_AS,(4*1024**3,4*1024**3))
+          resource.setrlimit(resource.RLIMIT_CPU,(90,90))
+          warnings.filterwarnings('ignore')
+          import rdata
+          from rdata.parser import RObjectType as T
+          def deref(x):
+              for _ in range(16):
+                  if x is None or x.info.type!=T.REF:
+                      return x
+                  x=x.referenced_object
+              raise ValueError('reference_depth')
+          def symbol(x):
+              x=deref(x)
+              if x is not None and x.info.type==T.SYM:
+                  y=deref(x.value)
+                  if y is not None and y.info.type==T.CHAR and isinstance(y.value,bytes):
+                      return y.value
+              return b''
+          def pairs(x):
+              seen=set()
+              while x is not None:
+                  x=deref(x)
+                  if x is None or x.info.type in (T.NIL,T.NILVALUE):
+                      break
+                  if x.info.type!=T.LIST or id(x) in seen or len(seen)>=100000:
+                      raise ValueError('unexpected_pairlist')
+                  seen.add(id(x))
+                  a,b=x.value
+                  yield symbol(x.tag),deref(a)
+                  x=b
+          def summarize(x):
+              if x is None:
+                  return {'type':'none'}
+              attrs=dict(pairs(x.attributes)) if x.attributes is not None else {}
+              out={'type':x.info.type.name,'attributes_present':len(attrs)}
+              d=deref(attrs.get(b'dim'))
+              if d is not None and d.info.type==T.INT:
+                  shape=[int(v) for v in d.value]
+                  if len(shape)<=8 and all(0<=i<=100000000 for i in shape):
+                      out['dim']=shape
+              if x.info.type in (T.VEC,T.STR,T.INT,T.REAL,T.LGL):
+                  out['length']=len(x.value)
+              cl=deref(attrs.get(b'class'))
+              if cl is not None and cl.info.type==T.STR:
+                  known={b'data.frame',b'matrix',b'array',b'factor',b'ExpressionSet',b'SummarizedExperiment',b'DGEList',b'list'}
+                  out['known_classes']=sorted({v.value.decode('ascii') for q in cl.value if (v:=deref(q)) is not None and v.info.type==T.CHAR and v.value in known})
+              out['dimnames_present']=b'dimnames' in attrs
+              out['names_present']=b'names' in attrs
+              return out
+          try:
+              data=rdata.parser.parse_file(sys.argv[1],expand_altrep=False)
+              objects=[]
+              for name,x in pairs(data.object):
+                  hints=[k for k,p in {'rna':rb'rna|transcript|fpkm|tpm','protein':rb'protein|proteom','phospho':rb'phospho','mapping':rb'crosswalk|sample|patient|clinical|metadata','matrix':rb'matrix|expression|abundance|count'}.items() if re.search(p,name,re.I)]
+                  obj=summarize(x)
+                  obj.update({'name_sha256':hashlib.sha256(name).hexdigest(),'name_hints':hints})
+                  objects.append(obj)
+                  if len(objects)>1000:
+                      raise ValueError('object_cap')
+              print(json.dumps({'status':'PASS','objects':objects,'serialization_version':data.versions.format}))
+          except Exception as e:
+              print(json.dumps({'status':'HOLD','error_type':type(e).__name__}))
+              sys.exit(1)
+          """
+          def inspect_workspaces(z):
+              out=[]
+              total=0
+              for x in z.infolist():
+                  if x.is_dir() or PurePosixPath(x.filename).suffix.lower()!='.rdata':
+                      continue
+                  rec={'member_key_sha256':hashlib.sha256(x.filename.encode()).hexdigest(),'declared_bytes':x.file_size}
+                  try:
+                      if x.file_size>120_000_000:
+                          raise ValueError('compressed_cap')
+                      with tempfile.TemporaryDirectory() as td:
+                          p=Path(td)/'data.rda'
+                          h=hashlib.sha256()
+                          n=0
+                          with z.open(x) as a,gzip.GzipFile(fileobj=a) as b,p.open('wb') as o:
+                              while True:
+                                  chunk=b.read(1024*1024)
+                                  if not chunk:
+                                      break
+                                  n+=len(chunk)
+                                  total+=len(chunk)
+                                  if n>600_000_000 or total>1_800_000_000:
+                                      raise ValueError('expanded_cap')
+                                  h.update(chunk)
+                                  o.write(chunk)
+                          rec['expanded_bytes']=n
+                          rec['expanded_sha256']=h.hexdigest()
+                          proc=subprocess.run([sys.executable,'-c',CHILD,str(p)],capture_output=True,text=True,timeout=120,env={**__import__('os').environ,'OPENBLAS_NUM_THREADS':'1','OMP_NUM_THREADS':'1'})
+                          if len(proc.stdout)>2_000_000:
+                              raise ValueError('output_cap')
+                          result=json.loads(proc.stdout)
+                          rec.update(result)
+                          if proc.returncode!=0:
+                              rec['status']='HOLD'
+                  except Exception as e:
+                      rec.update({'status':'HOLD','error_type':type(e).__name__})
+                  out.append(rec)
+              return out
           try:
               for name,expected in [('rna_matrix.csv',True),('../bad.csv',False),('C:/bad.txt',False)]:
                   b=io.BytesIO()
@@ -137,7 +246,16 @@ jobs:
               assert fixture['rdata'][0]['magic_category']=='R_workspace'
               assert fixture['code'][0]['exact_archive_basename_refs']==1
               assert fixture['csv'][0]['recognized_header_roles']==['gene','patientid']
-              report['synthetic_checks']=6
+              import rdata
+              import numpy as np
+              with tempfile.TemporaryDirectory() as td:
+                  p=Path(td)/'fixture.rda'
+                  rdata.write_rda(p,{'rna_matrix':np.arange(6,dtype=float).reshape(2,3)})
+                  test=subprocess.run([sys.executable,'-c',CHILD,str(p)],capture_output=True,text=True,timeout=30)
+                  assert test.returncode==0
+                  test_result=json.loads(test.stdout)
+                  assert test_result['objects'][0]['dim']==[2,3] and 'rna' in test_result['objects'][0]['name_hints']
+              report['synthetic_checks']=7
               report['stage']='metadata'
               with request('https://zenodo.org/api/records/10053446') as r:
                   raw=r.read(4_000_001)
@@ -184,14 +302,19 @@ jobs:
                   report['inventory']=inventory(z)
                   report['stage']='static_member_audit'
                   report['static_members']=inspect_members(z)
+                  report['stage']='workspace_structure'
+                  report['workspaces']=inspect_workspaces(z)
+                  report['workspace_pass_count']=sum(x.get('status')=='PASS' for x in report['workspaces'])
+                  if report['workspace_pass_count']!=13:
+                      raise ValueError('workspace_incomplete')
               report['stage']='complete'
               report['technical_archive_inventory']='PASS'
           except Exception as e:
               report['error_type']=type(e).__name__
-              allowed={'unexpected_download_host','member_count_cap','unsafe_or_duplicate_member','uncompressed_cap','metadata_drift','record_or_file_count','archive_contract','archive_size_exceeded','archive_integrity','archive_sha256_drift','static_member_cap','static_total_cap','static_member_size'}
+              allowed={'unexpected_download_host','member_count_cap','unsafe_or_duplicate_member','uncompressed_cap','metadata_drift','record_or_file_count','archive_contract','archive_size_exceeded','archive_integrity','archive_sha256_drift','static_member_cap','static_total_cap','static_member_size','workspace_incomplete'}
               report['reason']=str(e) if str(e) in allowed else 'unclassified'
           finally:
-              Path('hcc-xing57-static.json').write_text(json.dumps(report,indent=2,sort_keys=True))
+              Path('hcc-xing57-workspace.json').write_text(json.dumps(report,indent=2,sort_keys=True))
               print(json.dumps(report,indent=2,sort_keys=True))
               Path('author_archive.zip').unlink(missing_ok=True)
           if report['stage']!='complete':
@@ -201,7 +324,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: hcc-xing57-static
-          path: hcc-xing57-static.json
+          name: hcc-xing57-workspace
+          path: hcc-xing57-workspace.json
           if-no-files-found: error
           retention-days: 30
