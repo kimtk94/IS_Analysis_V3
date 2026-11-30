@@ -1,0 +1,91 @@
+name: Oral GSE181919 exact site and cell metadata qualification
+on:
+  push:
+    branches: [research/oral-gse181919-design-20261130]
+    paths: ['.github/workflows/oral-gse181919-design.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Qualify GEO site and metadata without inferring donor identity
+        run: |
+          python -u - <<'PY'
+          import collections,csv,gzip,hashlib,io,json,pathlib,re,urllib.request
+          out=pathlib.Path("evidence");out.mkdir(exist_ok=True)
+          r={"accession":"GSE181919","pmid":"36828832","scientific_status":"HOLD_EXACT_DONOR_AND_CELLTYPE_EXPRESSION","technical_status":"HOLD","sources":{}}
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          def fetch(name,url,cap):
+              with urllib.request.urlopen(url,timeout=60) as f:raw=f.read(cap+1)
+              need(0<len(raw)<=cap and raw[:2]==b"\x1f\x8b","gzip source "+name)
+              with gzip.GzipFile(fileobj=io.BytesIO(raw)) as g:plain=g.read(30_000_001)
+              need(len(plain)<=30_000_000,"expanded cap")
+              r["sources"][name]={"url":url,"bytes":len(raw),"sha256":hashlib.sha256(raw).hexdigest()}
+              return plain.decode("utf-8-sig")
+          base="https://ftp.ncbi.nlm.nih.gov/geo/series/GSE181nnn/GSE181919/"
+          try:
+              soft=fetch("family_soft",base+"soft/GSE181919_family.soft.gz",4_000_000)
+              need("!Series_geo_accession = GSE181919" in soft,"series accession")
+              records={}
+              for block in re.split(r"(?m)^\^SAMPLE = ",soft)[1:]:
+                  gsm=block.splitlines()[0].strip()
+                  title=re.findall(r"(?m)^!Sample_title = (.*)$",block)
+                  need(len(title)==1 and gsm not in records,"sample identity")
+                  m=re.fullmatch(r"(Primary cancer|Metastatic tumors to lymph nodes|Non-tumoral surrounding normal tissues|Leukoplakia) (C|LN|N|LP)(\d+)",title[0].strip())
+                  need(m is not None,"sample title contract")
+                  chars=collections.defaultdict(list)
+                  for value in re.findall(r"(?m)^!Sample_characteristics_ch1 = (.*)$",block):
+                      k,sep,val=value.partition(":")
+                      if sep:chars[k.strip().lower()].append(val.strip())
+                  need(all(len(chars[k])==1 for k in ("subsite","disease stage","hpv status")),"explicit characteristics")
+                  records[gsm]={"label":m[2]+m[3],"code":m[3],"stage":m[2],"site":chars["subsite"][0].lower(),"hpv":chars["hpv status"][0]}
+              need(set(records)=={f"GSM{i}" for i in range(5514352,5514389)},"fixed GSM set")
+              need(collections.Counter(x["stage"] for x in records.values())=={"C":20,"LN":4,"N":9,"LP":4},"stage totals")
+              r["stage_site_hpv_counts"]=[{"stage":k[0],"site":k[1],"hpv":k[2],"n":n} for k,n in sorted(collections.Counter((x["stage"],x["site"],x["hpv"]) for x in records.values()).items())]
+              index={x["label"]:x for x in records.values()}
+              need(len(index)==37,"unique public labels")
+              pairs=[]
+              for x in records.values():
+                  if x["stage"]!="LN":continue
+                  p=index.get("C"+x["code"])
+                  need(p is not None,"missing title-linked primary")
+                  pairs.append((p,x))
+              r["title_linked_pairs"]=len(pairs)
+              r["oral_cavity_pair_candidates"]=sum(p["site"]==q["site"]=="oral cavity" and p["hpv"]==q["hpv"] for p,q in pairs)
+              r["pair_site_summary"]=[{"primary_site":p["site"],"node_site_label":q["site"],"hpv_agrees":p["hpv"]==q["hpv"],"n":n} for (p,q,n) in []]
+              r["pair_site_summary"]=[{"primary_site":k[0],"node_site_label":k[1],"hpv_agrees":k[2],"n":n} for k,n in sorted(collections.Counter((p["site"],q["site"],p["hpv"]==q["hpv"]) for p,q in pairs).items())]
+              meta=fetch("barcode_metadata",base+"suppl/GSE181919_Barcode_metadata.txt.gz",3_000_000)
+              rows=list(csv.reader(io.StringIO(meta),delimiter="\t"))
+              rows=[x for x in rows if any(y.strip() for y in x)]
+              need(len(rows)>1,"metadata empty")
+              r["metadata_header"]=rows[0]
+              r["metadata_rows"]=len(rows)-1
+              r["metadata_row_widths"]=sorted(set(map(len,rows[1:])))
+              r["metadata_exact_54239_rows"]=len(rows)-1==54239
+              r["metadata_unique_first_column"]=len({x[0] for x in rows[1:]})
+              r["metadata_nonempty_first_column"]=sum(bool(x[0]) for x in rows[1:])
+              r["metadata_columns"]=[{"index":i,"header":k,"unique_count":len({x[i] for x in rows[1:] if len(x)>i}),"nonempty":sum(len(x)>i and bool(x[i]) for x in rows[1:])} for i,k in enumerate(rows[0])]
+              # Only exact matches to source label vocabulary; no substring inference or sample identifiers exported.
+              labelset=set(index)
+              r["exact_label_columns"]=[{"index":i,"header":k,"matched_rows":sum(len(x)>i and x[i] in labelset for x in rows[1:]),"distinct_matches":len({x[i] for x in rows[1:] if len(x)>i and x[i] in labelset})} for i,k in enumerate(rows[0])]
+              r["technical_status"]="TECHNICAL_PASS_SITE_AND_METADATA_INVENTORY"
+              r["limits"]="Title-linked pairs are candidate pairs; author paper reports paired tumors, but no clinical donor key is independently certified here. HNSCC not automatically OSCC. No expression matrix download, cell type inference, endpoint test or independent replication. Metadata counts and exact labels only."
+          except Exception as e:r["error"]=str(e);raise
+          finally:
+              (out/"summary.json").write_text(json.dumps(r,indent=2)+"\n")
+              print(json.dumps(r,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-gse181919-design
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
