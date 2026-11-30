@@ -17,8 +17,8 @@ jobs:
         run: |
           python -u - <<'PY'
           import collections, hashlib, io, json, os, pathlib, re, urllib.request, xml.etree.ElementTree as ET, zipfile
-          URL='https://www.ebi.ac.uk/europepmc/webservices/rest/PMC9068765/fullTextXML'
-          report={'task_id':'HCC-BASEL-03','run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],
+          URL='https://pmc-oa-opendata.s3.amazonaws.com/'
+          report={'task_id':'HCC-BASEL-04','run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],
                   'scientific_status':'HOLD_QUANTITATIVE_SOURCE_AND_SPECIMEN_IDENTITY','source':URL}
           def req(ok,reason):
               if not ok: raise ValueError(reason)
@@ -98,28 +98,54 @@ jobs:
                           for g in rowhits: hits[g]+=1
                       sheets.append({'ordinal':len(sheets)+1,'rows_observed':len(rows),'fixed_exact_hit_rows':hits,'allowlisted_header_hints':sorted(header_hints)})
                   return {'sheet_count':len(sheets),'figure1f_sheet_name_candidates':figure1f_sheet_names,'sheets':sheets}
+          phase='version_listing'
           try:
-              with urllib.request.urlopen(urllib.request.Request(URL,headers={'User-Agent':'HCC-research-source-audit/1.0'}),timeout=60) as r:
-                  raw=r.read(8_000_001)
-              req(0<len(raw)<=8_000_000,'article byte cap')
+              base='https://pmc-oa-opendata.s3.amazonaws.com/'
+              raw=bounded(base+'?list-type=2&prefix=PMC9068765.&delimiter=/',2_000_000)
+              root=ET.fromstring(raw)
+              versions=sorted({x.text.rstrip('/') for x in root.findall('.//{*}CommonPrefixes/{*}Prefix') if x.text and re.fullmatch(r'PMC9068765\.\d+/',x.text)})
+              req(0<len(versions)<=5,'article versions unresolved')
+              report['versions']=versions
+              phase='version_metadata'
+              candidates=[]
+              for version in versions:
+                  raw=bounded(base+version+'/'+version+'.json',2_000_000)
+                  meta=json.loads(raw)
+                  if str(meta.get('pmid'))=='35508466' and str(meta.get('doi')).lower()=='10.1038/s41467-022-29960-8' and str(meta.get('pmcid'))=='PMC9068765' and str(meta.get('is_manuscript')).lower() in ('no','false','0'):
+                      candidates.append((version,meta,hashlib.sha256(raw).hexdigest()))
+              req(len(candidates)==1,'version identity unresolved')
+              version,meta,metasha=candidates[0]
+              report.update(version=version,metadata_sha256=metasha,license_code=meta.get('license_code'))
+              req(str(meta.get('is_pmc_openaccess')).lower() in ('yes','true','1') and str(meta.get('license_code','')).upper().startswith('CC'),'open access license unresolved')
+              def fetch_pinned(url,cap):
+                  from urllib.parse import urlsplit,parse_qs
+                  p=urlsplit(url)
+                  if p.scheme=='s3' and p.netloc=='pmc-oa-opendata': url=base+p.path.lstrip('/')+'?'+p.query;p=urlsplit(url)
+                  req(p.scheme=='https' and p.netloc=='pmc-oa-opendata.s3.amazonaws.com' and p.path.startswith('/'+version+'/'),'unexpected source URL')
+                  md5=parse_qs(p.query).get('md5',[])
+                  req(len(md5)==1 and re.fullmatch(r'[0-9a-fA-F]{32}',md5[0]) is not None,'source MD5 unresolved')
+                  data=bounded(url,cap)
+                  req(hashlib.md5(data).hexdigest()==md5[0].lower(),'source MD5 mismatch')
+                  return data
+              phase='cloud_xml'
+              raw=fetch_pinned(meta['xml_url'],8_000_000)
               report.update(bytes=len(raw),sha256=hashlib.sha256(raw).hexdigest(),**inspect(raw))
-              req(report['sha256']=='16e8b76f6f668009f8ee34d9831805c6a0c46793b196aaa706a93a1b211d6f22','prior article digest mismatch')
+              report['europe_pmc_prior_sha256']='16e8b76f6f668009f8ee34d9831805c6a0c46793b196aaa706a93a1b211d6f22'
+              phase='source_workbook_link'
               req(len(report['source_data_targets'])==1,'source data identity unresolved')
               target=report['source_data_targets'][0]
-              # Europe PMC documents supplementaryFiles as the public archive endpoint.
-              archive=bounded('https://www.ebi.ac.uk/europepmc/webservices/rest/PMC9068765/supplementaryFiles',200_000_000)
-              report['archive_bytes']=len(archive);report['archive_sha256']=hashlib.sha256(archive).hexdigest()
-              with zipfile.ZipFile(io.BytesIO(archive)) as z:
-                  req(len(z.infolist())<=2000,'archive member cap')
-                  members=[m for m in z.infolist() if pathlib.PurePosixPath(m.filename).name==target]
-                  req(len(members)==1 and members[0].file_size<=80_000_000,'target missing ambiguous or oversized')
-                  workbook=z.read(members[0])
+              from urllib.parse import urlsplit,unquote
+              urls=[u for u in meta.get('media_urls',[]) if pathlib.PurePosixPath(unquote(urlsplit(u).path)).name==target]
+              req(len(urls)==1,'metadata media target unresolved')
+              phase='workbook_download'
+              workbook=fetch_pinned(urls[0],80_000_000)
+              phase='workbook_inventory'
               report['target_workbook']={'filename':target,'bytes':len(workbook),'sha256':hashlib.sha256(workbook).hexdigest(),**inventory_xlsx(workbook)}
               report['technical_status']='TECHNICAL_PASS_PUBLIC_SOURCE_DATA_WORKBOOK_INVENTORY'
               report['limits']='Source-linked public Figure Source Data workbook inventory, exact fixed gene token counts only; no effect extraction or inferred schema, controlled EGA access, patient linkage or independence certification. No sample identifiers exported.'
           except Exception as e:
-              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__)
-              if isinstance(e,ValueError) and str(e) in ('article byte cap','article identity mismatch','missing article metadata','prior article digest mismatch','source data identity unresolved','download byte cap','archive member cap','target missing ambiguous or oversized','xlsx resource cap'): report['reason']=str(e)
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,failure_phase=phase)
+              if isinstance(e,ValueError) and str(e) in ('article byte cap','article identity mismatch','missing article metadata','prior article digest mismatch','source data identity unresolved','download byte cap','archive member cap','target missing ambiguous or oversized','xlsx resource cap','article versions unresolved','version identity unresolved','open access license unresolved','unexpected source URL','source MD5 unresolved','source MD5 mismatch','metadata media target unresolved'): report['reason']=str(e)
           pathlib.Path('hcc-basel-source.json').write_text(json.dumps(report,indent=2,sort_keys=True))
           print(json.dumps(report,indent=2,sort_keys=True))
           if report['technical_status']!='TECHNICAL_PASS_PUBLIC_SOURCE_DATA_WORKBOOK_INVENTORY': raise SystemExit(1)
@@ -127,6 +153,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: hcc-basel-source-data-inventory
+          name: hcc-basel-cloud-source-data-inventory
           path: hcc-basel-source.json
           retention-days: 30
