@@ -1,4 +1,4 @@
-name: HCC Basel global DIA author specimen crosswalk audit
+name: HCC Basel Atlas control subset run linkage
 on:
   pull_request:
     branches: [main]
@@ -14,13 +14,13 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install openpyxl==3.1.5
-      - name: Audit author Supplementary Data 1 against exact deposited run keys
+      - name: Audit Atlas SDRF against pinned Basel raw inventory
         run: |
           python -u - <<'PY'
           import collections,csv,hashlib,html.parser,io,json,math,os,pathlib,re,urllib.parse,urllib.request,zipfile
           import openpyxl
           root='https://ftp.pride.ebi.ac.uk/pride/data/archive/2022/03/PXD025705/'
-          r={'task_id':'BASEL-GLOBAL-04-R1','accession':'PXD025705','prior_run':46441203268,'prior_artifact':15388369141,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD_QUANTITATIVE_SPECIMEN_LINKAGE','files':[]}
+          r={'task_id':'BASEL-GLOBAL-05','accession':'PXD025705','prior_run':46443875450,'prior_artifact':15390896739,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD_QUANTITATIVE_SPECIMEN_LINKAGE','files':[]}
           def sha(x):return hashlib.sha256(x).hexdigest()
           def require(ok,msg):
               if not ok:raise ValueError(msg)
@@ -53,104 +53,72 @@ jobs:
                   raw=f.read(cap+1)
                   require(0<len(raw)<=cap and (length is None or len(raw)==int(length)),'response size contract')
               return raw
-          import xml.etree.ElementTree as ET
-          cloud='https://pmc-oa-opendata.s3.amazonaws.com/'
-          version='PMC9068765.1'
-          target='41467_2022_29960_MOESM4_ESM.xlsx'
-          def canonical_media(url,require_md5=True):
-              u=urllib.parse.urlsplit(url)
-              if u.scheme=='s3' and u.netloc=='pmc-oa-opendata':
-                  url=cloud+u.path.lstrip('/')+('?' + u.query if u.query else '')
-                  u=urllib.parse.urlsplit(url)
-              require(u.scheme=='https' and u.netloc=='pmc-oa-opendata.s3.amazonaws.com' and u.path.startswith('/'+version+'/') and not u.fragment and '..' not in urllib.parse.unquote(u.path).split('/'),'public source contract')
-              md5=urllib.parse.parse_qs(u.query).get('md5',[])
-              if require_md5:require(len(md5)==1 and re.fullmatch('[a-fA-F0-9]{32}',md5[0]) is not None,'publisher md5 absent')
-              return url,md5[0].lower() if require_md5 else None
-          def media(url,cap,require_md5=True):
-              url,expected=canonical_media(url,require_md5)
-              raw=get(url,cap)
-              if expected is not None:require(hashlib.md5(raw).hexdigest()==expected,'publisher md5 mismatch')
-              return raw
-          def inspect(raw,raw_names):
-              with zipfile.ZipFile(io.BytesIO(raw)) as z:
-                  require(len(z.infolist())<=2000 and len(set(z.namelist()))==len(z.namelist()) and sum(i.file_size for i in z.infolist())<=150000000,'OOXML cap')
-              w=openpyxl.load_workbook(io.BytesIO(raw),read_only=True,data_only=True,keep_links=False)
-              require(0<len(w.worksheets)<=50,'sheet count')
-              stems={pathlib.Path(n).stem for n in raw_names}
+          atlas='https://ftp.ebi.ac.uk/pub/databases/microarray/data/atlas/experiments/E-PROT-142/'
+          def atlas_names(raw):
+              p=Links();p.feed(raw.decode('utf-8'))
+              out=set()
+              for h in p.href:
+                  u=urllib.parse.urlsplit(urllib.parse.urljoin(atlas,h))
+                  if u.scheme!='https' or u.netloc!='ftp.ebi.ac.uk' or not u.path.startswith(urllib.parse.urlsplit(atlas).path) or u.query or u.fragment:continue
+                  n=urllib.parse.unquote(u.path[len(urllib.parse.urlsplit(atlas).path):])
+                  if n and n not in ('.','..') and '/' not in n and chr(92) not in n:out.add(n)
+              return sorted(out)
+          def table(raw):
+              txt=raw.decode('utf-8-sig');require(chr(0) not in txt,'binary SDRF')
+              rows=list(csv.reader(io.StringIO(txt),delimiter=chr(9)))
+              require(2<=len(rows)<=1001 and 2<=len(rows[0])<=200 and all(len(row)==len(rows[0]) for row in rows),'SDRF dimensions')
+              return rows
+          def summarize(rows,raw_names):
+              h=rows[0];body=rows[1:];stems={pathlib.Path(n).stem for n in raw_names}
               out=[]
-              patterns={'patient':r'patient|subject|donor|case[ _-]?id','specimen':r'sample|specimen|biopsy|aliquot','tissue':r'tissue|condition|disease|tumou?r|normal','run':r'raw[ _-]?file|data[ _-]?file|run[ _-]?name|assay','replicate':r'replicate|injection','pool':r'pool|reference','protein':r'protein|proteom|swath'}
-              for s in w:
-                  require(s.max_row and s.max_column and s.max_row*s.max_column<=5000000,'worksheet size cap')
-                  rc=collections.Counter();sc=collections.Counter();roles=collections.Counter();hit_rows=0
-                  for i,row in enumerate(s.iter_rows(values_only=True)):
-                      rs=set();ss=set()
-                      for v in row:
-                          if not isinstance(v,str):continue
-                          if v in raw_names:rs.add(v)
-                          if v in stems:ss.add(v)
-                          if i<12:
-                              for k,p in patterns.items():
-                                  if re.search(p,v,re.I):roles[k]+=1
-                      rc.update(rs);sc.update(ss);hit_rows+=bool(rs or ss)
-                  out.append({'ordinal':len(out)+1,'rows':s.max_row,'columns':s.max_column,'header_term_counts':dict(roles),'raw_basename_unique_keys':len(rc),'raw_stem_unique_keys':len(sc),'raw_basename_keys_once':sum(v==1 for v in rc.values()),'raw_stem_keys_once':sum(v==1 for v in sc.values()),'rows_with_exact_run_keys':hit_rows})
-              w.close()
-              return out
-          assert pathlib.Path('a.b.raw').stem=='a.b'
-          wb=openpyxl.Workbook();wb.active.append(['patient id','raw file','replicate']);wb.active.append(['synthetic','x.raw',1]);buf=io.BytesIO();wb.save(buf)
-          fixture=inspect(buf.getvalue(),{'x.raw'})
-          assert fixture[0]['raw_basename_unique_keys']==1 and fixture[0]['raw_stem_unique_keys']==0
-          assert fixture[0]['header_term_counts']['patient']==1
-          q='?md5='+'a'*32
-          assert canonical_media('s3://pmc-oa-opendata/'+version+'/fixture.xml'+q)==(cloud+version+'/fixture.xml'+q,'a'*32)
-          assert canonical_media(cloud+version+'/fixture.xml'+q)[1]=='a'*32
-          for invalid in ['s3://other/'+version+'/fixture.xml'+q,cloud+version+'/fixture.xml',cloud+'other/fixture.xml'+q]:
-              try:canonical_media(invalid)
-              except ValueError:pass
-              else:raise AssertionError('invalid locator accepted')
-          r['synthetic_checks']=8
-          r['failed_prior_run']=46443303738
-          r['failed_prior_artifact']=15391305801
-          stage='inventory'
+              for i,key in enumerate(h):
+                  c=collections.Counter(row[i] for row in body if row[i])
+                  base=set(c)&raw_names;stem=set(c)&stems
+                  if base or stem:
+                      out.append({'column_ordinal':i+1,'header_sha256':sha(key.encode()),'exact_basename_keys':len(base),'exact_stem_keys':len(stem),'basename_keys_once':sum(c[k]==1 for k in base),'stem_keys_once':sum(c[k]==1 for k in stem)})
+              role_aliases={'source':['source name'],'assay':['assay name'],'data_file':['comment[data file]','comment[data file name]','raw data file','derived data file'],'biological_replicate':['characteristics[biological replicate]','comment[biological replicate]'],'technical_replicate':['comment[technical replicate]','characteristics[technical replicate]'],'disease':['characteristics[disease]','factor value[disease]'],'organism_part':['characteristics[organism part]','factor value[organism part]']}
+              roles={}
+              for k,aliases in role_aliases.items():
+                  ix=[i for i,v in enumerate(h) if v.lower() in aliases]
+                  roles[k]=[{'column_ordinal':i+1,'nonempty_rows':sum(bool(row[i]) for row in body),'distinct_values':len({row[i] for row in body if row[i]})} for i in ix]
+              return {'rows':len(body),'columns':len(h),'exact_run_key_columns':out,'header_role_counts':roles}
+          assert atlas_names(b'<a href="E-PROT-142.sdrf.txt">x</a><a href="../">p</a><a href="https://example.org/a.tsv">e</a>')==['E-PROT-142.sdrf.txt']
+          fixture=table(b'Source Name\tComment[data file]\na\tx.raw\na\ty.raw\n')
+          assert summarize(fixture,{'x.raw','y.raw'})['exact_run_key_columns'][0]['exact_basename_keys']==2
+          assert summarize(fixture,{'x.raw','y.raw'})['header_role_counts']['source'][0]['distinct_values']==1
+          r['synthetic_checks']=3
+          stage='raw_inventory'
           try:
               listing=get(root,3000000)
-              require(sha(listing)=='4a176456f95e1622630f8efc84c4b378f1be1e5745888789ddff50464d2d5d4d','prior listing drift')
+              require(sha(listing)=='4a176456f95e1622630f8efc84c4b378f1be1e5745888789ddff50464d2d5d4d','pinned inventory')
               raw_names={n for n in inventory(listing) if pathlib.Path(n).suffix.lower()=='.raw'}
-              require(len(raw_names)==197,'raw denominator')
-              r['raw_inventory_count']=len(raw_names)
-              stage='article_metadata'
-              meta_raw=media(cloud+version+'/'+version+'.json',2000000,False)
-              require(sha(meta_raw)=='fdf5019d521fc998aff8f9f79ab4f9228768d2f2837e3ad64a8107c91fced716','metadata digest')
-              meta=json.loads(meta_raw)
-              require(str(meta.get('pmcid'))=='PMC9068765' and str(meta.get('doi')).lower()=='10.1038/s41467-022-29960-8','article identity')
-              require(str(meta.get('is_pmc_openaccess')).lower() in ('yes','true','1') and str(meta.get('license_code','')).upper().startswith('CC'),'public license')
-              stage='article'
-              stage='article_locator_and_publisher_md5'
-              xml=media(meta['xml_url'],8000000)
-              stage='article_sha256_and_supplement_link'
-              require(sha(xml)=='fb926a98950ac2b3c1d8735e27a601526e42869056740d08ad39b5eea1a2b70f','article digest')
-              tree=ET.fromstring(xml)
-              require(any(pathlib.PurePosixPath(e.get('{http://www.w3.org/1999/xlink}href','')).name==target for e in tree.iter()),'article supplement link')
-              stage='workbook'
-              links=[u for u in meta.get('media_urls',[]) if pathlib.PurePosixPath(urllib.parse.unquote(urllib.parse.urlsplit(u).path)).name==target]
-              require(len(links)==1,'unique media locator')
-              stage='workbook_locator_and_publisher_md5'
-              raw=media(links[0],30000000)
-              r['workbook']={'basename':target,'bytes':len(raw),'sha256':sha(raw),'publisher_md5_verified':True,'md5':hashlib.md5(raw).hexdigest()}
-              stage='schema'
-              r['sheet_profiles']=inspect(raw,raw_names)
-              r['technical_status']='TECHNICAL_PASS_AUTHOR_SUPPLEMENT_RUN_KEY_AUDIT'
+              require(len(raw_names)==197,'raw count')
+              stage='atlas_inventory'
+              a=get(atlas,3000000);names=atlas_names(a)
+              r['atlas_listing']={'url':atlas,'sha256':sha(a),'entries':len(names)}
+              s=[n for n in names if re.fullmatch(r'E-PROT-142[._-]sdrf\.(?:txt|tsv)',n,re.I)]
+              d=[n for n in names if re.fullmatch(r'E-PROT-142[._-]idf\.(?:txt|tsv)',n,re.I)]
+              r['locator_counts']={'sdrf':len(s),'idf':len(d)}
+              require(len(s)==1 and len(d)==1,'unique metadata files')
+              stage='idf'
+              raw=get(atlas+urllib.parse.quote(d[0],safe=''),2000000)
+              r['idf']={'sha256':sha(raw),'bytes':len(raw),'pxd025705_mentioned':bool(re.search(rb'\bPXD025705\b',raw))}
+              stage='sdrf'
+              raw=get(atlas+urllib.parse.quote(s[0],safe=''),2000000)
+              r['sdrf']={'sha256':sha(raw),'bytes':len(raw)}
+              r['design_profile']=summarize(table(raw),raw_names)
+              r['technical_status']='TECHNICAL_PASS_ATLAS_DESIGN_PROFILE'
           except Exception as exc:
               r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',failed_stage=stage,error_type=type(exc).__name__,http_status=getattr(exc,'code',None))
-              if isinstance(exc,ValueError):r['reason']=str(exc) if str(exc) in ('public source contract','publisher md5 absent','publisher md5 mismatch','article digest','article supplement link','redirect mismatch','prior listing drift','source size contract','response size contract','unique media locator') else 'other_contract_failure'
-          r['limits']='Exact whole-cell basename/stem equality only, no patient IDs, clinical values or raw names exported. No inferred filename grouping, tissue, technical replicate, normalization or independent effect. Publisher XML and supplement MD5 required; prior XML and metadata SHA256 unchanged. Existing quantitative workbook already validated; no redundant download.'
-          pathlib.Path('basel-global-specimen-audit.json').write_text(json.dumps(r,indent=2))
+          r['limits']='Atlas E-PROT-142 is a control subset reanalysis of the same PXD025705 cohort (PMC11811993 Table 1), not independent replication. Exact whole-cell run keys only; no guessed joins, labels, patient values or abundance export. IDF accession mention is provenance hint; no sample or patient identity certified from role counts alone. No RAW or quantitative matrix downloaded.'
+          pathlib.Path('basel-atlas-control-audit.json').write_text(json.dumps(r,indent=2))
           print(json.dumps(r,indent=2))
-          if r['technical_status']!='TECHNICAL_PASS_AUTHOR_SUPPLEMENT_RUN_KEY_AUDIT':raise SystemExit(1)
+          if r['technical_status']!='TECHNICAL_PASS_ATLAS_DESIGN_PROFILE':raise SystemExit(1)
           PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: hcc-basel-global-specimen-audit
-          path: basel-global-specimen-audit.json
+          name: hcc-basel-atlas-control-audit
+          path: basel-atlas-control-audit.json
           if-no-files-found: error
           retention-days: 30
