@@ -1,0 +1,194 @@
+name: IS G0014 five missing reference SNPs
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-g0014-five-missing-30x.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-g0014-five-missing-30x-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Audit exact five prior absent SNPs in pinned GRCh38 30X panel
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import csv,hashlib,io,json,math,re,subprocess,urllib.request,gzip,struct,zlib,zipfile,traceback
+          from pathlib import Path
+          from collections import Counter
+          # Exact bounded BGZF/TBI helpers from #748 head 2501cadc76231ddc895b124591b4867a2eaf42d6.
+          def get(url,cap=1000000):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept':'application/json'}),timeout=25) as res:raw=res.read(cap+1)
+              if len(raw)>cap:raise ValueError('response exceeds cap')
+              return raw
+          def sha(raw):return hashlib.sha256(raw).hexdigest()
+          def http_range(url,lo,hi,total):
+              assert 0<=lo<=hi<total and hi-lo+1<=12_000_000
+              req=urllib.request.Request(url,headers={'Range':f'bytes={lo}-{hi}','Accept-Encoding':'identity'})
+              with urllib.request.urlopen(req,timeout=45) as res:
+                  assert res.status==206 and res.headers.get('Content-Range')==f'bytes {lo}-{hi}/{total}'
+                  raw=res.read(hi-lo+2)
+              assert len(raw)==hi-lo+1
+              return raw
+          def bgzf(raw):
+              # Decode only complete BGZF blocks; final partial block is not consumed.
+              pos=0;blocks={}
+              while pos+18<=len(raw):
+                  assert raw[pos:pos+4]==b'\x1f\x8b\x08\x04'
+                  xlen=struct.unpack_from('<H',raw,pos+10)[0]
+                  if pos+12+xlen>len(raw):break
+                  extra=raw[pos+12:pos+12+xlen];i=0;size=None
+                  while i+4<=len(extra):
+                      n=struct.unpack_from('<H',extra,i+2)[0]
+                      assert i+4+n<=len(extra)
+                      if extra[i:i+2]==b'BC':
+                          assert n==2
+                          size=struct.unpack_from('<H',extra,i+4)[0]+1
+                      i+=4+n
+                  assert size is not None and 26<=size<=65536
+                  if pos+size>len(raw):break
+                  blocks[pos]=zlib.decompress(raw[pos:pos+size],wbits=31)
+                  assert len(blocks[pos])<=65536
+                  pos+=size
+              return blocks
+          def index_parse(raw):
+              raw=gzip.decompress(raw);assert raw[:4]==b'TBI\x01'
+              f=io.BytesIO(raw[4:])
+              def take(fmt):
+                  b=f.read(struct.calcsize(fmt));assert len(b)==struct.calcsize(fmt)
+                  return struct.unpack(fmt,b)
+              nref,fmt,seq,beg,end,meta,skip,ln=take('<8i')
+              assert nref>0 and fmt==2 and (seq,beg,end,meta)==(1,2,0,35)
+              names=f.read(ln).rstrip(b'\0').decode().split('\0');assert len(names)==nref
+              result={}
+              for name in names:
+                  bins={}
+                  for _ in range(take('<i')[0]):
+                      bin_id,n=take('<Ii')
+                      chunks=[take('<QQ') for _ in range(n)]
+                      if bin_id<37450:bins[bin_id]=chunks
+                  lin=[take('<Q')[0] for _ in range(take('<i')[0])]
+                  result[name]=(bins,lin)
+              return result
+          def region_chunks(index,chrom,pos,last=None):
+              b=pos-1;e=(last or pos)-1
+              bins,lin=index[chrom]
+              ids=[0]
+              for offset,shift in ((1,26),(9,23),(73,20),(585,17),(4681,14)):
+                  ids.extend(range(offset+(b>>shift),offset+(e>>shift)+1))
+              minoff=lin[b>>14] if b>>14<len(lin) else 0
+              cs=sorted((max(lo,minoff),hi) for i in ids for lo,hi in bins.get(i,[]) if hi>max(lo,minoff))
+              merged=[]
+              for lo,hi in cs:
+                  if merged and lo<=merged[-1][1]:merged[-1]=(merged[-1][0],max(merged[-1][1],hi))
+                  else:merged.append((lo,hi))
+              return merged
+          def indexed_query(index,url,total,chrom,pos,last_pos):
+              result=set();transferred=0
+              for lo,hi in region_chunks(index,chrom,pos,last_pos):
+                  start=lo>>16;end=hi>>16
+                  last=min(total-1,end+65535)
+                  transferred+=last-start+1
+                  assert transferred<=32_000_000,'regional range cap'
+                  blocks=bgzf(http_range(url,start,last,total))
+                  assert 0 in blocks
+                  data=[]
+                  for off,block in sorted(blocks.items()):
+                      absolute=start+off
+                      if absolute>end:break
+                      l=(lo&65535) if absolute==start else 0
+                      h=(hi&65535) if absolute==end else len(block)
+                      assert 0<=l<=h<=len(block)
+                      data.append(block[l:h])
+                  assert end-start in blocks or (hi&65535)==0 and end==total,'missing end block'
+                  for row in b''.join(data).splitlines():
+                      cols=row.split(b'\t',2)
+                      if len(cols)==3 and cols[0]==chrom.encode() and pos<=int(cols[1])<=last_pos:result.add(row)
+              return b'\n'.join(sorted(result)),transferred
+          assert bgzf(b'')=={}
+          assert region_chunks({'2':({4681:[(1,5),(4,8)]},[0])},'2',1)==[(1,8)]
+          def archive(aid,digest,member,cap):
+              raw=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{aid}/zip'],timeout=90)
+              assert len(raw)<=cap and sha(raw)==digest
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  hits=[n for n in z.namelist() if Path(n).name==member]
+                  assert len(hits)==1 and z.getinfo(hits[0]).file_size<=10_000_000
+                  return z.read(hits[0])
+          out={'status':'HOLD_SOURCE_OR_SCHEMA','scientific_validation':False,'fine_mapping':'HOLD','family':192,'evaluable':158,'rows':[]}
+          try:
+              g=json.loads(archive(14998202102,'6553d594e883a5edc57a8533ff8e6b37432b3df8d6227e7838d22afd90874226','las-region.json',2_000_000))
+              d=json.loads(archive(15319398363,'32e50f457f14c8bf8f799c06938d31c56bc0ce2f0378a9d0a41b91452e1d10af','signed-ld-audit.json',30_000_000))
+              assert g['status']=='DESCRIPTIVE_POST_READOUT_LAS_REGION' and d['status']=='REFERENCE_SIGNED_LD_MATRIX_QC_PASS'
+              assert len(g['rows'])==1099 and d['counts']=={'matched':1094,'absent_reference_rsid':5}
+              gw={x['rsid']:x for x in g['rows']}
+              assert len(gw)==1099
+              ids=d['excluded_reference_rsids'];assert len(ids)==len(set(ids))==5 and set(ids)<=set(gw)
+              out['fixed_rsids']=ids
+              out['sources']=[14998202102,15319398363]
+              base='https://ftp.1000genomes.ebi.ac.uk/vol1/ftp/'
+              url=base+'data_collections/1000G_2504_high_coverage/working/20220422_3202_phased_SNV_INDEL_SV/1kGP_high_coverage_Illumina.chr10.filtered.SNV_INDEL_SV_phased_panel.vcf.gz'
+              total=1493904721
+              first=http_range(url,0,1048575,total)
+              assert sha(first)=='020484f13d5d637844143c391e69bdd5d1a935d3383d2a77481fe7c4616df82f'
+              idx=get(url+'.tbi',20_000_000)
+              assert sha(idx)=='e59464f9bcf7780f10e515c07094cdaf0f2a5f7af2f92f66238833f7dbe00b2e'
+              panelraw=get(base+'release/20130502/integrated_call_samples_v3.20130502.ALL.panel')
+              assert sha(panelraw)=='b4023dc6ee2d62ee89c8d4d347db4d348e65518d66d346574cdae7a4bbd76858'
+              panel={r['sample']:r['pop'] for r in csv.DictReader(io.StringIO(panelraw.decode()),delimiter='\t')}
+              heads=[l for l in b''.join(bgzf(first).values()).splitlines() if l.startswith(b'#CHROM\t')]
+              assert len(heads)==1
+              samples=heads[0].decode().split('\t')[9:]
+              assert len(samples)==len(set(samples))==3202 and len(panel)==2504 and set(panel)<=set(samples)
+              groups={'EAS_PHASE3':[i for i,s in enumerate(samples) if panel.get(s) in ('CHB','CHS','JPT','CDX','KHV')],'EUR_PHASE3':[i for i,s in enumerate(samples) if panel.get(s) in ('CEU','GBR','FIN','IBS','TSI')],'ADDITIONAL_698':[i for i,s in enumerate(samples) if s not in panel]}
+              assert [len(v) for v in groups.values()]==[504,503,698]
+              index=index_parse(idx);assert 'chr10' in index
+              out['source']={'url':url,'header_sha256':sha(first),'index_sha256':sha(idx),'total_bytes':total}
+              transferred=0
+              for rs in ids:
+                  x=gw[rs];pos=int(x['pos']);ea=x['effect_allele'];oa=x['other_allele']
+                  assert 35333363<=pos<=36333363 and ea in 'ACGT' and oa in 'ACGT' and ea!=oa
+                  region,n=indexed_query(index,url,total,'chr10',pos,pos)
+                  transferred+=n;assert transferred<=40_000_000
+                  recs=[l.decode().split('\t') for l in region.splitlines()]
+                  exact=[z for z in recs if rs in z[2].split(';')]
+                  compatible=[z for z in recs if len(z[3])==len(z[4])==1 and {z[3],z[4]}=={ea,oa}]
+                  row={'rsid':rs,'pos38':pos,'effect_allele':ea,'other_allele':oa,'range_sha256':sha(region),'site_rows':len(recs),'exact_id_rows':len(exact),'compatible_biallelic_rows':len(compatible),'site_headers':[z[:9] for z in recs],'groups':{}}
+                  if len(exact)==1 and len(compatible)==1 and exact[0]==compatible[0]:
+                      z=exact[0]
+                      if len(z)==3211 and z[6] in ('PASS','.') and z[8].split(':')[0]=='GT':
+                          calls=[v.split(':')[0] for v in z[9:]]
+                          if all(re.fullmatch(r'[01]\|[01]',v) or '.' in v for v in calls):
+                              for pop,ix in groups.items():
+                                  called=[calls[i] for i in ix if re.fullmatch(r'[01]\|[01]',calls[i])]
+                                  ac=sum(v.count('1' if ea==z[4] else '0') for v in called)
+                                  an=2*len(called)
+                                  row['groups'][pop]={'called_n':len(called),'missing_n':len(ix)-len(called),'effect_allele_count':ac,'allele_n':an,'effect_allele_frequency':ac/an if an else None,'polymorphic':0<ac<an}
+                              row['status']='EXACT_BIALLELIC_RECORD'
+                          else:row['status']='HOLD_GT_SCHEMA'
+                      else:row['status']='HOLD_RECORD_SCHEMA'
+                  elif not recs:row['status']='NO_SITE_RECORD'
+                  elif not exact:row['status']='NO_EXACT_RSID'
+                  else:row['status']='HOLD_ALLELE_OR_RECORD_AMBIGUITY'
+                  out['rows'].append(row)
+              assert len(out['rows'])==5
+              out['range_bytes']=transferred
+              out['exact_biallelic_count']=sum(x['status']=='EXACT_BIALLELIC_RECORD' for x in out['rows'])
+              out['both_ancestries_polymorphic_count']=sum(all(x['groups'].get(p,{}).get('polymorphic',False) for p in ('EAS_PHASE3','EUR_PHASE3')) for x in out['rows'])
+              out['status']='FIVE_SITE_REFERENCE_INVENTORY_COMPLETE'
+          except Exception as e:
+              out['reason']=type(e).__name__+': '+str(e)[:250]
+              out['traceback']=traceback.format_exc(limit=3)
+          out['limits']=['Frozen five absent Phase3 rsIDs only; no replacement or automatic inclusion in 1094 matrix. Exact rsID/position/allele match is not cohort-matched LD. Additional 698 related sample ancestry unknown. Site absence is release-specific; no independent replication, association or PIP. No individual genotype or sample identifier output.']
+          Path('five-site-audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: is-g0014-five-missing-30x
+          path: five-site-audit.json
+          if-no-files-found: error
