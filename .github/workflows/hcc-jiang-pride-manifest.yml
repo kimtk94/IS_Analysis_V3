@@ -20,7 +20,7 @@ jobs:
           import csv,gzip,io,hashlib,json,re,urllib.request,urllib.parse,urllib.error,html.parser
           from collections import Counter
           from pathlib import Path
-          report={'task':'HCC-JIANG-SDRF-04','failed_run':46469656685,'verified_run':46468175341,'status':'HOLD','stage':'fixtures','prior_run':46467635881,'limits':'Community-curated SDRF, not verified PRIDE original, and pinned GEO metadata only. Aggregate evidence, no identifiers, clinical values, raw spectra, inferred joins or patient-level claims.'}
+          report={'task':'HCC-JIANG-SDRF-05','verified_schema_run':46470049221,'verified_run':46468175341,'status':'HOLD','stage':'fixtures','prior_run':46467635881,'limits':'Community-curated SDRF, not verified PRIDE original, and pinned GEO metadata only. Aggregate evidence, no identifiers, clinical values, raw spectra, inferred joins or patient-level claims.'}
           sources={'PXD006512':'https://ftp.pride.ebi.ac.uk/pride/data/archive/2019/05/PXD006512/','PXD008373':'https://ftp.pride.ebi.ac.uk/pride/data/archive/2019/03/PXD008373/'}
           def require(ok,reason):
               if not ok:raise ValueError(reason)
@@ -115,6 +115,27 @@ jobs:
                   if k=='commentdatafile':c.update({'exact_raw_rows':rawhits[i],'exact_unique_raw':len(vals[i]&raw)})
                   cols.append(c)
               return {'rows':count,'columns':len(h),'header_diagnostics':diag,'recognized_roles':cols,'explicit_patient_columns':sum(k in patient for k in keys),'ambiguous_candidate_columns':sum(k in candidate and freq[k]>1 for k in keys),'unrecognized_columns':sum(k not in recognized for k in keys)}
+          def full_role_audit(b,geo):
+              rows=csv.reader(io.StringIO(b.decode('utf-8-sig')),delimiter='\t')
+              h=next(rows);keys=[norm(v) for v in h];freq=Counter(keys)
+              require(2<=len(h)<=300 and all(v.strip() for v in h),'sdrf_header_width')
+              vals=[set() for _ in h];nonempty=Counter();n=0
+              for row in rows:
+                  require(len(row)==len(h),'sdrf_width')
+                  n+=1;require(n<=100000,'row_cap')
+                  for i,v in enumerate(row):
+                      v=v.strip()
+                      if v.lower() in {'','not available','not applicable','not provided','unknown','na','n/a','none','null'}:continue
+                      vals[i].add(v);nonempty[i]+=1
+              out=[]
+              for i,k in enumerate(keys):
+                  match=re.fullmatch(r'(characteristics|comment|factor value)\[([a-zA-Z][a-zA-Z _-]{0,60})\]',h[i].lower())
+                  label=match.group(2) if match else ''
+                  id_hint=bool(re.search(r'(^| )(patient|subject|donor|individual|participant|case|specimen|sample|biosample|accession)( |$)',label.replace('_',' ').replace('-',' ')))
+                  role='identity_candidate' if id_hint else ('standard_annotation' if match else ('source_or_assay' if k in {'sourcename','assayname'} else 'other'))
+                  overlaps={x:len(vals[i]&y) for x,y in geo.items()}
+                  out.append({'ordinal':i+1,'role_class':role,'multiplicity':freq[k],'nonempty_rows':nonempty[i],'distinct_values':len(vals[i]),'lexical_exact_overlap':overlaps,'join_permitted':False})
+              return {'rows':n,'columns':len(h),'all_columns':out,'columns_with_any_exact_overlap':sum(any(c['lexical_exact_overlap'].values()) for c in out),'identity_candidate_columns':sum(c['role_class']=='identity_candidate' for c in out)}
           def api_files(doc):
               require(isinstance(doc,dict),'api_schema')
               embedded=doc.get('_embedded',{})
@@ -149,7 +170,11 @@ jobs:
               try:profile(b'source name\t\nGSM1\tx\n',set(),g)
               except ValueError as e:assert str(e)=='sdrf_blank_header'
               else:raise AssertionError('blank header accepted')
-              report['synthetic_checks']=8
+              z=full_role_audit(b'source name\tcharacteristics[patient identifier]\tcomment[other]\nGSM1\tp\tGSM1\n',g)
+              assert z['identity_candidate_columns']==1 and z['columns_with_any_exact_overlap']==2 and not any(c['join_permitted'] for c in z['all_columns'])
+              z=full_role_audit(b'characteristics[sample id]\tcharacteristics[sample id]\nGSM1\tGSM1\n',g)
+              assert len(z['all_columns'])==2 and all(c['multiplicity']==2 and not c['join_permitted'] for c in z['all_columns'])
+              report['synthetic_checks']=10
               report['stage']='community_sdrf_blob'
               u='https://raw.githubusercontent.com/bigbio/sdrf-annotated-datasets/main/datasets/PXD006512/PXD006512.sdrf.tsv'
               data,meta=fetch(u,2000000);report['community_sdrf_source']=meta
@@ -165,13 +190,16 @@ jobs:
               for c in report['profile']['recognized_roles']:
                   if c['role']=='commentdatafile':
                       c.pop('exact_raw_rows',None);c.pop('exact_unique_raw',None)
+              p=report['profile']
+              require(p['rows']==1488 and p['columns']==31 and p['header_diagnostics']['exact_duplicate_excess']==4 and p['unrecognized_columns']==23,'schema_replay_drift')
+              report['full_role_audit']=full_role_audit(data,geo)
               report['raw_manifest_overlap']=None
               report['source_class']='community_curated_not_pride_byte_equivalence'
               report['stage']='complete';report['technical_status']='PASS_COMMUNITY_SDRF_SCHEMA_ONLY'
           except Exception as e:
               report['error_type']=type(e).__name__
               if isinstance(e,urllib.error.HTTPError):report['http_status']=e.code
-              report['reason']=str(e) if str(e) in {'host','size','geo_drift','geo_contract','directory_drift','directory_contract','sdrf_candidate_contract','sdrf_header','sdrf_header_width','sdrf_blank_header','sdrf_width','sdrf_empty','row_cap','api_schema','api_page','api_record','api_name','api_duplicate','api_count','api_location','community_size_drift','community_blob_drift'} else 'unclassified'
+              report['reason']=str(e) if str(e) in {'host','size','geo_drift','geo_contract','directory_drift','directory_contract','sdrf_candidate_contract','sdrf_header','sdrf_header_width','sdrf_blank_header','sdrf_width','sdrf_empty','row_cap','api_schema','api_page','api_record','api_name','api_duplicate','api_count','api_location','community_size_drift','community_blob_drift','schema_replay_drift'} else 'unclassified'
           finally:
               Path('hcc-jiang-pride-manifest.json').write_text(json.dumps(report,indent=2,sort_keys=True))
               print(json.dumps(report,indent=2,sort_keys=True))
