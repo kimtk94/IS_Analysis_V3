@@ -1,0 +1,178 @@
+name: MASTER source adjudication HCC PSD3 and imaging phase metadata
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/master-source-adjudication-20261130.yml'
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        track: [hcc, muscle, radiomics]
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install openpyxl==3.1.5
+      - name: Resolve fixed source evidence without assigning unsupported pairing or strand
+        env:
+          TRACK: ${{ matrix.track }}
+        run: |
+          python -u - <<'PY'
+          import os, json, hashlib, urllib.request, xml.etree.ElementTree as ET, re, io, zipfile, collections, math
+          from pathlib import Path
+          import openpyxl
+          track=os.environ['TRACK']
+          out={'task_id':{'hcc':'HCC-NOVELTY-11','muscle':'MUS-RT-EXPR-80','radiomics':'RAD-PHASE-01'}[track],'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'sources':{},'scientific_status':'HOLD'}
+          base='https://pmc-oa-opendata.s3.amazonaws.com/'
+          def sha(b): return hashlib.sha256(b).hexdigest()
+          def require(v,msg):
+              if not v: raise ValueError(msg)
+          def get(url,label,pin,cap=20000000):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'MASTER-research/1.0'}),timeout=80) as res:
+                  b=res.read(cap+1)
+              require(0<len(b)<=cap,'source size')
+              out['sources'][label]={'url':url,'bytes':len(b),'sha256':sha(b)}
+              require(sha(b)==pin,'source checksum')
+              return b
+          def clean(e): return ' '.join(''.join(e.itertext()).split())
+          def tag(e): return e.tag.rsplit('}',1)[-1]
+          def methods(root):
+              rows=[]
+              for s in root.iter():
+                  if tag(s)!='sec':continue
+                  title=next((clean(e) for e in s if tag(e)=='title'),'')
+                  for p in s:
+                      if tag(p)=='p':rows.append((title,clean(p)))
+              return rows
+          def hits(rows,pat):
+              matches=[]
+              for section,p in rows:
+                  m=re.search(pat,p,re.I)
+                  if m:
+                      matches.append({'section':section,'paragraph_sha256':sha(p.encode()),'match':m.group(0)})
+              return matches
+          try:
+              if track=='hcc':
+                  out['prior_run']=46370835042
+                  article=get(base+'PMC13705115.1/PMC13705115.1.xml','article','5dadcab8ede242c7e67ab4b12be7b7811e077ccecf5342004608111fa1ce945d')
+                  inner=get(base+'PMC13705115.1/ijms-27-08977-s001.zip','supplement','fd748d618ce222ef9ee6a2eecfd7a730a4934522cf2484216f3465bc31138972')
+                  with zipfile.ZipFile(io.BytesIO(inner)) as z:
+                      members=[i for i in z.infolist() if Path(i.filename).name=='Supplementary Table.xlsx']
+                      require(len(members)==1 and members[0].file_size<20000000,'workbook')
+                      wbbytes=z.read(members[0])
+                  require(sha(wbbytes)=='9b36d450e24cf758b723ae20ce5082e504999442ac21df925702e831588aaf43','workbook checksum')
+                  wb=openpyxl.load_workbook(io.BytesIO(wbbytes),read_only=True,data_only=True)
+                  rows=methods(ET.fromstring(article))
+                  selected=[(s,p) for s,p in rows if re.match(r'^4\.[125]\.',s)]
+                  require(selected,'fixed Methods sections missing')
+                  out['method_evidence']={k:hits(selected,p) for k,p in {
+                      'paired_design':r'paired.{0,35}(?:tissue|samples)|(?:tissue|samples).{0,35}paired',
+                      'technical_injections':r'three technical replicate injections|three technical replicates',
+                      'log_transform':r'log(?:2|₂| base 2|[- ]transformed)|logarithm',
+                      'normalization':r'(?:median|quantile|global|total|sum|mean)[- ](?:normaliz\w+|scal\w+)|normaliz\w+',
+                      'imputation':r'imput\w+',
+                      'paired_test':r'paired t[- ]test',
+                      'replicate_aggregation':r'(?:averag\w+|aggregat\w+|median|mean).{0,28}(?:replicate|injection)|(?:replicate|injection).{0,28}(?:averag\w+|aggregat\w+|median|mean)'
+                  }.items()}
+                  groups={}
+                  rawsets={}
+                  for sheet,start in [('Table S1',19),('Table S3',32)]:
+                      ws=wb[sheet]
+                      header=next(ws.iter_rows(min_row=2,max_row=2,values_only=True))
+                      raw=[str(x or '').strip() for x in header[start-1:]]
+                      require(len(raw)==len(set(raw))==30,'header denominator')
+                      rawsets[sheet]=set(raw)
+                      by=collections.defaultdict(lambda:collections.defaultdict(set))
+                      for h in raw:
+                          m=re.fullmatch(r'([A-Za-z][A-Za-z _-]*?)[ _-]*(\d+)[ _-]*([A-Za-z][A-Za-z _-]*?)[ _-]*(\d+)(?:\.raw)?',h)
+                          require(m is not None,'header grammar')
+                          prefix=re.sub(r'[ _-]+','',m[1].lower())
+                          by[prefix][int(m[2])].add(int(m[4]))
+                      require(len(by)==2 and 'hcc' in by and all(len(v)==5 for v in by.values()),'fixed tissue group structure')
+                      other=next(p for p in by if p!='hcc')
+                      # Exact source mention of the unknown token only, no sample codes exported.
+                      token_matches=[(s,p) for s,p in selected if re.search(r'(?<![A-Za-z])'+re.escape(other)+r'(?![A-Za-z])',p,re.I)]
+                      groups[sheet]={'unknown_prefix_sha256':sha(other.encode()),'methods_token_mentions':len(token_matches),'groups_each':5,'replicates_per_group':sorted(len(v) for d in by.values() for v in d.values()),'cross_tissue_numeric_overlap':len(set(by['hcc'])&set(by[other]))}
+                      # Quantitation column labels (top row) and aggregate numeric scale clues for fixed candidates.
+                      top=next(ws.iter_rows(min_row=1,max_row=1,values_only=True))
+                      groups[sheet]['quant_header_scale_terms']=sorted({m.group(0).lower() for v in top[start-1:] if v is not None for m in re.finditer(r'log2|intensity|abundance|normalized|ratio|lfq',str(v),re.I)})
+                      if sheet=='Table S1':
+                          targets={'SQLE':[],'ACACA':[]}
+                          for row in ws.iter_rows(min_row=3,values_only=True):
+                              matched=[g for g in targets if any(re.fullmatch(r'(?:'+g+r')(?:;.*)?',str(v or '').strip(),re.I) for v in row[:start-1])]
+                              for g in matched:
+                                  vals=[float(x) for x in row[start-1:] if isinstance(x,(int,float)) and not isinstance(x,bool) and math.isfinite(x)]
+                                  targets[g].append({'numeric_count':len(vals),'negative_count':sum(x<0 for x in vals),'zero_count':sum(x==0 for x in vals)})
+                          out['fixed_candidate_quantitation_coverage']=targets
+                  out['header_adjudication']=groups
+                  out['exact_cross_layer_headers']=len(rawsets['Table S1']&rawsets['Table S3'])
+                  out['gate']='HOLD_EXPLICIT_PAIR_KEY_AND_TABLE_SCALE'
+                  out['limits']='Study-level paired design does not identify patient mapping. Aggregate coverage is not an association analysis. No patient keys, measurements or clinical rows exported.'
+              elif track=='muscle':
+                  out['prior_run']=46370835042
+                  raw=get(base+'PMC13371584.1/JCSM-17-e70347-s002.xlsx','supplement','2d5698c75a7276e7826344720648cd9b325acd3bba538bca1471f0918fd032b9')
+                  wb=openpyxl.load_workbook(io.BytesIO(raw),read_only=True,data_only=True)
+                  variants={'rs2131183','rs75968146'}
+                  s2=list(wb['Supplementary Table S2'].iter_rows(values_only=True))
+                  h=[str(x or '').strip() for x in s2[1]]
+                  require(h[0]=='rsID' and h[3:6]==['non_effect_allele','effect_allele','MAF'],'S2 header drift')
+                  out['s2_exact_rows']=[]
+                  for row in s2[2:]:
+                      if str(row[0]).strip() not in variants:continue
+                      maf=float(row[5])
+                      require(0<=maf<=.5,'invalid reported MAF')
+                      out['s2_exact_rows'].append({'rsid':row[0],'non_effect_allele':row[3],'effect_allele':row[4],'reported_maf':maf,'other_public_fields':{k:row[i] for i,k in enumerate(h) if re.fullmatch(r'chr(?:omosome)?|pos(?:ition)?|beta|se|p[_ -]?value|trait|phenotype',k,re.I)}})
+                  require({r['rsid'] for r in out['s2_exact_rows']}==variants,'fixed SNP rows missing')
+                  s4=list(wb['Supplementary Table S4'].iter_rows(values_only=True))
+                  h4=[str(x or '').strip() for x in s4[1]]
+                  require(h4[0]=='rsID' and h4[6:8]==['testedAllele','RiskIncAllele'],'S4 header drift')
+                  out['s4_exact_index_rows']=[{'rsid':r[0],'tested_allele':r[6],'risk_inc_allele':r[7],'public_gene_context':{h4[i]:r[i] for i in range(len(h4)) if re.search(r'gene|tissue|proxy|\bLD\b|direction|eQTL',h4[i],re.I) and r[i] is not None}} for r in s4[2:] if str(r[0]).strip() in variants]
+                  out['maf_is_not_effect_allele_frequency']=True
+                  out['direction_harmonized']=False
+                  out['gate']='HOLD_DISCOVERY_EFFECT_ALLELE_FREQUENCY_AND_SIGNED_LD'
+                  out['limits']='MAF is unsigned. No proxy substitution, strand inference, or LD estimate without ancestry-matched reference.'
+              else:
+                  out['prior_run']=46369821482
+                  url='https://zenodo.org/records/8179129/files/LiverHccSeg_MetaData.xlsx?download=1'
+                  raw=get(url,'segmentation_metadata','c8e7ae9ca77e1c58f72f0da841b7ac0ba1a9dc88ce47fe454e1aa3715e2e0dc4',1000000)
+                  require(hashlib.md5(raw).hexdigest()=='37806f09955aa198ab8e50e0e2929da7','publisher MD5')
+                  wb=openpyxl.load_workbook(io.BytesIO(raw),read_only=True,data_only=True)
+                  ids=set(); audit=[]
+                  for ws in wb:
+                      data=list(ws.iter_rows(values_only=True))
+                      if not data:continue
+                      cols=[]
+                      for i,row in enumerate(data[:5]):
+                          for j,v in enumerate(row):
+                              if v is not None and re.search(r'phase|arterial|portal|venous|delay|contrast|timing|sequence|acquisition|scanner|field strength|protocol',str(v),re.I):
+                                  vals=[r[j] for r in data[i+1:] if len(r)>j and r and re.fullmatch(r'TCGA-[A-Z0-9]{2}-[A-Z0-9]{4}',str(r[0]).strip())]
+                                  cols.append({'header_row':i+1,'column':j+1,'header_terms':sorted(set(m.group(0).lower() for m in re.finditer(r'phase|arterial|portal|venous|delay|contrast|timing|sequence|acquisition|scanner|field strength|protocol',str(v),re.I))),'eligible_nonempty':sum(x is not None and str(x).strip()!='' for x in vals),'eligible_rows':len(vals)})
+                      ids.update(str(r[0]).strip() for r in data if r and re.fullmatch(r'TCGA-[A-Z0-9]{2}-[A-Z0-9]{4}',str(r[0]).strip()))
+                      audit.append({'rows':len(data),'phase_acquisition_columns':cols})
+                  require(len(ids)==17,'fixed cohort denominator')
+                  out['metadata_cases']=len(ids)
+                  out['phase_acquisition_metadata']=audit
+                  out['gate']='HOLD_PHASE_TIMING_AND_INTENSITY_VALIDATION'
+                  out['limits']='Metadata coverage only; no phase timing inferred, no repeat of GLCM extraction, no new archive download.'
+              out['technical_status']='TECHNICAL_PASS_FIXED_SOURCE_ADJUDICATION'
+          except Exception as exc:
+              out['technical_status']='HOLD_SOURCE_OR_CONTRACT'
+              out['error_type']=type(exc).__name__
+              out['reason']=str(exc)[:160] if isinstance(exc,ValueError) else 'source or parser failure'
+          Path('evidence').mkdir(exist_ok=True)
+          Path('evidence/result.json').write_text(json.dumps(out,indent=2,default=str,allow_nan=False))
+          print(json.dumps(out,indent=2,default=str,allow_nan=False))
+          if not out['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-source-adjudication-${{ matrix.track }}
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
