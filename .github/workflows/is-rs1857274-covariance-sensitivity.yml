@@ -1,0 +1,116 @@
+name: IS rs1857274 fixed covariance attenuation sensitivity
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-rs1857274-covariance-sensitivity.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-rs1857274-covariance-sensitivity-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      GH_TOKEN: ${{ github.token }}
+      OPENBLAS_NUM_THREADS: '2'
+      OMP_NUM_THREADS: '2'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install numpy==2.2.6
+      - name: Evaluate fixed covariance scenarios without altering observed Z or variant set
+        run: |
+          python - <<'PY'
+          import csv,hashlib,io,json,math,subprocess,zipfile
+          from pathlib import Path
+          import numpy as np
+          pins={'ld':(15319398363,'32e50f457f14c8bf8f799c06938d31c56bc0ce2f0378a9d0a41b91452e1d10af'),'gwas':(14998202102,'6553d594e883a5edc57a8533ff8e6b37432b3df8d6227e7838d22afd90874226'),'diag':(15319828823,'e5c3c0fa0133ba53308ada7f0f1282232830f4f91fa8270c0f1984d3db566e60'),'precision':(15351481163,'a1dd7e9b05d553d2615c743076a47cc8e328f5f65696b8969f0e50fdbd844663')}
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def load(k):
+              aid,digest=pins[k]
+              b=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/'+str(aid)+'/zip'],timeout=90)
+              assert len(b)<20000000 and sha(b)==digest
+              z=zipfile.ZipFile(io.BytesIO(b));assert sum(i.file_size for i in z.infolist())<30000000
+              return z
+          def obj(z,n):return json.loads(z.read(n))
+          def tab(z,n):return list(csv.DictReader(io.StringIO(z.read(n).decode()),delimiter='\t'))
+          # For C=[[B,a*k],[a*k',1]], use the Schur complement; target remains in the matrix.
+          def calc(w,q,diagB,k,zj,a):
+              v=1-a*a*float(k@q)
+              assert v>0
+              t=zj-a*float(k@w)
+              pre=np.r_[w-a*q*t/v,t/v]
+              pd=np.r_[diagB+a*a*q*q/v,1/v]
+              assert np.all(pd>0)
+              return pre/np.sqrt(pd),v
+          toy=np.array([[1.,.3,.6],[.3,1.,.2],[.6,.2,1.]])
+          zt=np.array([.2,-.8,1.7]); B=toy[:2,:2]; k=toy[:2,2]; inv=np.linalg.inv(B)
+          for a in (0.,.25,.5,.75,1.):
+              C=toy.copy();C[:2,2]*=a;C[2,:2]*=a
+              p=np.linalg.inv(C)
+              actual,_=calc(inv@zt[:2],inv@k,np.diag(inv),k,zt[2],a)
+              assert np.allclose(actual,p@zt/np.sqrt(np.diag(p)),atol=1e-12)
+          zz={k:load(k) for k in pins}
+          l=obj(zz['ld'],'signed-ld-audit.json'); order=zz['ld'].read('variant-order.tsv'); matrix=zz['ld'].read('signed-dosage-ld.npz')
+          assert l['status']=='REFERENCE_SIGNED_LD_MATRIX_QC_PASS'
+          assert sha(order)==l['order_sha256']=='2c751f88bede1645891eb97e7e9b55f074a1a0278ace106080e3c4937b00a0df'
+          assert sha(matrix)==l['matrix_file_sha256']=='0acc745c79ece590e9277a1770fc0fc78d5718b96ebbd3f9b5d831e554c8ec0a'
+          o=tab(zz['ld'],'variant-order.tsv');ids=[v['rsid'] for v in o];assert len(ids)==len(set(ids))==1094
+          g=obj(zz['gwas'],'las-region.json');src={v['rsid']:v for v in g['rows']}
+          assert g['status']=='DESCRIPTIVE_POST_READOUT_LAS_REGION' and len(src)==len(g['rows'])==1099 and set(src)-set(ids)==set(l['excluded_reference_rsids'])
+          for v in o:
+              r=src[v['rsid']];assert int(v['GRCh38_pos'])==int(r['pos']) and v['effect_allele']==r['effect_allele'] and v['other_allele']==r['other_allele']
+          d=obj(zz['diag'],'z-ld-diagnostic.json');p=obj(zz['precision'],'precision-audit.json')
+          assert d['status']=='NULL_RSS_DIAGNOSTICS_READ' and d['family']==1094 and d['order_sha256']==sha(order) and d['matrix_sha256']==sha(matrix)
+          assert p['status']=='LOCAL_PRECISION_DESCRIPTIVE_VERIFIED' and (p['family'],p['evaluable'])==(192,158)
+          grid=d['grid'];assert grid==[.001,.005,.01,.025,.05,.1,.2,.3,.5,.75,1.]
+          atten=[0.,.25,.5,.75,1.]
+          target='rs1857274';fixed=[target,'rs2767060','rs994544','rs2891526','rs5001994']
+          j=ids.index(target);rest=[i for i in range(len(ids)) if i!=j];perm=rest+[j];back=np.argsort(perm)
+          summary=[]; rows=[]
+          with np.load(io.BytesIO(matrix),allow_pickle=False) as ms:
+              for pop in ('EAS','EUR'):
+                  R=ms[pop];assert R.shape==(1094,1094) and np.isfinite(R).all()
+                  assert np.max(np.abs(R-R.T))<1e-12 and np.max(np.abs(np.diag(R)-1))<1e-12
+                  z=np.array([src[rs][pop+'_beta']/src[rs][pop+'_se'] for rs in ids]);assert np.isfinite(z).all()
+                  orig=tab(zz['diag'],pop+'-diagnostic.tsv');assert [r['rsid'] for r in orig]==ids
+                  B=R[np.ix_(rest,rest)];k0=R[rest,j]
+                  e,Q=np.linalg.eigh(B);assert e[0]>=-1e-9
+                  for s in grid:
+                      ev=(1-s)*np.maximum(e,0)+s
+                      w=Q@((Q.T@z[rest])/ev);k=(1-s)*k0;q=Q@((Q.T@k)/ev);diagB=(Q*Q)@(1/ev)
+                      base,_=calc(w,q,diagB,k,z[j],1.);base=base[back]
+                      saved=np.array([float(x['residual_s_'+str(s)]) for x in orig])
+                      assert np.max(np.abs(base-saved))<1e-6,'Baseline parity'
+                      for a in atten:
+                          rr,v=calc(w,q,diagB,k,z[j],a);rr=rr[back]
+                          delta=rr-base
+                          assert np.isfinite(rr).all()
+                          if s==1:assert np.max(np.abs(rr-z))<1e-10
+                          if a==0:assert abs(rr[j]-z[j])<1e-10
+                          if a==1:assert np.max(np.abs(delta))<1e-12
+                          ix=int(np.argmax(np.abs(delta[rest])));maxj=rest[ix]
+                          rec={'ancestry':pop,'shrinkage_s':s,'attenuation_a':a,'conditional_variance_target':v,'baseline_grid_best':s==d['population'][pop]['grid_best_s'],'family':len(ids),'abs_residual_ge_3':int(np.sum(np.abs(rr)>=3)),'max_abs_non_target_change':float(abs(delta[maxj])),'max_non_target_change_rsid':ids[maxj],'rms_non_target_change':float(np.sqrt(np.mean(delta[rest]**2)))}
+                          for rs in fixed:
+                              idx=ids.index(rs);rec[rs+'_residual']=float(rr[idx]);rec[rs+'_delta']=float(delta[idx])
+                          summary.append(rec)
+                          for i,rs in enumerate(ids):rows.append((pop,s,a,rs,float(rr[i]),float(delta[i])))
+          assert len(summary)==110 and len(rows)==120340
+          out={'status':'FIXED_COVARIANCE_ATTENUATION_DIAGNOSTIC_VERIFIED','scientific_validation':False,'fine_mapping_executed':False,'family':192,'evaluable':158,'regional_family':1094,'sources':pins,'shrinkage_grid':grid,'attenuation_grid':atten,'summary':summary,'limits':['Hypothetical PSD covariance C=D((1-s)R+sI)D+(I-D^2), with only rs1857274 entry of D changed. Attenuation is not estimated overlap, N, INFO or an inferred true covariance.','Observed Z and every marker retained; no new association tests, conditional association P values, variant removal, PIP or model selection. A=0 is an extreme decorrelation diagnostic, not a recommendation to exclude the marker.','Baseline regularized Gaussian null residuals are descriptive, not a calibrated mismatch or causal test; no claim of independent replication.']}
+          Path('covariance-audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          with open('covariance-strata.tsv','w',newline='') as f:
+              w=csv.DictWriter(f,fieldnames=list(summary[0]),delimiter='\t');w.writeheader();w.writerows(summary)
+          with open('covariance-residuals.tsv','w',newline='') as f:
+              w=csv.writer(f,delimiter='\t');w.writerow(['ancestry','shrinkage_s','attenuation_a','rsid','residual','delta_from_baseline']);w.writerows(rows)
+          print(json.dumps({'status':out['status'],'rows':len(summary),'residual_rows':len(rows),'baseline_best':[x for x in summary if x['baseline_grid_best']],'limits':out['limits']},indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: is-rs1857274-covariance-sensitivity
+          path: |
+            covariance-audit.json
+            covariance-strata.tsv
+            covariance-residuals.tsv
+          if-no-files-found: error
