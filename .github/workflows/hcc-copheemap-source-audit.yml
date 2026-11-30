@@ -1,0 +1,106 @@
+name: HCC CoPheeMap public matrix source audit
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/hcc-copheemap-source-audit.yml']
+permissions:
+  contents: read
+jobs:
+  source-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.8'
+      - name: Verify published archive and aggregate matrix candidates
+        shell: bash
+        run: |
+          python -u - <<'PY'
+          import collections, csv, hashlib, json, os, pathlib, re, tarfile, tempfile, urllib.request
+          URL = 'https://zenodo.org/records/14553766/files/copheemap_hcc.tar.gz?download=1'
+          MD5 = '6b67ac84db568b9fc6b77950d7f06a70'
+          report = {'task_id':'HCC-COPHEEMAP-01','run_id':os.environ['GITHUB_RUN_ID'],
+                    'commit':os.environ['GITHUB_SHA'],'source':URL,'source_pmid':'31585088',
+                    'publication_doi':'10.1038/s41467-025-57993-2',
+                    'scientific_status':'HOLD_PATIENT_SPECIMEN_IDENTITY_AND_INDEPENDENCE'}
+          def req(ok, reason):
+              if not ok: raise ValueError(reason)
+          def kind(name):
+              s=pathlib.PurePosixPath(name).name.lower()
+              if re.search(r'phospho|phosphosite',s): return 'phosphoproteome'
+              if re.search(r'proteom|protein',s): return 'proteome'
+              if re.search(r'rna|transcript',s): return 'rna'
+              return 'unclassified'
+          def gct_header(stream):
+              version=stream.readline(65537).decode('utf-8-sig').strip()
+              if version not in ('#1.2','#1.3'): return None
+              d=stream.readline(65537).decode().strip().split()
+              h=stream.readline(1048577)
+              req(len(h)<=1048576,'header cap')
+              h=h.decode().rstrip('\r\n').split('\t')
+              nums=list(map(int,d))
+              if version=='#1.2':
+                  req(len(nums)==2 and len(h)==nums[1]+2,'gct12 dimensions')
+                  cols=h[2:]
+              else:
+                  req(len(nums)==4 and len(h)==1+nums[2]+nums[1],'gct13 dimensions')
+                  cols=h[1+nums[2]:]
+              req(len(cols)>0 and all(cols),'blank column')
+              return {'declared_rows':nums[0],'columns':len(cols),'unique_columns':len(set(cols))},set(cols)
+          try:
+              with tempfile.TemporaryDirectory() as td:
+                  f=pathlib.Path(td)/'source.tar.gz'
+                  md5=hashlib.md5(); sha=hashlib.sha256(); size=0
+                  with urllib.request.urlopen(urllib.request.Request(URL,headers={'User-Agent':'HCC-research-source-audit/1.0'}),timeout=90) as r, f.open('wb') as out:
+                      while chunk:=r.read(1024*1024):
+                          size+=len(chunk);req(size<=160_000_000,'compressed size cap')
+                          md5.update(chunk);sha.update(chunk);out.write(chunk)
+                  report.update(bytes=size,md5=md5.hexdigest(),sha256=sha.hexdigest())
+                  req(md5.hexdigest()==MD5,'publisher MD5 mismatch')
+                  inventory=collections.Counter(); candidates=[]; sets=collections.defaultdict(list); total=0; members=0
+                  with tarfile.open(f,'r|gz') as tar:
+                      for m in tar:
+                          members+=1;req(members<=2000,'member count cap')
+                          if m.isdir(): continue
+                          req(m.isfile(),'unexpected nonregular member')
+                          total+=m.size;req(total<=2_000_000_000,'uncompressed size cap')
+                          ext=pathlib.PurePosixPath(m.name).suffix.lower()
+                          if ext not in ('.gct','.tsv','.txt','.csv','.rds','.rdata','.gz','.json','.xlsx','.md','.pdf'): ext='other'
+                          k=kind(m.name)
+                          inventory[(k,ext)]+=1
+                          if ext=='.gct':
+                              with tar.extractfile(m) as s:
+                                  result=gct_header(s)
+                              if result is not None:
+                                  info,keys=result
+                                  candidates.append(dict(modality_filename_hint=k,**info))
+                                  if info['columns']==info['unique_columns']: sets[k].append(keys)
+                  report['inventory']=[{'modality_filename_hint':k,'extension':e,'count':n} for (k,e),n in sorted(inventory.items())]
+                  report['member_count']=members
+                  report['uncompressed_regular_bytes']=total
+                  report['gct_header_candidates']=candidates
+                  report['exact_header_overlap']={}
+                  mods=['rna','proteome','phosphoproteome']
+                  for i,a in enumerate(mods):
+                      for b in mods[i+1:]:
+                          if len(sets[a])==len(sets[b])==1:
+                              report['exact_header_overlap'][a+'__'+b]=len(sets[a][0]&sets[b][0])
+                  if all(len(sets[k])==1 for k in mods):
+                      report['triple_exact_header_overlap']=len(set.intersection(*(sets[k][0] for k in mods)))
+                  report['technical_status']='TECHNICAL_PASS_ARCHIVE_INVENTORY'
+                  report['limits']='Filename-based modality hints and GCT declared dimensions only; no row completeness, biological identity, patient counts, sample timing, independent cohort or statistical claim. No identifiers or raw data exported.'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__)
+              if isinstance(e,ValueError) and str(e) in ('compressed size cap','publisher MD5 mismatch','member count cap','unexpected nonregular member','uncompressed size cap','header cap','gct12 dimensions','gct13 dimensions','blank column'):
+                  report['reason']=str(e)
+          pathlib.Path('hcc-copheemap-audit.json').write_text(json.dumps(report,indent=2,sort_keys=True))
+          print(json.dumps(report,indent=2,sort_keys=True))
+          if report['technical_status']!='TECHNICAL_PASS_ARCHIVE_INVENTORY': raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hcc-copheemap-source-audit
+          path: hcc-copheemap-audit.json
+          retention-days: 30
