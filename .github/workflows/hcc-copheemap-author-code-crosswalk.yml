@@ -1,0 +1,196 @@
+name: HCC CoPheeMap fixed notebook join semantics
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/hcc-copheemap-author-code-crosswalk.yml'
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Inspect pinned author notebook statically
+        shell: bash
+        run: |
+          python - <<'PY'
+          import ast,json,hashlib,urllib.request,urllib.parse,urllib.error,pathlib,re,os,subprocess,tempfile
+          revision='572fdedd19e0df3e2cd9e84980eaf6403da29366'
+          path_pin='482df4e73ad35b7f88913f65d7f45cbba0aea11483c0d0a66f45b2c0849f1bcf'
+          file_pin='7f17f2e16d1fc747e8f413be20e28908c7dea27513f92a0ac60ed2a5342ae1a7'
+          prior_tree_pin='3aede0d5d1fead24b7f7290f754b4182b8b4b878dae36ad151917cb7bbd0eec1'
+          r={'task_id':'HCC-COPHEEMAP-07-R3','failed_prior_run':46431027967,'failed_prior_artifact':15384603038,'prior_run':46416890419,'prior_artifact':15376892001,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'author_revision':revision,'scientific_status':'HOLD_PATIENT_SPECIMEN_IDENTITY','joins':[]}
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def get(url,cap):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'HCC-fixed-public-notebook-audit'}),timeout=35) as f:
+                  if urllib.parse.urlparse(f.geturl()).hostname not in {'api.github.com','raw.githubusercontent.com'}:raise ValueError('host')
+                  b=f.read(cap+1)
+              if len(b)>cap:raise ValueError('cap')
+              return b
+          def name(n):
+              return n.attr if isinstance(n,ast.Attribute) else n.id if isinstance(n,ast.Name) else ''
+          role_patterns={
+              'patient_or_sample':r'(?i)(patient|sample|aliquot|biospecimen|submitter|donor)',
+              'feature_or_gene':r'(?i)(gene|protein|phospho|peptide|site|feature|ensembl|uniprot)',
+              'clinical':r'(?i)(clinical|survival|phenotype|metadata)',
+              'rna':r'(?i)(rna|transcript|mrna)',
+              'matrix':r'(?i)(matrix|expr|abundance|intensity)'
+          }
+          def roles(n):
+              if n is None:return []
+              words=[]
+              for x in ast.walk(n):
+                  if isinstance(x,ast.Name):words.append(x.id)
+                  elif isinstance(x,ast.Attribute):words.append(x.attr)
+                  elif isinstance(x,ast.Constant) and isinstance(x.value,str):words.append(x.value)
+              return [k for k,p in role_patterns.items() if any(re.search(p,w) for w in words)]
+          methods={'merge','join','match','intersect','inner_join','left_join','concat','merge_asof'}
+          def classify(n):
+              k={x.arg:x.value for x in n.keywords if x.arg}
+              key_nodes=[k[a] for a in ('on','left_on','right_on','by','left_by','right_by') if a in k]
+              key_roles=sorted(set(y for x in key_nodes for y in roles(x)))
+              axis=k.get('axis')
+              axis_value=axis.value if isinstance(axis,ast.Constant) and axis.value in (0,1,'index','columns') else None
+              index_flags={a:k[a].value if isinstance(k.get(a),ast.Constant) and isinstance(k[a].value,bool) else None for a in ('left_index','right_index')}
+              return {'method':name(n.func),'explicit_key_keywords':sorted(a for a in k if a in ('on','left_on','right_on','by','left_by','right_by')),'key_roles':key_roles,'argument_roles':roles(n),'axis':axis_value,'index_flags':index_flags,'explicit_patient_key_lexical_candidate':'patient_or_sample' in key_roles,'explicit_feature_key_lexical_candidate':'feature_or_gene' in key_roles,'join_contract':'NOT_CERTIFIED'}
+          def inspect(src):
+              t=ast.parse(src)
+              return [(x.lineno,classify(x)) for x in ast.walk(t) if isinstance(x,ast.Call) and name(x.func) in methods]
+          def magic_class(line):
+              match=re.fullmatch(r'[ \t]*%([A-Za-z_][A-Za-z_0-9]*)(?:[ \t]+(.*?))?[ \t]*',line.rstrip('\r\n'))
+              if not match:return 'not_simple_line_magic'
+              command,arg=match.group(1),match.group(2) or ''
+              if command=='matplotlib':
+                  return 'display_backend_exact' if arg in ('inline','notebook','widget') else 'display_backend_other'
+              if command in ('load_ext','reload_ext','unload_ext'):return 'extension_loading'
+              if command=='autoreload':return 'module_reload'
+              if command in ('run','time','timeit','prun','debug','pdb','pycat','paste','cpaste'):return 'execution_or_debug'
+              if command in ('cd','pwd','ls','env','set_env','pip','conda','reset','store','xdel'):return 'environment_or_state'
+              if command in ('config','precision','colors','xmode','pprint'):return 'configuration'
+              return 'other_line_magic'
+          def prefix_is_complete(lines,pos):
+              try:
+                  ast.parse(''.join(lines[:pos]))
+                  return True
+              except SyntaxError:
+                  return False
+          def inspect_notebook_cell(src):
+              try:
+                  return inspect(src), {'mode':'raw_ast'}
+              except SyntaxError as e:
+                  lines=src.splitlines(keepends=True)
+                  pos=(e.lineno or 0)-1
+                  line=lines[pos] if 0<=pos<len(lines) else ''
+                  stripped=line.strip()
+                  category=('cell_magic' if stripped.startswith('%%') else
+                            'line_magic' if stripped.startswith('%') else
+                            'shell' if stripped.startswith('!') else
+                            'help' if stripped.startswith('?') or stripped.endswith('?') else
+                            'other_syntax')
+                  diagnostic={'mode':'unresolved','category':category,'line':e.lineno,
+                              'offset':e.offset,'cell_sha256':sha(src.encode('utf-8')),
+                              'line_sha256':sha(line.encode('utf-8'))}
+                  diagnostic['magic_class']=magic_class(line)
+                  diagnostic['top_level_line']=line.startswith('%')
+                  diagnostic['prefix_complete_ast']=0<=pos<len(lines) and prefix_is_complete(lines,pos)
+                  diagnostic['prior_failure_pin_match']=(diagnostic['cell_sha256']=='9736abc428fbad98fc3115f04f2aa794e18488439cbf0faeb35866c94c76e5ff' and diagnostic['line_sha256']=='ec06a3336ada22dc7bf38b01b4ae37cba616e06abc5e388894ecc1a74815fe03')
+                  # Exact display directives only, at top-level after a complete Python prefix.
+                  # The original source remains pinned; no magic or third-party code is executed.
+                  if diagnostic['top_level_line'] and diagnostic['prefix_complete_ast'] and line.rstrip('\r\n') in ('%matplotlib inline','%matplotlib notebook','%matplotlib widget'):
+                      lines[pos]='# static audit: display backend directive'+ ('\r\n' if line.endswith('\r\n') else '\n' if line.endswith('\n') else '')
+                      try:
+                          return inspect(''.join(lines)), {**diagnostic,'mode':'allowlisted_display_magic_ast'}
+                      except SyntaxError:
+                          pass
+                  return None,diagnostic
+          assert inspect("a.merge(b,on='patient_id')")[0][1]['explicit_patient_key_lexical_candidate']
+          assert inspect("a.merge(b,on='gene_id')")[0][1]['explicit_feature_key_lexical_candidate']
+          assert not inspect("a.merge(b,left_index=True,right_index=True)")[0][1]['explicit_patient_key_lexical_candidate']
+          assert inspect("pd.concat([a,b],axis=1)")[0][1]['axis']==1
+          recovered,diag=inspect_notebook_cell("%matplotlib inline\na.merge(b,on='patient_id')\n")
+          assert diag['mode']=='allowlisted_display_magic_ast' and recovered[0][0]==2 and recovered[0][1]['explicit_patient_key_lexical_candidate']
+          for invalid in ("%%bash\necho test", "!echo test", "%run notebook.py", "a = (", "%matplotlib inline\n!echo test"):
+              hits,diag=inspect_notebook_cell(invalid)
+              assert hits is None and diag['mode']=='unresolved'
+          hits,diag=inspect_notebook_cell("s = '''\n%matplotlib inline\n'''\na.join(b)")
+          assert diag['mode']=='raw_ast' and hits[0][0]==4
+          hits,diag=inspect_notebook_cell("import os\n%matplotlib inline\na.join(b)\n")
+          assert diag['mode']=='allowlisted_display_magic_ast' and hits[0][0]==3
+          for code,expected in (("%load_ext autoreload",'extension_loading'),("%autoreload 2",'module_reload'),("%run notebook.py",'execution_or_debug'),("%cd /tmp",'environment_or_state'),("%matplotlib custom",'display_backend_other')):
+              hits,diag=inspect_notebook_cell(code)
+              assert hits is None and diag['magic_class']==expected
+          hits,diag=inspect_notebook_cell("if True:\n    %matplotlib inline\n    a.join(b)")
+          assert hits is None and not diag['top_level_line']
+          hits,diag=inspect_notebook_cell("a = (\n%matplotlib inline\n)")
+          assert hits is None and not diag['prefix_complete_ast']
+          r['synthetic_checks']=19
+          def git(args,cwd):
+              return subprocess.run(['git']+args,cwd=cwd,check=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=90,env={**os.environ,'GIT_TERMINAL_PROMPT':'0','GIT_LFS_SKIP_SMUDGE':'1'}).stdout
+          stage='git_public_fetch'
+          try:
+              remote='https://github.com/bzhanglab/CoPheeMap.git'
+              with tempfile.TemporaryDirectory() as d:
+                  git(['init','--bare','-q'],d)
+                  git(['remote','add','origin',remote],d)
+                  git(['config','remote.origin.promisor','true'],d)
+                  git(['config','remote.origin.partialclonefilter','blob:none'],d)
+                  git(['-c','protocol.version=2','fetch','--depth=1','--filter=blob:none','--no-tags','origin',revision],d)
+                  if git(['rev-parse','FETCH_HEAD'],d).decode().strip()!=revision:raise ValueError('revision mismatch')
+                  stage='git_tree'
+                  tree=git(['ls-tree','-r','-z',revision],d)
+                  if len(tree)>8000000:raise ValueError('tree cap')
+                  r['git_tree_sha256']=sha(tree)
+                  r['git_tree_oid']=git(['rev-parse',revision+'^{tree}'],d).decode().strip()
+                  r['prior_api_tree_sha256']=prior_tree_pin
+                  r['tree_method']='public_git_filtered_no_checkout'
+                  matches=[]
+                  for line in tree.split(b'\0'):
+                      if not line:continue
+                      meta,p=line.split(b'\t',1)
+                      mode,kind,oid=meta.decode().split()
+                      if kind=='blob' and mode in ('100644','100755') and sha(p)==path_pin:
+                          matches.append((p.decode('utf-8'),oid))
+                  if len(matches)!=1:raise ValueError('notebook path pin')
+                  path,oid=matches[0]
+                  stage='notebook'
+                  data=get('https://raw.githubusercontent.com/bzhanglab/CoPheeMap/'+revision+'/'+urllib.parse.quote(path,safe='/'),1500000)
+                  if sha(data)!=file_pin:raise ValueError('notebook bytes')
+                  if hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()!=oid:raise ValueError('blob identity')
+              r['notebook_sha256']=sha(data)
+              nb=json.loads(data)
+              r['code_cells']=0;r['parsed_cells']=0;r['unparsed_cells']=0;r['syntax_diagnostics']=[];r['allowlisted_display_magic_cells']=0
+              r['prior_lexical_join_count']=4
+              stage='ast'
+              for i,c in enumerate(nb.get('cells',[]),1):
+                  if c.get('cell_type')!='code':continue
+                  r['code_cells']+=1
+                  source=c.get('source',[])
+                  s=''.join(source) if isinstance(source,list) else source
+                  found,diagnostic=inspect_notebook_cell(s)
+                  if diagnostic['mode']!='raw_ast':
+                      r['syntax_diagnostics'].append({'cell_ordinal':i,**diagnostic})
+                  if found is None:
+                      r['unparsed_cells']+=1
+                      continue
+                  if diagnostic['mode']=='allowlisted_display_magic_ast':
+                      r['allowlisted_display_magic_cells']+=1
+                  r['parsed_cells']+=1
+                  for lineno,info in found:r['joins'].append({'cell_ordinal':i,'line':lineno,**info})
+              if not any(x['cell_ordinal']==1 and x['line']==8 and x.get('prior_failure_pin_match') for x in r['syntax_diagnostics']):raise ValueError('prior failure cell/line pin missing')
+              r['ast_join_count']=len(r['joins'])
+              r['explicit_patient_key_candidates']=sum(x['explicit_patient_key_lexical_candidate'] for x in r['joins'])
+              r['explicit_feature_key_candidates']=sum(x['explicit_feature_key_lexical_candidate'] for x in r['joins'])
+              r['technical_status']='TECHNICAL_PASS_FIXED_NOTEBOOK_AST' if r['code_cells'] and r['unparsed_cells']==0 else 'HOLD_INCOMPLETE_AST_COVERAGE'
+          except Exception as e:
+              r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',failed_stage=stage,error_type=type(e).__name__,http_status=getattr(e,'code',None),process_returncode=getattr(e,'returncode',None))
+          r['limits']='AST lexical semantics only, no author code execution, no raw labels or inferred joins. Index semantics require authoritative source data mapping. Only exact top-level display backend directives after a complete Python prefix are represented as comments for static inspection; all other syntax remains fail-closed. Magic categories are fixed allowlisted labels, not executable code. Other file formats and implicit transforms not excluded. Scientific HOLD retained.'
+          pathlib.Path('hcc-fixed-notebook-joins.json').write_text(json.dumps(r,indent=2))
+          print(json.dumps(r,indent=2))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hcc-fixed-notebook-joins
+          path: hcc-fixed-notebook-joins.json
+          if-no-files-found: error
