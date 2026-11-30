@@ -1,0 +1,87 @@
+name: IS fixed missing marker reference frequency
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/is-fixed192-missing-reference-eaf.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - name: Retrieve exact frozen source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api repos/kimtk94/IS_Analysis_V3/actions/artifacts/14987743346/zip > source.zip
+      - name: Compare fixed missing markers in reference populations
+        run: |
+          python - <<'PY'
+          import csv, hashlib, json, math, time, zipfile
+          from pathlib import Path
+          from urllib.request import Request, urlopen
+          from urllib.parse import urlsplit
+          def check(ok,msg):
+              if not ok: raise ValueError(msg)
+          def sha(b): return hashlib.sha256(b).hexdigest()
+          check(sha(Path('source.zip').read_bytes())=='41fc1002cf10b3ac7ab94c7af945822b73dbdd4072b04e549a28eba156f09690','Frozen artifact mismatch')
+          with zipfile.ZipFile('source.zip') as z:
+              m=[i for i in z.infolist() if Path(i.filename).name=='contrasts.json']
+              check(len(m)==1 and m[0].file_size<20000000,'Artifact member')
+              d=json.loads(z.read(m[0]))
+          check((d['family'],d['matched_cells'],d['matched_contrasts'])==(192,170,158),'Fixed counts')
+          markers=d['manifest']['rows']; studies=d['studies']
+          missing={k:sorted(s for s,v in studies.items() if v['rows'][k]['status']!='MATCHED_HARMONISED_ROW') for k in markers}
+          missing={k:v for k,v in missing.items() if v}
+          check(len(missing)==6 and sum(map(len,missing.values()))==22 and all(s.startswith('EUR_') for v in missing.values() for s in v),'Missing family mismatch')
+          control=sorted(k for k in markers if k not in missing)[0]
+          keys=sorted(missing)+[control]
+          results=[]
+          def get(url):
+              with urlopen(Request(url,headers={'Accept':'application/json','Content-Type':'application/json','User-Agent':'IS-fixed-reference-audit/1.0'}),timeout=25) as r:
+                  check(r.status==200 and urlsplit(r.geturl()).hostname=='rest.ensembl.org' and urlsplit(r.geturl()).scheme=='https','Unexpected endpoint')
+                  b=r.read(2000001)
+              check(0<len(b)<=2000000,'Response size')
+              return b
+          Path('raw').mkdir(exist_ok=True)
+          for k in keys:
+              m=markers[k]; rs=m['rsid']; ref,alt=m['ref'],m['alt']
+              out={'region_id':k,'rsid':rs,'ref':ref,'alt':alt,'chr':m['chr'],'pos':m['pos'],'role':'CONTROL' if k==control else 'MISSING','missing_studies':missing.get(k,[]),'status':'HOLD','populations':{},'observed_gwas_alt_eaf':{s:v['rows'][k]['alt_eaf'] for s,v in studies.items() if v['rows'][k]['status']=='MATCHED_HARMONISED_ROW'}}
+              try:
+                  url='https://rest.ensembl.org/variation/human/'+rs+'?pops=1;content-type=application/json'
+                  raw=get(url);out.update(url=url,response_sha256=sha(raw));Path('raw',rs+'.json').write_bytes(raw)
+                  obj=json.loads(raw);check(obj['name']==rs,'rsID mismatch')
+                  maps=[a for a in obj['mappings'] if a.get('assembly_name')=='GRCh38' and str(a.get('seq_region_name'))==m['chr'] and a.get('start')==a.get('end')==m['pos'] and a.get('strand')==1]
+                  check(len(maps)==1 and maps[0]['allele_string'].split('/')==[ref,alt],'Exact forward REF/ALT mapping not established')
+                  for pop in ('EAS','EUR'):
+                      name='1000GENOMES:phase_3:'+pop
+                      p=[a for a in obj.get('populations',[]) if a.get('population')==name]
+                      rec={'status':'HOLD_POPULATION','observed_rows':len(p)}
+                      try:
+                          check(len(p)==2 and {a['allele'] for a in p}=={ref,alt},'Incomplete or duplicate allele frequency rows')
+                          counts={a['allele']:a['allele_count'] for a in p}
+                          check(all(type(v) is int and v>=0 for v in counts.values()),'Invalid count')
+                          n=sum(counts.values());check(n>0,'No count denominator')
+                          freq={a['allele']:float(a['frequency']) for a in p}
+                          check(all(math.isfinite(v) and 0<=v<=1 and abs(v-counts[a]/n)<=0.001 for a,v in freq.items()),'Frequency count disagreement')
+                          af=counts[alt]/n
+                          rec.update(status='REFERENCE_FREQUENCY_VERIFIED',alt_count=counts[alt],ref_count=counts[ref],allele_n=n,alt_frequency=af,maf=min(af,1-af),reported_alt_frequency=freq[alt])
+                      except (ValueError,KeyError,TypeError) as e:rec['reason']=str(e)[:180]
+                      out['populations'][pop]=rec
+                  if all(x['status']=='REFERENCE_FREQUENCY_VERIFIED' for x in out['populations'].values()):
+                      out['status']='BOTH_REFERENCE_POPULATIONS_VERIFIED'
+                      out['delta_alt_frequency_EAS_minus_EUR']=out['populations']['EAS']['alt_frequency']-out['populations']['EUR']['alt_frequency']
+              except (OSError,ValueError,KeyError,TypeError,IndexError) as e:out['reason']=str(e)[:180]
+              results.append(out);time.sleep(2)
+          audit={'status':'REFERENCE_FREQUENCY_DIAGNOSTIC','scientific_validation':False,'family':192,'frozen_evaluable':158,'missing_cells':22,'missing_unique_markers':6,'control_pass':results[-1]['status']=='BOTH_REFERENCE_POPULATIONS_VERIFIED','results':results,'limits':['1000 Genomes Phase 3 reference allele frequencies, not GWAS cohort frequencies or proof of why a row is missing.','Ensembl live API response SHA256 retained; source database release not pinned. No assumption that missing population row means zero frequency. No imputation, new hypothesis test, or changed family.']}
+          Path('audit.json').write_text(json.dumps(audit,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(audit,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: is-fixed192-missing-reference-eaf
+          path: |
+            audit.json
+            raw/
+          if-no-files-found: error
