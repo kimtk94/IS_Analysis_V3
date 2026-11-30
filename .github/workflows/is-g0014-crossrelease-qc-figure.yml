@@ -1,0 +1,133 @@
+name: IS G0014 cross-release QC supplement
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-g0014-crossrelease-qc-figure.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-g0014-crossrelease-qc-figure-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install numpy==2.2.6 matplotlib==3.10.3
+      - name: Generate pinned diagnostic supplement
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import csv,hashlib,io,json,subprocess,zipfile,traceback
+          from pathlib import Path
+          import numpy as np
+          import matplotlib.pyplot as plt
+          def sha(x): return hashlib.sha256(x).hexdigest()
+          def archive(aid,digest,cap):
+              raw=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{aid}/zip'],timeout=90)
+              assert len(raw)<=cap and sha(raw)==digest
+              return zipfile.ZipFile(io.BytesIO(raw))
+          def member(z,name):
+              hits=[n for n in z.namelist() if Path(n).name==name]
+              assert len(hits)==1 and z.getinfo(hits[0]).file_size<=10_000_000
+              return z.read(hits[0])
+          def tsv(x):
+              return list(csv.DictReader(io.StringIO(x.decode()),delimiter='\t'))
+          def write_tsv(name,rows):
+              with open(name,'w') as f:
+                  w=csv.DictWriter(f,fieldnames=list(rows[0]),delimiter='\t');w.writeheader();w.writerows(rows)
+          out={'status':'HOLD_SOURCE_OR_PARITY','scientific_validation':False,'publication_ready':False,'family':192,'evaluable':158,'regional_denominator':1099}
+          try:
+              with archive(15360021173,'445f956298faed0ba2a3267b12e876ea64152f0a815201134b7d1fa771cb9b83',12_000_000) as z:
+                  reg=json.loads(member(z,'regional-audit.json'))
+                  order=member(z,'variant-order.tsv')
+                  assert sha(order)==reg['order_sha256']
+                  ids=[x['rsid'] for x in tsv(order)]
+                  assert reg['status']=='FIXED_COMMON1087_REFERENCE_SENSITIVITY_COMPLETE'
+                  assert (reg['family'],reg['evaluable'],reg['regional_denominator'])==(192,158,1099)
+              with archive(15360994655,'84d94e184a3bf9e3576795b3495b94c9a8244420f5aa6104359fdbc2ab127007',1_000_000) as z:
+                  a=json.loads(member(z,'residual-audit.json')); raw=member(z,'residuals.tsv')
+                  assert a['status']=='FIXED_COMMON1087_RESIDUAL_READBACK_COMPLETE' and sha(raw)==a['residuals_sha256']
+                  residuals=tsv(raw)
+              with archive(15362830014,'c838b92ee25dce23db7be4f2a251bcba4d73c392936e7a02256decfa651e11bf',100_000) as z:
+                  p=json.loads(member(z,'precision-audit.json')); raw=member(z,'precision-contributions.tsv')
+                  assert p['status']=='FIXED_CROSSRELEASE_PRECISION_CONTRIBUTION_COMPLETE' and sha(raw)==p['contributions_sha256']
+                  contributions=tsv(raw)
+              assert len(ids)==len(set(ids))==1087 and len(residuals)==13044 and len(contributions)==36
+              assert all((x['family'],x['evaluable'],x['regional_denominator'])==(192,158,1099) for x in (a,p))
+              # Verify schemas from prior fixed outputs, not guessed missing values.
+              key=lambda x:(x['ancestry'],x['release'],float(x['lambda']),x['rsid'])
+              cells={key(x):x for x in residuals}; assert len(cells)==13044
+              fixed=[(pop,rel,lam) for pop in ('EAS','EUR') for rel in ('PHASE3','PHASED2022') for lam in (.05,.1,.2)]
+              assert set(cells)=={(*k,rs) for k in fixed for rs in ids}
+              rr=[x for x in reg['rows']]
+              assert len(rr)==len({x['rsid'] for x in rr})==1099
+              source_rows={x['rsid']:x for x in rr}
+              old_only=set(reg['excluded_from_diagnostic']['old_only']);new_only=set(reg['excluded_from_diagnostic']['new_only'])
+              assert len(old_only)==7 and len(new_only)==5 and not old_only&new_only
+              assert set(ids)==set(source_rows)-old_only-new_only
+              assert set(('rs1857274','rs2767060','rs994544'))<=set(ids)
+              rows=[]
+              for pop,rel,lam in fixed:
+                  for rs in source_rows:
+                      x=cells.get((pop,rel,lam,rs))
+                      rows.append({'ancestry':pop,'release':rel,'lambda':lam,'rsid':rs,'position_grch38':source_rows[rs]['pos38'],'membership':'COMMON' if x else ('PHASE3_ONLY' if rs in old_only else '30X_ONLY'),'residual':x['residual'] if x else ''})
+              assert len(rows)==13188 and sum(x['residual']=='' for x in rows)==144
+              write_tsv('figure-source.tsv',rows)
+              write_tsv('precision-source.tsv',contributions)
+              fig,ax=plt.subplots(2,2,figsize=(12,8),constrained_layout=True)
+              colors={'PHASE3':'#315b91','PHASED2022':'#c45a39'}
+              for k,pop in enumerate(('EAS','EUR')):
+                  plot=ax[0,k]
+                  for rel in colors:
+                      y=np.array([float(cells[(pop,rel,.05,rs)]['residual']) for rs in ids])
+                      pos=np.array([source_rows[rs]['pos38'] for rs in ids])/1e6
+                      assert np.isfinite(y).all()
+                      plot.scatter(pos,y,s=9,alpha=.55,color=colors[rel],label=rel)
+                  for rs in ('rs1857274','rs2767060','rs994544'):
+                      x=source_rows[rs]['pos38']/1e6
+                      plot.axvline(x,color='gray',alpha=.45,lw=.7)
+                      y=float(cells[(pop,'PHASE3',.05,rs)]['residual'])
+                      plot.annotate(rs,(x,y),xytext=(4,8),textcoords='offset points',fontsize=7)
+                  plot.axhline(4,ls='--',color='gray');plot.axhline(-4,ls='--',color='gray')
+                  plot.set(xlabel='GRCh38 chromosome 10 (Mb)',ylabel='Regularized null residual',title=f'{chr(65+k)}  {pop}, lambda = 0.05',ylim=(-6.3,6.3))
+                  plot.legend(frameon=False,fontsize=8)
+              plot=ax[1,0]
+              for pop,c in [('EAS','#315b91'),('EUR','#c45a39')]:
+                  x=np.array([float(cells[(pop,'PHASE3',.05,rs)]['residual']) for rs in ids])
+                  y=np.array([float(cells[(pop,'PHASED2022',.05,rs)]['residual']) for rs in ids])
+                  plot.scatter(x,y,s=8,alpha=.45,label=pop,color=c)
+              plot.plot([-6,6],[-6,6],ls='--',color='gray')
+              plot.set(xlabel='Phase3 residual',ylabel='30X residual',title='C  Cross-release comparison',xlim=(-6,6),ylim=(-6,6));plot.legend(frameon=False)
+              plot=ax[1,1]
+              for pop,rel in [(x,y) for x in ('EAS','EUR') for y in colors]:
+                  sub=sorted([x for x in contributions if x['ancestry']==pop and x['release']==rel and x['target']=='rs2767060'],key=lambda x:float(x['lambda']))
+                  assert len(sub)==3
+                  plot.plot([float(x['lambda']) for x in sub],[float(x['hypothetical_target_residual_shift']) for x in sub],marker='o',label=f'{pop} {rel}',color=colors[rel],ls='-' if pop=='EUR' else '--')
+              plot.axhline(0,color='gray',lw=.7)
+              plot.set(xlabel='Shrinkage lambda',ylabel='Hypothetical P0 residual shift',title='D  Fixed rs1857274 perturbation');plot.legend(frameon=False,fontsize=7)
+              for ext in ('svg','pdf','png'):fig.savefig(f'crossrelease-qc.{ext}',dpi=200)
+              plt.close(fig)
+              Path('caption.txt').write_text('Post-readout diagnostic comparison of two overlapping reference releases on the fixed common 1087 SNP subset. Panels A and B display all eligible regional residuals at lambda 0.05; dashed lines are descriptive absolute residual thresholds, not significance levels. Panel C compares releases at the same lambda. Panel D shows hypothetical rs2767060 residual change after the fixed source rs1857274 residual is set to zero by a mathematical Z perturbation; observed GWAS Z values are unchanged. All 1099 regional SNPs and 12 missing diagnostic rows per cell are preserved in the source table. No independent replication, conditional association, calibrated inference, fine-mapping or causal claim. Human visual and scientific review required.\n')
+              out.update(status='CROSSRELEASE_QC_SUPPLEMENT_GENERATED',common_n=1087,source_rows=len(rows),missing_rows=144,precision_rows=36,files={f:sha(Path(f).read_bytes()) for f in ('figure-source.tsv','precision-source.tsv','crossrelease-qc.svg','crossrelease-qc.pdf','crossrelease-qc.png','caption.txt')})
+          except Exception as e:
+              out['reason']=str(e);out['traceback']=traceback.format_exc(limit=3)
+          Path('figure-audit.json').write_text(json.dumps(out,indent=2)+'\n');print(json.dumps(out,indent=2))
+          if out['status']!='CROSSRELEASE_QC_SUPPLEMENT_GENERATED': raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: is-g0014-crossrelease-qc-supplement
+          path: |
+            figure-audit.json
+            figure-source.tsv
+            precision-source.tsv
+            crossrelease-qc.*
+            caption.txt
+          if-no-files-found: error
