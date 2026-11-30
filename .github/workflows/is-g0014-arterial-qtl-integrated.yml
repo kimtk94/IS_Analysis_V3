@@ -1,0 +1,105 @@
+name: IS G0014 integrated arterial QTL evidence
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-g0014-arterial-qtl-integrated.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-g0014-arterial-qtl-integrated-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: a1e73db8beda7c34e7311d58559c5d9ce304c678
+          persist-credentials: false
+      - run: python -m pip install numpy==2.2.6
+      - name: Reconcile all fixed gene-tissue cells and both GWAS lead LD values
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import csv,hashlib,io,json,math,subprocess,zipfile
+          from pathlib import Path
+          import numpy as np
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          pins={'prior':(15260872320,'87ee1eeca0a436ee8a08b70effea80a31d7627a9aef2dc76126becc90b124256'),'new':(15357420248,'d2e5846af87984c34301b77b53d135881400df28d689492f2914127ce119f682'),'ld':(15319398363,'32e50f457f14c8bf8f799c06938d31c56bc0ce2f0378a9d0a41b91452e1d10af'),'gwas':(14998202102,'6553d594e883a5edc57a8533ff8e6b37432b3df8d6227e7838d22afd90874226')}
+          def pin(k):
+              aid,h=pins[k]
+              b=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{aid}/zip'],timeout=60)
+              assert len(b)<40000000 and sha(b)==h
+              z=zipfile.ZipFile(io.BytesIO(b))
+              assert sum(x.file_size for x in z.infolist())<40000000 and z.testzip() is None
+              return z
+          old=json.loads(pin('prior').read('profiles.json'));new=json.loads(pin('new').read('audit.json'));g=json.loads(pin('gwas').read('las-region.json'))
+          assert (old['family'],old['matched_cells'],old['gwas_common_denominator'])==(27,14,1099)
+          assert new['status']=='ADDITIONAL_ARTERIAL_NOMINAL_REGION_VERIFIED' and (new['family'],new['evaluable'],new['additional_descriptive_cells'])==(192,158,18)
+          assert len(new['reports'])==2 and all(x['status']=='REGIONAL_NOMINAL_SOURCE_VERIFIED' for x in new['reports'])
+          p=Path('docs/is/evidence/IS_G0014_ANCHOR_QTL_READBACK_20261128.json')
+          raw=p.read_bytes();a=json.loads(raw)
+          assert (a['family'],a['observed'],a['nominal_significant'],a['bonferroni_significant'])==(27,14,1,0)
+          genes=a['genes']; assert len(genes)==9
+          anc={(s['dataset'],gid):v['anchor_effect'] for s in a['sources'] for gid,v in s['counts'].items()}
+          assert len(anc)==27
+          z=pin('ld');order=z.read('variant-order.tsv');mat=z.read('signed-dosage-ld.npz')
+          assert sha(order)=='2c751f88bede1645891eb97e7e9b55f074a1a0278ace106080e3c4937b00a0df' and sha(mat)=='0acc745c79ece590e9277a1770fc0fc78d5718b96ebbd3f9b5d831e554c8ec0a'
+          variants=list(csv.DictReader(io.StringIO(order.decode()),delimiter='\t'))
+          ids=[x['rsid'] for x in variants];ix={x:i for i,x in enumerate(ids)}
+          assert len(ids)==len(ix)==1094
+          gw={x['rsid']:x for x in g['rows']}
+          assert len(gw)==g['exact_matched']==1099 and set(ids)<=set(gw)
+          assert all(x in ix for x in ('rs2767060','rs994544'))
+          rows=[]
+          for scope,cells in [('original27',old['cells']),('additional18',new['cells'])]:
+              for x in cells:
+                  k=x['dataset'],x['gene_id'];assert genes[k[1]]==x['gene']
+                  anchor=anc[k] if scope=='original27' else x['anchor']
+                  lead=x.get('lead_common_subset') if scope=='additional18' else x.get('profiles',{}).get('EAS',{}).get('best_qtl_rsid')
+                  if scope=='original27':
+                      assert x['anchor_matched']==(anchor is not None)
+                      assert lead==x.get('profiles',{}).get('EUR',{}).get('best_qtl_rsid')
+                  row={'scope':scope,'dataset':k[0],'gene_id':k[1],'gene':x['gene'],'status':x['status'],'matched':x['matched'],'qtl_coverage':x.get('qtl_coverage'),'anchor_beta_T':None if anchor is None else anchor['beta_ALT_T' if scope=='original27' else 'beta_T'],'anchor_se':None if anchor is None else anchor['se'],'anchor_source_p':None if anchor is None else anchor['source_p'],'lead_common_subset':lead,'lead_source_p':x.get('lead_source_p')}
+                  assert (lead is not None)==(x['matched']>0)
+                  if lead:assert lead in gw
+                  rows.append(row)
+          assert len(rows)==45 and len({(r['dataset'],r['gene_id']) for r in rows})==45
+          assert sum(r['matched']>0 for r in rows)==21 and sum(r['anchor_beta_T'] is not None for r in rows)==21
+          assert sum(r['anchor_source_p'] is not None and r['anchor_source_p']<.05 for r in rows)==1
+          ldrows=[]
+          with np.load(io.BytesIO(mat),allow_pickle=False) as a:
+              for pop in ('EAS','EUR'):
+                  R=a[pop]
+                  assert R.shape==(1094,1094) and np.isfinite(R).all() and np.max(np.abs(R-R.T))<1e-8 and np.max(np.abs(np.diag(R)-1))<1e-8
+                  for r in rows:
+                      lead=r['lead_common_subset']
+                      rec={k:r[k] for k in ('scope','dataset','gene_id','gene','lead_common_subset')}
+                      rec['ancestry']=pop;rec['status']='NO_PROFILE' if not lead else 'REFERENCE_LD_READ' if lead in ix else 'LEAD_NOT_IN_REFERENCE'
+                      rec['lead_gwas_p']=None if not lead else gw[lead][pop+'_p']
+                      for anchor in ('rs2767060','rs994544'):
+                          v=float(R[ix[lead],ix[anchor]]) if lead in ix else None
+                          rec[anchor+'_r2']=None if v is None else v*v
+                      ldrows.append(rec)
+          assert len(ldrows)==90
+          focus=[x for x in ldrows if x['scope']=='additional18' and x['lead_common_subset']=='rs11010224']
+          assert len(focus)==4 and {x['dataset'] for x in focus}=={'QTD000136','QTD000141'}
+          summaries=[]
+          for ds in sorted({r['dataset'] for r in rows}):
+              rr=[r for r in rows if r['dataset']==ds]
+              assert len(rr)==9
+              summaries.append({'dataset':ds,'cells':9,'matched_cells':sum(r['matched']>0 for r in rr),'anchor_observed':sum(r['anchor_source_p'] is not None for r in rr),'anchor_nominal_p_lt_05':sum(r['anchor_source_p'] is not None and r['anchor_source_p']<.05 for r in rr)})
+          out={'status':'INTEGRATED_DESCRIPTIVE_QTL_VERIFIED','scientific_validation':False,'formal_coloc':0,'family':192,'evaluable':158,'original_qtl_family':27,'additional_descriptive_cells':18,'combined_inventory':45,'matched_cells':21,'anchor_observed':21,'anchor_nominal_p_lt_05':1,'reference_variants':1094,'regional_gwas_denominator':1099,'source_pins':pins,'anchor_readback_sha256':sha(raw),'tissue_summary':summaries,'new_ld_rows':[x for x in ldrows if x['scope']=='additional18'],'focus':focus,'limits':['Separate original27 and additional18 descriptive scopes; combined inventory is not a new testing family.','No full cis lead assertion, GWAS/QTL cohort-matched LD, sample independence, PIP, formal coloc or causal interpretation.','Reference dosage r squared is descriptive; low LD is not conditional independence. Missing cells are not null effects.']}
+          o=Path('evidence');o.mkdir()
+          for name,rr in [('gene_tissue_inventory.tsv',rows),('lead_reference_ld.tsv',ldrows)]:
+              with (o/name).open('w',newline='') as f:
+                  w=csv.DictWriter(f,fieldnames=list(rr[0]),delimiter='\t');w.writeheader();w.writerows(rr)
+          (o/'audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-g0014-arterial-qtl-integrated
+          path: evidence/
+          if-no-files-found: error
