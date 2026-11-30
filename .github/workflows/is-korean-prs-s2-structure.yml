@@ -1,0 +1,88 @@
+name: IS Korean PRS S2 structural audit
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-korean-prs-s2-structure.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-korean-prs-s2-structure-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install pymupdf==1.25.5
+      - name: Verify exact S2 PDF and distinguish text and image content
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import hashlib,io,json,re,subprocess,zipfile
+          from pathlib import Path
+          from urllib.request import Request,urlopen
+          from urllib.parse import urlsplit
+          from html.parser import HTMLParser
+          import pymupdf
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          raw=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/15352433931/zip'],timeout=45)
+          assert len(raw)<1000000 and sha(raw)=='a84f89ffcb5c50a2071e77db535bbb9550820362732ac6b26b6d1f3fbcf53c10'
+          with zipfile.ZipFile(io.BytesIO(raw)) as z: prior=json.loads(z.read('eligibility.json'))
+          assert (prior['family'],prior['evaluable'])==(192,158)
+          assert prior['status']=='PARTIAL_SOURCE_HOLD'
+          pdf=prior['sources']['S2_pdf'];article=prior['sources']['article']
+          assert pdf['sha256']=='8c545f33ad14903cd9ccba4f75a2a3b3ce4e023ab8d408c74016d71bda312dd2'
+          out={'status':'HOLD_SOURCE','scientific_validation':False,'family':192,'evaluable':158,'prior_artifact':15352433931,'direct_las_replication':'HOLD','overlap':'UNKNOWN','checks':['prior_artifact_identity'],'pages':[]}
+          dest=Path('evidence');dest.mkdir()
+          def get(meta):
+              with urlopen(Request(meta['url'],headers={'User-Agent':'IS-public-aggregate-audit/1.0','Accept-Encoding':'identity'}),timeout=25) as f:
+                  host=urlsplit(f.geturl()).hostname or ''
+                  assert f.status==200 and urlsplit(f.geturl()).scheme=='https'
+                  assert host=='journals.plos.org' or host.endswith('.plos.org') or host.endswith('.r2.cloudflarestorage.com')
+                  b=f.read(meta['bytes']+1)
+              assert len(b)==meta['bytes'] and sha(b)==meta['sha256']
+              return b
+          try:
+              data=get(pdf)
+              assert data.startswith(b'%PDF-')
+              out['checks'].append('exact_s2_pdf_identity')
+              out['s2_sha256']=sha(data)
+              with pymupdf.open(stream=data,filetype='pdf') as doc:
+                  assert not doc.needs_pass and 0<len(doc)<=30
+                  for idx,p in enumerate(doc):
+                      txt=p.get_text()
+                      info=p.get_image_info()
+                      blocks=p.get_text('blocks')
+                      words=p.get_text('words')
+                      out['pages'].append({'page':idx+1,'width_pt':p.rect.width,'height_pt':p.rect.height,'text_chars':len(txt.strip()),'word_count':len(words),'image_count':len(info),'drawing_count':len(p.get_drawings()),'text_blocks':sum(b[6]==0 for b in blocks),'text_sha256':sha(txt.encode()),'rsid_count':len(set(re.findall(r'\brs\d+\b',txt,re.I))),'target_mentions':{rs:bool(re.search(r'\b'+rs+r'\b',txt,re.I)) for rs in ('rs2767060','rs7203740','rs2129981')}})
+                      assert p.rect.width<=1500 and p.rect.height<=1500
+                      p.get_pixmap(matrix=pymupdf.Matrix(1.5,1.5),alpha=False).save(dest/f'S2-page-{idx+1}.png')
+                  out['checks'].append('pdf_structure_and_render')
+              out['text_layer_status']='NO_EXTRACTABLE_WORDS' if sum(p['word_count'] for p in out['pages'])==0 else 'EXTRACTABLE_WORDS_PRESENT'
+          except Exception as e:out['pdf_error']={'type':type(e).__name__,'message':str(e)[:120]}
+          class Text(HTMLParser):
+              def __init__(self):super().__init__();self.parts=[]
+              def handle_data(self,s):self.parts.append(s)
+          try:
+              html=get(article);p=Text();p.feed(html.decode('utf-8',errors='replace'));txt=' '.join(' '.join(p.parts).split())
+              title=bool(re.search(r'Application of weighted polygenic risk scores according to subtypes of acute ischemic stroke',txt,re.I))
+              score=bool(re.search(r'predictabilities between 0\.794 and 0\.836',txt,re.I))
+              assert title and score
+              out['article_sha256']=sha(html)
+              out['publisher_analysis_unit']='SUBTYPE_WEIGHTED_PRS_PERFORMANCE'
+              out['checks'].append('publisher_analysis_unit')
+          except Exception as e:out['article_error']={'type':type(e).__name__,'message':str(e)[:120]}
+          if len(out['checks'])==4:out['status']='S2_STRUCTURE_AND_PRS_SCOPE_VERIFIED'
+          out['exact_target_las_statistics_verified']=False
+          out['limits']=['Rendered public aggregate PDF for manual visual review; no OCR or inferred table values.','No extractable text cannot establish absence of target variants. Publisher identifies S2 as subtype PRS performance, not a complete single-marker LAS GWAS.','No genotype access, external contact, independence certification or association test.']
+          (dest/'audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-korean-prs-s2-structure
+          path: evidence/
+          if-no-files-found: error
