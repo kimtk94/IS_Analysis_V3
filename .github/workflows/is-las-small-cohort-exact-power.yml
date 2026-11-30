@@ -1,0 +1,86 @@
+name: IS LAS small cohort exact power
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-las-small-cohort-exact-power.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  design:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-las-small-cohort-exact-power-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install scipy==1.15.3 numpy==2.2.6
+      - name: Compute exact conditional allelic-test planning sensitivity
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import csv, hashlib, io, json, math, subprocess, zipfile
+          from pathlib import Path
+          import numpy as np
+          from scipy.stats import binom, hypergeom, norm
+          from scipy.special import expit, logit
+          raw=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/15317402063/zip'],timeout=45)
+          assert len(raw)<2000000 and hashlib.sha256(raw).hexdigest()=='860c16e9a625d1b7a687bffea43730e6b5db72e58678b1bbc99ebd374a0dcb7f'
+          with zipfile.ZipFile(io.BytesIO(raw)) as z:
+              prior=json.loads(z.read('las_design.json'))
+          assert prior['status']=='PROSPECTIVE_DESIGN_SENSITIVITY_ONLY' and prior['scenario_count']==324
+          x=next(s for s in prior['scenarios'] if s['retained_fraction']==1 and s['assumed_control_eaf']==.0596)
+          assert x['hypothetical_logodds']==.3582
+          f=x['assumed_control_eaf'];beta=x['hypothetical_logodds']
+          # Fixed reported design sizes, not evidence of eligible or disjoint genotyped samples.
+          cohorts=[('Korean_PRS_scenario',72,296,'10.1371/journal.pone.0265581; reported subtype size, conditional use of shared controls'),('Taiwan_discovery',444,1727,'PMID:27025970'),('Taiwan_replication',319,1802,'PMID:27025970')]
+          # Independent binomial allele counts under HWE and additive exponential tilt.
+          # Conditional hypergeometric equal-tail test, not a probability-ordered Fisher test.
+          # Truncated supports use a certified omitted-probability upper bound.
+          def dist(n,p):
+              lo=int(binom.ppf(1e-12,n,p));hi=int(binom.isf(1e-12,n,p))
+              a=np.arange(lo,hi+1)
+              prob=binom.pmf(a,n,p)
+              tail=float(binom.cdf(lo-1,n,p)+binom.sf(hi,n,p))
+              return a,prob,tail
+          def exact(n,m,b,alpha):
+              pc=float(expit(logit(f)+b))
+              a,pa,ta=dist(2*n,pc);c,pcv,tc=dist(2*m,f)
+              X=a[:,None];T=X+c[None,:]
+              left=hypergeom.cdf(X,2*(n+m),T,2*n)
+              right=hypergeom.sf(X-1,2*(n+m),T,2*n)
+              reject=(np.minimum(left,right)<=alpha/2)
+              val=float(np.sum(pa[:,None]*pcv[None,:]*reject))
+              bound=ta+tc
+              assert 0<=val<=1+1e-12 and bound<1e-10
+              return val,bound
+          def approx(n,m,b,alpha):
+              se=math.sqrt((1/n+1/m)/(2*f*(1-f)))
+              u=abs(b)/se;z=norm.isf(alpha/2)
+              return float(norm.sf(z-u)+norm.cdf(-z-u))
+          rows=[];nulls=[]
+          for label,n,m,source in cohorts:
+              for family in (24,48):
+                  alpha=.05/family
+                  null,bound=exact(n,m,0,alpha)
+                  assert null<=alpha+bound+1e-12
+                  nulls.append({'cohort':label,'family':family,'exact_null_size':null,'alpha':alpha,'tail_bound':bound})
+                  for retain in (1,.75,.5):
+                      b=beta*retain
+                      v,err=exact(n,m,b,alpha)
+                      rows.append({'cohort':label,'cases':n,'controls':m,'source':source,'assumed_control_eaf':f,'retained_fraction':retain,'hypothetical_logOR':b,'family':family,'alpha':alpha,'expected_effect_alleles_cases':2*n*float(expit(logit(f)+b)),'expected_effect_alleles_controls':2*m*f,'exact_power_lower':v,'exact_power_upper':min(1,v+err),'normal_local_power':approx(n,m,b,alpha)})
+          assert len(rows)==18 and len(nulls)==6
+          out={'status':'EXACT_ALLELIC_PLANNING_VERIFIED','scientific_validation':False,'independent_replication':'HOLD','family':192,'evaluable':158,'prior_artifact':15317402063,'rows':rows,'null_checks':nulls,'limits':['Conditional prospective design, not observed genotype data; Korean shared controls and all reported sizes hypothetical for this SNP.','Control EAF borrowed as a planning proxy, not measured in these cohorts. HWE, unrelated participants, additive log odds, no imputation or covariates assumed. Exact equal-tail allelic test differs from logistic GWAS; normal approximation uses local-effect variance.','No winner curse estimate, cohort pooling, overlap certification, actual replication or change to discovery family.']}
+          p=Path('evidence');p.mkdir()
+          (p/'power.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          with (p/'power.tsv').open('w',newline='') as fobj:
+              w=csv.DictWriter(fobj,fieldnames=list(rows[0]),delimiter='\t');w.writeheader();w.writerows(rows)
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-las-small-cohort-exact-power
+          path: evidence/
+          if-no-files-found: error
