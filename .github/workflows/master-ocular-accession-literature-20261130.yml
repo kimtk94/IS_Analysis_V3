@@ -1,0 +1,86 @@
+name: MASTER ocular accession-linked literature recovery
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/master-ocular-accession-literature-20261130.yml']
+permissions:
+  contents: read
+jobs:
+  ocular:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import hashlib,json,os,pathlib,re,urllib.parse,urllib.request,urllib.error,time,xml.etree.ElementTree as ET
+          out=pathlib.Path('evidence');out.mkdir(exist_ok=True)
+          r={'task_id':'OCU-DESIGN-64-R1','prior_run':46363093646,'commit':os.environ['GITHUB_SHA'],'run_id':os.environ['GITHUB_RUN_ID'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap):
+              rec={'url':url,'attempts':[]};r['sources'][label]=rec
+              for i in range(2):
+                  try:
+                      with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'master-public-evidence/1.0','Accept-Encoding':'identity'}),timeout=60) as f:
+                          if urllib.parse.urlsplit(f.geturl()).hostname!='www.ebi.ac.uk':raise ValueError('redirect host')
+                          b=f.read(cap+1)
+                      if not b or len(b)>cap:raise ValueError('source cap')
+                      rec.update(bytes=len(b),sha256=hashlib.sha256(b).hexdigest());rec['attempts'].append(200);return b
+                  except urllib.error.HTTPError as e:
+                      rec['attempts'].append(e.code)
+                      if e.code not in (429,500,502,503,504) or i==1:raise
+                      time.sleep(5)
+          def search(q,label):
+              p=urllib.parse.urlencode({'query':q,'format':'json','resultType':'core','pageSize':25})
+              return json.loads(get('https://www.ebi.ac.uk/europepmc/webservices/rest/search?'+p,label,3000000))
+          def txt(e):return ' '.join(' '.join(e.itertext()).split())
+          try:
+              r['queries']=[];hits={}
+              for q in ['ACCESSION_ID:GSE236016','"GSE236016"']:
+                  d=search(q,'search_'+str(len(r['queries'])))
+                  count=d.get('hitCount')
+                  r['queries'].append({'query':q,'hits':count})
+                  if not isinstance(count,int) or count>25:raise ValueError('unbounded candidate set')
+                  for x in d.get('resultList',{}).get('result',[]):
+                      if x.get('pmcid'):hits[x['pmcid']]=x
+              r['candidates']=[]
+              if len(hits)>15:raise ValueError('candidate cap')
+              for pmc,x in sorted(hits.items()):
+                  if not re.fullmatch(r'PMC[0-9]+',pmc):raise ValueError('PMCID format')
+                  item={'pmcid':pmc,'pmid':x.get('pmid'),'title':x.get('title'),'accession_context':[],'methods':[]}
+                  r['candidates'].append(item)
+                  try:
+                      raw=get('https://www.ebi.ac.uk/europepmc/webservices/rest/'+pmc+'/fullTextXML','xml_'+pmc,20000000)
+                  except urllib.error.HTTPError as e:
+                      item['http_status']=e.code;continue
+                  root=ET.fromstring(raw)
+                  for p in root.findall('.//p'):
+                      t=txt(p)
+                      if re.search(r'(?<![A-Z0-9])GSE236016(?![0-9])',t,re.I):
+                          item['accession_context'].append({'sha256':hashlib.sha256(t.encode()).hexdigest(),'excerpt':t[:900]})
+                  if not item['accession_context']:continue
+                  for sec in root.findall('.//body//sec'):
+                      title=txt(sec.find('title')) if sec.find('title') is not None else ''
+                      if not re.search(r'method|array|expression|culture|statistic|experimental|analysis|data process',title,re.I):continue
+                      for p in sec.findall('./p'):
+                          t=txt(p)
+                          terms=sorted(set(re.findall(r'normaliz\w*|quantile|background|GenomeStudio|limma|replicat\w*|BeadChip|microarray|cell line|independent experiment\w*',t,re.I)))
+                          if terms:item['methods'].append({'section':title,'terms':terms,'sha256':hashlib.sha256(t.encode()).hexdigest(),'excerpt':t[:700]})
+                  item['methods']=item['methods'][:30]
+              r['linked_candidates']=sum(bool(x['accession_context']) for x in r['candidates'])
+              r['technical_status']='TECHNICAL_PASS_ACCESSION_BOUND_LITERATURE' if r['linked_candidates'] else 'HOLD_NO_ACCESSION_LINKED_FULLTEXT'
+              r['gate']='HOLD_ORIGINAL_STUDY_ROLE_AND_REPLICATE_INDEPENDENCE'
+              r['limits']='Accession mention alone does not establish original publication or replicate independence; no DE or replication claim.'
+          except Exception as e:
+              r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,http_status=getattr(e,'code',None),reason=str(e)[:160] if isinstance(e,ValueError) else 'source failure')
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-ocular-accession-literature
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
