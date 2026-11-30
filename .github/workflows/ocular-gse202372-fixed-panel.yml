@@ -1,0 +1,132 @@
+name: Ocular GSE202372 fixed panel comparison
+on:
+  push:
+    branches: [research/ocular-tgfb2-gse202372-20261130]
+    paths: ['.github/workflows/ocular-gse202372-fixed-panel.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Compare frozen DEX panel with published TGF beta2 effects
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import csv,gzip,hashlib,io,json,math,os,pathlib,re,statistics,subprocess,urllib.request,zipfile
+          from collections import defaultdict
+          out=pathlib.Path("evidence");out.mkdir(exist_ok=True)
+          r={"scientific_status":"HOLD_DONOR_LEVEL_REPLICATION_AND_SPECIFICITY","technical_status":"HOLD","sources":{}}
+          def need(b,msg):
+              if not b: raise ValueError(msg)
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def artifact(aid,pin,member):
+              dest=out.parent/(str(aid)+".zip")
+              subprocess.run(["curl","-fLsS","--max-time","90","--max-filesize","4000000","-H","Authorization: Bearer "+os.environ["GH_TOKEN"],"https://api.github.com/repos/"+os.environ["GITHUB_REPOSITORY"]+"/actions/artifacts/"+str(aid)+"/zip","-o",str(dest)],check=True)
+              raw=dest.read_bytes();need(sha(raw)==pin,"archive SHA mismatch")
+              r["sources"][str(aid)]=sha(raw)
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  hits=[n for n in z.namelist() if n.rsplit("/",1)[-1]==member]
+                  need(len(hits)==1,"artifact member contract")
+                  return z.read(hits[0])
+          def norm(x):return re.sub("[^a-z0-9]","",x.lower())
+          def ranks(xs):
+              res=[0.0]*len(xs);ids=sorted(range(len(xs)),key=xs.__getitem__);i=0
+              while i<len(ids):
+                  j=i+1
+                  while j<len(ids) and xs[ids[i]]==xs[ids[j]]:j+=1
+                  for k in ids[i:j]:res[k]=(i+j+1)/2
+                  i=j
+              return res
+          def rho(a,b):
+              if len(a)<2:return None
+              x,y=ranks(a),ranks(b);mx,my=statistics.mean(x),statistics.mean(y)
+              den=math.sqrt(sum((v-mx)**2 for v in x)*sum((v-my)**2 for v in y))
+              return sum((u-mx)*(v-my) for u,v in zip(x,y))/den if den else None
+          try:
+              p=artifact(14912728421,"5ad39d6fb293130492e66c713ff7d155d03d752f31cac84c98f78c42671bd606","strong_241.tsv")
+              records=list(csv.DictReader(io.StringIO(p.decode()),delimiter="\t"))
+              panel={x["donor_symbol"]:float(x["donor_log2fc"]) for x in records}
+              need(len(records)==len(panel)==241 and all(math.isfinite(x) and x!=0 for x in panel.values()),"fixed panel")
+              e=json.loads(artifact(15328020993,"57339193348babe4f55286b8f7d6e8585089548cab9f191778bae853d5f6b2d6","result.json"))
+              ecm=set(e["ecm_panel"]["both_aligned_symbols"])|set(e["ecm_panel"]["both_opposite_symbols"])
+              need(len(ecm)==16 and ecm<=set(panel),"ECM contract")
+              url="https://ftp.ncbi.nlm.nih.gov/geo/series/GSE202nnn/GSE202372/suppl/GSE202372_Differentially_Expressed_Gene_list.txt.gz"
+              with urllib.request.urlopen(url,timeout=45) as f:raw=f.read(2_000_001)
+              need(len(raw)<=2_000_000 and sha(raw)=="bb5a82141ded8b3efb4ecac23f000a79f99303f7e2fd3b2660f3db607ba1f1b1","GEO digest mismatch")
+              r["sources"]["GSE202372"]=sha(raw)
+              with gzip.GzipFile(fileobj=io.BytesIO(raw)) as g:plain=g.read(10_000_001)
+              need(len(plain)<=10_000_000,"decompression cap")
+              rows=list(csv.reader(io.StringIO(plain.decode("utf-8-sig")),delimiter="\t"))
+              rows=[x for x in rows if any(y.strip() for y in x)]
+              r["schema_preview"]=rows[:4]
+              need(len(rows)==8639 and all(len(x)==5 for x in rows),"source shape")
+              need(rows[0][0]=="Paired DE CK-Control_VS_TK-Treated_1","contrast label")
+              aliases={"symbol":{"geneid","genesymbol","symbol","gene","genename"},"effect":{"logfc","log2fc","log2foldchange","logfoldchange"},"p":{"pvalue","pval","p"},"fdr":{"fdr","padj","adjustedpvalue","adjpvalue","qvalue"}}
+              hdr=[norm(x) for x in rows[1]]
+              indices={}
+              for k,v in aliases.items():
+                  hits=[i for i,x in enumerate(hdr) if x in v]
+                  if k=="symbol" and len(hits)>1:
+                      explicit=[i for i in hits if hdr[i] in {"genesymbol","symbol","geneid"}]
+                      if len(explicit)==1:hits=explicit
+                  need(len(hits)==1,"ambiguous column "+k)
+                  indices[k]=hits[0]
+              r["columns"]=indices
+              groups=defaultdict(list);invalid=0
+              for row in rows[2:]:
+                  try:
+                      gene=row[indices["symbol"]].strip()
+                      fc,pv,fdr=(float(row[indices[k]]) for k in ("effect","p","fdr"))
+                      need(gene and all(map(math.isfinite,(fc,pv,fdr))) and 0<=pv<=1 and 0<=fdr<=1,"invalid")
+                      groups[gene].append((fc,pv,fdr))
+                  except (ValueError,IndexError):invalid+=1
+              r["invalid_rows"]=invalid
+              r["source_data_rows"]=len(rows)-2
+              r["unique_symbols"]=sum(len(v)==1 for v in groups.values())
+              r["duplicate_symbols"]=sum(len(v)>1 for v in groups.values())
+              anchors={"EDN1":1,"CDKN2B":1,"OSR2":-1}
+              r["direction_anchors"]={}
+              for gene,sign in anchors.items():
+                  need(len(groups[gene])==1,"anchor missing or ambiguous "+gene)
+                  val=groups[gene][0][0]
+                  r["direction_anchors"][gene]=val
+                  need(val*sign>0,"published direction inconsistent "+gene)
+              r["direction_source"]="https://www.nature.com/articles/s41598-022-13573-8"
+              summary={}
+              results=[]
+              for gene in sorted(panel):
+                  rec={"gene":gene,"dex_log2fc":panel[gene],"ecm":gene in ecm}
+                  vals=groups.get(gene,[])
+                  if len(vals)==1:
+                      fc,pv,fdr=vals[0]
+                      rec.update(status="MAPPED",tgfb2_logfc=fc,p=pv,fdr=fdr,direction="aligned" if fc*panel[gene]>0 else "opposite" if fc*panel[gene]<0 else "tie")
+                  else:rec["status"]="AMBIGUOUS" if vals else "NOT_IN_PUBLISHED_LIST"
+                  results.append(rec)
+              for label,universe in [("all241",set(panel)),("ECM16",ecm),("other225",set(panel)-ecm)]:
+                  z=[x for x in results if x["gene"] in universe]
+                  m=[x for x in z if x["status"]=="MAPPED"]
+                  summary[label]={"fixed_n":len(z),"mapped":len(m),"not_listed":sum(x["status"]=="NOT_IN_PUBLISHED_LIST" for x in z),"ambiguous":sum(x["status"]=="AMBIGUOUS" for x in z),"aligned":sum(x["direction"]=="aligned" for x in m),"opposite":sum(x["direction"]=="opposite" for x in m),"ties":sum(x["direction"]=="tie" for x in m),"published_fdr_lt_005":sum(x["fdr"]<.05 for x in m),"aligned_fdr_lt_005":sum(x["direction"]=="aligned" and x["fdr"]<.05 for x in m),"spearman_descriptive":rho([x["dex_log2fc"] for x in m],[x["tgfb2_logfc"] for x in m]),"median_abs_tgfb2":statistics.median([abs(x["tgfb2_logfc"]) for x in m]) if m else None}
+              r["panels"]=summary
+              (out/"fixed_panel.json").write_text(json.dumps(results,indent=2)+"\n")
+              r["technical_status"]="TECHNICAL_PASS_PUBLISHED_LIST_DIRECTION_COMPARISON"
+              r["limits"]="Published selected DEG list, not full tested universe or donor counts. Exact symbols only; missing is not zero. FDR is original publisher statistic, no new inference, no enrichment p-value, no clinical effect or perturbation specificity. Different conditions and studies."
+          except Exception as exc:r["error"]=str(exc);raise
+          finally:
+              (out/"summary.json").write_text(json.dumps(r,indent=2)+"\n")
+              print(json.dumps(r,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ocular-gse202372-fixed-panel
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
