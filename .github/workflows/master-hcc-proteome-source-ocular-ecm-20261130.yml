@@ -1,0 +1,294 @@
+name: MASTER TGF beta ECM magnitude and HCC protein source discovery
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/master-hcc-proteome-source-ocular-ecm-20261130.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  analysis:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        track: [ocular]
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install openpyxl==3.1.5 scipy==1.15.3
+      - name: Evaluate fixed candidates without inferring donor or patient identity
+        env:
+          TRACK: ${{ matrix.track }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import os, json, hashlib, urllib.request, urllib.error, re, io, zipfile, collections, math, csv, gzip, subprocess, statistics
+          from pathlib import Path
+          import openpyxl
+          from scipy.stats import spearmanr
+          track=os.environ['TRACK']
+          out={'task_id':{'hcc':'HCC-NOVELTY-13','ocular':'OCU-TGFB2-06'}[track],'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'sources':{},'scientific_status':'HOLD'}
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def require(v,msg):
+              if not v:raise ValueError(msg)
+          def get(url,label,pin=None,cap=20000000):
+              rec={'url':url};out['sources'][label]=rec
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'MASTER-research/1.0'}),timeout=75) as res:
+                      raw=res.read(cap+1);rec['http_status']=res.status
+              except urllib.error.HTTPError as e:
+                  rec['http_status']=e.code;raise
+              require(0<len(raw)<=cap,'source size')
+              rec.update(bytes=len(raw),sha256=sha(raw))
+              if pin:require(sha(raw)==pin,'source checksum mismatch')
+              return raw
+          def artifact(aid,pin,member):
+              dest=Path(str(aid)+'.zip')
+              subprocess.run(['curl','-fLsS','--max-time','90','--max-filesize','4000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/'+str(aid)+'/zip','-o',str(dest)],check=True)
+              raw=dest.read_bytes()
+              require(sha(raw)==pin,'artifact digest mismatch')
+              out['sources'][str(aid)]={'artifact_id':aid,'sha256':sha(raw)}
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  hits=[i for i in z.infolist() if Path(i.filename).name==member and i.file_size<4000000]
+                  require(len(hits)==1,'unique artifact member')
+                  return z.read(hits[0])
+          def gz(raw):
+              with gzip.GzipFile(fileobj=io.BytesIO(raw)) as f:b=f.read(100000001)
+              require(len(b)<=100000000,'expanded source cap')
+              return b.decode('utf-8-sig')
+          try:
+              base='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE236nnn/GSE236302/'
+              matrix=get(base+'matrix/GSE236302_series_matrix.txt.gz','geo_matrix','dc2be3a1c3ab0942e1e5235135bda1ad0d62d95cb07d552b9f4791b4f58de534',cap=4000000)
+              counts=get(base+'suppl/GSE236302_raw_counts.csv.gz','counts','dd990fd8431d28d13e555e209985ec3313f84faa8e82646a70e3fa4c9f1a1f28',cap=15000000)
+              meta=get(base+'suppl/GSE236302_sample_metadata.csv.gz','sample_metadata','9a03030c4092174b725b4d28d144af3bd90ce3fc373e435994bd7f5c79919500',cap=1000000)
+              h=collections.defaultdict(list)
+              for line in gz(matrix).splitlines():
+                  if line.startswith('!'):
+                      row=next(csv.reader([line],delimiter='\t'));h[row[0]].append(row[1:])
+              require(h['!Series_geo_accession']==[['GSE236302']],'GEO accession')
+              gsm=h['!Sample_geo_accession'][0];titles=h['!Sample_title'][0]
+              require(len(gsm)==len(set(gsm))==len(titles)==15,'15 fixed samples')
+              labels={}
+              for t,g in zip(titles,gsm):
+                  m=re.fullmatch(r'HTMEx (control|TGF-treated) sample (\d+)',t)
+                  require(m is not None,'explicit GEO title treatment contract')
+                  labels[g]=('control' if m[1]=='control' else 'tgfb2',int(m[2]))
+              require(collections.Counter(x[0] for x in labels.values())=={'control':8,'tgfb2':7},'fixed group counts')
+              mrows=list(csv.reader(io.StringIO(gz(meta)),delimiter=';'))
+              cr=csv.reader(io.StringIO(gz(counts)),delimiter=';');head=next(cr)
+              out['source_contract']={'geo_group_counts':dict(collections.Counter(x[0] for x in labels.values())),'metadata_header':mrows[0],'metadata_rows':len(mrows)-1,'count_header':head,'metadata_row_widths':sorted(set(map(len,mrows))),'explicit_characteristic_keys':sorted({x.split(':',1)[0].strip() for v in h['!Sample_characteristics_ch1'] for x in v if ':' in x})}
+              require(len(mrows)==16 and len(head)>=16,'source shape')
+              require(mrows[0]==['sample_id','condition','replicate'],'exact metadata header')
+              samples=set(head[1:])
+              # Only explicit table identity and treatment labels; never pair using title numbers.
+              idx=None;groupcol=None;groups={}
+              for i in range(len(mrows[0])):
+                  if len({r[i] for r in mrows[1:]})==15 and {r[i] for r in mrows[1:]}==samples:
+                      require(idx is None,'ambiguous sample identifier column');idx=i
+              if idx is not None:
+                  for i in [1]:
+                      def arm(s):
+                          x=re.sub(r'[^a-z0-9]','',s.lower())
+                          if x in ('control','ctrl','untreated','ct','ctl','vehicle'):return 'control'
+                          if x in ('tgf','tgfb','tgfb2','tgf2','treated','tgftreated','tgfb2treated'):return 'tgfb2'
+                          return None
+                      trial={r[idx]:arm(r[i]) for r in mrows[1:]}
+                      if collections.Counter(trial.values())=={'control':8,'tgfb2':7}:
+                          require(groupcol is None,'ambiguous treatment fields');groupcol=i;groups=trial
+              if set(head[1:])==set(gsm):
+                  explicit={g:a for g,(a,n) in labels.items()}
+                  if groups:require(groups==explicit,'metadata/GEO treatment disagreement')
+                  groups=explicit
+              out['source_contract']['count_metadata_exact_id_bijection']=idx is not None
+              out['source_contract']['explicit_group_column']=groupcol
+              out['source_contract']['groups_resolved']=bool(groups)
+              panel_raw=artifact(14912728421,'5ad39d6fb293130492e66c713ff7d155d03d752f31cac84c98f78c42671bd606','strong_241.tsv')
+              panel={r['donor_symbol']:float(r['donor_log2fc']) for r in csv.DictReader(io.StringIO(panel_raw.decode()),delimiter='\t')}
+              require(len(panel)==241,'panel size')
+              e=json.loads(artifact(15328020993,'57339193348babe4f55286b8f7d6e8585089548cab9f191778bae853d5f6b2d6','result.json'))
+              ecm=set(e['ecm_panel']['both_aligned_symbols'])|set(e['ecm_panel']['both_opposite_symbols'])
+              require(len(ecm)==16 and ecm<=set(panel),'ECM contract')
+              out['prior_run']=46377563933
+              # Official HGNC approved-symbol lookup. Current cross-reference is not a claim of source annotation release identity.
+              hgnc=get('https://storage.googleapis.com/public-download-files/hgnc/tsv/tsv/hgnc_complete_set.txt','hgnc_approved_crosswalk',pin='46b83736ec351f15e22331575dce2f08416c5233765b26a08c65e6b42e56b651',cap=70000000)
+              reader=csv.DictReader(io.StringIO(hgnc.decode('utf-8-sig')),delimiter='\t')
+              require({'symbol','status','ensembl_gene_id','entrez_id'}<=set(reader.fieldnames or []),'HGNC fields')
+              maps=collections.defaultdict(set)
+              for rr in reader:
+                  if rr['status']!='Approved' or rr['symbol'] not in panel:continue
+                  for field in ('ensembl_gene_id','entrez_id'):
+                      for ident in rr[field].split('|'):
+                          if ident:maps[ident].add(rr['symbol'])
+              out['official_panel_crosswalk_symbols']=len(set.union(set(),*maps.values()))
+              out['source_processing_annotations']=sorted(set(v[:350] for line in h.get('!Sample_data_processing',[]) for v in line))[:15]
+              # Original release gene records only, retain exact approved HGNC cross-reference agreement.
+              gtf=get('https://ftp.ensembl.org/pub/release-106/gtf/homo_sapiens/Homo_sapiens.GRCh38.106.gtf.gz','ensembl_v106',cap=120000000)
+              original=collections.defaultdict(set)
+              all_original=set()
+              with gzip.GzipFile(fileobj=io.BytesIO(gtf)) as f:
+                  expanded=0
+                  for rawline in f:
+                      expanded+=len(rawline)
+                      require(expanded<2000000000,'GTF expanded cap')
+                      if rawline.startswith(b'#'):continue
+                      fields=rawline.decode().rstrip('\n').split('\t')
+                      if len(fields)!=9 or fields[2]!='gene':continue
+                      attrs=dict(re.findall(r'(\w+) "([^"]*)"',fields[8]))
+                      ident=attrs.get('gene_id')
+                      if not ident:continue
+                      all_original.add(ident)
+                      if attrs.get('gene_name') in panel:original[ident].add(attrs['gene_name'])
+              require(len(all_original)>50000,'original release gene denominator')
+              out['v106_gene_ids']=len(all_original)
+              out['v106_panel_symbol_count']=len(set.union(set(),*original.values()))
+              out['hgnc_v106_concordant_symbols']=len({g for k,v in original.items() if len(v)==1 and v==maps.get(k,set()) for g in v})
+              id_types=collections.Counter()
+              count_ids=set()
+              mapped_ids=collections.defaultdict(set)
+              rows=collections.defaultdict(list);library=[0]*15;row_count=0;bad=0
+              require(len(head)==16 and len(samples)==15,'fixed count columns')
+              for r in cr:
+                  if not r:continue
+                  row_count+=1
+                  require(len(r)==16,'count row width')
+                  try:
+                      vals=[float(v) for v in r[1:]]
+                      require(all(math.isfinite(v) and v>=0 and v.is_integer() for v in vals),'noninteger count')
+                  except (ValueError,TypeError):bad+=1;continue
+                  library=[x+y for x,y in zip(library,vals)]
+                  ident=r[0].strip()
+                  if re.fullmatch(r'ENSG[0-9]+(?:\.[0-9]+)?',ident):
+                      kind='ensembl';stable=ident.split('.')[0]
+                  elif re.fullmatch(r'[0-9]+',ident):
+                      kind='entrez_candidate';stable=ident
+                  else:
+                      kind='other';stable=ident
+                  id_types[kind]+=1
+                  count_ids.add(stable)
+                  if kind=='ensembl' or (kind=='entrez_candidate' and any(re.search(r'Entrez|NCBI Gene',v,re.I) for line in h.get('!Sample_data_processing',[]) for v in line)):
+                      symbols=original.get(stable,set())
+                      if symbols!=maps.get(stable,set()):continue
+                      if len(symbols)==1:
+                          gene=next(iter(symbols));rows[gene].append(vals);mapped_ids[gene].add(stable)
+                  elif ident in panel:
+                      rows[ident].append(vals);mapped_ids[ident].add(ident)
+              require(row_count==61552 and bad==0 and groups,'pinned count and group contract')
+              out['id_types']=dict(id_types)
+              out['count_ids_in_v106']=len(count_ids&all_original)
+              out['count_rows']=row_count;out['invalid_count_rows']=bad;out['mapped_panel_symbols']=len(rows)
+              out['ambiguous_or_duplicate_panel_symbols']=sum(len(v)!=1 for v in rows.values())
+              out['unique_panel_symbol_matches']=sum(len(v)==1 for v in rows.values())
+              out['technical_status']='HOLD_GENE_ID_MAPPING'
+              out['gate']='HOLD_EXPLICIT_SAMPLE_OR_GENE_ID_MAPPING'
+              if groups and not bad and all(v>0 for v in library) and rows:
+                  # Descriptive group mean logCPM, fixed pseudocount 1 CPM, not a donor-paired test.
+                  effects={}
+                  for gene,vals in rows.items():
+                      if len(vals)!=1:continue
+                      x=[math.log2(v/l*1e6+1) for v,l in zip(vals[0],library)]
+                      effects[gene]=statistics.mean(x[i] for i,k in enumerate(head[1:]) if groups[k]=='tgfb2')-statistics.mean(x[i] for i,k in enumerate(head[1:]) if groups[k]=='control')
+                  out['panel_descriptive']={}
+                  for label,universe in [('all241',set(panel)),('ECM16',ecm),('other225',set(panel)-ecm)]:
+                      mapped=sorted(universe&set(effects))
+                      a=[panel[g] for g in mapped];b=[effects[g] for g in mapped]
+                      rho=float(spearmanr(a,b).statistic) if len(mapped)>2 and len(set(a))>1 and len(set(b))>1 else None
+                      out['panel_descriptive'][label]={'mapped':len(mapped),'aligned':sum(x*y>0 for x,y in zip(a,b)),'opposite':sum(x*y<0 for x,y in zip(a,b)),'ties':sum(x*y==0 for x,y in zip(a,b)),'spearman_rho':rho if rho is None or math.isfinite(rho) else None}
+                  # All fixed mapped genes, not a post hoc selected significant subset.
+                  out['ecm_specificity']={}
+                  for pc in (0.1,1,10):
+                      e2={}
+                      for g in effects:
+                          v=[math.log2(x/l*1e6+pc) for x,l in zip(rows[g][0],library)]
+                          e2[g]=statistics.mean(v[i] for i,k in enumerate(head[1:]) if groups[k]=='tgfb2')-statistics.mean(v[i] for i,k in enumerate(head[1:]) if groups[k]=='control')
+                      contrasts={}
+                      for label,universe in [('ECM16',ecm),('other225',set(panel)-ecm)]:
+                          mapped=sorted(universe&set(e2))
+                          a=[panel[g] for g in mapped];b=[e2[g] for g in mapped]
+                          contrasts[label]={'mapped':len(mapped),'aligned':sum(x*y>0 for x,y in zip(a,b)),'opposite':sum(x*y<0 for x,y in zip(a,b)),'median_abs_tgfb2':statistics.median(map(abs,b)),'median_signed_tgfb2':statistics.median(b),'median_abs_dex':statistics.median(map(abs,a)),'spearman_rho':float(spearmanr(a,b).statistic)}
+                      require(contrasts['ECM16']['mapped']==16 and contrasts['other225']['mapped']==223,'fixed mapped denominator')
+                      contrasts['ecm_minus_other_abs_effect_median']=contrasts['ECM16']['median_abs_tgfb2']-contrasts['other225']['median_abs_tgfb2']
+                      contrasts['ecm_minus_other_aligned_fraction']=contrasts['ECM16']['aligned']/16-contrasts['other225']['aligned']/223
+                      out['ecm_specificity'][str(pc)]=contrasts
+                  out['technical_status']='TECHNICAL_PASS_FIXED_ECM_MAGNITUDE_SENSITIVITY'
+                  out['gate']='HOLD_DONOR_INDEPENDENCE_AND_PERTURBATION_SPECIFICITY'
+              out['limits']='TGF-beta2 explant is a distinct perturbation, not DEX replication. Fixed ECM16 versus remaining 223 mapped genes at 0.1/1/10 CPM pseudocounts, descriptive magnitude and concordance only. Gene sets differ in baseline expression and correlation; no competitive enrichment or perturbation specificity inference. No donor matching, gene-ID guessing or changed panel.'
+          except Exception as exc:
+              out['technical_status']='HOLD_SOURCE_OR_CONTRACT';out['error_type']=type(exc).__name__;out['reason']=str(exc)[:180] if isinstance(exc,ValueError) else 'source or parser failure'
+          Path('evidence').mkdir(exist_ok=True)
+          Path('evidence/result.json').write_text(json.dumps(out,indent=2,allow_nan=False,default=str))
+          print(json.dumps(out,indent=2,allow_nan=False,default=str))
+          if not out['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-ocular-tgfb2-ecm-magnitude
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
+
+  hcc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import json,urllib.parse,urllib.request,hashlib,os,pathlib,re,collections
+          p=pathlib.Path('evidence');p.mkdir()
+          r={'task_id':'HCC-NOVELTY-18','run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':[]}
+          # Bounded protein-only cohort search, distinct from prior phosphoproteomics query.
+          q='(TITLE_ABS:"hepatocellular carcinoma") AND (TITLE_ABS:proteomics OR TITLE_ABS:proteome) AND (TITLE_ABS:paired OR TITLE_ABS:"adjacent" OR TITLE_ABS:"non-tumor") AND OPEN_ACCESS:Y AND FIRST_PDATE:[2015-01-01 TO 2026-11-30]'
+          def get(url,cap):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'MASTER-public-research/1.0'}),timeout=45) as f:b=f.read(cap+1)
+              if not 0<len(b)<=cap:raise ValueError('source cap')
+              r['sources'].append({'url':url,'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()});return b
+          try:
+              cursor='*';seen={};total=None;exhausted=False
+              for page in range(4):
+                  u='https://www.ebi.ac.uk/europepmc/webservices/rest/search?'+urllib.parse.urlencode({'query':q,'format':'json','resultType':'core','pageSize':100,'cursorMark':cursor})
+                  j=json.loads(get(u,10000000));n=int(j['hitCount'])
+                  if total is None:total=n
+                  if n!=total:raise ValueError('changing result count')
+                  rows=j['resultList']['result']
+                  if not isinstance(rows,list):raise ValueError('result schema')
+                  for x in rows:
+                      key=(x.get('source'),x.get('id'))
+                      if not all(key) or key in seen:raise ValueError('duplicate result identity')
+                      seen[key]=x
+                  if len(seen)==total:exhausted=True;break
+                  nxt=j.get('nextCursorMark')
+                  if not nxt or nxt==cursor:raise ValueError('incomplete pagination')
+                  cursor=nxt
+              r['search']={'query':q,'hit_count':total,'scanned':len(seen),'exhausted':exhausted}
+              known={'PMC10783603','PMC13705115','10.1038/s41467-022-29960-8','10.1016/j.xcrm.2023.101315','10.3390/ijms27208977','31585088'}
+              candidates=[]
+              for x in seen.values():
+                  if known&{str(x.get(k,'')) for k in ('pmcid','doi','pmid','id')}:continue
+                  title=x.get('title','');abstract=x.get('abstractText','') or ''
+                  text=title+' '+abstract
+                  if not re.search(r'proteom|mass spectrom',text,re.I) or not re.search(r'tumou?r|carcinoma',text,re.I):continue
+                  if not re.search(r'paired|adjacent|non[- ]tumou?r|non[- ]cancer',text,re.I):continue
+                  if re.search(r'\breview\b',title,re.I) or 'review' in [str(v).lower() for v in x.get('pubTypeList',{}).get('pubType',[])]:continue
+                  ids=sorted(set(re.findall(r'\b(?:PXD\d{6}|PDC\d{6}|IPX\d{9}|OEP\d{6})\b',text)))
+                  candidates.append({'title':title,'pmid':x.get('pmid'),'pmcid':x.get('pmcid'),'doi':x.get('doi'),'year':x.get('pubYear'),'abstract_accessions':ids,'sqle_mentioned':bool(re.search(r'\bSQLE\b|squalene epoxidase',text,re.I)),'acaca_mentioned':bool(re.search(r'\bACACA\b|acetyl.CoA carboxylase',text,re.I))})
+              r['candidate_count']=len(candidates);r['candidates']=candidates
+              r['technical_status']='TECHNICAL_PASS_BOUNDED_PROTEOME_DISCOVERY' if exhausted else 'HOLD_INCOMPLETE_DISCOVERY'
+              r['gate']='HOLD_ACTUAL_MATRIX_PAIRING_AND_INDEPENDENCE'
+              r['limits']='Literature discovery only, not a verified new cohort. Explicit known identities excluded but overlap with other prior cohorts not exhaustively ruled out; no fulltext or matrix access assumed, no candidate substitution, no novelty or replication certification.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',reason=str(e)[:160])
+          (p/'result.json').write_text(json.dumps(r,indent=2));print(json.dumps({**r,'candidates':r.get('candidates',[])[:12]},indent=2))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-hcc-proteome-source-discovery
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
