@@ -1,0 +1,87 @@
+name: IS G0014 GTEx significant release audit
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-g0014-gtex-release-significant.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-g0014-gtex-release-significant-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Query exact anchor across public GTEx significant eQTL releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import hashlib,io,json,math,re,subprocess,zipfile,csv
+          from urllib.request import Request,urlopen
+          from urllib.parse import urlencode,urlsplit
+          from pathlib import Path
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          raw=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/15344843146/zip'],timeout=40)
+          assert sha(raw)=='0374aef48357a610987d1789576c1a869552b20d1664f5f435c43169c2d54c1f'
+          with zipfile.ZipFile(io.BytesIO(raw)) as z: prior=json.loads(z.read('audit.json'))
+          assert prior['status']=='CROSS_TISSUE_DESCRIPTIVE_QTL_EVIDENCE' and prior['fixed_discovery_family']==192 and prior['anchor_qtl_family']==27 and prior['formal_coloc']==0
+          assert (prior['anchor_observed'],prior['anchor_nominal_p_lt_0_05'],prior['anchor_adjusted_p_lt_0_05'],prior['pfc_filtered_overlap_rows'],prior['pfc_high_ld_rows'])==(14,1,0,289,0)
+          genes={r['gene_id']:r['historical_gene_label'] for r in prior['rows']}
+          assert len(genes)==9
+          target='chr10_35833363_C_T_b38'
+          control='chr1_153209640_C_A_b38'
+          out={'status':'HOLD_SOURCE','scientific_validation':False,'family':192,'evaluable':158,'prior_artifact':15344843146,'formal_coloc':0,'fixed_gene_count':9,'queries':[],'rows':[]}
+          def query(variant,release):
+              rows=[];pages=[]
+              for page in range(5):
+                  url='https://gtexportal.org/api/v2/association/singleTissueEqtl?'+urlencode({'variantId':variant,'datasetId':release,'page':page,'itemsPerPage':250})
+                  with urlopen(Request(url,headers={'User-Agent':'IS-public-GTEx-audit/1.0','Accept':'application/json','Accept-Encoding':'identity'}),timeout=25) as f:
+                      assert f.status==200 and urlsplit(f.geturl()).scheme=='https' and urlsplit(f.geturl()).hostname=='gtexportal.org'
+                      b=f.read(2000001)
+                  assert 0<len(b)<=2000000
+                  d=json.loads(b);rr=d['data'];pg=d['paging_info']
+                  assert isinstance(rr,list) and len(rr)<=250 and isinstance(pg,dict)
+                  total=int(pg['totalNumberOfItems']);assert 0<=total<=1250
+                  pages.append({'page':page,'sha256':sha(b),'bytes':len(b),'count':len(rr),'total':total})
+                  assert total==pages[0]['total']
+                  for x in rr:
+                      assert x['variantId']==variant and x['datasetId']==release
+                      assert x['tissueSiteDetailId'] and re.fullmatch(r'ENSG[0-9]+(?:\.[0-9]+)?',x['gencodeId'])
+                      p=float(x['pValue']);nes=float(x['nes'])
+                      assert math.isfinite(nes) and math.isfinite(p) and 0<=p<=1
+                      gid=x['gencodeId'].split('.')[0]
+                      rows.append({'release':release,'variant_id':variant,'gencode_id':x['gencodeId'],'gene_id':gid,'gene_label':genes.get(gid,x.get('geneSymbol')),'fixed_gene':gid in genes,'tissue':x['tissueSiteDetailId'],'source_p':p,'source_nes':nes})
+                  if len(rows)==total:break
+                  assert len(rr)>0 and len(rows)<total
+              assert len(rows)==total and len({(x['gencode_id'],x['tissue']) for x in rows})==total
+              return rows,pages
+          for release in ('gtex_v8','gtex_v10'):
+              for label,variant in [('positive_control',control),('anchor',target)]:
+                  q={'release':release,'role':label,'variant_id':variant,'status':'HOLD_SOURCE'}
+                  try:
+                      rows,pages=query(variant,release)
+                      q.update(status='PUBLIC_SIGNIFICANT_LIST_VERIFIED',total=len(rows),pages=pages,fixed_gene_rows=sum(x['fixed_gene'] for x in rows))
+                      if label=='positive_control':
+                          assert rows,'documented example did not return a positive record'
+                          q['control_positive']=True
+                      else:out['rows'].extend(rows)
+                  except Exception as e:q.update(status='HOLD_SOURCE',error_type=type(e).__name__,error=str(e)[:200])
+                  out['queries'].append(q)
+          eligible=[q['release'] for q in out['queries'] if q['role']=='positive_control' and q.get('control_positive') and q['status']=='PUBLIC_SIGNIFICANT_LIST_VERIFIED']
+          out['qualified_releases']=[q['release'] for q in out['queries'] if q['role']=='anchor' and q['status']=='PUBLIC_SIGNIFICANT_LIST_VERIFIED' and q['release'] in eligible]
+          if len(out['qualified_releases'])==2:out['status']='PUBLIC_SIGNIFICANT_RELEASE_INVENTORY_VERIFIED'
+          elif out['qualified_releases']:out['status']='PARTIAL_RELEASE_INVENTORY'
+          out['fixed_gene_inventory']=[{'gene_id':g,'historical_gene_label':name,'release':release,'status':'RECORD_PRESENT' if any(x['gene_id']==g and x['release']==release for x in out['rows']) else ('NO_SIGNIFICANT_RECORD_RETURNED' if release in out['qualified_releases'] else 'UNKNOWN_SOURCE'),'count':sum(x['gene_id']==g and x['release']==release for x in out['rows']) if release in out['qualified_releases'] else None} for release in ('gtex_v8','gtex_v10') for g,name in genes.items()]
+          out['limits']=['Significant-only API, not full nominal cis or a new QTL test. No returned row is not a null effect.','GTEx releases may overlap; no independent cohort or EAS-specific effect claimed. NES is source-reported, no cross-release effect comparison or pooling.','All nine fixed genes retained; nonfixed genes are inventory only, not promoted. No colocalization, causal inference, or new discovery family.']
+          p=Path('evidence');p.mkdir()
+          (p/'audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          with (p/'fixed_gene_inventory.tsv').open('w',newline='') as f:
+              w=csv.DictWriter(f,fieldnames=list(out['fixed_gene_inventory'][0]),delimiter='\t');w.writeheader();w.writerows(out['fixed_gene_inventory'])
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-g0014-gtex-release-significant
+          path: evidence/
+          if-no-files-found: error
