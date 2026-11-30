@@ -1,0 +1,85 @@
+name: IS NHA000172 public release qualification
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/is-nha000172-public-release.yml'
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - name: Audit exact public accession and linked file documentation
+        run: |
+          python - <<'PY'
+          import hashlib,json,re,urllib.request,urllib.error
+          from urllib.parse import urljoin,urlparse
+          from html.parser import HTMLParser
+          from pathlib import Path
+          source="https://humandbs-production.ddbj.nig.ac.jp/en/dataset/NHA000172"
+          result={"status":"NHA000172_METADATA_ONLY","scientific_validation":False,
+                  "prior_pr":639,"prior_run":46328318018,"prior_artifact":15336856730,
+                  "EGEAD1054":"HOLD_NO_ARCHIVE_PATH","fixed192_unchanged":True,
+                  "fixed_region_GRCh38":"10:35333363-36333363","full_nominal":"HOLD","formal_coloc":"HOLD"}
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):
+                  return None
+          class Inventory(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.parts=[]
+                  self.links=[]
+                  self.anchor=None
+                  self.skip=0
+              def handle_starttag(self,t,a):
+                  if t in ("script","style"):self.skip+=1
+                  if self.skip:return
+                  if t=="a":self.anchor=[dict(a).get("href",""),[]]
+              def handle_data(self,d):
+                  if self.skip:return
+                  if d.strip():self.parts.append(d.strip())
+                  if self.anchor is not None:self.anchor[1].append(d)
+              def handle_endtag(self,t):
+                  if t in ("script","style"):self.skip=max(0,self.skip-1)
+                  if self.skip:return
+                  if t=="a" and self.anchor is not None:
+                      self.links.append((self.anchor[0]," ".join(" ".join(self.anchor[1]).split())))
+                      self.anchor=None
+          opener=urllib.request.build_opener(NoRedirect)
+          try:
+              req=urllib.request.Request(source,headers={"User-Agent":"IS-public-source-audit/1.0"})
+              with opener.open(req,timeout=20) as r:
+                  raw=r.read(2000001)
+                  result.update(http_status=r.status,bytes_read=len(raw),content_type=r.headers.get("Content-Type"))
+              if len(raw)>2000000:raise ValueError("metadata byte cap exceeded")
+              result["sha256"]=hashlib.sha256(raw).hexdigest()
+              p=Inventory()
+              p.feed(raw.decode("utf-8",errors="strict"))
+              t=" ".join(" ".join(p.parts).split())
+              patterns={"access":r"Unrestricted-access","eqtl":r"\beQTL\b","sqtl":r"\bsQTL\b","nominal":r"\bnominal\b","significant":r"\bsignificant\b","all_pairs":r"all.{0,20}(?:pairs|variants|SNPs)","build37":r"GRCh37|hg19","build38":r"GRCh38|hg38","tensorqtl":r"tensorQTL","qtltools":r"QTLtools","fastqtl":r"FastQTL"}
+              result["checks"]={k:bool(re.search(v,t,re.I)) for k,v in patterns.items()}
+              result["subject_count_context"]=[m.group(0) for m in re.finditer(r"(?i)subject count\s*[\d,]+\s*(?:\(\s*individual\s*\))?",t)][:5]
+              result["method_context"]=[v[:250] for v in p.parts if 0<len(v)<=250 and re.search(r"nominal|significant|summary statistics|genome build|GRCh3[78]|hg19|hg38|QTLtools|tensorQTL|FastQTL|permutation|p.value|allele",v,re.I)][:40]
+              links=[]
+              for href,label in p.links:
+                  u=urlparse(urljoin(source,href))
+                  if u.scheme in ("https","http","ftp") and u.hostname and not u.username and not u.password and not u.query and not u.fragment and re.search(r"download|readme|description|files\.txt|\.zip|\.tar|\.gz|\.tsv|\.txt|\.tbi|\.parquet|doi\.org|nature\.com|hum0343",label+" "+u.path,re.I):
+                      links.append({"label":label[:160],"url":u.geturl()})
+              result["public_candidate_links"]=links[:60]
+              result["candidate_count"]=len(links)
+          except (OSError,ValueError) as exc:
+              result["error_type"]=type(exc).__name__
+              if isinstance(exc,urllib.error.HTTPError):result["http_status"]=exc.code
+          result["limits"]=["Exact accession candidate URL, one bounded public metadata GET; confirm response identity before using any data.",
+                            "No archive transfer, login, guessed data-file paths or controlled data.",
+                            "Public labels do not establish nominal coverage, allele orientation or per-SNP N.",
+                            "No association test or scientific gate promotion."]
+          Path("nha000172_public_release.json").write_text(json.dumps(result,indent=2,allow_nan=False)+"\n")
+          print(json.dumps(result,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-nha000172-public-release
+          path: nha000172_public_release.json
+          if-no-files-found: error
