@@ -1,0 +1,405 @@
+name: HCC Xing57 fixed protein matrix exact label overlap audit
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/hcc-xing57-source.yml'
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install pinned data parser
+        run: python -m pip install rdata==1.1.0 numpy==2.2.6 pandas==2.2.3 xarray==2025.1.2
+      - name: Verify public archive and inspect data-only workspace structures
+        shell: bash
+        run: |
+          python -u - <<'PY'
+          import hashlib, io, json, re, stat, gzip, bz2, lzma, urllib.request, urllib.parse, zipfile, subprocess, sys, tempfile
+          from pathlib import Path, PurePosixPath
+          from collections import Counter
+          report={'status':'HOLD','stage':'fixtures','prior_evidence':{'xing_run':46451082127,'xing_artifact':15394022553,'xing_xml_sha256':'785b1fe7c2a2eef8345637833a42c2102e3b744bb2c14d87411e317561fb9aaa','wee1_run':46450673800,'wee1_artifact':15393073824},'limits':'Pinned public author archive data-only Python parser, fixed previously readable workspaces, data.frame schema and exact within-archive label intersections; ephemeral keyed label tokens stay in process memory and are stripped before report; no R runtime, conversion callbacks, ALTREP expansion, author code execution, raw object names, sample identifiers, matrix values or crosswalk certification.'}
+          def check_url(u):
+              p=urllib.parse.urlsplit(u)
+              if p.scheme!='https' or p.hostname!='zenodo.org' or p.username or p.password:
+                  raise ValueError('unexpected_download_host')
+          class Redirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  check_url(newurl)
+                  return super().redirect_request(req,fp,code,msg,headers,newurl)
+          opener=urllib.request.build_opener(Redirect())
+          def request(u):
+              check_url(u)
+              return opener.open(urllib.request.Request(u,headers={'User-Agent':'HCC-public-archive-audit/1.0','Accept-Encoding':'identity'}),timeout=90)
+          def inventory(z):
+              items=z.infolist()
+              if len(items)>20000:
+                  raise ValueError('member_count_cap')
+              seen=set()
+              extensions=Counter()
+              categories=Counter()
+              uncompressed=0
+              for x in items:
+                  n=x.filename
+                  p=PurePosixPath(n)
+                  if p.is_absolute() or '..' in p.parts or '\\' in n or re.match(r'^[A-Za-z]:',n) or n in seen or x.flag_bits&1 or stat.S_ISLNK(x.external_attr>>16):
+                      raise ValueError('unsafe_or_duplicate_member')
+                  seen.add(n)
+                  if x.is_dir():
+                      continue
+                  uncompressed+=x.file_size
+                  if uncompressed>2_000_000_000:
+                      raise ValueError('uncompressed_cap')
+                  ext=p.suffix.lower()
+                  extensions[ext if ext in {'.r','.rmd','.py','.txt','.tsv','.csv','.xlsx','.xls','.rds','.rdata','.rda','.zip','.gz','.pdf','.png','.jpg','.jpeg','.md','.json','.html','.gmt','.h5','.hdf5','.mat','.sav','.docx'} else 'other']+=1
+                  key=p.name.lower()
+                  for name,pattern in [('rna_name_hint',r'rna|transcript|fpkm|tpm'),('protein_name_hint',r'protein|proteom'),('phospho_name_hint',r'phospho'),('mapping_name_hint',r'crosswalk|mapping|sample|clinical|patient|metadata|annotation'),('matrix_name_hint',r'matrix|expression|abundance|quant|count')]:
+                      categories[name]+=bool(re.search(pattern,key))
+              return {'member_count':len(items),'file_count':sum(extensions.values()),'uncompressed_bytes':uncompressed,'extensions':dict(extensions),'filename_hint_counts':dict(categories)}
+          def inspect_members(z):
+              out={'rdata':[],'code':[],'csv':[]}
+              patterns={'rna':r'\brna(?:seq|_seq)?\b|transcriptom|fpkm|tpm|readcounts','protein':r'proteom|protein','phospho':r'phospho','mapping':r'crosswalk|sample.?id|patient.?id|specimen.?id|match\s*\(|merge\s*\(|(?:inner|left|full)_join\s*\(','load':r'\bload\s*\(|readRDS\s*\(','matrix':r'as\.matrix|expression|abundance|count.?matrix'}
+              total=0
+              for member in z.infolist():
+                  if member.is_dir():
+                      continue
+                  ext=PurePosixPath(member.filename).suffix.lower()
+                  key=hashlib.sha256(member.filename.encode()).hexdigest()
+                  if ext in {'.rdata','.rda','.rds'}:
+                      with z.open(member) as r:
+                          prefix=r.read(8)
+                      fmt='unknown'
+                      with z.open(member) as r:
+                          if prefix.startswith(b'\x1f\x8b'):
+                              with gzip.GzipFile(fileobj=r) as q:
+                                  head=q.read(16)
+                              fmt='gzip'
+                          elif prefix.startswith(b'BZh'):
+                              with bz2.BZ2File(r) as q:
+                                  head=q.read(16)
+                              fmt='bzip2'
+                          elif prefix.startswith(b'\xfd7zXZ\x00'):
+                              with lzma.LZMAFile(r) as q:
+                                  head=q.read(16)
+                              fmt='xz'
+                          else:
+                              head=r.read(16)
+                              fmt='uncompressed'
+                      magic='R_workspace' if re.match(rb'RD[ABX][23]\n',head) else ('R_serialization' if head.startswith((b'X\n',b'A\n',b'B\n')) else 'unknown')
+                      out['rdata'].append({'member_key_sha256':key,'declared_bytes':member.file_size,'compression':fmt,'magic_category':magic})
+                  elif ext in {'.r','.rmd','.md','.csv'}:
+                      if member.file_size>8_000_000:
+                          raise ValueError('static_member_cap')
+                      total+=member.file_size
+                      if total>20_000_000:
+                          raise ValueError('static_total_cap')
+                      with z.open(member) as r:
+                          raw=r.read(member.file_size+1)
+                      if len(raw)!=member.file_size:
+                          raise ValueError('static_member_size')
+                      text=raw.decode('utf-8-sig',errors='strict')
+                      base={'member_key_sha256':key,'sha256':hashlib.sha256(raw).hexdigest(),'bytes':len(raw),'extension':ext}
+                      if ext=='.csv':
+                          import csv
+                          rows=csv.reader(io.StringIO(text))
+                          header=next(rows,[])
+                          normalized=[re.sub(r'[^a-z0-9]','',x.lower()) for x in header]
+                          allowed={'patientid','sampleid','specimenid','gene','geneid','symbol','protein','proteinid','tissue','condition','rnaid','proteomicsid'}
+                          base.update({'header_width':len(header),'recognized_header_roles':sorted(set(normalized)&allowed),'nonempty_data_rows':sum(bool(row) for row in rows)})
+                          out['csv'].append(base)
+                      else:
+                          base['lexical_counts']={k:len(re.findall(p,text,re.I)) for k,p in patterns.items()}
+                          literal_refs=re.findall(r'''["']([^"'\r\n]{1,300}\.(?:RData|rda|rds|csv))["']''',text,re.I)
+                          names={PurePosixPath(x.filename).name for x in z.infolist() if not x.is_dir()}
+                          base['exact_archive_basename_refs']=sum(PurePosixPath(x).name in names for x in literal_refs)
+                          base['literal_data_refs']=len(literal_refs)
+                          out['code'].append(base)
+              return out
+          CHILD = r"""
+          import sys, json, hashlib, re, resource, warnings, traceback, os, hmac
+          from collections import Counter
+          resource.setrlimit(resource.RLIMIT_AS,(4*1024**3,4*1024**3))
+          resource.setrlimit(resource.RLIMIT_CPU,(90,90))
+          warnings.filterwarnings('ignore')
+          import rdata
+          from rdata.parser import RObjectType as T
+          def deref(x):
+              for _ in range(16):
+                  if x is None or x.info.type!=T.REF:
+                      return x
+                  x=x.referenced_object
+              raise ValueError('reference_depth')
+          def symbol(x):
+              x=deref(x)
+              if x is not None and x.info.type==T.SYM:
+                  y=deref(x.value)
+                  if y is not None and y.info.type==T.CHAR and isinstance(y.value,bytes):
+                      return y.value
+              return b''
+          def pairs(x):
+              seen=set()
+              while x is not None:
+                  x=deref(x)
+                  if x is None or x.info.type in (T.NIL,T.NILVALUE):
+                      break
+                  if x.info.type!=T.LIST or id(x) in seen or len(seen)>=100000:
+                      raise ValueError('unexpected_pairlist')
+                  seen.add(id(x))
+                  a,b=x.value
+                  yield symbol(x.tag),deref(a)
+                  x=b
+          def string_values(x):
+              x=deref(x)
+              if x is None or x.info.type!=T.STR:
+                  return None
+              out=[]
+              for q in x.value:
+                  v=deref(q)
+                  out.append(v.value if v is not None and v.info.type==T.CHAR and isinstance(v.value,bytes) else None)
+              return out
+          def keyed(v):
+              return hmac.new(bytes.fromhex(os.environ['HCC_EPHEMERAL_KEY']),v,hashlib.sha256).hexdigest()[:32]
+          def tokens(v):
+              return sorted({keyed(y) for y in (v or []) if y is not None})
+          def dataframe_schema(x,attrs):
+              columns=[deref(q) for q in x.value]
+              counts=Counter(q.info.type.name if q is not None else 'none' for q in columns)
+              lengths=[len(q.value) for q in columns if q is not None and q.info.type in (T.STR,T.INT,T.REAL,T.LGL,T.VEC)]
+              rows=lengths[0] if lengths and len(lengths)==len(columns) and len(set(lengths))==1 else None
+              names=string_values(attrs.get(b'names'))
+              rn=string_values(attrs.get(b'row.names'))
+              public={b'SQLE',b'ACACA',b'ENSG00000104549',b'ENSG00000278540',b'Q14534',b'Q13085'}
+              allowed={b'gene',b'geneid',b'genesymbol',b'protein',b'proteinid',b'uniprot',b'patientid',b'sampleid',b'specimenid',b'tissue',b'condition',b'rnaid',b'proteomicsid'}
+              roles=[re.sub(rb'[^a-z0-9]',b'',v.lower()) if v else b'' for v in (names or [])]
+              hits=Counter()
+              for q in columns:
+                  v=string_values(q)
+                  if v is not None:
+                      hits.update(y.decode('ascii') for y in v if y in public)
+              private={'row_tokens':tokens(rn),'column_tokens':tokens(names),'annotation_columns':[tokens(string_values(q)) for q in columns] if len(columns)==4 and counts.get('STR')==4 else []}
+              return {'private_overlap_only':private,'rows_from_equal_column_lengths':rows,'columns':len(columns),'column_type_counts':dict(counts),'rowname_count':len(rn) if rn is not None else None,'rowname_unique_nonmissing':len(set(y for y in rn if y is not None)) if rn is not None else None,'columnname_count':len(names) if names is not None else None,'columnname_unique_nonmissing':len(set(y for y in names if y is not None)) if names is not None else None,'exact_public_gene_rowname_counts':{k.decode('ascii'):rn.count(k) for k in sorted(public)} if rn is not None else None,'exact_public_gene_string_cell_counts':dict(hits),'recognized_header_roles':sorted({v.decode('ascii') for v in roles if v in allowed})}
+          def summarize(x):
+              if x is None:
+                  return {'type':'none'}
+              attrs=dict(pairs(x.attributes)) if x.attributes is not None else {}
+              out={'type':x.info.type.name,'attributes_present':len(attrs)}
+              d=deref(attrs.get(b'dim'))
+              if d is not None and d.info.type==T.INT:
+                  shape=[int(v) for v in d.value]
+                  if len(shape)<=8 and all(0<=i<=100000000 for i in shape):
+                      out['dim']=shape
+              if x.info.type in (T.VEC,T.STR,T.INT,T.REAL,T.LGL):
+                  out['length']=len(x.value)
+              cl=deref(attrs.get(b'class'))
+              if cl is not None and cl.info.type==T.STR:
+                  known={b'data.frame',b'matrix',b'array',b'factor',b'ExpressionSet',b'SummarizedExperiment',b'DGEList',b'list'}
+                  out['known_classes']=sorted({v.value.decode('ascii') for q in cl.value if (v:=deref(q)) is not None and v.info.type==T.CHAR and v.value in known})
+              out['dimnames_present']=b'dimnames' in attrs
+              out['names_present']=b'names' in attrs
+              if 'data.frame' in out.get('known_classes',[]) and x.info.type==T.VEC:
+                  out['dataframe_schema']=dataframe_schema(x,attrs)
+              return out
+          stage='parser'
+          try:
+              data=rdata.parser.parse_file(sys.argv[1],expand_altrep=False)
+              stage='top_level_object_summary'
+              objects=[]
+              for name,x in pairs(data.object):
+                  hints=[k for k,p in {'rna':rb'rna|transcript|fpkm|tpm','protein':rb'protein|proteom','phospho':rb'phospho','mapping':rb'crosswalk|sample|patient|clinical|metadata','matrix':rb'matrix|expression|abundance|count'}.items() if re.search(p,name,re.I)]
+                  obj=summarize(x)
+                  obj.update({'name_sha256':hashlib.sha256(name).hexdigest(),'name_hints':hints})
+                  objects.append(obj)
+                  if len(objects)>1000:
+                      raise ValueError('object_cap')
+              print(json.dumps({'status':'PASS','objects':objects,'serialization_version':data.versions.format}))
+          except Exception as e:
+              frames=traceback.extract_tb(e.__traceback__)
+              safe_frames=[{'function':f.name if re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*',f.name) else 'other','line':f.lineno,'component':'rdata' if '/rdata/' in f.filename else 'audit'} for f in frames[-6:]]
+              allowed={'reference_depth','unexpected_pairlist','object_cap'}
+              print(json.dumps({'status':'HOLD','error_type':type(e).__name__,'stage':stage,'reason':str(e) if str(e) in allowed else 'unclassified','stack_summary':safe_frames}))
+              sys.exit(1)
+          """
+          def inspect_workspaces(z):
+              out=[]
+              total=0
+              fixed={'1cb8d4135a47ca6f50d14e744753a32099ecfcbe7c28309f65ad72d4537677c9':'c59e44cbdb1b41f5a695618f662a5781f2ea9dd8cc208b9f29514acf1767e413','0d0a444d672e92983d42d60d0dca99a11c04653eea25071e0d2dc0ad2050f45d':'ccaa9c94d5782094072c80cc6e0a72815393da86f131255f33653e56582c550b','4e1d3568e5a358818b113ed70aafb111f93ed22d12e919b22962ff7ecc69e9c9':'09c7c6b25cc0697020e7ce1f455df6342eaaa5d809460bb8ee095ae0033ed411','0f167a6146ef3e0258d0bfda9797917bae7c0fac0df24abb3c12117fbacf08d0':'fbd4b400fa5a66ce8b270095a32708b971b7e4f57f751ef12ae67d661e75a5df'}
+              for x in z.infolist():
+                  if x.is_dir() or hashlib.sha256(x.filename.encode()).hexdigest() not in fixed:
+                      continue
+                  rec={'member_key_sha256':hashlib.sha256(x.filename.encode()).hexdigest(),'declared_bytes':x.file_size}
+                  try:
+                      if x.file_size>120_000_000:
+                          raise ValueError('compressed_cap')
+                      with tempfile.TemporaryDirectory() as td:
+                          p=Path(td)/'data.rda'
+                          h=hashlib.sha256()
+                          n=0
+                          with z.open(x) as a,gzip.GzipFile(fileobj=a) as b,p.open('wb') as o:
+                              while True:
+                                  chunk=b.read(1024*1024)
+                                  if not chunk:
+                                      break
+                                  n+=len(chunk)
+                                  total+=len(chunk)
+                                  if n>600_000_000 or total>1_800_000_000:
+                                      raise ValueError('expanded_cap')
+                                  h.update(chunk)
+                                  o.write(chunk)
+                          rec['expanded_bytes']=n
+                          rec['expanded_sha256']=h.hexdigest()
+                          if rec['expanded_sha256']!=fixed[rec['member_key_sha256']]:
+                              raise ValueError('member_drift')
+                          proc=subprocess.run([sys.executable,'-c',CHILD,str(p)],capture_output=True,text=True,timeout=120,env={**__import__('os').environ,'OPENBLAS_NUM_THREADS':'1','OMP_NUM_THREADS':'1'})
+                          if len(proc.stdout)>5_000_000:
+                              raise ValueError('output_cap')
+                          result=json.loads(proc.stdout)
+                          rec.update(result)
+                          if proc.returncode!=0:
+                              rec['status']='HOLD'
+                  except Exception as e:
+                      rec.update({'status':'HOLD','error_type':type(e).__name__})
+                  out.append(rec)
+              return out
+          def overlap_report(workspaces):
+              private=[]
+              for w in workspaces:
+                  for obj in w.get('objects',[]):
+                      schema=obj.get('dataframe_schema',{})
+                      hidden=schema.pop('private_overlap_only',None)
+                      if hidden is not None:
+                          private.append((w['member_key_sha256'],obj['name_sha256'],schema,hidden))
+              matrices=[v for v in private if v[2]['column_type_counts'].get('REAL')==v[2]['columns'] and v[2]['columns']>=100]
+              annotations=[v for v in private if v[3]['annotation_columns']]
+              result=[]
+              for i,a in enumerate(matrices):
+                  for b in matrices[i+1:]:
+                      result.append({'a_member':a[0],'a_object':a[1],'b_member':b[0],'b_object':b[1],'row_overlap':len(set(a[3]['row_tokens'])&set(b[3]['row_tokens'])),'column_overlap':len(set(a[3]['column_tokens'])&set(b[3]['column_tokens']))})
+              annotation=[]
+              for a in matrices:
+                  for b in annotations:
+                      annotation.append({'matrix_member':a[0],'matrix_object':a[1],'annotation_member':b[0],'annotation_object':b[1],'annotation_column_exact_row_overlaps':[len(set(a[3]['row_tokens'])&set(col)) for col in b[3]['annotation_columns']]})
+              return {'matrix_pair_overlaps':result,'annotation_overlaps':annotation}
+          __import__('os').environ['HCC_EPHEMERAL_KEY']=__import__('secrets').token_hex(32)
+          try:
+              for name,expected in [('rna_matrix.csv',True),('../bad.csv',False),('C:/bad.txt',False)]:
+                  b=io.BytesIO()
+                  with zipfile.ZipFile(b,'w') as z:
+                      z.writestr(name,'fixture')
+                  b.seek(0)
+                  try:
+                      with zipfile.ZipFile(b) as z:
+                          result=inventory(z)
+                      assert expected and result['file_count']==1 and result['filename_hint_counts']['rna_name_hint']==1
+                  except ValueError:
+                      assert not expected
+              b=io.BytesIO()
+              with zipfile.ZipFile(b,'w') as z:
+                  z.writestr('fixture.RData',gzip.compress(b'RDX3\nX\n123456'))
+                  z.writestr('fixture.R','load("fixture.RData")\nmerge(x,y,by="patient_id")')
+                  z.writestr('fixture.csv','patient_id,gene\nx,y\n')
+              b.seek(0)
+              with zipfile.ZipFile(b) as z:
+                  fixture=inspect_members(z)
+              assert fixture['rdata'][0]['magic_category']=='R_workspace'
+              assert fixture['code'][0]['exact_archive_basename_refs']==1
+              assert fixture['csv'][0]['recognized_header_roles']==['gene','patientid']
+              import rdata
+              import numpy as np
+              with tempfile.TemporaryDirectory() as td:
+                  p=Path(td)/'fixture.rda'
+                  rdata.write_rda(p,{'rna_matrix':np.arange(6,dtype=float).reshape(2,3)})
+                  test=subprocess.run([sys.executable,'-c',CHILD,str(p)],capture_output=True,text=True,timeout=30)
+                  assert test.returncode==0
+                  test_result=json.loads(test.stdout)
+                  assert test_result['objects'][0]['dim']==[2,3] and 'rna' in test_result['objects'][0]['name_hints']
+              import pandas as pd
+              with tempfile.TemporaryDirectory() as td:
+                  p=Path(td)/'fixture_df.rda'
+                  rdata.write_rda(p,{'protein_matrix':pd.DataFrame({'sample_A':[1.,2.],'sample_B':[3.,4.]},index=['SQLE','ACACA'])})
+                  test=subprocess.run([sys.executable,'-c',CHILD,str(p)],capture_output=True,text=True,timeout=30)
+                  assert test.returncode==0
+                  schema=json.loads(test.stdout)['objects'][0]['dataframe_schema']
+                  assert schema['rows_from_equal_column_lengths']==2 and schema['columns']==2 and schema['exact_public_gene_rowname_counts']['SQLE']==1
+              fixture_private={'objects':[{'name_sha256':'a','dataframe_schema':{'columns':100,'column_type_counts':{'REAL':100},'private_overlap_only':{'row_tokens':['r'],'column_tokens':['c'],'annotation_columns':[]}}}] ,'member_key_sha256':'fixture'}
+              overlap_report([fixture_private])
+              assert 'private_overlap_only' not in fixture_private['objects'][0]['dataframe_schema']
+              report['synthetic_checks']=9
+              report['stage']='metadata'
+              with request('https://zenodo.org/api/records/10053446') as r:
+                  raw=r.read(4_000_001)
+              sha=hashlib.sha256(raw).hexdigest()
+              if sha!='4fc87055932e6744314e6d86d5d88ca0259a0a9800bb52bb800147c551fa2c4d':
+                  raise ValueError('metadata_drift')
+              d=json.loads(raw)
+              fs=d.get('files',[])
+              if str(d.get('id'))!='10053446' or len(fs)!=1:
+                  raise ValueError('record_or_file_count')
+              f=fs[0]
+              checksum=f.get('checksum','')
+              size=int(f.get('size',0))
+              if size!=190115758 or not re.fullmatch(r'md5:[0-9a-fA-F]{32}',checksum) or not f.get('key','').lower().endswith('.zip'):
+                  raise ValueError('archive_contract')
+              url=f['links']['self']
+              check_url(url)
+              report['metadata_sha256']=sha
+              report['archive_declared_bytes']=size
+              report['stage']='archive_transfer'
+              md5=hashlib.md5()
+              h=hashlib.sha256()
+              n=0
+              with request(url) as r, open('author_archive.zip','wb') as out:
+                  while True:
+                      chunk=r.read(1024*1024)
+                      if not chunk:
+                          break
+                      n+=len(chunk)
+                      if n>size:
+                          raise ValueError('archive_size_exceeded')
+                      md5.update(chunk)
+                      h.update(chunk)
+                      out.write(chunk)
+              report['observed_bytes']=n
+              report['archive_sha256']=h.hexdigest()
+              report['publisher_md5_verified']=md5.hexdigest()==checksum[4:].lower()
+              if n!=size or not report['publisher_md5_verified']:
+                  raise ValueError('archive_integrity')
+              if report['archive_sha256']!='05f1e1851f35c3c620a52a06b733764803aeb4097fe7b818d42922f1409c422d':
+                  raise ValueError('archive_sha256_drift')
+              report['stage']='central_directory'
+              with zipfile.ZipFile('author_archive.zip') as z:
+                  report['inventory']=inventory(z)
+                  report['stage']='static_member_audit'
+                  report['static_members']=inspect_members(z)
+                  report['stage']='workspace_structure'
+                  report['workspaces']=inspect_workspaces(z)
+                  report['overlap']=overlap_report(report['workspaces'])
+                  report['workspace_pass_count']=sum(x.get('status')=='PASS' for x in report['workspaces'])
+                  report['fixed_target_count']=4
+                  report['previous_full_archive_workspace_pass_count']=11
+                  if report['workspace_pass_count']!=4:
+                      raise ValueError('workspace_incomplete')
+              report['stage']='complete'
+              report['technical_archive_inventory']='PASS'
+          except Exception as e:
+              report['error_type']=type(e).__name__
+              allowed={'unexpected_download_host','member_count_cap','unsafe_or_duplicate_member','uncompressed_cap','metadata_drift','record_or_file_count','archive_contract','archive_size_exceeded','archive_integrity','archive_sha256_drift','static_member_cap','static_total_cap','static_member_size','workspace_incomplete'}
+              report['reason']=str(e) if str(e) in allowed else 'unclassified'
+          finally:
+              Path('hcc-xing57-overlap.json').write_text(json.dumps(report,indent=2,sort_keys=True))
+              print(json.dumps(report,indent=2,sort_keys=True))
+              Path('author_archive.zip').unlink(missing_ok=True)
+          if report['stage']!='complete':
+              raise SystemExit(1)
+          PY
+      - name: Upload aggregate inventory
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hcc-xing57-overlap
+          path: hcc-xing57-overlap.json
+          if-no-files-found: error
+          retention-days: 30
