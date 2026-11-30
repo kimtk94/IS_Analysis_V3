@@ -20,7 +20,7 @@ jobs:
           import collections, csv, hashlib, io, itertools, json, math, os, pathlib, re, tarfile, tempfile, urllib.request
           URL = 'https://zenodo.org/records/14553766/files/copheemap_hcc.tar.gz?download=1'
           MD5 = '6b67ac84db568b9fc6b77950d7f06a70'
-          report = {'task_id':'HCC-COPHEEMAP-02','run_id':os.environ['GITHUB_RUN_ID'],
+          report = {'task_id':'HCC-COPHEEMAP-03','run_id':os.environ['GITHUB_RUN_ID'],
                     'commit':os.environ['GITHUB_SHA'],'source':URL,'source_pmid':'31585088',
                     'publication_doi':'10.1038/s41467-025-57993-2',
                     'scientific_status':'HOLD_PATIENT_SPECIMEN_IDENTITY_AND_INDEPENDENCE'}
@@ -63,6 +63,7 @@ jobs:
               h=next(reader)
               req(len(h)>=2 and len(h)<=10000,'matrix header width')
               cols=h[1:]
+              coverage=collections.Counter(); fixed={x:[] for x in ('SQLE','ACACA')}
               keys=set(); rows=0; duplicates=0; blank_keys=0; bad_width=0; missing=0; numeric=0; nonnumeric=0; nonfinite=0
               for row in reader:
                   rows+=1
@@ -73,20 +74,39 @@ jobs:
                   if not key: blank_keys+=1
                   elif key in keys: duplicates+=1
                   keys.add(key)
+                  row_finite=0
                   for val in row[1:]:
                       if val.strip().lower() in ('','na','nan','null','n/a'):
                           missing+=1;continue
                       try:
                           v=float(val)
-                          if math.isfinite(v): numeric+=1
+                          if math.isfinite(v): numeric+=1;row_finite+=1
                           else: nonfinite+=1
                       except ValueError: nonnumeric+=1
+                  coverage['ge_50pct']+=int(row_finite*2>=len(cols))
+                  coverage['ge_70pct']+=int(row_finite*10>=len(cols)*7)
+                  coverage['ge_80pct']+=int(row_finite*5>=len(cols)*4)
+                  coverage['complete']+=int(row_finite==len(cols))
+                  coverage['all_missing_or_nonfinite']+=int(row_finite==0)
+                  if key in fixed: fixed[key].append(row_finite)
               info={'header_width':len(h),'column_count_excluding_first':len(cols),'unique_column_count':len(set(cols)),
                     'blank_columns':sum(not x for x in cols),'rows_observed':rows,'duplicate_first_field':duplicates,
                     'blank_first_field':blank_keys,'width_mismatch_rows':bad_width,'numeric_cells':numeric,
                     'missing_cells':missing,'nonfinite_cells':nonfinite,'nonnumeric_cells':nonnumeric,
                     'first_header_role_hint':h[0].strip().lower() if h[0].strip().lower() in ('','gene','symbol','gene_symbol','id','name','protein','phosphosite','site','sample','sample_id','patient','patient_id') else 'other'}
               info['rectangular_numeric_candidate']=bool(rows and numeric and not (bad_width or nonnumeric or nonfinite or info['blank_columns'] or len(cols)!=len(set(cols))))
+              def shape(x):
+                  # Structural classes only, never export identifier strings.
+                  return ''.join('A' if c.isalpha() else 'D' if c.isdigit() else 'P' for c in x)
+              shapes=collections.Counter(shape(x) for x in cols)
+              # Report coarse structure, not rare patterns or literal identifiers.
+              info['column_id_shape_counts']={'numeric_only':sum(x.isdigit() for x in cols),
+                  'alphanumeric_only':sum(x.isalnum() and not x.isdigit() for x in cols),
+                  'contains_separator':sum(not x.isalnum() for x in cols),
+                  'distinct_structural_shapes':len(shapes),
+                  'length_min':min(map(len,cols)),'length_max':max(map(len,cols))}
+              info['row_finite_coverage_counts']=dict(coverage)
+              info['fixed_exact_gene_rows']={g:{'row_count':len(v),'finite_counts':v} for g,v in fixed.items()}
               info['member_sha256']=digest.hexdigest()
               return info,set(cols),keys
           # Offline fixtures only: not biological evidence.
@@ -134,7 +154,16 @@ jobs:
                               with tar.extractfile(m) as s:
                                   info,ck,rk=txt_matrix(s)
                               ordinal=len(txt)+1
-                              txt.append(dict(ordinal=ordinal,modality_filename_hint=k,member_bytes=m.size,**info))
+                              pins=['614fc910d9c5f0f42344224ac2838818030c20c7e73874110301ba7b3120116a',
+                                    '1f43cc5a2d68c5677f65875641786b0ea9cfa4ecb673e6e56c5453c388489bc2',
+                                    '6856f6d01cec810ee68446bd84c6b3ddcfabe47693d735a7437686712a51917e',
+                                    '35ff3b2c0f2a4b44e1e0c9112fba7706ee5254a489f9116667dc97c40a0096d3',
+                                    '0e00666d3c938244fed3887c350fb2362362aff655d408eca68e10d717891477',
+                                    '59a17999fe07c8b90be88698b8c359088cdab3961b2c639f741455e977bb1ad9']
+                              req(ordinal<=6 and info['member_sha256']==pins[ordinal-1],'member digest mismatch')
+                              tokens=set(re.split(r'[^a-z0-9]+',pathlib.PurePosixPath(m.name).stem.lower()))
+                              roles=sorted(tokens & {'tumor','tumour','normal','adjacent','nontumor','nontumour','nat','t','n'})
+                              txt.append(dict(ordinal=ordinal,modality_filename_hint=k,member_bytes=m.size,filename_tissue_tokens=roles,**info))
                               txtkeys.append((ordinal,k,ck,rk,info['rectangular_numeric_candidate']))
                           if ext=='.gct':
                               with tar.extractfile(m) as s:
@@ -158,19 +187,19 @@ jobs:
                   report['txt_matrix_diagnostics']=txt
                   report['txt_exact_axis_overlap']=[{'left':a[0],'right':b[0],'column_overlap':len(a[2]&b[2]),'first_field_overlap':len(a[3]&b[3]),'both_numeric_candidates':a[4] and b[4]} for a,b in itertools.combinations(txtkeys,2)]
                   req(len(txt)==6 and collections.Counter(x['modality_filename_hint'] for x in txt)=={'rna':2,'proteome':2,'phosphoproteome':2},'prior inventory mismatch')
-                  report['technical_status']='TECHNICAL_PASS_TXT_SCHEMA_AUDIT'
-                  report['limits']='TXT full row census and exact axis overlap only. Orientation, units, tissue labels and patient/specimen identity are not inferred. No independent cohort or statistical claim. No identifiers or raw data exported.'
+                  report['technical_status']='TECHNICAL_PASS_PINNED_MATRIX_COVERAGE_AND_ID_DIAGNOSTICS'
+                  report['limits']='Checksum-pinned row finite coverage, filename tissue hints, coarse column grammar and fixed exact gene rows. No identifier normalization or inferred mapping. Orientation, units, tissue identity and patient/specimen identity are not certified. No independent cohort or statistical claim. No identifiers or raw data exported.'
           except Exception as e:
               report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,failure_phase=phase)
-              if isinstance(e,ValueError) and str(e) in ('compressed size cap','publisher MD5 mismatch','member count cap','unexpected nonregular member','uncompressed size cap','header cap','gct12 dimensions','gct13 dimensions','blank column','prior archive SHA256 mismatch','matrix header width','matrix row cap','prior inventory mismatch','matrix line cap'):
+              if isinstance(e,ValueError) and str(e) in ('compressed size cap','publisher MD5 mismatch','member count cap','unexpected nonregular member','uncompressed size cap','header cap','gct12 dimensions','gct13 dimensions','blank column','prior archive SHA256 mismatch','matrix header width','matrix row cap','prior inventory mismatch','matrix line cap','member digest mismatch'):
                   report['reason']=str(e)
           pathlib.Path('hcc-copheemap-audit.json').write_text(json.dumps(report,indent=2,sort_keys=True))
           print(json.dumps(report,indent=2,sort_keys=True))
-          if report['technical_status']!='TECHNICAL_PASS_TXT_SCHEMA_AUDIT': raise SystemExit(1)
+          if report['technical_status']!='TECHNICAL_PASS_PINNED_MATRIX_COVERAGE_AND_ID_DIAGNOSTICS': raise SystemExit(1)
           PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: hcc-copheemap-txt-schema-audit
+          name: hcc-copheemap-coverage-id-audit
           path: hcc-copheemap-audit.json
           retention-days: 30
