@@ -1,0 +1,82 @@
+name: MASTER radiomics integrated 17-case converter lineage
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/master-rad-cohort-lineage-20261130.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  radiomics:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import base64,hashlib,io,json,os,pathlib,re,subprocess,zipfile
+          out=pathlib.Path('evidence');out.mkdir(exist_ok=True)
+          r={'task_id':'RAD-MASK-42','run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD_PHASE_MASK_AND_MODEL_VALIDATION','cases':[],'sources':[]}
+          manifest=[[41,46365557835,15352958428,"b10a7e6b5dd1a9fec3123909929126c55fa7a1d44b89511aa2a8b06392cce274","d594a0c925860e9bd779eb5a6304c553ee17c82e","first-four",0,4],[33,46351714611,15347196369,"ed08c3fecbb8333e043ee2664ce7c76272fd06e5d9ddaa84bef701c2051bc5e8","53472fc0f523e9742df0f47d935464769a1b2b94","http-status",4,5],[34,46352962440,15346874315,"7177ba15ceb2c12fd66d8d57dc2231e0c7f5cd9db9da1fd577c5ae4f7ca7bc8b","0479003b7997793140719593c624917e96694ab1","sixth",5,6],[35,46354601143,15348311931,"f0831bca552e583affae274dd45faeab0543a379780514dcba70043ec863edbc","729baa098ddd5358684b25fbdb22bb669863dfed","seventh",6,7],[36,46356174907,15349200712,"324575120e4bb6a47f27b4808dd4ff8afcd6c1dc71bc651927c075535d0bcbd8","8841d937ead04c08af6c443e0ddb0a5079079a94","eighth",7,8],[37,46357678606,15350170650,"63ff71f6a2473b534a26fbe5f71df2e35e81af90c2133db474589b70dc8d6fad","8ca946279c2e02cc4bdc35e4a3964b14faedb491","ninth",8,9],[38,46359332188,15349539793,"a5034435cd7cbea1cff26153d33f58a7731253ef1d0dea96a8d497298d102b28","07a3ae6c4ebc5e12191c943f07849b0710aa4746","tenth",9,10],[39,46361177207,15350469204,"5f73d7eb4dc19ab6c5c01268f81f2b8c1573b648ce35ef17785a1cfc0aff4d1c","9d884329d82d7399d0d5077a7635fc8d35bad929","eleventh",10,11],[40,46363652708,15352860315,"630618cb6abb4bc0047d38ec1362b9d79c1a2dd69d76a796ae1173299bc7e313","90bcd695e7ebef06f61025b919c5904a51727a5e","final-six",11,17]]
+          def fetch(suffix,filename,cap):
+              subprocess.run(['curl','-fLsS','--max-time','90','--max-filesize',str(cap),'-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/'+suffix,'-o',filename],check=True)
+              b=pathlib.Path(filename).read_bytes()
+              if not b or len(b)>cap:raise ValueError('source cap')
+              return b
+          try:
+              baseline=None;ordinals=[]
+              for task,run,aid,digest,head,suffix,lo,hi in manifest:
+                  row={'run_id':run,'artifact_id':aid,'sha256':digest,'head_sha':head,'ordinal_start':lo+1,'ordinal_end':hi};r['sources'].append(row)
+                  runmeta=json.loads(fetch('actions/runs/'+str(run),'run.json',1000000))
+                  if runmeta['head_sha']!=head or runmeta['conclusion']!='success':raise ValueError('run metadata')
+                  path='.github/workflows/master-rad-'+('http-status' if task==33 else 'full-identity-'+suffix)+'-20261130.yml'
+                  if runmeta['path']!=path:raise ValueError('workflow path')
+                  raw=json.loads(fetch('contents/'+path+'?ref='+head,'workflow.json',1000000))
+                  workflow=base64.b64decode(raw['content']).decode()
+                  selector='sorted(eligible)'+('[:4]' if lo==0 else f'[{lo}:{hi}]')
+                  if workflow.count('selected='+selector)!=2:raise ValueError('fixed ordinal selector')
+                  row['workflow_sha256']=hashlib.sha256(workflow.encode()).hexdigest()
+                  b=fetch('actions/artifacts/'+str(aid)+'/zip','artifact.zip',5000000)
+                  if hashlib.sha256(b).hexdigest()!=digest:raise ValueError('artifact checksum')
+                  with zipfile.ZipFile(io.BytesIO(b)) as z:
+                      hits=[x for x in z.infolist() if pathlib.PurePosixPath(x.filename).name=='radiomics_liverhccseg_uid.json' and x.file_size<5000000]
+                      if len(hits)!=1:raise ValueError('artifact member')
+                      d=json.loads(z.read(hits[0]))
+                  if d['task_id']!='RAD-MASK-'+str(task) or str(d['run_id'])!=str(run) or d['technical_status']!='TECHNICAL_PASS_INDEPENDENT_CONVERTER_PILOT':raise ValueError('artifact identity/status')
+                  if d['segmentation_cohort']!={'exact_mri_rna_overlap':17,'workbook_cases':17}:raise ValueError('cohort')
+                  s=d['sources'];common={k:s[k]['sha256'] for k in ['gdc_rna','gdc_samples','publisher_nifti_archive','segmentation_metadata','tcia_all','tcia_mr','tcia_mr_series']}
+                  if baseline is None:baseline=common
+                  elif baseline!=common:raise ValueError('cohort source digest drift')
+                  if s['publisher_nifti_archive']['md5']!='4382ae1301b68ab60c05de306a1e43ec':raise ValueError('NIfTI source digest')
+                  if task==33:
+                      if s['publisher_dicom_archive']['advertised_md5']!='1ff9f35e77d2892909dd2c67eea196b3' or len(d['range_readback']['ranges'])!=249:raise ValueError('fifth range evidence')
+                  else:
+                      a=s['publisher_dicom_archive']
+                      if a['sha256']!='ee2e1f6c3d919039e85690344b041c0780475b664b9197fe6a8aab2559437a7e' or a['md5']!='1ff9f35e77d2892909dd2c67eea196b3' or not a['whole_archive_md5_verified'] or not a['whole_archive_sha256_verified'] or d['prior_fifth_range_hashes_verified']!=249 or 15347196369 not in d['prior_artifacts']:raise ValueError('archive and fifth range binding')
+                  if d['selected_case_count']!=hi-lo or len(d['converter_results'])!=hi-lo or len(d['pilot_case_counts'])!=hi-lo or d['unique_whole_volume_match_cases']!=hi-lo:raise ValueError('case count')
+                  if any(d['counts'][x]!=0 for x in ['conflicts','missing_official_uid','parse_errors']):raise ValueError('identity errors')
+                  for i,(c,g) in enumerate(zip(d['converter_results'],d['pilot_case_counts']),lo+1):
+                      if c['converter']!='dcm2niix' or c['version']!='v1.0.20250505' or c['exit_code']!=0 or c['outputs']!=1 or not c['shape_equal'] or not c['voxel_equal_0_001'] or not c['affine_equal_0_01mm'] or not 0<=c['voxel_max_abs_difference']<=.001 or not 0<=c['affine_max_abs_difference_mm']<=.01:raise ValueError('converter tolerance')
+                      if any(g[k]!=1 for k in ['either_slice_match_groups','volume_groups_complete','whole_volume_match']):raise ValueError('unique whole-volume criterion')
+                      r['cases'].append({'ordinal':i,'run_id':run,'voxel_max_abs_difference':c['voxel_max_abs_difference'],'affine_max_abs_difference_mm':c['affine_max_abs_difference_mm'],'slices':c['input_slices'],'raw_match':g['whole_volume_raw_match'],'rescaled_match':g['whole_volume_rescaled_match'],'explicit_arterial_candidate_groups':g['explicit_arterial_candidates']})
+                      ordinals.append(i)
+              if ordinals!=list(range(1,18)):raise ValueError('ordinal coverage')
+              r['common_source_sha256']=baseline
+              r['summary']={'verified_cases':len(ordinals),'max_voxel_difference':max(x['voxel_max_abs_difference'] for x in r['cases']),'max_affine_difference_mm':max(x['affine_max_abs_difference_mm'] for x in r['cases']),'raw_match_cases':sum(x['raw_match'] for x in r['cases']),'rescaled_match_cases':sum(x['rescaled_match'] for x in r['cases'])}
+              r['technical_status']='TECHNICAL_PASS_17_FIXED_CASE_LINEAGE'
+          except Exception as e:r.update(technical_status='HOLD_EVIDENCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:180] if isinstance(e,ValueError) else 'evidence retrieval failure')
+          r['limits']='Frozen source and workflow ordinal binding; fifth case range hashes bound to complete archive by later reports. No patient IDs, phase timing proof, mask or outcome model inference.'
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-rad-17-case-lineage
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
