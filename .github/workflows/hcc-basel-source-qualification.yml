@@ -18,7 +18,7 @@ jobs:
           python -u - <<'PY'
           import collections, hashlib, io, json, os, pathlib, re, urllib.request, xml.etree.ElementTree as ET, zipfile
           URL='https://pmc-oa-opendata.s3.amazonaws.com/'
-          report={'task_id':'HCC-BASEL-06','run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],
+          report={'task_id':'HCC-BASEL-07','run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],
                   'scientific_status':'HOLD_QUANTITATIVE_SOURCE_AND_SPECIMEN_IDENTITY','source':URL}
           def req(ok,reason):
               if not ok: raise ValueError(reason)
@@ -207,6 +207,81 @@ jobs:
                           figure.append({'rows':len(rows),'nonempty_cells':counts['nonempty_cells'],'element_counts':dict(collections.Counter(x.tag.split('}')[-1] for x in root if x.tag.split('}')[-1] in ('drawing','legacyDrawing','oleObjects','picture','tableParts','extLst'))),'relationship_types':dict(rtypes)})
                   req(len(figure)==1,'figure sheet identity unresolved')
                   return {'fixed_marker_named_sheets':results,'fig1f_embedded_structure':figure[0],'package_chart_count':sum(bool(re.fullmatch(r'xl/charts/chart\d+\.xml',x)) for x in z.namelist()),'package_embedding_count':sum(x.startswith('xl/embeddings/') for x in z.namelist())}
+          def fixed_context_effects(raw):
+              import math, posixpath
+              ns={'m':'http://schemas.openxmlformats.org/spreadsheetml/2006/main'}
+              relns='{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id'
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  req(len(z.infolist())<=2000 and sum(x.file_size for x in z.infolist())<=500_000_000,'xlsx resource cap')
+                  wb=ET.fromstring(z.read('xl/workbook.xml'))
+                  rr=ET.fromstring(z.read('xl/_rels/workbook.xml.rels'))
+                  rels={x.get('Id'):x.get('Target','') for x in rr if x.get('Type','').endswith('/worksheet') and x.get('TargetMode','Internal')=='Internal'}
+                  shared=[]
+                  if 'xl/sharedStrings.xml' in z.namelist():
+                      shared=[''.join(s.itertext()) for s in ET.fromstring(z.read('xl/sharedStrings.xml')).findall('m:si',ns)]
+                  def value(cell):
+                      v=cell.findtext('m:v',default='',namespaces=ns)
+                      if cell.get('t')=='s' and v.isdigit(): return shared[int(v)].strip()
+                      if cell.get('t')=='inlineStr':
+                          p=cell.find('m:is',ns);return ''.join(p.itertext()).strip() if p is not None else ''
+                      return v.strip()
+                  def table(name,pin):
+                      ss=[x for x in wb.findall('m:sheets/m:sheet',ns) if x.get('name')==name]
+                      req(len(ss)==1 and ss[0].get(relns) in rels,'worksheet relationship unresolved')
+                      target=rels[ss[0].get(relns)]
+                      target=target.lstrip('/') if target.startswith('/') else posixpath.normpath(posixpath.join('xl',target))
+                      req(target==pin,'worksheet pin mismatch')
+                      result={}
+                      for row in ET.fromstring(z.read(target)).findall('.//m:sheetData/m:row',ns):
+                          vals={}
+                          for cell in row.findall('m:c',ns):
+                              m=re.fullmatch(r'([A-Z]+)\d+',cell.get('r',''))
+                              if m: vals[m.group(1)]=value(cell)
+                          result[int(row.get('r','0'))]=vals
+                      return result
+                  def num(s):
+                      try:
+                          v=float(s)
+                          return v if math.isfinite(v) else None
+                      except (ValueError,TypeError): return None
+                  result={}
+                  for name,pin,context in [('Fig2a','xl/worksheets/sheet7.xml','CNA_mRNA_spearman'),('Fig2b','xl/worksheets/sheet8.xml','mRNA_protein_spearman')]:
+                      rows=table(name,pin); h=rows.get(1,{})
+                      hits=[v for n,v in rows.items() if n>1 and v.get('A')=='ENSG00000104549']
+                      # Explicit header aliases only. Unrecognized columns remain HOLD.
+                      def norm(s): return re.sub(r'[^a-z0-9]','',s.lower())
+                      roles={}
+                      for col,label in h.items():
+                          n=norm(label)
+                          if n in ('rho','r','cor','correlation','spearman','spearmanrho','spearmancorrelation','corcoef','correlationcoefficient'): roles.setdefault('rho',[]).append(col)
+                          elif n in ('p','pval','pvalue','praw','rawp'): roles.setdefault('p',[]).append(col)
+                          elif n in ('adjp','padj','adjustedp','adjustedpvalue','fdr','padjust'): roles.setdefault('adjusted_p',[]).append(col)
+                      info={'context':context,'exact_gene_rows':len(hits),'recognized_roles':roles,'status':'HOLD_HEADER_OR_VALUE'}
+                      if len(hits)==1 and all(len(roles.get(k,[]))==1 for k in ('rho','adjusted_p')):
+                          rho=num(hits[0].get(roles['rho'][0])); q=num(hits[0].get(roles['adjusted_p'][0]))
+                          if rho is not None and q is not None and -1<=rho<=1 and 0<=q<=1:
+                              info.update(status='AUTHOR_REPORTED_CORRELATION',rho=rho,adjusted_p=q)
+                              if len(roles.get('p',[]))==1:
+                                  p=num(hits[0].get(roles['p'][0]))
+                                  if p is not None and 0<=p<=1: info['p']=p
+                      result[name]=info
+                  for name,pin,context in [('Fig4b','xl/worksheets/sheet15.xml','CTNNB1_mutant_vs_WT'),('Fig4f','xl/worksheets/sheet19.xml','TP53_mutant_vs_WT')]:
+                      rows=table(name,pin); h=rows.get(2,{})
+                      hits=[v for n,v in rows.items() if n>2 and v.get('A')=='Q13085' and v.get('B')=='ACACA']
+                      info={'context':context,'exact_dual_id_rows':len(hits),'status':'HOLD_HEADER_OR_VALUE'}
+                      if len(hits)==1 and rows.get(1,{}).get('C')=='Protein differences' and [h.get(k) for k in 'ABCDE']==['Uniprot','Gene_name','t_stat','pvalue','p.adjust']:
+                          t,p,q=[num(hits[0].get(k)) for k in 'CDE']
+                          if t is not None and p is not None and q is not None and 0<=p<=1 and 0<=q<=1:
+                              info.update(status='AUTHOR_REPORTED_MUTATION_PROTEIN_STATISTIC',t_stat=t,p=p,adjusted_p=q)
+                      result[name]=info
+                  rows=table('Fig1f','xl/worksheets/sheet6.xml')
+                  # Only extract references to published supplementary files from placeholder text.
+                  refs=[]
+                  for row in rows.values():
+                      for v in row.values():
+                          refs.extend(re.findall(r'(?i)(?:Supplementary Data\s*\d+|Supplementary Table\s*\d+|Source Data(?: file)?)',v))
+                  result['Fig1f']={'publication_reference_tokens':sorted(set(refs)),'status':'NO_TABULAR_EFFECTS'}
+                  return result
           phase='version_listing'
           try:
               base='https://pmc-oa-opendata.s3.amazonaws.com/'
@@ -257,18 +332,20 @@ jobs:
               report['figure1f_schema']=figure1f_audit(workbook)
               phase='named_sheet_structure'
               report['named_sheet_audit']=named_sheet_audit(workbook)
-              report['technical_status']='TECHNICAL_PASS_NAMED_SHEET_MARKER_AND_EMBEDDED_STRUCTURE'
-              report['limits']='Checksum-pinned exact named-sheet relationships, marker row locations and Fig1f drawing/embedding structure. No execution of embedded objects, no inferred effect or contrast, controlled EGA access, patient linkage or independence certification. No sample identifiers exported.'
+              phase='fixed_context_effects'
+              report['fixed_context_effects']=fixed_context_effects(workbook)
+              report['technical_status']='TECHNICAL_PASS_FIXED_CONTEXT_EFFECT_AUDIT'
+              report['limits']='Checksum-pinned author-reported fixed gene correlation and mutation-context protein statistics only where exact source header and ID gates pass. Not tumor-normal replication, no independent re-estimation, controlled EGA access, patient linkage or independence certification. No sample identifiers exported.'
           except Exception as e:
               report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,failure_phase=phase)
-              if isinstance(e,ValueError) and str(e) in ('article byte cap','article identity mismatch','missing article metadata','prior article digest mismatch','source data identity unresolved','download byte cap','archive member cap','target missing ambiguous or oversized','xlsx resource cap','article versions unresolved','version identity unresolved','open access license unresolved','unexpected source URL','source MD5 unresolved','source MD5 mismatch','metadata media target unresolved','prior workbook digest mismatch','prior cloud XML digest mismatch','prior metadata digest mismatch','figure sheet identity unresolved','worksheet relationship unresolved'): report['reason']=str(e)
+              if isinstance(e,ValueError) and str(e) in ('article byte cap','article identity mismatch','missing article metadata','prior article digest mismatch','source data identity unresolved','download byte cap','archive member cap','target missing ambiguous or oversized','xlsx resource cap','article versions unresolved','version identity unresolved','open access license unresolved','unexpected source URL','source MD5 unresolved','source MD5 mismatch','metadata media target unresolved','prior workbook digest mismatch','prior cloud XML digest mismatch','prior metadata digest mismatch','figure sheet identity unresolved','worksheet relationship unresolved','worksheet pin mismatch'): report['reason']=str(e)
           pathlib.Path('hcc-basel-source.json').write_text(json.dumps(report,indent=2,sort_keys=True))
           print(json.dumps(report,indent=2,sort_keys=True))
-          if report['technical_status']!='TECHNICAL_PASS_NAMED_SHEET_MARKER_AND_EMBEDDED_STRUCTURE': raise SystemExit(1)
+          if report['technical_status']!='TECHNICAL_PASS_FIXED_CONTEXT_EFFECT_AUDIT': raise SystemExit(1)
           PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: hcc-basel-named-sheet-structure
+          name: hcc-basel-fixed-context-effects
           path: hcc-basel-source.json
           retention-days: 30
