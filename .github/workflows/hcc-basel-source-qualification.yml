@@ -1,0 +1,351 @@
+name: HCC Basel independent cohort source qualification
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/hcc-basel-source-qualification.yml']
+permissions:
+  contents: read
+jobs:
+  source-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.16'
+      - name: Verify article identity and public supplementary inventory
+        run: |
+          python -u - <<'PY'
+          import collections, hashlib, io, json, os, pathlib, re, urllib.request, xml.etree.ElementTree as ET, zipfile
+          URL='https://pmc-oa-opendata.s3.amazonaws.com/'
+          report={'task_id':'HCC-BASEL-07','run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],
+                  'scientific_status':'HOLD_QUANTITATIVE_SOURCE_AND_SPECIMEN_IDENTITY','source':URL}
+          def req(ok,reason):
+              if not ok: raise ValueError(reason)
+          def inspect(raw):
+              tree=ET.fromstring(raw)
+              meta=tree.find('./front/article-meta')
+              req(meta is not None,'missing article metadata')
+              ids={x.get('pub-id-type'):''.join(x.itertext()).strip() for x in meta.findall('./article-id')}
+              req(ids.get('doi')=='10.1038/s41467-022-29960-8' and ids.get('pmid')=='35508466','article identity mismatch')
+              ns='{http://www.w3.org/1999/xlink}href'
+              links=[]; targets=[]; source_targets=[]
+              parent={child:node for node in tree.iter() for child in node}
+              xrefs=collections.defaultdict(set)
+              for el in tree.iter('xref'):
+                  label=' '.join(''.join(el.itertext()).split())
+                  if re.fullmatch(r'(?:Supplementary Data\s*\d+|Source Data(?: file)?)',label,re.I):
+                      for rid in el.get('rid','').split(): xrefs[rid].add(label)
+              evidence=[]
+              for el in tree.iter():
+                  href=el.get(ns,'')
+                  name=pathlib.PurePosixPath(href).name
+                  if not re.fullmatch(r'41467_2022_29960_MOESM\d+_ESM\.(?:xlsx|pdf)',name): continue
+                  if el.tag.split('}')[-1] not in ('supplementary-material','media','graphic'): continue
+                  labels=set(); node=el
+                  while node is not None and node.tag.split('}')[-1] in ('media','graphic','supplementary-material','caption','p','fig','label'):
+                      if node.get('id'): labels.update(xrefs.get(node.get('id'),set()))
+                      for tag in ('label','caption'):
+                          for part in node.findall(tag):
+                              val=' '.join(''.join(part.itertext()).split())
+                              if re.fullmatch(r'(?:Supplementary Data\s*\d+|Source Data(?: file)?|Supplementary Information|Reporting Summary|Peer Review File|Transparent Peer Review file)',val,re.I):
+                                  labels.add(val)
+                      node=parent.get(node)
+                  if node is not None and node.get('id'): labels.update(xrefs.get(node.get('id'),set()))
+                  for label in sorted(labels) or ['unclassified']: links.append((name,label))
+                  evidence.append({'filename':name,'labels':sorted(labels),'element_type':el.tag.split('}')[-1]})
+                  if name.endswith('.xlsx') and any(re.fullmatch(r'Supplementary Data\s*2',x,re.I) for x in labels): targets.append(name)
+                  if name.endswith('.xlsx') and any(re.fullmatch(r'Source Data(?: file)?',x,re.I) for x in labels): source_targets.append(name)
+              unique=sorted(set(links))
+              text=' '.join(' '.join(tree.itertext()).split())
+              return {'article_ids':{k:ids[k] for k in ('doi','pmid')},'supplementary_members':[{'filename':n,'label':l,'extension':pathlib.PurePosixPath(n).suffix.lower()} for n,l in unique],
+                      'data2_targets':sorted(set(targets)),'source_data_targets':sorted(set(source_targets)),'source_label_evidence':evidence,'accession_presence':{a:a in text for a in ('PXD025705','PXD025836','EGAS00001005073','EGAS00001005074')}}
+          def bounded(url,cap):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'HCC-research-source-audit/1.0'}),timeout=90) as r:
+                  raw=r.read(cap+1)
+              req(0<len(raw)<=cap,'download byte cap')
+              return raw
+          def inventory_xlsx(raw):
+              # Parse OOXML without executing formulas, macros, or external links.
+              ns={'m':'http://schemas.openxmlformats.org/spreadsheetml/2006/main'}
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  req(len(z.infolist())<=2000 and sum(x.file_size for x in z.infolist())<=500_000_000,'xlsx resource cap')
+                  wb=ET.fromstring(z.read('xl/workbook.xml'))
+                  names=[x.get('name','') for x in wb.findall('m:sheets/m:sheet',ns)]
+                  figure1f_sheet_names=[x for x in names if re.fullmatch(r'(?:Fig(?:ure)?\.?\s*)?1\s*f',x,re.I)]
+                  shared=[]
+                  if 'xl/sharedStrings.xml' in z.namelist():
+                      root=ET.fromstring(z.read('xl/sharedStrings.xml'))
+                      shared=[''.join(s.itertext()) for s in root.findall('m:si',ns)]
+                  sheets=[]
+                  for item in sorted(z.namelist()):
+                      if not re.fullmatch(r'xl/worksheets/sheet\d+\.xml',item): continue
+                      root=ET.fromstring(z.read(item))
+                      rows=root.findall('.//m:sheetData/m:row',ns)
+                      hits={g:0 for g in ('SQLE','ACACA','ENSG00000104549','ENSG00000278540','Q14534','Q13085')}
+                      header_hints=set()
+                      allowed={'gene','gene symbol','symbol','protein','uniprot','ensembl','logfc','log2fc','log2 fold change','pvalue','p.value','adj.p.val','fdr','t','f','p-value','adjusted p-value','rna','mrna','proteome','transcriptome'}
+                      for i,row in enumerate(rows):
+                          rowhits=set()
+                          for cell in row.findall('m:c',ns):
+                              v=cell.findtext('m:v',default='',namespaces=ns)
+                              if cell.get('t')=='s' and v.isdigit(): v=shared[int(v)]
+                              elif cell.get('t')=='inlineStr':
+                                  p=cell.find('m:is',ns);v=''.join(p.itertext()) if p is not None else ''
+                              s=v.strip()
+                              if s in hits: rowhits.add(s)
+                              if i<20 and s.lower() in allowed: header_hints.add(s.lower())
+                          for g in rowhits: hits[g]+=1
+                      sheets.append({'ordinal':len(sheets)+1,'rows_observed':len(rows),'fixed_exact_hit_rows':hits,'allowlisted_header_hints':sorted(header_hints)})
+                  return {'sheet_count':len(sheets),'figure1f_sheet_name_candidates':figure1f_sheet_names,'sheets':sheets}
+          def figure1f_audit(raw):
+              import math, posixpath
+              ns={'m':'http://schemas.openxmlformats.org/spreadsheetml/2006/main'}
+              relns='{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id'
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  req(len(z.infolist())<=2000 and sum(x.file_size for x in z.infolist())<=500_000_000,'xlsx resource cap')
+                  wb=ET.fromstring(z.read('xl/workbook.xml'))
+                  matches=[s for s in wb.findall('m:sheets/m:sheet',ns) if s.get('name')=='Fig1f']
+                  req(len(matches)==1,'figure sheet identity unresolved')
+                  rid=matches[0].get(relns)
+                  rels=ET.fromstring(z.read('xl/_rels/workbook.xml.rels'))
+                  rr=[x for x in rels if x.get('Id')==rid and x.get('Type','').endswith('/worksheet') and x.get('TargetMode','Internal')=='Internal']
+                  req(len(rr)==1,'worksheet relationship unresolved')
+                  target=rr[0].get('Target','')
+                  target=target.lstrip('/') if target.startswith('/') else posixpath.normpath(posixpath.join('xl',target))
+                  req(re.fullmatch(r'xl/worksheets/sheet\d+\.xml',target) is not None,'worksheet relationship unresolved')
+                  shared=[]
+                  if 'xl/sharedStrings.xml' in z.namelist():
+                      root=ET.fromstring(z.read('xl/sharedStrings.xml'))
+                      shared=[''.join(s.itertext()) for s in root.findall('m:si',ns)]
+                  def value(cell):
+                      v=cell.findtext('m:v',default='',namespaces=ns)
+                      if cell.get('t')=='s' and v.isdigit(): return shared[int(v)].strip()
+                      if cell.get('t')=='inlineStr':
+                          p=cell.find('m:is',ns);return ''.join(p.itertext()).strip() if p is not None else ''
+                      return v.strip()
+                  data=[]
+                  for row in ET.fromstring(z.read(target)).findall('.//m:sheetData/m:row',ns):
+                      vals={}
+                      for cell in row.findall('m:c',ns):
+                          ref=cell.get('r','')
+                          m=re.fullmatch(r'([A-Z]+)\d+',ref)
+                          if m: vals[m.group(1)]=value(cell)
+                      data.append((int(row.get('r','0')),vals))
+                  aliases={'SQLE':{'SQLE','ENSG00000104549','Q14534'},'ACACA':{'ACACA','ENSG00000278540','Q13085'}}
+                  # Exact gene labels only. Keep column roles distinct from actual values.
+                  safe_header=re.compile(r'(?i)^(?=.{1,90}$)(?=.*(?:gene|protein|transcript|rna|uniprot|ensembl|symbol|stat|fold|logfc|log2fc|pval|p.value|fdr|adj|direction|quadrant|contrast|sign|limma|tumor|normal|coef|effect|feature|accession))[\w .()/_+\-:%,]+$')
+                  header_candidates=[]
+                  for n,vals in data[:12]:
+                      h={col:v for col,v in vals.items() if safe_header.fullmatch(v) and not re.fullmatch(r'(?i)(?:ENSG\d+|[OPQ]\d[A-Z0-9]{3}\d)',v)}
+                      if h: header_candidates.append({'row':n,'labels':h})
+                  hits={}
+                  for g,keys in aliases.items():
+                      found=[]
+                      for n,vals in data:
+                          matched=[col for col,v in vals.items() if v in keys or any(re.fullmatch(re.escape(k)+r'\.\d+',v) for k in keys if k.startswith('ENSG'))]
+                          if matched:
+                              # Expose only fixed gene hit locations and count of finite numeric fields.
+                              count=0
+                              for v in vals.values():
+                                  try: count+=int(math.isfinite(float(v)))
+                                  except ValueError: pass
+                              found.append({'row':n,'id_columns':matched,'finite_numeric_fields':count})
+                      hits[g]={'row_count':len(found),'matches':found[:20]}
+                  return {'worksheet':'Fig1f','relationship_target':target,'rows_observed':len(data),'header_candidates':header_candidates,'fixed_gene_matches':hits,
+                          'interpretation':'Schema diagnostic only. Numeric effects not extracted until gene column and named statistic contrast are verified.'}
+          def named_sheet_audit(raw):
+              import posixpath
+              ns={'m':'http://schemas.openxmlformats.org/spreadsheetml/2006/main'}
+              relns='{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id'
+              aliases={'SQLE':{'SQLE','ENSG00000104549','Q14534'},'ACACA':{'ACACA','ENSG00000278540','Q13085'}}
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  req(len(z.infolist())<=2000 and sum(x.file_size for x in z.infolist())<=500_000_000,'xlsx resource cap')
+                  wb=ET.fromstring(z.read('xl/workbook.xml'))
+                  rr=ET.fromstring(z.read('xl/_rels/workbook.xml.rels'))
+                  rels={x.get('Id'):x.get('Target','') for x in rr if x.get('Type','').endswith('/worksheet') and x.get('TargetMode','Internal')=='Internal'}
+                  shared=[]
+                  if 'xl/sharedStrings.xml' in z.namelist():
+                      shared=[''.join(s.itertext()) for s in ET.fromstring(z.read('xl/sharedStrings.xml')).findall('m:si',ns)]
+                  def value(cell):
+                      v=cell.findtext('m:v',default='',namespaces=ns)
+                      if cell.get('t')=='s' and v.isdigit(): return shared[int(v)].strip()
+                      if cell.get('t')=='inlineStr':
+                          p=cell.find('m:is',ns);return ''.join(p.itertext()).strip() if p is not None else ''
+                      return v.strip()
+                  allowed=re.compile(r'(?i)^(?=.{1,100}$)(?=.*(?:gene|protein|transcript|rna|uniprot|ensembl|symbol|stat|fold|logfc|log2fc|pval|p.value|fdr|adj|direction|quadrant|contrast|sign|limma|tumor|normal|coef|effect|feature|accession))[\w .()/_+\-:%,]+$')
+                  results=[]; figure=[]
+                  for s in wb.findall('m:sheets/m:sheet',ns):
+                      name=s.get('name',''); rid=s.get(relns)
+                      req(rid in rels,'worksheet relationship unresolved')
+                      target=rels[rid]
+                      target=target.lstrip('/') if target.startswith('/') else posixpath.normpath(posixpath.join('xl',target))
+                      req(re.fullmatch(r'xl/worksheets/sheet\d+\.xml',target) is not None,'worksheet relationship unresolved')
+                      root=ET.fromstring(z.read(target))
+                      hits={g:[] for g in aliases}; headers=[]; counts=collections.Counter()
+                      rows=root.findall('.//m:sheetData/m:row',ns)
+                      for i,row in enumerate(rows):
+                          vals={}
+                          for cell in row.findall('m:c',ns):
+                              m=re.fullmatch(r'([A-Z]+)\d+',cell.get('r',''))
+                              if m: vals[m.group(1)]=value(cell)
+                          counts['nonempty_cells']+=sum(bool(v) for v in vals.values())
+                          if i<10:
+                              h={col:v for col,v in vals.items() if allowed.fullmatch(v) and not re.fullmatch(r'(?i)(?:ENSG\d+|[OPQ]\d[A-Z0-9]{3}\d)',v)}
+                              if h: headers.append({'row':int(row.get('r','0')),'labels':h})
+                          for g,keys in aliases.items():
+                              cols=[col for col,v in vals.items() if v in keys or any(re.fullmatch(re.escape(k)+r'\.\d+',v) for k in keys if k.startswith('ENSG'))]
+                              if cols: hits[g].append({'row':int(row.get('r','0')),'id_columns':cols})
+                      if any(hits.values()):
+                          results.append({'sheet_name':name if re.fullmatch(r'[A-Za-z0-9 ._()\-]{1,40}',name) else 'other','target':target,'rows':len(rows),'header_candidates':headers,'fixed_hits':{g:{'count':len(v),'locations':v[:10]} for g,v in hits.items()}})
+                      if name=='Fig1f':
+                          relpath=posixpath.join(posixpath.dirname(target),'_rels',posixpath.basename(target)+'.rels')
+                          rtypes=collections.Counter()
+                          if relpath in z.namelist():
+                              for rel in ET.fromstring(z.read(relpath)):
+                                  rtypes[rel.get('Type','').rsplit('/',1)[-1]]+=1
+                          figure.append({'rows':len(rows),'nonempty_cells':counts['nonempty_cells'],'element_counts':dict(collections.Counter(x.tag.split('}')[-1] for x in root if x.tag.split('}')[-1] in ('drawing','legacyDrawing','oleObjects','picture','tableParts','extLst'))),'relationship_types':dict(rtypes)})
+                  req(len(figure)==1,'figure sheet identity unresolved')
+                  return {'fixed_marker_named_sheets':results,'fig1f_embedded_structure':figure[0],'package_chart_count':sum(bool(re.fullmatch(r'xl/charts/chart\d+\.xml',x)) for x in z.namelist()),'package_embedding_count':sum(x.startswith('xl/embeddings/') for x in z.namelist())}
+          def fixed_context_effects(raw):
+              import math, posixpath
+              ns={'m':'http://schemas.openxmlformats.org/spreadsheetml/2006/main'}
+              relns='{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id'
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  req(len(z.infolist())<=2000 and sum(x.file_size for x in z.infolist())<=500_000_000,'xlsx resource cap')
+                  wb=ET.fromstring(z.read('xl/workbook.xml'))
+                  rr=ET.fromstring(z.read('xl/_rels/workbook.xml.rels'))
+                  rels={x.get('Id'):x.get('Target','') for x in rr if x.get('Type','').endswith('/worksheet') and x.get('TargetMode','Internal')=='Internal'}
+                  shared=[]
+                  if 'xl/sharedStrings.xml' in z.namelist():
+                      shared=[''.join(s.itertext()) for s in ET.fromstring(z.read('xl/sharedStrings.xml')).findall('m:si',ns)]
+                  def value(cell):
+                      v=cell.findtext('m:v',default='',namespaces=ns)
+                      if cell.get('t')=='s' and v.isdigit(): return shared[int(v)].strip()
+                      if cell.get('t')=='inlineStr':
+                          p=cell.find('m:is',ns);return ''.join(p.itertext()).strip() if p is not None else ''
+                      return v.strip()
+                  def table(name,pin):
+                      ss=[x for x in wb.findall('m:sheets/m:sheet',ns) if x.get('name')==name]
+                      req(len(ss)==1 and ss[0].get(relns) in rels,'worksheet relationship unresolved')
+                      target=rels[ss[0].get(relns)]
+                      target=target.lstrip('/') if target.startswith('/') else posixpath.normpath(posixpath.join('xl',target))
+                      req(target==pin,'worksheet pin mismatch')
+                      result={}
+                      for row in ET.fromstring(z.read(target)).findall('.//m:sheetData/m:row',ns):
+                          vals={}
+                          for cell in row.findall('m:c',ns):
+                              m=re.fullmatch(r'([A-Z]+)\d+',cell.get('r',''))
+                              if m: vals[m.group(1)]=value(cell)
+                          result[int(row.get('r','0'))]=vals
+                      return result
+                  def num(s):
+                      try:
+                          v=float(s)
+                          return v if math.isfinite(v) else None
+                      except (ValueError,TypeError): return None
+                  result={}
+                  for name,pin,context in [('Fig2a','xl/worksheets/sheet7.xml','CNA_mRNA_spearman'),('Fig2b','xl/worksheets/sheet8.xml','mRNA_protein_spearman')]:
+                      rows=table(name,pin); h=rows.get(1,{})
+                      hits=[v for n,v in rows.items() if n>1 and v.get('A')=='ENSG00000104549']
+                      # Explicit header aliases only. Unrecognized columns remain HOLD.
+                      def norm(s): return re.sub(r'[^a-z0-9]','',s.lower())
+                      roles={}
+                      for col,label in h.items():
+                          n=norm(label)
+                          if n in ('rho','r','cor','correlation','spearman','spearmanrho','spearmancorrelation','corcoef','correlationcoefficient'): roles.setdefault('rho',[]).append(col)
+                          elif n in ('p','pval','pvalue','praw','rawp'): roles.setdefault('p',[]).append(col)
+                          elif n in ('adjp','padj','adjustedp','adjustedpvalue','fdr','padjust'): roles.setdefault('adjusted_p',[]).append(col)
+                      info={'context':context,'exact_gene_rows':len(hits),'recognized_roles':roles,'status':'HOLD_HEADER_OR_VALUE'}
+                      if len(hits)==1 and all(len(roles.get(k,[]))==1 for k in ('rho','adjusted_p')):
+                          rho=num(hits[0].get(roles['rho'][0])); q=num(hits[0].get(roles['adjusted_p'][0]))
+                          if rho is not None and q is not None and -1<=rho<=1 and 0<=q<=1:
+                              info.update(status='AUTHOR_REPORTED_CORRELATION',rho=rho,adjusted_p=q)
+                              if len(roles.get('p',[]))==1:
+                                  p=num(hits[0].get(roles['p'][0]))
+                                  if p is not None and 0<=p<=1: info['p']=p
+                      result[name]=info
+                  for name,pin,context in [('Fig4b','xl/worksheets/sheet15.xml','CTNNB1_mutant_vs_WT'),('Fig4f','xl/worksheets/sheet19.xml','TP53_mutant_vs_WT')]:
+                      rows=table(name,pin); h=rows.get(2,{})
+                      hits=[v for n,v in rows.items() if n>2 and v.get('A')=='Q13085' and v.get('B')=='ACACA']
+                      info={'context':context,'exact_dual_id_rows':len(hits),'status':'HOLD_HEADER_OR_VALUE'}
+                      if len(hits)==1 and rows.get(1,{}).get('C')=='Protein differences' and [h.get(k) for k in 'ABCDE']==['Uniprot','Gene_name','t_stat','pvalue','p.adjust']:
+                          t,p,q=[num(hits[0].get(k)) for k in 'CDE']
+                          if t is not None and p is not None and q is not None and 0<=p<=1 and 0<=q<=1:
+                              info.update(status='AUTHOR_REPORTED_MUTATION_PROTEIN_STATISTIC',t_stat=t,p=p,adjusted_p=q)
+                      result[name]=info
+                  rows=table('Fig1f','xl/worksheets/sheet6.xml')
+                  # Only extract references to published supplementary files from placeholder text.
+                  refs=[]
+                  for row in rows.values():
+                      for v in row.values():
+                          refs.extend(re.findall(r'(?i)(?:Supplementary Data\s*\d+|Supplementary Table\s*\d+|Source Data(?: file)?)',v))
+                  result['Fig1f']={'publication_reference_tokens':sorted(set(refs)),'status':'NO_TABULAR_EFFECTS'}
+                  return result
+          phase='version_listing'
+          try:
+              base='https://pmc-oa-opendata.s3.amazonaws.com/'
+              raw=bounded(base+'?list-type=2&prefix=PMC9068765.&delimiter=/',2_000_000)
+              root=ET.fromstring(raw)
+              versions=sorted({x.text.rstrip('/') for x in root.findall('.//{*}CommonPrefixes/{*}Prefix') if x.text and re.fullmatch(r'PMC9068765\.\d+/',x.text)})
+              req(0<len(versions)<=5,'article versions unresolved')
+              report['versions']=versions
+              phase='version_metadata'
+              candidates=[]
+              for version in versions:
+                  raw=bounded(base+version+'/'+version+'.json',2_000_000)
+                  meta=json.loads(raw)
+                  if str(meta.get('pmid'))=='35508466' and str(meta.get('doi')).lower()=='10.1038/s41467-022-29960-8' and str(meta.get('pmcid'))=='PMC9068765' and str(meta.get('is_manuscript')).lower() in ('no','false','0'):
+                      candidates.append((version,meta,hashlib.sha256(raw).hexdigest()))
+              req(len(candidates)==1,'version identity unresolved')
+              version,meta,metasha=candidates[0]
+              report.update(version=version,metadata_sha256=metasha,license_code=meta.get('license_code'))
+              req(str(meta.get('is_pmc_openaccess')).lower() in ('yes','true','1') and str(meta.get('license_code','')).upper().startswith('CC'),'open access license unresolved')
+              def fetch_pinned(url,cap):
+                  from urllib.parse import urlsplit,parse_qs
+                  p=urlsplit(url)
+                  if p.scheme=='s3' and p.netloc=='pmc-oa-opendata': url=base+p.path.lstrip('/')+'?'+p.query;p=urlsplit(url)
+                  req(p.scheme=='https' and p.netloc=='pmc-oa-opendata.s3.amazonaws.com' and p.path.startswith('/'+version+'/'),'unexpected source URL')
+                  md5=parse_qs(p.query).get('md5',[])
+                  req(len(md5)==1 and re.fullmatch(r'[0-9a-fA-F]{32}',md5[0]) is not None,'source MD5 unresolved')
+                  data=bounded(url,cap)
+                  req(hashlib.md5(data).hexdigest()==md5[0].lower(),'source MD5 mismatch')
+                  return data
+              phase='cloud_xml'
+              raw=fetch_pinned(meta['xml_url'],8_000_000)
+              report.update(bytes=len(raw),sha256=hashlib.sha256(raw).hexdigest(),**inspect(raw))
+              report['europe_pmc_prior_sha256']='16e8b76f6f668009f8ee34d9831805c6a0c46793b196aaa706a93a1b211d6f22'
+              phase='source_workbook_link'
+              req(len(report['source_data_targets'])==1,'source data identity unresolved')
+              target=report['source_data_targets'][0]
+              from urllib.parse import urlsplit,unquote
+              urls=[u for u in meta.get('media_urls',[]) if pathlib.PurePosixPath(unquote(urlsplit(u).path)).name==target]
+              req(len(urls)==1,'metadata media target unresolved')
+              phase='workbook_download'
+              workbook=fetch_pinned(urls[0],80_000_000)
+              phase='workbook_inventory'
+              req(hashlib.sha256(workbook).hexdigest()=='16376438aa16a09a13db417a4ae1f4cc16b87ec2c47630aeae651004501be420','prior workbook digest mismatch')
+              req(report['sha256']=='fb926a98950ac2b3c1d8735e27a601526e42869056740d08ad39b5eea1a2b70f','prior cloud XML digest mismatch')
+              req(metasha=='fdf5019d521fc998aff8f9f79ab4f9228768d2f2837e3ad64a8107c91fced716','prior metadata digest mismatch')
+              report['target_workbook']={'filename':target,'bytes':len(workbook),'sha256':hashlib.sha256(workbook).hexdigest(),**inventory_xlsx(workbook)}
+              phase='figure1f_schema'
+              report['figure1f_schema']=figure1f_audit(workbook)
+              phase='named_sheet_structure'
+              report['named_sheet_audit']=named_sheet_audit(workbook)
+              phase='fixed_context_effects'
+              report['fixed_context_effects']=fixed_context_effects(workbook)
+              report['technical_status']='TECHNICAL_PASS_FIXED_CONTEXT_EFFECT_AUDIT'
+              report['limits']='Checksum-pinned author-reported fixed gene correlation and mutation-context protein statistics only where exact source header and ID gates pass. Not tumor-normal replication, no independent re-estimation, controlled EGA access, patient linkage or independence certification. No sample identifiers exported.'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,failure_phase=phase)
+              if isinstance(e,ValueError) and str(e) in ('article byte cap','article identity mismatch','missing article metadata','prior article digest mismatch','source data identity unresolved','download byte cap','archive member cap','target missing ambiguous or oversized','xlsx resource cap','article versions unresolved','version identity unresolved','open access license unresolved','unexpected source URL','source MD5 unresolved','source MD5 mismatch','metadata media target unresolved','prior workbook digest mismatch','prior cloud XML digest mismatch','prior metadata digest mismatch','figure sheet identity unresolved','worksheet relationship unresolved','worksheet pin mismatch'): report['reason']=str(e)
+          pathlib.Path('hcc-basel-source.json').write_text(json.dumps(report,indent=2,sort_keys=True))
+          print(json.dumps(report,indent=2,sort_keys=True))
+          if report['technical_status']!='TECHNICAL_PASS_FIXED_CONTEXT_EFFECT_AUDIT': raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hcc-basel-fixed-context-effects
+          path: hcc-basel-source.json
+          retention-days: 30
