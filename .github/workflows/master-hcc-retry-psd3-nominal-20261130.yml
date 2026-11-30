@@ -1,0 +1,171 @@
+name: MASTER HCC bounded source recovery and PSD3 nominal QTL
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/master-hcc-retry-psd3-nominal-20261130.yml']
+permissions:
+  contents: read
+jobs:
+  hcc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install openpyxl==3.1.5
+      - run: |
+          python -u - <<'PY'
+          import hashlib,io,json,os,pathlib,re,time,urllib.error,urllib.request,urllib.parse,zipfile,openpyxl,collections,math
+          out=pathlib.Path('evidence');out.mkdir(exist_ok=True)
+          r={'task_id':'HCC-NOVELTY-08-R1','prior_run':46367467802,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          try:
+              url='https://www.ebi.ac.uk/europepmc/webservices/rest/PMC13705115/supplementaryFiles'
+              r['attempts']=[]
+              for attempt in range(1,4):
+                  try:
+                      with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept-Encoding':'identity','User-Agent':'master-public-evidence/1.0'}),timeout=90) as f:
+                          if urllib.parse.urlsplit(f.geturl()).hostname!='www.ebi.ac.uk':raise ValueError('source host')
+                          b=f.read(150000001)
+                      r['attempts'].append({'attempt':attempt,'status':200});break
+                  except urllib.error.HTTPError as e:
+                      r['attempts'].append({'attempt':attempt,'status':e.code})
+                      if e.code not in (429,500,502,503,504) or attempt==3:raise
+                      wait=e.headers.get('Retry-After')
+                      if wait and (not wait.isdigit() or int(wait)>60):raise
+                      time.sleep(max(5*attempt,int(wait or 0)))
+                  except (TimeoutError,ConnectionError) as e:
+                      r['attempts'].append({'attempt':attempt,'status':type(e).__name__})
+                      if attempt==3:raise
+                      time.sleep(5*attempt)
+              if len(b)>150000000:raise ValueError('outer cap')
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  hits=[x for x in z.infolist() if pathlib.PurePosixPath(x.filename).name=='ijms-27-08977-s001.zip']
+                  if len(hits)!=1 or hits[0].file_size>100000000:raise ValueError('exact archive')
+                  inner=z.read(hits[0])
+              if hashlib.sha256(inner).hexdigest()!='fd748d618ce222ef9ee6a2eecfd7a730a4934522cf2484216f3465bc31138972':raise ValueError('inner digest')
+              with zipfile.ZipFile(io.BytesIO(inner)) as z:
+                  hits=[x for x in z.infolist() if pathlib.PurePosixPath(x.filename).name=='Supplementary Table.xlsx']
+                  if len(hits)!=1 or hits[0].file_size>50000000:raise ValueError('workbook member')
+                  raw=z.read(hits[0])
+              if hashlib.sha256(raw).hexdigest()!='9b36d450e24cf758b723ae20ce5082e504999442ac21df925702e831588aaf43':raise ValueError('workbook digest')
+              r['sources']['workbook']={'bytes':len(raw),'sha256':hashlib.sha256(raw).hexdigest()}
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  if sum(x.file_size for x in z.infolist())>150000000:raise ValueError('workbook expansion cap')
+              wb=openpyxl.load_workbook(io.BytesIO(raw),read_only=True,data_only=True)
+              if wb.sheetnames!=['Table S'+str(i) for i in range(1,8)]:raise ValueError('sheet contract')
+              r['sheets']=[]
+              # Only explicit sample-key grammar. Numeric labels are public technical keys,
+              # but report only class and aggregate intersections, not key values.
+              def classify(v):
+                  t=str(v or '').strip()
+                  p=re.fullmatch(r'(?i)(T|N|NT|Tumor|Tumour|Normal|Adjacent)[ _-]*(?:Whole[ _-]*P[ _-]*|P[ _-]*)?(?:Sample[ _-]*)?(\d+)[ _-]+(?:rep(?:licate)?[ _-]*)?(\d+)(?:\.raw)?',t)
+                  if p:
+                      arm='T' if p[1].lower() in ('t','tumor','tumour') else 'N'
+                      return (arm,int(p[2]),int(p[3]))
+                  return None
+              keys={}
+              for name,expected,width,lo in [('Table S1',5353,48,19),('Table S3',2675,61,32)]:
+                  sh=wb[name]
+                  if sh.max_column!=width or sh.max_row!=expected+2:raise ValueError('shape drift')
+                  header=next(sh.iter_rows(min_row=2,max_row=2,values_only=True))
+                  pairs={j:classify(v) for j,v in enumerate(header,1) if j>=lo}
+                  known={j:v for j,v in pairs.items() if v is not None}
+                  triples=collections.Counter(known.values())
+                  duplicate=sum(n-1 for n in triples.values() if n>1)
+                  arms=collections.Counter(v[0] for v in known.values())
+                  group=collections.defaultdict(set)
+                  for arm,patient,rep in known.values():group[arm,patient].add(rep)
+                  matched={p for arm,p in group if ('T',p) in group and ('N',p) in group}
+                  # Header shape diagnostics: preserve word patterns without any numeric key or arbitrary identifier.
+                  safe_vocab={'t','n','nt','tumor','tumour','normal','adjacent','whole','p','sample','rep','replicate','abundance','intensity','raw','area','normalized','ratio','lfq','abundances','scaled','grouped','control','hcc','phospho','protein','technical','biological','f','file','s','a','b'}
+                  def shape(v):
+                      words=re.findall(r'[A-Za-z]+|\d+',str(v or '').lower())
+                      return ' '.join('#' if w.isdigit() else w if w in safe_vocab else '<text>' for w in words)[:160]
+                  r['sheets'].append({'sheet':name,'candidate_numeric_columns':len(pairs),'explicit_key_columns':len(known),'duplicate_keys':duplicate,'arm_counts':dict(arms),'complete_pair_count':len(matched),'replicate_counts_per_arm':{a:sorted(len(v) for (k,p),v in group.items() if k==a) for a in ('T','N')},'header_shapes':[{'column':j,'shape':shape(header[j-1])} for j in pairs]})
+                  keys[name]=set(group)
+              r['shared_biological_keys']=len(keys['Table S1']&keys['Table S3'])
+              r['technical_status']='TECHNICAL_PASS_PINNED_HEADER_KEY_AUDIT'
+              r['gate']='HOLD_EXPLICIT_PAIRING' if any(x['explicit_key_columns']!=30 or x['duplicate_keys'] or x['complete_pair_count']!=5 for x in r['sheets']) else 'HOLD_SOURCE_DOCUMENTED_PAIRING_AND_SCALE'
+              r['limits']='Exact grammar candidate keys only; matching numbers cannot establish patient identity or pairing absent source documentation. No numeric abundance or sample identifiers exported, no S7 clinical data, no inferential statistics.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,http_status=getattr(e,'code',None),reason=str(e)[:150] if isinstance(e,ValueError) else 'source failure')
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-hcc-pair-retry
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
+  muscle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 040eee7a16e3a1079e4ab5e2bcbd74ac3bea9bc7
+          path: indexed
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install PyYAML==6.0.2
+      - env:
+          PYTHONPATH: indexed/scripts:indexed/scripts/is
+        run: |
+          python -u - <<'PY'
+          import csv,hashlib,json,math,os,pathlib,re,time
+          import fixed_subtype_indexed as idx
+          out=pathlib.Path('evidence');out.mkdir(exist_ok=True)
+          r={'task_id':'MUS-RT-EXPR-77','prior_run':46367467802,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','release':'GTEx_V8 (not V10)','results':[]}
+          for tissue in ['Muscle_Skeletal','Brain_Spinal_cord_cervical_c-1']:
+              rec={'tissue':tissue,'status':'HOLD'};r['results'].append(rec)
+              url='https://ftp.ebi.ac.uk/pub/databases/spot/eQTL/imported/GTEx_V8/ge/'+tissue+'.tsv.gz'
+              try:
+                  ir,_=idx.get(url+'.tbi',12_000_000);tbi=idx.parse_index(ir)
+                  first,cr=idx.get(url,65536,(0,65535));total=int(cr.rsplit('/',1)[1])
+                  rec['source']={'url':url,'index_sha256':idx.sha(ir),'header_sha256':idx.sha(first),'remote_bytes':total}
+                  if tissue=='Muscle_Skeletal' and (idx.sha(ir)!='de8fc85bf6f2aa44259dc0e7eec864b49bfe423d4a8ee11f1e5867b317bdebed' or idx.sha(first)!='d8823a8e9bd00e780afbf43d734d43c17c2e24f8330438cb75d7bc85a14ad7e4'):raise ValueError('pinned muscle source drift')
+                  h=idx.parse_bgzf_range(first,0,0)['data_lines'].readline().lstrip('#').rstrip('\r\n').split('\t')
+                  req={'variant','chromosome','position','ref','alt','molecular_trait_id','gene_id','beta','se','pvalue','maf','an'}
+                  if not req<=set(h) or len(h)!=len(set(h)) or h[tbi['seq']-1]!='chromosome' or h[tbi['begin']-1]!='position' or tbi['format']&0x10000:raise ValueError('nominal schema')
+                  rec['anchors']=[]
+                  for pos,ref,alts in [(18806934,'G',['C','T']),(39386947,'C',['A'])]:
+                      a={'position':pos,'ref':ref,'alts':alts,'exact_rows':[]};rec['anchors'].append(a)
+                      span=idx.indexed_span(tbi,'8',pos,pos,total)
+                      if span is None:a['status']='NO_INDEX_SPAN';continue
+                      lo,hi,x,y=span
+                      if hi-lo+1>32000000:raise ValueError('range cap')
+                      rr,rc=idx.get(url,hi-lo+1,(lo,hi));a.update(range=rc,range_sha256=idx.sha(rr))
+                      coord=0
+                      for row in csv.reader(idx.parse_bgzf_range(rr,x,y)['data_lines'],delimiter='\t'):
+                          if len(row)!=len(h):continue
+                          d=dict(zip(h,row))
+                          if d['chromosome'].removeprefix('chr')!='8' or d['position']!=str(pos):continue
+                          coord+=1
+                          alt=d['alt']
+                          if d['ref']!=ref or alt not in alts or d['variant'] not in (f'chr8_{pos}_{ref}_{alt}',f'8_{pos}_{ref}_{alt}') or d['gene_id'].split('.')[0]!='ENSG00000156011' or d['molecular_trait_id'].split('.')[0]!='ENSG00000156011':continue
+                          beta,se,p,maf,an=[float(d[k]) for k in ('beta','se','pvalue','maf','an')]
+                          if not all(math.isfinite(w) for w in (beta,se,p,maf,an)) or se<=0 or not 0<=p<=1 or not 0<maf<=.5 or an<2 or not an.is_integer():raise ValueError('nominal statistics')
+                          a['exact_rows'].append({'variant':d['variant'],'gene_id':d['gene_id'],'beta_alt':beta,'se':se,'p':p,'maf':maf,'an':int(an)})
+                      a['coordinate_rows']=coord
+                      if len({v['variant'] for v in a['exact_rows']})!=len(a['exact_rows']):raise ValueError('duplicate exact allele')
+                      a['status']='EXACT_NOMINAL_QUERY_COMPLETE'
+                  rec['status']='TECHNICAL_PASS_INDEXED_NOMINAL_QUERY'
+              except Exception as e:rec.update(error_type=type(e).__name__,reason=str(e)[:160])
+              time.sleep(1)
+          r['technical_status']='TECHNICAL_PASS_TWO_TISSUE_NOMINAL_QUERY' if all(v['status'].startswith('TECHNICAL_PASS') for v in r['results']) else 'HOLD_PARTIAL_NOMINAL_QUERY'
+          r['gate']='HOLD_DISCOVERY_ALLELE_AND_COLOCALIZATION'
+          r['limits']='GTEx V8 nominal records are not V10 SE recovery or independent cohort replication; no replacement of published index, no MR or association absence inferred from missing rows.'
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-psd3-nominal-v8
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
