@@ -1,0 +1,114 @@
+name: IS ICAS Catalog readback and vascular QTL source qualification
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-icas-catalog-vascular-qtl-source.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-icas-catalog-vascular-qtl-source-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Verify saved Catalog schema and fixed vascular source metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import hashlib,io,json,re,subprocess,zipfile,xml.etree.ElementTree as ET
+          from pathlib import Path
+          from urllib.request import Request,urlopen
+          from urllib.parse import urlencode,urlsplit
+          from urllib.error import HTTPError
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          out={'status':'HOLD_SOURCE','scientific_validation':False,'family':192,'evaluable':158,'direct_replication':'HOLD','formal_coloc':'HOLD','catalog':[],'vascular_sources':[]}
+          Path('evidence').mkdir()
+          def member(z,n):
+              m=[x for x in z.namelist() if Path(x).name==n];assert len(m)==1 and z.getinfo(m[0]).file_size<5_000_000
+              return z.read(m[0])
+          def leaves(x,path=''):
+              if isinstance(x,dict):
+                  for k,v in x.items():yield from leaves(v,path+'/'+k)
+              elif isinstance(x,list):
+                  for i,v in enumerate(x):yield from leaves(v,path+'/'+str(i))
+              else:yield path,x
+          def get(url,name,cap=8_000_000):
+              assert urlsplit(url).scheme=='https' and urlsplit(url).hostname=='www.ebi.ac.uk'
+              with urlopen(Request(url,headers={'User-Agent':'IS-public-source-audit/1.0','Accept-Encoding':'identity'}),timeout=30) as f:
+                  assert f.status==200 and urlsplit(f.geturl()).hostname=='www.ebi.ac.uk'
+                  b=f.read(cap+1)
+              assert 0<len(b)<=cap
+              Path('evidence',name).write_bytes(b)
+              return b
+          def txt(e):return ' '.join(' '.join(e.itertext()).split()) if e is not None else ''
+          def hits(s,words):return {w:bool(re.search(r'(?<![A-Za-z0-9])'+re.escape(w)+r'(?![A-Za-z0-9])',s,re.I)) for w in words}
+          genes=['CCNY','FZD8','GJD4','RP11-382K22.1','RP11-309N24.1','RP11-810B23.1','MIR4683','RP11-324I22.4','RP11-425A6.5','CCNY-AS1']
+          targets=['rs2767060','rs2767061','rs994544']
+          try:
+              raw=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/15361170520/zip'],timeout=60)
+              assert len(raw)<1_000_000 and sha(raw)=='97d6b8cb1d240f28366532cd6172d08d0d7671b999da63c0b5c3625a74d4cb7e'
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  d=json.loads(member(z,'audit.json'))
+                  assert d['status']=='PRIORITY_SOURCE_ATTEMPT_RECORDED' and (d['family'],d['evaluable'])==(192,158)
+                  for row in d['rows']:
+                      pmid=row['pmid'];b=member(z,'catalog-'+pmid+'.json')
+                      assert sha(b)==row['catalog_sha256']
+                      j=json.loads(b);page=j['page'];total=page['totalElements']
+                      collection=j.get('_embedded',{}).get('studies',[])
+                      assert isinstance(collection,list) and len(collection)==total and total in (0,1)
+                      assert total==(1 if pmid=='35701560' else 0)
+                      details=[]
+                      for v in collection:
+                          assert str(v['pubmed_id'])==pmid
+                          ls=list(leaves(v))
+                          details.append({'keys':list(v),'accession_tokens':sorted(set(t for _,x in ls if isinstance(x,str) for t in re.findall(r'\bGCST\d+\b',x))),'metadata_fields':{k:x for k,x in ls if re.search(r'accession|trait|summary|pvalue|ancestry|sample|ftp|pubmed|doi',k,re.I)}})
+                      out['catalog'].append({'pmid':pmid,'total':total,'page':page,'studies':details,'source_sha256':sha(b),'target_summary_statistics':'NOT_ESTABLISHED'})
+              assert len(out['catalog'])==3
+              out['catalog_status']='PINNED_CATALOG_SCHEMA_VERIFIED'
+              # New vascular source inventory; exact three public PMC records plus final DOI metadata.
+              fixed=[('CORONARY_MULTI_ANCESTRY','PMC10794848'),('SMC_EXPRESSION_SPLICING','PMC9898186'),('SC_CA_QTL_PREPRINT','PMC11601770')]
+              base='https://www.ebi.ac.uk/europepmc/webservices/rest/'
+              blocked=False
+              for key,pmc in fixed:
+                  rec={'key':key,'pmcid':pmc,'status':'HOLD','EAS_specific_signed_QTL':'NOT_ESTABLISHED'}
+                  out['vascular_sources'].append(rec)
+                  if blocked:continue
+                  try:
+                      b=get(base+pmc+'/fullTextXML',key+'.xml')
+                      a=ET.fromstring(b);a=a if a.tag=='article' else a.find('.//article');assert a is not None
+                      ids={x.get('pub-id-type'):txt(x) for x in a.findall('./front/article-meta/article-id')}
+                      assert pmc in (ids.get('pmcid'), 'PMC'+str(ids.get('pmcaid'))) or ids.get('pmcid')==pmc[3:]
+                      body=txt(a.find('body'));assert body
+                      links=[]
+                      for sec in a.findall('.//sec'):
+                          title=txt(sec.find('title'))
+                          if re.search(r'data availability|data sharing|availability of data|code availability|data and code',title,re.I):
+                              links.extend({'section':title,'href':v} for x in sec.iter() for k,v in x.attrib.items() if k.rsplit('}',1)[-1]=='href')
+                      rec.update(status='PUBLIC_XML_INVENTORY_VERIFIED',sha256=sha(b),ids=ids,title=txt(a.find('./front/article-meta/title-group/article-title')),ancestry_indicators=hits(body,['East Asian','Asian','Chinese','Japanese','European','African','Hispanic','multi-ancestry','caQTL','eQTL','sQTL']),gene_mentions=hits(body,genes),target_mentions=hits(body,targets),data_links=links)
+                  except HTTPError as e:
+                      rec.update(status='HOLD_HTTP',http_status=e.code)
+                      if e.code in (401,403,429):blocked=True
+                  except Exception as e:rec.update(status='HOLD_XML',reason=type(e).__name__+': '+str(e)[:150])
+              rec={'key':'SC_CA_QTL_FINAL_2026','expected_doi':'10.1038/s41586-026-11275-z','status':'HOLD','EAS_specific_signed_QTL':'NOT_ESTABLISHED'}
+              out['vascular_sources'].append(rec)
+              if not blocked:
+                  try:
+                      q=urlencode({'query':'DOI:10.1038/s41586-026-11275-z','format':'json','resultType':'core','pageSize':5})
+                      b=get(base+'search?'+q,'final-metadata.json',2_000_000)
+                      v=[x for x in json.loads(b)['resultList']['result'] if x.get('doi','').lower()==rec['expected_doi']]
+                      rec.update(status='EXACT_METADATA_VERIFIED' if v else 'NO_EXACT_METADATA_RETURNED',sha256=sha(b),records=[{k:x.get(k) for k in ('id','source','doi','title','pmcid','isOpenAccess','firstPublicationDate')} for x in v])
+                  except Exception as e:rec.update(reason=type(e).__name__+': '+str(e)[:150])
+              out['status']='CATALOG_READBACK_AND_VASCULAR_SOURCE_ATTEMPTS_RECORDED'
+          except Exception as e:out['reason']=type(e).__name__+': '+str(e)[:200]
+          out['limits']=['Catalog response is a pinned metadata inventory, not target statistics or proof of global absence. Coronary artery/SMC/caQTL are mechanistic context, not clinical LAS replication or EAS-specific signed eQTL evidence. Preprint and final publication are not independent cohorts. No full summary-stat downloads, association, coloc, access bypass, controlled data, requests, main change or fixed192/158 change.']
+          Path('evidence/audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: is-icas-catalog-vascular-qtl-source
+          path: evidence/
+          if-no-files-found: error
