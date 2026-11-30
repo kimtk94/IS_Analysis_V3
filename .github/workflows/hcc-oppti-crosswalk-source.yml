@@ -1,0 +1,75 @@
+name: HCC OPPTI public crosswalk source qualification
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/hcc-oppti-crosswalk-source.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify article identity and supplement locators
+        run: |
+          python -u - <<'PY'
+          import hashlib,json,os,pathlib,re,urllib.request,xml.etree.ElementTree as ET
+          r={'task':'HCC-OPPTI-SOURCE-01','run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD_NO_CERTIFIED_CROSSWALK'}
+          def require(ok,msg):
+              if not ok: raise ValueError(msg)
+          def inspect(raw):
+              root=ET.fromstring(raw)
+              meta=root.find('.//article-meta')
+              require(meta is not None,'missing article metadata')
+              ids={n.get('pub-id-type'):''.join(n.itertext()).strip() for n in meta.findall('article-id')}
+              require(ids.get('doi','').lower()=='10.3389/fonc.2022.814120','DOI mismatch')
+              require((ids.get('pmc') or ids.get('pmcid') or '').upper().removeprefix('PMC')=='9006883','PMC mismatch')
+              files=set()
+              types={}
+              for tag in ('supplementary-material','media'):
+                  for e in root.iter(tag):
+                      for n in e.iter():
+                          href=n.get('{http://www.w3.org/1999/xlink}href','')
+                          if re.fullmatch(r'[A-Za-z0-9_.-]{1,180}',href) and '..' not in href:
+                              files.add(href)
+              for f in sorted(files):
+                  ext=pathlib.Path(f).suffix.lower()
+                  types[ext]=types.get(ext,0)+1
+              sections=[(' '.join(''.join(e.itertext()).split())).lower() for e in root.findall('.//body//p')]
+              return {'supplement_basenames':sorted(files),'extension_counts':types,
+                      'source_mentions':{'node_accession':sum('oep000321' in s for s in sections),
+                      'oppti':sum('oppti' in s for s in sections),
+                      'sample_crosswalk_terms':sum(bool(re.search(r'crosswalk|sample mapping|sample identifier|aliquot identifier',s)) for s in sections)}}
+          fixture=b'<article xmlns:xlink="http://www.w3.org/1999/xlink"><front><article-meta><article-id pub-id-type="doi">10.3389/fonc.2022.814120</article-id><article-id pub-id-type="pmc">9006883</article-id></article-meta></front><body><p>OEP000321</p><supplementary-material><media xlink:href="table.xlsx"/><media xlink:href="https://example.org/x"/><media xlink:href="../bad.xlsx"/></supplementary-material></body></article>'
+          assert inspect(fixture)['supplement_basenames']==['table.xlsx']
+          assert inspect(fixture)['source_mentions']['node_accession']==1
+          try:
+              inspect(fixture.replace(b'9006883',b'9006884'))
+          except ValueError: pass
+          else: raise AssertionError('wrong identity accepted')
+          r['synthetic_checks']=3
+          try:
+              url='https://www.ebi.ac.uk/europepmc/webservices/rest/PMC9006883/fullTextXML'
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept':'application/xml'}),timeout=60) as response:
+                  raw=response.read(5000001)
+              require(len(raw)<=5000000,'response too large')
+              r['source']={'url':url,'bytes':len(raw),'sha256':hashlib.sha256(raw).hexdigest()}
+              r.update(inspect(raw))
+              r['technical_status']='TECHNICAL_PASS_ARTICLE_INVENTORY'
+          except Exception as e:
+              r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,http_status=getattr(e,'code',None))
+          r['limits']='Article-level locator inventory only; not actual supplementary file contents, sample linkage, paired effect, or independent replication. No patient identifiers or source text exported.'
+          pathlib.Path('hcc-oppti-source.json').write_text(json.dumps(r,indent=2))
+          print(json.dumps(r,indent=2))
+          if r['technical_status']!='TECHNICAL_PASS_ARTICLE_INVENTORY':raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hcc-oppti-source-inventory
+          path: hcc-oppti-source.json
+          if-no-files-found: error
+          retention-days: 30
