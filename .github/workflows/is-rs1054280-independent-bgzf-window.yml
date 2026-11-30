@@ -1,0 +1,156 @@
+name: IS rs1054280 independent bounded BGZF window
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/is-rs1054280-independent-bgzf-window.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        study: [EUR_AIS, EUR_LAS, EUR_CES, EUR_SVS]
+    steps:
+      - name: Retrieve pinned frozen inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STUDY: ${{ matrix.study }}
+        run: |
+          gh api repos/kimtk94/IS_Analysis_V3/actions/artifacts/14987743346/zip > source.zip || exit 1
+          case "$STUDY" in
+            EUR_AIS) id=15343550671 ;;
+            EUR_LAS) id=15342704609 ;;
+            EUR_CES) id=15343382259 ;;
+            EUR_SVS) id=15343132411 ;;
+            *) exit 1 ;;
+          esac
+          gh api "repos/kimtk94/IS_Analysis_V3/actions/artifacts/$id/zip" > previous.zip || exit 1
+      - name: Independently decode extended compressed byte windows using zlib CRC validation
+        env:
+          STUDY: ${{ matrix.study }}
+        run: |
+          python - <<'PY'
+          import csv,hashlib,io,json,os,re,struct,time,zipfile,zlib
+          from pathlib import Path
+          from urllib.request import Request,urlopen
+          from urllib.parse import urlsplit
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          study=os.environ['STUDY']
+          pins={'EUR_AIS':'a3d6812990ea9ddd5269d7acdf3d2cdee79e58b30f2062bf3f67f2ab89a9a3b0','EUR_LAS':'bed6a09416938681f1dcbc6486de2da76ab88c3e1323a3a064d99fc40f3ea91e','EUR_CES':'e6d0cc8d3db5a03957eff8594462362c800ce78e606b624766592d79588f8c38','EUR_SVS':'61421ccf3666b38108c138e91bceb9e4eecfd4b140576b6ce650f3bfa3bca47c'}
+          def load(p,expected,name):
+              need(sha(Path(p).read_bytes())==expected,'Artifact SHA mismatch')
+              with zipfile.ZipFile(p) as z:
+                  found=[i for i in z.infolist() if Path(i.filename).name==name]
+                  need(len(found)==1 and found[0].file_size<20000000,'Member mismatch')
+                  return json.loads(z.read(found[0]))
+          d=load('source.zip','41fc1002cf10b3ac7ab94c7af945822b73dbdd4072b04e549a28eba156f09690','contrasts.json')
+          prev=load('previous.zip',pins[study],'audit.json')
+          need((d['family'],d['matched_cells'],d['matched_contrasts'])==(192,170,158),'Frozen counts')
+          need(prev['positive_control_pass'] and prev.get('study',study)==study,'Previous control')
+          s=d['studies'][study]; url=s['source']; f=s['fields']
+          need(prev['source']==url and urlsplit(url).hostname=='ftp.ebi.ac.uk' and urlsplit(url).scheme=='https','Source mismatch')
+          def get(a,b,total):
+              need(0<=a<=b<total and b-a+1<=4000000,'Bound exceeded')
+              with urlopen(Request(url,headers={'Range':f'bytes={a}-{b}','Accept-Encoding':'identity','User-Agent':'IS-independent-bgzf-diagnostic/1.0'}),timeout=35) as r:
+                  need(r.status==206 and r.headers.get('Content-Range')==f'bytes {a}-{b}/{total}' and urlsplit(r.geturl()).hostname=='ftp.ebi.ac.uk','Range contract')
+                  raw=r.read(b-a+2)
+              need(len(raw)==b-a+1,'Truncated transfer')
+              return raw
+          # Independent RFC1952 member decoding; BGZF BC extra field determines member length.
+          def block(raw,i):
+              if raw[i:i+4]!=bytes.fromhex('1f8b0804') or i+12>len(raw):return None
+              n=struct.unpack_from('<H',raw,i+10)[0]; end=i+12+n
+              if end>len(raw):return None
+              p=i+12; size=None
+              while p+4<=end:
+                  code=raw[p:p+2]; sl=struct.unpack_from('<H',raw,p+2)[0];p+=4
+                  if p+sl>end:return None
+                  if code==b'BC' and sl==2:size=struct.unpack_from('<H',raw,p)[0]+1
+                  p+=sl
+              if p!=end or size is None or size<26 or size>65536 or i+size>len(raw):return None
+              try:
+                  zz=zlib.decompressobj(31); out=zz.decompress(raw[i:i+size],65537)
+                  if not zz.eof or zz.unused_data or zz.unconsumed_tail or len(out)>65536:return None
+              except zlib.error:return None
+              return size,out
+          def decode(raw,anchor):
+              # Scan only for a validated contiguous member chain that includes the known previous BGZF start.
+              candidates=[m.start() for m in re.finditer(bytes.fromhex('1f8b0804'),raw[:anchor+1])]
+              if anchor not in candidates:candidates.append(anchor)
+              for start in sorted(candidates):
+                  i=start; chunks=[]; offsets=[]
+                  while i<len(raw):
+                      b=block(raw,i)
+                      if b is None:break
+                      offsets.append(i);chunks.append(b[1]);i+=b[0]
+                  if anchor in offsets:
+                      return b''.join(chunks),offsets,i
+              raise ValueError('No CRC-valid contiguous member chain containing frozen start')
+          total=s['source_total_bytes']
+          out={'status':'HOLD','study':study,'scientific_validation':False,'family':192,'evaluable':158,'results':[]}
+          try:
+              first=get(0,65535,total)
+              need(sha(first)==s['header_range_sha256'],'Header source drift')
+              h=block(first,0);need(h is not None,'Header block failed')
+              hdr=h[1].splitlines()[0].decode().lstrip('#').split('\t')
+              need(len(hdr)==len(set(hdr)) and all(v in hdr for v in f.values() if v is not None),'Header fields')
+              chosen=[r for r in prev['results'] if r['role']=='CONTROL' or r['rsid']=='rs1054280']
+              need(len(chosen)==2 and sum(r['role']=='CONTROL' for r in chosen)==1,'Fixed targets')
+              for old in sorted(chosen,key=lambda r:r['role']!='CONTROL'):
+                  r=dict(region_id=old['region_id'],rsid=old['rsid'],role=old['role'],status='HOLD')
+                  try:
+                      m=d['manifest']['rows'][r['region_id']]; pos=m['pos']; ch=m['chr']
+                      need((m['rsid'],m['pos'],m['chr'])==(old['rsid'],old['pos'],old['chr']),'Target drift')
+                      match=re.fullmatch(r'bytes (\d+)-(\d+)/(\d+)',old['range']);need(match is not None,'Prior range syntax')
+                      a,b,t=map(int,match.groups());need(t==total,'File size drift')
+                      lo=max(0,a-65536); hi=min(total-1,b+65536);time.sleep(4)
+                      raw=get(lo,hi,total); need(sha(raw[a-lo:b-lo+1])==old['range_sha256'],'Original compressed range drift')
+                      data,offsets,end=decode(raw,a-lo)
+                      # Discard possibly partial first and last lines, including first line even if complete.
+                      lines=data.split(b'\n')[1:-1]; coords=[]; exact=[]; sameid=[]; nearby=0
+                      for line in lines:
+                          z=line.decode('utf8').rstrip('\r').split('\t')
+                          if len(z)!=len(hdr):continue
+                          row=dict(zip(hdr,z))
+                          if row[f['chr']].removeprefix('chr')!=ch:continue
+                          try:p=int(row[f['pos']])
+                          except ValueError:continue
+                          coords.append(p)
+                          if abs(p-pos)<=1000:nearby+=1
+                          if p==pos:exact.append(row)
+                          if row[f['rsid']].strip().lower()==m['rsid']:sameid.append(row)
+                      need(coords==sorted(coords),'Nonmonotonic chromosome rows')
+                      pair=[x for x in exact if {x[f['ea']].upper(),x[f['oa']].upper()}=={m['ref'],m['alt']}]
+                      left=max((p for p in coords if p<pos),default=None);right=min((p for p in coords if p>pos),default=None)
+                      r.update(range=[lo,hi],range_sha256=sha(raw),frozen_subrange_verified=True,decoded_members=len(offsets),decoded_member_start=lo+offsets[0],decoded_member_end=lo+end,chromosome_rows=len(coords),nearest_before=left,nearest_after=right,within_1kb_rows=nearby,exact_coordinate_rows=len(exact),exact_pair_rows=len(pair),same_rsid_rows=len(sameid),exact_rows=[{k:x[f[k]] for k in ('rsid','pos','ea','oa','beta','se','p','eaf','code')} for x in exact[:20]])
+                      if len(pair)==1 and pair[0][f['rsid']].lower()==m['rsid']:
+                          x=pair[0];sign=1 if x[f['ea']].upper()==m['alt'] else -1
+                          v={'beta_alt':sign*float(x[f['beta']]),'se':float(x[f['se']]),'p':float(x[f['p']]),'alt_eaf':float(x[f['eaf']]) if sign==1 else 1-float(x[f['eaf']])}
+                          r.update(status='EXACT_ROW_OBSERVED',oriented=v)
+                          if old['role']=='CONTROL':
+                              need(all(abs(v[k]-s['rows'][r['region_id']][k])<=1e-12 for k in v),'Control numeric mismatch')
+                              r['control_parity']=True
+                      elif exact or sameid:r['status']='HOLD_IDENTITY_OR_MULTIPLE_ROWS'
+                      elif left is not None and right is not None:r['status']='NO_EXACT_ROW_IN_BRACKETED_DECODED_SEGMENT'
+                      else:r['status']='HOLD_UNBRACKETED_SEGMENT'
+                  except (OSError,ValueError,KeyError,TypeError,IndexError,UnicodeError) as e:r.update(status='HOLD',reason=str(e)[:200])
+                  out['results'].append(r)
+              out['control_pass']=out['results'][0].get('control_parity',False)
+              out['status']='INDEPENDENT_DECODER_DIAGNOSTIC' if out['control_pass'] else 'HOLD_CONTROL'
+          except (OSError,ValueError,KeyError,TypeError,IndexError) as e:out['reason']=str(e)[:200]
+          out['limits']=['Independent gzip CRC decoder, not independent index locator or cohort; byte windows seeded from previous index offsets.','Bracketing supports local source-row absence only; cannot prove biological absence or GWAS filtering cause.','No changes to frozen 192 tests, no imputation or scientific promotion.']
+          Path('audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: is-rs1054280-independent-bgzf-${{ matrix.study }}
+          path: audit.json
+          if-no-files-found: error
