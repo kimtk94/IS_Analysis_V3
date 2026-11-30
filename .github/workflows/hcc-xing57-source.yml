@@ -1,4 +1,4 @@
-name: HCC Xing57 public source qualification
+name: HCC Xing57 public archive qualification
 on:
   pull_request:
     paths:
@@ -8,114 +8,126 @@ permissions:
 jobs:
   audit:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 15
     steps:
-      - name: Source-bound public metadata audit
+      - name: Verify public archive and inventory without extraction
         shell: bash
         run: |
           python -u - <<'PY'
-          import hashlib, json, re, time, urllib.request, urllib.parse, urllib.error, xml.etree.ElementTree as ET
-          from pathlib import Path
+          import hashlib, io, json, re, stat, urllib.request, urllib.parse, zipfile
+          from pathlib import Path, PurePosixPath
           from collections import Counter
-          report={'status':'HOLD','sources':{},'limits':'Public article and author archive metadata only. No controlled RNA access, specimen IDs, matrix values, pairing or independence certification.'}
-          def get(url, cap):
-              req=urllib.request.Request(url,headers={'User-Agent':'HCC-research-metadata-audit/1.0','Accept':'*/*'})
-              with urllib.request.urlopen(req, timeout=60) as r:
-                  if urllib.parse.urlsplit(r.geturl()).scheme != 'https':
-                      raise ValueError('non_https_redirect')
-                  b=r.read(cap+1)
-              if not b or len(b)>cap:
-                  raise ValueError('byte_cap')
-              return b
-          def get_xing(url, cap):
-              for attempt in range(3):
+          report={'status':'HOLD','stage':'fixtures','prior_evidence':{'xing_run':46451082127,'xing_artifact':15394022553,'xing_xml_sha256':'785b1fe7c2a2eef8345637833a42c2102e3b744bb2c14d87411e317561fb9aaa','wee1_run':46450673800,'wee1_artifact':15393073824},'limits':'Public author archive central directory only; no extraction, code execution, sample identifiers, matrix values, crosswalk certification or controlled data.'}
+          def check_url(u):
+              p=urllib.parse.urlsplit(u)
+              if p.scheme!='https' or p.hostname!='zenodo.org' or p.username or p.password:
+                  raise ValueError('unexpected_download_host')
+          class Redirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  check_url(newurl)
+                  return super().redirect_request(req,fp,code,msg,headers,newurl)
+          opener=urllib.request.build_opener(Redirect())
+          def request(u):
+              check_url(u)
+              return opener.open(urllib.request.Request(u,headers={'User-Agent':'HCC-public-archive-audit/1.0','Accept-Encoding':'identity'}),timeout=90)
+          def inventory(z):
+              items=z.infolist()
+              if len(items)>20000:
+                  raise ValueError('member_count_cap')
+              seen=set()
+              extensions=Counter()
+              categories=Counter()
+              uncompressed=0
+              for x in items:
+                  n=x.filename
+                  p=PurePosixPath(n)
+                  if p.is_absolute() or '..' in p.parts or '\\' in n or re.match(r'^[A-Za-z]:',n) or n in seen or x.flag_bits&1 or stat.S_ISLNK(x.external_attr>>16):
+                      raise ValueError('unsafe_or_duplicate_member')
+                  seen.add(n)
+                  if x.is_dir():
+                      continue
+                  uncompressed+=x.file_size
+                  if uncompressed>2_000_000_000:
+                      raise ValueError('uncompressed_cap')
+                  ext=p.suffix.lower()
+                  extensions[ext if ext in {'.r','.rmd','.py','.txt','.tsv','.csv','.xlsx','.xls','.rds','.rdata','.rda','.zip','.gz','.pdf','.png','.jpg','.jpeg','.md','.json','.html','.gmt','.h5','.hdf5','.mat','.sav','.docx'} else 'other']+=1
+                  key=p.name.lower()
+                  for name,pattern in [('rna_name_hint',r'rna|transcript|fpkm|tpm'),('protein_name_hint',r'protein|proteom'),('phospho_name_hint',r'phospho'),('mapping_name_hint',r'crosswalk|mapping|sample|clinical|patient|metadata|annotation'),('matrix_name_hint',r'matrix|expression|abundance|quant|count')]:
+                      categories[name]+=bool(re.search(pattern,key))
+              return {'member_count':len(items),'file_count':sum(extensions.values()),'uncompressed_bytes':uncompressed,'extensions':dict(extensions),'filename_hint_counts':dict(categories)}
+          try:
+              for name,expected in [('rna_matrix.csv',True),('../bad.csv',False),('C:/bad.txt',False)]:
+                  b=io.BytesIO()
+                  with zipfile.ZipFile(b,'w') as z:
+                      z.writestr(name,'fixture')
+                  b.seek(0)
                   try:
-                      return get(url,cap)
-                  except (TimeoutError,urllib.error.URLError) as e:
-                      if isinstance(e,urllib.error.HTTPError):
-                          transient=e.code in (429,500,502,503,504)
-                      else:
-                          transient=isinstance(e,TimeoutError) or isinstance(getattr(e,'reason',None),TimeoutError)
-                      if not transient or attempt==2:
-                          raise
-                      time.sleep(5*(attempt+1))
-          def digest(b):
-              return {'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
-          def inspect(b, pmc, doi):
-              root=ET.fromstring(b)
-              ids={}
-              for e in root.findall('./front/article-meta/article-id'):
-                  ids.setdefault(e.get('pub-id-type',''),set()).add(''.join(e.itertext()).strip())
-              if {v.lower() for v in ids.get('doi',set())}!={doi}:
-                  raise ValueError('doi_missing_or_mismatch')
-              pmcvals=ids.get('pmc',set()) | ids.get('pmcid',set())
-              if not pmcvals:
-                  raise ValueError('pmcid_missing')
-              if {v.upper().removeprefix('PMC') for v in pmcvals}!={pmc.removeprefix('PMC')}:
-                  raise ValueError('pmcid_mismatch')
-              if root.find('./body') is None:
-                  raise ValueError('article_body_missing')
-              ps=[' '.join(' '.join(p.itertext()).split()) for p in root.findall('./body//p')]
-              return {'accession_presence':{x:any(x in p for p in ps) for x in ['PXD046519','HRA000464','HRA000045','10053446']},'nested_57_statement':any(re.search(r'57\s+from\s+58',p,re.I) and re.search(r'58\s+from\s+132',p,re.I) for p in ps),'additional_94_statement':any(re.search(r'additional\s+94\s+patients',p,re.I) for p in ps),'supplement_count':len(root.findall('.//supplementary-material'))}
-          fake=b'<article><front><article-meta><article-id pub-id-type="pmc">10783603</article-id><article-id pub-id-type="doi">10.1016/j.xcrm.2023.101315</article-id></article-meta></front><body><p>58 from 132 and 57 from 58 PXD046519</p></body></article>'
-          assert inspect(fake,'PMC10783603','10.1016/j.xcrm.2023.101315')['nested_57_statement']
-          try:
-              inspect(fake,'PMC10783604','10.1016/j.xcrm.2023.101315')
-          except ValueError:
-              pass
-          else:
-              raise AssertionError('wrong article accepted')
-          assert inspect(fake.replace(b'pub-id-type="pmc"',b'pub-id-type="pmcid"'),'PMC10783603','10.1016/j.xcrm.2023.101315')['nested_57_statement']
-          for bad,reason in [(fake.replace(b'pub-id-type="pmc"',b'pub-id-type="other"'),'pmcid_missing'),(fake.replace(b'10.1016/j.xcrm.2023.101315',b'10.1016/j.xcrm.2023.999999'),'doi_missing_or_mismatch'),(fake.replace(b'</article-meta>',b'<article-id pub-id-type="pmcid">PMC99999999</article-id></article-meta>'),'pmcid_mismatch')]:
-              try:
-                  inspect(bad,'PMC10783603','10.1016/j.xcrm.2023.101315')
-              except ValueError as e:
-                  assert str(e)==reason
-              else:
-                  raise AssertionError('invalid identity accepted')
-          report['synthetic_checks']=6
-          failures=0
-          for key,pmc,doi in [('xing','PMC10783603','10.1016/j.xcrm.2023.101315'),('wee1','PMC12684918','10.1016/j.jare.2025.02.016')]:
-              stage='fetch'
-              observed={}
-              try:
-                  b=(get_xing if key=='xing' else get)('https://www.ebi.ac.uk/europepmc/webservices/rest/'+pmc+'/fullTextXML',4_000_000)
-                  observed=digest(b)
-                  stage='identity_and_schema'
-                  if key=='wee1' and observed['sha256']!='00ebfca51d9da87fd30f88ba637e0267d9efe8cc5608e7542455609dc15df032':
-                      raise ValueError('wee1_xml_drift')
-                  report['sources'][key]={**observed,**inspect(b,pmc,doi)}
-              except Exception as e:
-                  failures+=1
-                  allowed={'doi_missing_or_mismatch','pmcid_missing','pmcid_mismatch','article_body_missing','wee1_xml_drift','byte_cap','non_https_redirect'}
-                  report['sources'][key]={**observed,'status':'FAILED','stage':stage,'error_type':type(e).__name__,'reason':str(e) if str(e) in allowed else 'unclassified'}
-          try:
-              b=get('https://zenodo.org/api/records/10053446',4_000_000)
-              if digest(b)['sha256']!='4fc87055932e6744314e6d86d5d88ca0259a0a9800bb52bb800147c551fa2c4d':
-                  raise ValueError('zenodo_metadata_drift')
-              d=json.loads(b)
-              if str(d.get('id'))!='10053446' or d.get('doi',d.get('metadata',{}).get('doi'))!='10.5281/zenodo.10053446':
-                  raise ValueError('record_identity')
-              files=d.get('files',[])
-              if not isinstance(files,list) or not files:
-                  raise ValueError('missing_files')
-              ext=Counter(Path(str(f.get('key',''))).suffix.lower() or '(none)' for f in files)
-              report['sources']['zenodo']={**digest(b),'file_count':len(files),'extensions':dict(ext),'declared_bytes':sum(int(f.get('size',0)) for f in files),'checksum_count':sum(bool(re.fullmatch(r'md5:[0-9a-fA-F]{32}',str(f.get('checksum','')))) for f in files)}
+                      with zipfile.ZipFile(b) as z:
+                          result=inventory(z)
+                      assert expected and result['file_count']==1 and result['filename_hint_counts']['rna_name_hint']==1
+                  except ValueError:
+                      assert not expected
+              report['synthetic_checks']=3
+              report['stage']='metadata'
+              with request('https://zenodo.org/api/records/10053446') as r:
+                  raw=r.read(4_000_001)
+              sha=hashlib.sha256(raw).hexdigest()
+              if sha!='4fc87055932e6744314e6d86d5d88ca0259a0a9800bb52bb800147c551fa2c4d':
+                  raise ValueError('metadata_drift')
+              d=json.loads(raw)
+              fs=d.get('files',[])
+              if str(d.get('id'))!='10053446' or len(fs)!=1:
+                  raise ValueError('record_or_file_count')
+              f=fs[0]
+              checksum=f.get('checksum','')
+              size=int(f.get('size',0))
+              if size!=190115758 or not re.fullmatch(r'md5:[0-9a-fA-F]{32}',checksum) or not f.get('key','').lower().endswith('.zip'):
+                  raise ValueError('archive_contract')
+              url=f['links']['self']
+              check_url(url)
+              report['metadata_sha256']=sha
+              report['archive_declared_bytes']=size
+              report['stage']='archive_transfer'
+              md5=hashlib.md5()
+              h=hashlib.sha256()
+              n=0
+              with request(url) as r, open('author_archive.zip','wb') as out:
+                  while True:
+                      chunk=r.read(1024*1024)
+                      if not chunk:
+                          break
+                      n+=len(chunk)
+                      if n>size:
+                          raise ValueError('archive_size_exceeded')
+                      md5.update(chunk)
+                      h.update(chunk)
+                      out.write(chunk)
+              report['observed_bytes']=n
+              report['archive_sha256']=h.hexdigest()
+              report['publisher_md5_verified']=md5.hexdigest()==checksum[4:].lower()
+              if n!=size or not report['publisher_md5_verified']:
+                  raise ValueError('archive_integrity')
+              report['stage']='central_directory'
+              with zipfile.ZipFile('author_archive.zip') as z:
+                  report['inventory']=inventory(z)
+              report['stage']='complete'
+              report['technical_archive_inventory']='PASS'
           except Exception as e:
-              failures+=1
-              report['sources']['zenodo']={'status':'FAILED','error_type':type(e).__name__}
-          report['source_failures']=failures
-          report['retry_policy']='Xing only: up to three attempts for observed timeout or transient HTTP; identity/schema failure is not retried.'
-          Path('hcc-xing57-source.json').write_text(json.dumps(report,indent=2,sort_keys=True))
-          print(json.dumps(report,indent=2,sort_keys=True))
-          if failures:
+              report['error_type']=type(e).__name__
+              allowed={'unexpected_download_host','member_count_cap','unsafe_or_duplicate_member','uncompressed_cap','metadata_drift','record_or_file_count','archive_contract','archive_size_exceeded','archive_integrity'}
+              report['reason']=str(e) if str(e) in allowed else 'unclassified'
+          finally:
+              Path('hcc-xing57-archive.json').write_text(json.dumps(report,indent=2,sort_keys=True))
+              print(json.dumps(report,indent=2,sort_keys=True))
+              Path('author_archive.zip').unlink(missing_ok=True)
+          if report['stage']!='complete':
               raise SystemExit(1)
           PY
-      - name: Upload aggregate evidence
+      - name: Upload aggregate inventory
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: hcc-xing57-source
-          path: hcc-xing57-source.json
+          name: hcc-xing57-archive
+          path: hcc-xing57-archive.json
           if-no-files-found: error
           retention-days: 30
