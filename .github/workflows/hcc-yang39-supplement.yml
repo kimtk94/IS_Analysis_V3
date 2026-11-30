@@ -1,0 +1,129 @@
+name: HCC Yang39 public supplementary data qualification
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/hcc-yang39-supplement.yml'
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Audit public supplementary archive without executing author code
+        shell: bash
+        run: |
+          python -u - <<'PY'
+          import hashlib,io,json,re,urllib.request,urllib.parse,urllib.error,zipfile,xml.etree.ElementTree as ET
+          from collections import Counter
+          from pathlib import Path,PurePosixPath
+          report={'task':'HCC-YANG39-SUPPL-01','status':'HOLD','stage':'fixtures','prior_run':46470428908,'limits':'Published supplement inventory and static structure only. No identifiers, clinical values, author code execution, patient pairing, or independent biological effect.'}
+          def require(ok,reason):
+              if not ok:raise ValueError(reason)
+          url='https://www.ebi.ac.uk/europepmc/webservices/rest/PMC11131356/supplementaryFiles'
+          def check(u):
+              p=urllib.parse.urlsplit(u)
+              require(p.scheme=='https' and p.hostname=='www.ebi.ac.uk' and p.path.startswith('/europepmc/webservices/rest/') and not p.username and not p.password,'host')
+          class Redirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,req,fp,code,msg,headers,newurl):
+                  check(newurl)
+                  return super().redirect_request(req,fp,code,msg,headers,newurl)
+          def fetch():
+              check(url)
+              with urllib.request.build_opener(Redirect()).open(urllib.request.Request(url,headers={'Accept-Encoding':'identity','User-Agent':'HCC-public-supplement-audit/1.0'}),timeout=90) as f:
+                  n=f.headers.get('Content-Length');n=int(n) if n and n.isdecimal() else None
+                  require(n is None or 0<n<=30000000,'transfer_cap')
+                  b=f.read(30000001)
+                  report['source']={'bytes':len(b),'http':f.status,'declared_bytes':n,'sha256':hashlib.sha256(b).hexdigest()}
+                  require(0<len(b)<=30000000 and (n is None or n==len(b)),'transfer_cap')
+                  return b
+          def members(z,cap=100000000):
+              infos=z.infolist()
+              require(0<len(infos)<=2000,'member_count')
+              require(sum(x.file_size for x in infos)<=cap,'expanded_cap')
+              require(len(set(x.filename for x in infos))==len(infos),'duplicate_member')
+              for x in infos:
+                  p=PurePosixPath(x.filename)
+                  require(not p.is_absolute() and '..' not in p.parts and '\\' not in x.filename and not x.flag_bits&1 and (x.external_attr>>16)&0o170000!=0o120000,'member_path')
+              return [x for x in infos if not x.is_dir()]
+          def read(z,x,cap):
+              require(x.file_size<=cap,'member_cap')
+              with z.open(x) as f:b=f.read(cap+1)
+              require(len(b)==x.file_size and len(b)<=cap,'member_cap')
+              return b
+          def docx(b):
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  mm=members(z,50000000);names={x.filename:x for x in mm}
+                  require('word/document.xml' in names,'docx_contract')
+                  xml=read(z,names['word/document.xml'],10000000)
+                  require(b'<!ENTITY' not in xml.upper() and b'<!DOCTYPE' not in xml.upper(),'xml_entity')
+                  root=ET.fromstring(xml);ns={'w':'http://schemas.openxmlformats.org/wordprocessingml/2006/main'}
+                  pars=[''.join(p.itertext()) for p in root.findall('.//w:p',ns)]
+                  # Text only from w:t, including within table cells.
+                  pars=[''.join(t.text or '' for t in p.findall('.//w:t',ns)) for p in root.findall('.//w:p',ns)]
+                  hits=Counter()
+                  for p in pars:
+                      for k,pat in {'S1':r'\btable\s*s\s*1\b','S3':r'\btable\s*s\s*3\b','S4':r'\btable\s*s\s*4\b','SQLE':r'\bSQLE\b','ACACA':r'\bACACA\b','protein_quant':r'\b(protein quantification|protein abundance|iBAQ|LFQ)\b'}.items():
+                          if re.search(pat,p,re.I):hits[k]+=1
+                  tables=[]
+                  for tab in root.findall('.//w:tbl',ns):
+                      rr=tab.findall('./w:tr',ns);ww=[len(r.findall('./w:tc',ns)) for r in rr]
+                      tables.append({'rows':len(rr),'max_cells':max(ww,default=0)})
+                  return {'paragraphs':len(pars),'tables':tables,'hits':dict(hits),'embedded_objects':sum(n.startswith('word/embeddings/') for n in names),'media_files':sum(n.startswith('word/media/') for n in names)}
+          def r_profile(b):
+              t=b.decode('utf-8-sig',errors='strict')
+              # Static lexical references only, not proof of file existence.
+              refs=re.findall(r"""['"]([^'"\r\n]{1,300}\.(?:xlsx|xls|csv|tsv|txt|rdata|rds))['"]""",t,re.I)
+              return {'literal_file_refs':len(set(refs)),'extensions':dict(Counter(x.rsplit('.',1)[-1].lower() for x in set(refs))),'quant_hints':sum(bool(re.search(r'protein|proteom|ibaq|lfq|intensity|expression',x,re.I)) for x in set(refs)),'mapping_hints':sum(bool(re.search(r'patient|sample|clinical|metadata|mapping',x,re.I)) for x in set(refs))}
+          def fixture_zip(name,data):
+              buf=io.BytesIO()
+              with zipfile.ZipFile(buf,'w') as z:z.writestr(name,data)
+              return buf.getvalue()
+          try:
+              xml=b'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Table S3 SQLE</w:t></w:r></w:p><w:tbl><w:tr><w:tc/></w:tr></w:tbl></w:body></w:document>'
+              q=docx(fixture_zip('word/document.xml',xml))
+              assert q['hits']=={'S3':1,'SQLE':1} and q['tables']==[{'rows':1,'max_cells':1}]
+              assert r_profile(b'x=read.csv("protein.csv"); y=readRDS("clinical.rds")')['quant_hints']==1
+              try:
+                  with zipfile.ZipFile(io.BytesIO(fixture_zip('../bad',b'x'))) as z:members(z)
+              except ValueError as e:assert str(e)=='member_path'
+              else:raise AssertionError('unsafe path accepted')
+              report['synthetic_checks']=3
+              report['stage']='supplement_archive'
+              b=fetch()
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  mm=members(z)
+                  counts=Counter(PurePosixPath(x.filename).suffix.lower() for x in mm)
+                  report['inventory']={'files':len(mm),'extensions':{k if k in {'.docx','.r','.xlsx','.xls','.csv','.tsv','.txt','.zip','.jpg','.jpeg','.png','.gif','.pdf','.xml','.tif','.tiff'} else 'other':v for k,v in counts.items() if k in {'.docx','.r','.xlsx','.xls','.csv','.tsv','.txt','.zip','.jpg','.jpeg','.png','.gif','.pdf','.xml','.tif','.tiff'}},'other_files':sum(v for k,v in counts.items() if k not in {'.docx','.r','.xlsx','.xls','.csv','.tsv','.txt','.zip','.jpg','.jpeg','.png','.gif','.pdf','.xml','.tif','.tiff'})}
+                  docs=[x for x in mm if re.fullmatch(r'CTM2-14-e1727-s(?:002|007)\.docx',PurePosixPath(x.filename).name,re.I)]
+                  scripts=[x for x in mm if re.fullmatch(r'CTM2-14-e1727-s(?:001|003|004|005|006|008|009|010|011)\.R',PurePosixPath(x.filename).name,re.I)]
+                  report['expected_docs_found']=len(docs);report['expected_scripts_found']=len(scripts)
+                  require(len(docs)==2 and len(scripts)==9 and len({PurePosixPath(x.filename).name.lower() for x in docs+scripts})==11,'published_members_contract')
+                  report['stage']='static_supplement_profile'
+                  report['docs']=[];report['scripts']=[]
+                  for x in sorted(docs,key=lambda x:x.filename):
+                      d=read(z,x,6000000)
+                      report['docs'].append({'name':PurePosixPath(x.filename).name,'bytes':len(d),'sha256':hashlib.sha256(d).hexdigest(),**docx(d)})
+                  for x in sorted(scripts,key=lambda x:x.filename):
+                      d=read(z,x,100000)
+                      report['scripts'].append({'name':PurePosixPath(x.filename).name,'bytes':len(d),'sha256':hashlib.sha256(d).hexdigest(),**r_profile(d)})
+              report['stage']='complete';report['technical_status']='PASS_PUBLIC_SUPPLEMENT_STRUCTURE_ONLY'
+          except Exception as e:
+              report['error_type']=type(e).__name__
+              if isinstance(e,urllib.error.HTTPError):report['http_status']=e.code
+              report['reason']=str(e) if str(e) in {'host','transfer_cap','member_count','expanded_cap','duplicate_member','member_path','member_cap','docx_contract','xml_entity','published_members_contract'} else 'unclassified'
+          finally:
+              Path('hcc-yang39-supplement.json').write_text(json.dumps(report,indent=2,sort_keys=True))
+              print(json.dumps(report,indent=2,sort_keys=True))
+          if report['stage']!='complete':raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hcc-yang39-supplement
+          path: hcc-yang39-supplement.json
+          if-no-files-found: error
+          retention-days: 30
