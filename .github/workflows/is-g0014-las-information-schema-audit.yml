@@ -1,0 +1,80 @@
+name: IS G0014 LAS source information schema audit
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/is-g0014-las-information-schema-audit.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Download frozen contrast source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api repos/kimtk94/IS_Analysis_V3/actions/artifacts/14987743346/zip > source.zip
+      - name: Inspect original header and metadata for sample size and imputation fields
+        run: |
+          python - <<'PY'
+          import hashlib,json,re,struct,time,zipfile,zlib
+          from pathlib import Path
+          from urllib.request import Request,urlopen
+          from urllib.parse import urlsplit
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          need(sha(Path('source.zip').read_bytes())=='41fc1002cf10b3ac7ab94c7af945822b73dbdd4072b04e549a28eba156f09690','Frozen digest')
+          with zipfile.ZipFile('source.zip') as z:
+              d=json.loads(z.read('contrasts.json'))
+          need((d['family'],d['matched_cells'],d['matched_contrasts'])==(192,170,158),'Frozen counts')
+          def get(url,cap,range_header=None):
+              need(urlsplit(url).scheme=='https' and urlsplit(url).hostname=='ftp.ebi.ac.uk','Endpoint')
+              h={'Accept-Encoding':'identity','User-Agent':'IS-LAS-schema-audit/1.0'}
+              if range_header:h['Range']=range_header
+              with urlopen(Request(url,headers=h),timeout=35) as r:
+                  need(urlsplit(r.geturl()).hostname=='ftp.ebi.ac.uk' and r.status==(206 if range_header else 200),'HTTP contract')
+                  b=r.read(cap+1);cr=r.headers.get('Content-Range')
+              need(0<len(b)<=cap,'Transfer bound')
+              return b,cr
+          def header(b):
+              need(b[:4]==bytes.fromhex('1f8b0804'),'BGZF magic')
+              end=12+struct.unpack_from('<H',b,10)[0];i=12;size=None
+              while i+4<=end:
+                  n=struct.unpack_from('<H',b,i+2)[0];need(i+4+n<=end,'Extra field length')
+                  if b[i:i+2]==b'BC':
+                      need(n==2,'BC length');size=struct.unpack_from('<H',b,i+4)[0]+1
+                  i+=4+n
+              need(size is not None and size<=len(b),'Complete member')
+              raw=zlib.decompress(b[:size],31);need(b'\n' in raw,'Complete header line')
+              h=raw.split(b'\n',1)[0].decode().lstrip('#').rstrip('\r').split('\t')
+              need(len(h)==len(set(h)),'Duplicate header')
+              return h
+          alias={'per_variant_sample_n':{'n','n_total','sample_size','n_samples','n_analyzed','n_analyzed_total','total_n','num_samples','n_obs','obs_ct','n_complete_samples'},'per_variant_cases':{'n_cases','n_case','num_cases','cases','case_n','ncase','n_cas'},'per_variant_controls':{'n_controls','n_control','num_controls','controls','control_n','ncontrol','n_con'},'per_variant_effective_n':{'n_eff','neff','effective_n','effective_sample_size','n_effective'},'imputation_quality':{'info','info_score','imputation_info','imputation_quality','imputation_r2','r2','mach_r2','rsq'},'allele_count':{'ac','allele_count','effect_allele_count','minor_allele_count','mac','eac','effective_allele_count'}}
+          results=[];Path('raw').mkdir(exist_ok=True)
+          for study in ('EAS_LAS','EUR_LAS'):
+              s=d['studies'][study];r={'study':study,'accession':s['accession'],'source':s['source'],'study_level_samples':s['samples'],'status':'HOLD'}
+              try:
+                  url=s['source'];b,cr=get(url,65536,'bytes=0-65535')
+                  need(len(b)==65536 and cr==f"bytes 0-65535/{s['source_total_bytes']}" and sha(b)==s['header_range_sha256'],'Header identity')
+                  h=header(b);need(all(v in h for v in s['fields'].values() if v is not None),'Known field parity')
+                  time.sleep(4)
+                  m,_=get(url+'-meta.yaml',200000);need(sha(m)==s['metadata_sha256'],'Metadata identity')
+                  Path('raw',study+'-meta.yaml').write_bytes(m);Path('raw',study+'-header.tsv').write_text('\t'.join(h)+'\n')
+                  norm={x:re.sub(r'[^a-z0-9]+','_',x.lower()).strip('_') for x in h}
+                  candidates={k:[x for x,v in norm.items() if v in a] for k,a in alias.items()}
+                  other=[x for x,v in norm.items() if re.search(r'(^|_)(sample|case|control|info|imput|count|effective|n|mac|ac|rsq|r2)(_|$)',v) and not any(x in a for a in candidates.values())]
+                  r.update(status='SOURCE_SCHEMA_VERIFIED',header=h,header_sha256=sha(b),metadata_sha256=sha(m),candidate_fields=candidates,other_potential_fields=other,study_level_n_not_per_variant=True)
+              except (OSError,ValueError,KeyError,TypeError,UnicodeError,zlib.error,struct.error) as e:r['reason']=str(e)[:250]
+              results.append(r);time.sleep(4)
+          out={'status':'LAS_SOURCE_SCHEMA_AUDIT' if all(x['status']=='SOURCE_SCHEMA_VERIFIED' for x in results) else 'HOLD_SOURCE','scientific_validation':False,'conditional_association':'HOLD','fine_mapping':'HOLD','family':192,'evaluable':158,'results':results,'limits':['Header candidate aliases are not semantic validation. Study-level metadata sample counts cannot substitute for variant-specific N or N_eff.','Absence of recognized columns means unavailable in this exact public harmonised schema, not unavailable in all source releases. GWAS-matched LD not established. No inferred sample size or new tests.']}
+          Path('audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n');print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: is-g0014-las-information-schema-audit
+          path: |
+            audit.json
+            raw/
+          if-no-files-found: error
