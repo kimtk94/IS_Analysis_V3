@@ -1,0 +1,85 @@
+name: MASTER ocular provenance correction 1020
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/master-ocular-corrective-20261130-1020.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  ocular:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install openpyxl==3.1.5
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,urllib.error,xml.etree.ElementTree as ET,subprocess,zipfile,math,collections as C,time
+          out=pathlib.Path('evidence');out.mkdir()
+          def get(url,label,cap=8000000,headers=None):
+              h={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}
+              h.update(headers or {})
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(url,headers=h),timeout=60) as f:b=f.read(cap+1)
+              except urllib.error.HTTPError as exc:
+                  r['sources'][label]={'http_status':exc.code}
+                  raise
+              r['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest(),'md5':hashlib.md5(b).hexdigest()}
+              if not b or len(b)>cap:raise ValueError(label+' source cap or empty')
+              return b
+          def search(q,label):
+              return json.loads(get('https://www.ebi.ac.uk/europepmc/webservices/rest/search?'+urllib.parse.urlencode({'query':q,'format':'json','resultType':'core','pageSize':25}),label))
+          def geo(acc):
+              q=urllib.parse.urlencode({'db':'gds','term':acc+'[ACCN]','retmode':'json','retmax':10})
+              d=json.loads(get('https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?'+q,'esearch_'+acc))
+              ids=d['esearchresult']['idlist']
+              if not ids:return []
+              time.sleep(.5)
+              q=urllib.parse.urlencode({'db':'gds','id':','.join(ids),'retmode':'json'})
+              v=json.loads(get('https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?'+q,'esummary_'+acc))['result']
+              return [v[i] for i in ids if v[i].get('accession')==acc]
+          def article(pmc,label):
+              return ET.fromstring(get('https://www.ebi.ac.uk/europepmc/webservices/rest/'+pmc+'/fullTextXML',label,20000000))
+          def artifact(aid,sha,label):
+              p=pathlib.Path(label+'.zip')
+              subprocess.run(['curl','-fLsS','--max-time','90','--max-filesize','4000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/'+str(aid)+'/zip','-o',str(p)],check=True)
+              b=p.read_bytes();h=hashlib.sha256(b).hexdigest();r['sources'][label]={'id':aid,'sha256':h,'bytes':len(b)}
+              if h!=sha or len(b)>4000000:raise ValueError('artifact contract')
+              return zipfile.ZipFile(io.BytesIO(b))
+          def member(z,n):
+              ms=[m for m in z.infolist() if pathlib.PurePosixPath(m.filename).name==n and m.file_size<4000000]
+              if len(ms)!=1:raise ValueError('unique member')
+              return z.read(ms[0])
+          r={'task_id':'OCU-DESIGN-39','prior_run':46333941967,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          try:
+              with artifact(15339850015,'ac2ca9edd04c862e1eea04c18a6e8c73e3d50762764470596a8742338310da21','bovine') as z:d=json.loads(member(z,'result.json'))
+              with artifact(14912728421,'5ad39d6fb293130492e66c713ff7d155d03d752f31cac84c98f78c42671bd606','human_discovery') as z:rows=list(csv.DictReader(io.StringIO(member(z,'strong_241.tsv').decode()),delimiter='\t'))
+              if len(rows)!=241 or len({x['donor_symbol'] for x in rows})!=241:raise ValueError('fixed panel contract')
+              a={x['donor_symbol']:float(x['donor_log2fc']) for x in rows}
+              if d['task_id']!='OCU-DESIGN-38' or len(d['ortholog_symbol_map'])!=15:raise ValueError('external provenance')
+              r['comparison']=[]
+              for t in d['tables']:
+                  for gene,vals in t['matches'].items():
+                      if gene not in a:raise ValueError('fixed gene absent')
+                      for group,beta in vals.items():
+                          r['comparison'].append({'gene':gene,'contrast':group,'human_logFC':a[gene],'bovine_logFC':beta,'same_direction':a[gene]*beta>0})
+              r['covered_genes']=len({x['gene'] for x in r['comparison']})
+              r['same_direction']=sum(x['same_direction'] for x in r['comparison'])
+              r['technical_status']='TECHNICAL_PASS_FIXED_CROSS_SPECIES_EFFECT_COMPARISON'
+              r['limits']='Published selected DEG subset; no p-value, no imputation for unreported genes, no human independent replication.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:180] if not isinstance(e,subprocess.CalledProcessError) else 'artifact command failed; see curl status')
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-1020-ocular-corrected
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
