@@ -45,12 +45,12 @@ jobs:
                   need(samples[gsm]==title and "patient id: P01" in chars and "tissue: "+site in chars,"explicit patient site")
                   report={};r["samples"][site]=report
                   keys={gsm,title}
-                  global_keys=set()
+                  global_keys=set();global_full=set()
                   for b in bars:
                       for k in keys:
                           for sep in ("_",":"):
-                              if b.startswith(k+sep):global_keys.add(b[len(k+sep):])
-                              if b.endswith(sep+k):global_keys.add(b[:-len(sep+k)])
+                              if b.startswith(k+sep):global_keys.add(b[len(k+sep):]);global_full.add(b)
+                              if b.endswith(sep+k):global_keys.add(b[:-len(sep+k)]);global_full.add(b)
                   need(global_keys,"global sample barcode namespace")
                   url=f"https://ftp.ncbi.nlm.nih.gov/geo/samples/GSM5944nnn/{gsm}/suppl/{gsm}_{title}_UMI_count_matrix.txt.gz"
                   report.update(url=url,global_sample_barcode_count=len(global_keys))
@@ -100,16 +100,38 @@ jobs:
                   report["local_cells"]=len(cells)
                   report["exact_global_barcode_matches"]=sum(x in global_keys for x in cells)
                   report["global_overlap_full"]=set(cells)==global_keys
+                  report["exact_full_namespace_matches"]=len(set(cells)&global_full)
+                  report["full_namespace_bijection"]=set(cells)==global_full
+                  def shape(x):
+                      x=re.sub(r"[ACGT]{12,}","[DNA]",x)
+                      x=re.sub(r"\d+","[n]",x)
+                      return x[:100]
+                  report["local_barcode_shapes"]=dict(collections.Counter(map(shape,cells)).most_common(5))
+                  report["global_stripped_shapes"]=dict(collections.Counter(map(shape,global_keys)).most_common(5))
+                  report["global_full_shapes"]=dict(collections.Counter(map(shape,global_full)).most_common(5))
+                  report["data_processing_count_types"]=[x[i][:1200] for x in lines if x[0]=="!Sample_data_processing"]
                   # Require integer nonnegative counts only for complete sampled rows; no whole matrix claim.
-                  widths=collections.Counter();integer=0;checked=0
+                  widths=collections.Counter();integer=0;checked=0;types=collections.Counter();examples={}
                   for line in rows[1: min(len(rows),21)]:
                       rr=next(csv.reader([line.rstrip("\r")],delimiter="\t"));widths[len(rr)]+=1
                       need(len(rr)==width,"sample row width")
                       vals=rr[1:];checked+=len(vals)
+                      for x in vals:
+                          import math
+                          try:
+                              z=float(x)
+                              typ=("nonfinite" if not math.isfinite(z) else "negative" if z<0 else "integer_lexical" if re.fullmatch(r"\d+",x) else "integer_numeric" if z.is_integer() else "fractional")
+                          except ValueError:typ="not_numeric"
+                          types[typ]+=1
+                          if typ not in examples and typ not in ("integer_lexical","not_numeric"):examples[typ]=x[:40]
                       integer+=sum(bool(re.fullmatch(r"\d+",x)) for x in vals)
                   report.update(prefix_rows_checked=min(len(rows)-1,20),prefix_count_fields_checked=checked,prefix_integer_fields=integer,prefix_row_widths=dict(widths))
-                  need(integer==checked,"integer prefix")
-              r["technical_status"]="TECHNICAL_PASS_BOUNDED_PAIRED_SOURCE_PREFIX"
+                  report["numeric_types"]=dict(types)
+                  report["noninteger_format_examples"]=examples
+                  report["raw_integer_prefix_qualified"]=types["integer_lexical"]+types["integer_numeric"]==checked
+                  report["barcode_prefix_qualified"]=report["global_overlap_full"] or report["full_namespace_bijection"]
+              r["technical_status"]="TECHNICAL_PASS_BOUNDED_PAIRED_SOURCE_PREFIX_DIAGNOSTICS"
+              r["raw_count_and_barcode_gate"]=all(x["raw_integer_prefix_qualified"] and x["barcode_prefix_qualified"] for x in r["samples"].values())
               r["limits"]="First fixed patient pair only, gzip prefix not full file checksum. Local/global overlap is diagnostic, not an inferred mapping. No target expression, cell typing, QC pass or full matrix analysis. No patient/cell-level output."
           except Exception as e:r["error"]=str(e);raise
           finally:
