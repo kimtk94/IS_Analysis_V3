@@ -1,0 +1,70 @@
+name: muscle-lims1-trait-level-pvalue-diagnostics-20261130-0842c
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/muscle-lims1-trait-level-pvalue-diagnostics-20261130-0842c.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install scipy==1.15.3
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,math,os,pathlib,re,statistics,urllib.request,urllib.parse,zipfile,subprocess
+          out=pathlib.Path('evidence');out.mkdir()
+          r={'task_id':'MUS-RT-EXPR-31','prior_run':46326112042,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap,sha=None):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0'}),timeout=90) as f:b=f.read(cap+1)
+              h=hashlib.sha256(b).hexdigest();r['sources'][label]={'bytes':len(b),'sha256':h}
+              if len(b)>cap or (sha and h!=sha):raise ValueError(label+' source contract')
+              return b
+          try:
+              aid=15335486599;path=pathlib.Path('source.zip')
+              subprocess.run(['curl','-fLsS','--max-time','90','--max-filesize','4000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/'+str(aid)+'/zip','-o',str(path)],check=True)
+              b=path.read_bytes();r['sources']['artifact']={'id':aid,'sha256':hashlib.sha256(b).hexdigest(),'bytes':len(b)}
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  def member(n):
+                      m=[x for x in z.infolist() if pathlib.PurePosixPath(x.filename).name==n and x.file_size<4000000]
+                      if len(m)!=1:raise ValueError('artifact member '+n)
+                      return json.loads(z.read(m[0]))
+                  d=member('result.json');rows=member('sqtl-rows.json')['LIMS1']
+              if d['task_id']!='MUS-RT-EXPR-29' or str(d['run_id'])!='46325240816' or len(rows)!=2504:raise ValueError('artifact identity')
+              from scipy.stats import t
+              groups=C.defaultdict(list)
+              for v in rows:
+                  if v['gene_id']!='ENSG00000169756' or v['se']<=0 or v['p']<=0:raise ValueError('row contract')
+                  groups[v['trait']].append(v)
+              if len(groups)!=2:raise ValueError('trait count')
+              r['trait_diagnostics']={}
+              for trait,rr in sorted(groups.items()):
+                  e={}
+                  for label,df in [('normal',None),('t_df400',400)]:
+                      errors=[]
+                      for v in rr:
+                          z=abs(v['beta']/v['se']);p=math.erfc(z/math.sqrt(2)) if df is None else float(2*t.sf(z,df))
+                          if p<=0:raise ValueError('underflow')
+                          errors.append(abs(math.log10(p)-math.log10(v['p'])))
+                      e[label]={'n':len(errors),'median_abs_log10_error':statistics.median(errors),'within_0_05':sum(x<=.05 for x in errors),'max_abs_log10_error':max(errors)}
+                  r['trait_diagnostics'][trait]=e
+              r['technical_status']='TECHNICAL_PASS_TRAIT_STRATIFIED_DIAGNOSTIC'
+              r['limits']='Fixed two molecular traits, prior authorized rows, no source model inferred from diagnostic fit, no re-estimated p, MR or coloc.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:180])
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: muscle-lims1-trait-level-pvalue-diagnostics-20261130-0842c
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
