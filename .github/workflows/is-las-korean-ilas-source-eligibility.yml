@@ -1,0 +1,100 @@
+name: IS LAS Korean and ILAS source eligibility
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-las-korean-ilas-source-eligibility.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-las-korean-ilas-source-eligibility-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - name: Audit public publication and repository study metadata only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import csv,hashlib,io,json,re,subprocess,time,zipfile
+          import xml.etree.ElementTree as ET
+          from html.parser import HTMLParser
+          from pathlib import Path
+          from urllib.request import Request,urlopen
+          from urllib.parse import urlsplit
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def require(ok,msg):
+              if not ok:raise ValueError(msg)
+          def fetch(url,cap):
+              host=urlsplit(url).hostname
+              require(urlsplit(url).scheme=='https' and host in ('www.ebi.ac.uk','kbds.re.kr','www.kbds.re.kr'),'Host')
+              with urlopen(Request(url,headers={'User-Agent':'IS-public-source-eligibility/1.0','Accept-Encoding':'identity'}),timeout=35) as r:
+                  require(r.status==200 and urlsplit(r.geturl()).hostname in ('www.ebi.ac.uk','kbds.re.kr','www.kbds.re.kr'),'Response')
+                  b=r.read(cap+1)
+              require(0<len(b)<=cap,'Response cap')
+              return b
+          def txt(e):return ' '.join(''.join(e.itertext()).split())
+          pins=[(444,15322697558,'9bc2acd85b816312ad8da1d62cdfb5e8af36f0da5975524ad0ae27fd33de6f73'),(665,15339142665,'b58d33eda0b5a5bb48f20474008ec3973a94c90831e77cdfd851825f43e85452'),(713,15345222991,'1ab69be58a807318ebb33ab85ca23a03e8574fbeec6fe5635e657ab1b6b4f518')]
+          for pr,aid,h in pins:
+              b=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/'+str(aid)+'/zip'],timeout=90)
+              require(len(b)<20000000 and sha(b)==h,'Previous evidence identity')
+              with zipfile.ZipFile(io.BytesIO(b)) as z:require(len(z.namelist())>0,'Empty evidence')
+          out={'status':'SOURCE_ELIGIBILITY_AUDIT','scientific_validation':False,'family':192,'evaluable':158,'prior_source_pins':pins,'candidates':[]}
+          fixed=[('KOREAN_PRS','PMC9012378','PLOS ONE Korean cerebrovascular PRS study'),('ILAS_PREPRINT','PMC12083599','Asymptomatic intracranial stenosis GWAS preprint')]
+          targets=['rs2767060','rs7203740','rs2129981']
+          features={'las':r'large[- ]artery|large[- ]vessel|\bLAA\b|\bLAS\b','case_control':r'case.control|controls?','prs':r'polygenic risk|\bPRS\b','stenosis':r'asymptomatic|stenosis','access_request':r'\bupon request\b|controlled data|restricted|data access','summary_statistics':r'summary statistics','cohort':r'cohort|registry|biobank'}
+          for label,pmc,description in fixed:
+              rec={'candidate':label,'pmcid':pmc,'description':description,'status':'HOLD_SOURCE','direct_las_replication':'HOLD','overlap':'UNKNOWN'}
+              try:
+                  url='https://www.ebi.ac.uk/europepmc/webservices/rest/'+pmc+'/fullTextXML';b=fetch(url,12000000);root=ET.fromstring(b)
+                  require(any(txt(e).removeprefix('PMC')==pmc.removeprefix('PMC') for e in root.iter('article-id') if e.get('pub-id-type') in ('pmc','pmcid')),'PMC identity')
+                  title=next(txt(e) for e in root.iter('article-title'))
+                  doi=next((txt(e) for e in root.iter('article-id') if e.get('pub-id-type')=='doi'),None)
+                  ps=[txt(e) for e in root.iter('p')]
+                  require(len(ps)>10,'Article paragraphs')
+                  hits={k:[{'paragraph':i+1,'sha256':sha(p.encode())} for i,p in enumerate(ps) if re.search(pat,p,re.I)] for k,pat in features.items()}
+                  alltext=txt(root)
+                  tabletext=' '.join(txt(e) for e in root.iter('table-wrap'))
+                  rec.update(status='PUBLIC_ARTICLE_METADATA_VERIFIED',source_url=url,source_sha256=sha(b),title=title,doi=doi,paragraph_count=len(ps),feature_counts={k:len(v) for k,v in hits.items()},feature_paragraphs=hits,target_mentions={rs:len(re.findall(r'\b'+rs+r'\b',alltext,re.I)) for rs in targets},target_table_mentions={rs:len(re.findall(r'\b'+rs+r'\b',tabletext,re.I)) for rs in targets})
+                  if label=='KOREAN_PRS':
+                      require('polygenic risk' in title.lower(),'PRS title')
+                      rec['eligibility_reason']='Published PRS study; direct allele-specific LAS case-control association not established by article text inventory.'
+                  else:
+                      require('asymptomatic' in title.lower() and 'stenosis' in title.lower(),'ILAS title')
+                      rec['eligibility_reason']='Asymptomatic intracranial stenosis is not clinical LAS; mechanistic endophenotype only.'
+              except (OSError,ValueError,KeyError,StopIteration,ET.ParseError) as e:rec['reason']=str(e)[:200]
+              out['candidates'].append(rec);time.sleep(2)
+          # Study-level metadata only; truncate before experiment/sample tables and never retain raw HTML.
+          class Parser(HTMLParser):
+              def __init__(self):super().__init__();self.parts=[];self.skip=0
+              def handle_starttag(self,t,a):
+                  if t in ('script','style'):self.skip+=1
+              def handle_endtag(self,t):
+                  if t in ('script','style') and self.skip:self.skip-=1
+              def handle_data(self,t):
+                  if not self.skip:self.parts.append(t)
+          for acc in ('KSE102975','KSE102979'):
+              rec={'candidate':acc,'status':'HOLD_SOURCE','direct_las_replication':'HOLD','overlap':'UNKNOWN','source_url':'https://kbds.re.kr/'+acc}
+              try:
+                  b=fetch(rec['source_url'],6000000);parser=Parser();parser.feed(b.decode('utf-8',errors='replace'))
+                  s=' '.join(' '.join(parser.parts).split())
+                  require(acc in s,'Accession absent')
+                  start=s.find('Study Fields');end=s.find('Detailed Experiment information',start)
+                  require(start>=0 and end>start,'Study section boundary')
+                  study=s[start:end]
+                  require('stroke' in study.lower(),'Stroke study')
+                  rec.update(status='PUBLIC_STUDY_METADATA_VERIFIED',source_sha256=sha(b),study_section_sha256=sha(study.encode()),registry_mentioned='korean stroke registry' in study.lower(),array_mentioned='genotyping by array' in study.lower(),asian_screening_array_v2_mentioned=bool(re.search(r'Asian Screening Array v2\.0',study,re.I)),target_mentions={rs:len(re.findall(r'\b'+rs+r'\b',study,re.I)) for rs in targets},eligibility_reason='Study registration and protocol only; target-level LAS summary statistics, actual assay identity, controls and nonoverlap not established.')
+              except (OSError,ValueError) as e:rec['reason']=str(e)[:200]
+              out['candidates'].append(rec);time.sleep(2)
+          out['metadata_verified']=sum(x['status'].startswith('PUBLIC_') for x in out['candidates'])
+          out['direct_las_qualified']=0
+          out['limits']=['Publication article XML and repository study metadata only; no supplementary genotype downloads, individual records or external contact.','Target token absence is not proof of absence from complete summary statistics. Study/phenotype eligibility does not certify overlap or statistical independence.','No new tests, sample-size substitution or scientific promotion.']
+          Path('eligibility.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps({**out,'candidates':[{k:v for k,v in x.items() if k!='feature_paragraphs'} for x in out['candidates']]},indent=2))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: is-las-korean-ilas-source-eligibility
+          path: eligibility.json
+          if-no-files-found: error
