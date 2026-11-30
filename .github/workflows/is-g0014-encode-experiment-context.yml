@@ -1,0 +1,105 @@
+name: IS G0014 ENCODE experiment context
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-g0014-encode-experiment-context.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-g0014-encode-experiment-context-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify fixed experiment metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import csv,hashlib,io,json,re,subprocess,time,zipfile
+          from pathlib import Path
+          from urllib.request import Request,urlopen
+          from urllib.error import HTTPError
+          from urllib.parse import urlsplit
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          aid=15356076783
+          digest='6b448e6af4dcdf047b6233c045ccb5e0d0a13153c4a298166a057226ddc48723'
+          b=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{aid}/zip'],timeout=40)
+          assert len(b)<1000000 and sha(b)==digest
+          with zipfile.ZipFile(io.BytesIO(b)) as z:
+              assert z.testzip() is None and sum(x.file_size for x in z.infolist())<5000000
+              prior=json.loads(z.read('audit.json'))
+          assert (prior['family'],prior['evaluable'],prior['regional_family'],prior['profile_cells'],prior['active_cells'],prior['verified_file_accessions'])==(192,158,1094,850,3,12)
+          assert prior['status']=='PINNED_PROFILE_READBACK_VERIFIED' and prior['source_metadata_status']=='FILE_METADATA_VERIFIED'
+          assert len(prior['tracks'])==3 and {x['rsid'] for x in prior['tracks']}=={'rs1475385'}
+          def ident(obj):
+              return obj.get('@id') if isinstance(obj,dict) else obj if isinstance(obj,str) else None
+          def ont(obj):
+              if not isinstance(obj,dict):return None
+              return {k:obj.get(k) for k in ('term_id','term_name','classification') if isinstance(obj.get(k),str)}
+          def target(obj):
+              if isinstance(obj,dict):return obj.get('label') or obj.get('name') or ident(obj)
+              return obj if isinstance(obj,str) else None
+          def treatments(obj):
+              if not isinstance(obj,dict) or not isinstance(obj.get('treatments'),list):return None
+              return [{k:v[k] for k in ('treatment_term_name','treatment_type','treatment_term_id') if isinstance(v.get(k),str)} if isinstance(v,dict) else {'reference':v} for v in obj['treatments'] if isinstance(v,(str,dict))]
+          def fetch(path):
+              assert re.fullmatch(r'/experiments/ENCSR[0-9]{3}[A-Z]{3}/',path)
+              url='https://www.encodeproject.org'+path+'?format=json'
+              with urlopen(Request(url,headers={'Accept':'application/json','User-Agent':'IS-public-experiment-audit/1.0'}),timeout=10) as f:
+                  assert f.status==200 and urlsplit(f.geturl()).hostname=='www.encodeproject.org'
+                  b=f.read(12000001)
+              assert 0<len(b)<=12000000
+              return json.loads(b),sha(b)
+          expected=['DNase','H3K4me3','H3K27ac','CTCF']
+          out=[];denied=False
+          for t in prior['tracks']:
+              assert t['track'].split('_')==[r['accession'] for r in t['assay_files']]
+              for i,r in enumerate(t['assay_files']):
+                  ds=r['dataset'];acc=r['accession']
+                  assert r['status']=='FILE_METADATA_VERIFIED'
+                  row={'track':t['track'],'ucsc_label':t['ucsc_label'],'file':acc,'experiment':ds,'expected_assay':expected[i],'status':'HOLD_SOURCE'}
+                  if denied:row['status']='NOT_RUN_ACCESS_DENIED'
+                  else:
+                      try:
+                          time.sleep(1.05)
+                          d,h=fetch(ds)
+                          assert ident(d)==ds and d['accession']==ds.split('/')[2]
+                          membership=('/files/'+acc+'/') in [ident(x) for x in d.get('files',[])]
+                          assay=d.get('assay_title') or d.get('assay_term_name')
+                          tar=target(d.get('target'))
+                          match=(isinstance(assay,str) and 'dnase' in assay.lower()) if i==0 else (isinstance(tar,str) and re.search(r'(?<![A-Za-z0-9])'+re.escape(expected[i])+r'(?![A-Za-z0-9])',tar,re.I) is not None)
+                          reps=[]
+                          for rep in d.get('replicates',[]):
+                              if not isinstance(rep,dict):continue
+                              lib=rep.get('library')
+                              bs=lib.get('biosample') if isinstance(lib,dict) else None
+                              if not isinstance(bs,dict):continue
+                              reps.append({'biosample_ontology':ont(bs.get('biosample_ontology')),'treatments':treatments(bs),'differentiation':bs.get('differentiation_state') if isinstance(bs.get('differentiation_state'),str) else None,'biosample_type':bs.get('biosample_type') if isinstance(bs.get('biosample_type'),str) else None})
+                          row.update(status='EXPERIMENT_METADATA_VERIFIED',sha256=h,assay=assay,target=tar,expected_target_matches=match,file_membership_verified=membership,ontology=ont(d.get('biosample_ontology')),replicate_context=reps,experiment_status=d.get('status'))
+                      except HTTPError as e:
+                          row['http_status']=e.code
+                          if e.code in (401,403,429):denied=True
+                      except Exception as e:row['error_type']=type(e).__name__
+                  out.append(row)
+          assert len(out)==12 and len({x['file'] for x in out})==12
+          groups=[]
+          for t in prior['tracks']:
+              rr=[x for x in out if x['track']==t['track']]
+              ontology_ids=[(x.get('ontology') or {}).get('term_id') for x in rr]
+              groups.append({'track':t['track'],'ucsc_label':t['ucsc_label'],'verified_experiments':sum(x['status']=='EXPERIMENT_METADATA_VERIFIED' for x in rr),'file_membership_verified':sum(x.get('file_membership_verified') is True for x in rr),'expected_targets_matched':sum(x.get('expected_target_matches') is True for x in rr),'ontology_ids':ontology_ids,'same_ontology_term':None if not all(ontology_ids) else len(set(ontology_ids))==1,'treatment_context_available_experiments':sum(bool(x.get('replicate_context')) and all(r['treatments'] is not None for r in x['replicate_context']) for x in rr)})
+          n=sum(x['status']=='EXPERIMENT_METADATA_VERIFIED' for x in out)
+          result={'status':'EXPERIMENT_METADATA_VERIFIED' if n==12 else 'HOLD_SOURCE','scientific_validation':False,'family':192,'evaluable':158,'regional_family':1094,'prior_artifact':aid,'prior_sha256':digest,'expected_experiments':12,'verified_experiments':n,'groups':groups,'rows':out,'limits':['Ontology agreement does not imply identical donor, culture or treatment. Missing embedded treatments are unknown.','File membership and assay target checks are distinct from successful metadata retrieval.','Post-readout context only; no causal gene, new association, independent replication, formal colocalization or biological validation.']}
+          p=Path('evidence');p.mkdir()
+          (p/'audit.json').write_text(json.dumps(result,indent=2,allow_nan=False)+'\n')
+          with (p/'summary.tsv').open('w',newline='') as f:
+              fields=['ucsc_label','file','experiment','expected_assay','assay','target','status','file_membership_verified','expected_target_matches']
+              w=csv.DictWriter(f,fieldnames=fields,extrasaction='ignore',delimiter='\t');w.writeheader();w.writerows(out)
+          print(json.dumps(result,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-g0014-encode-experiment-context
+          path: evidence/
+          if-no-files-found: error
