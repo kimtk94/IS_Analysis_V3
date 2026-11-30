@@ -1,0 +1,91 @@
+name: IS fixed missing reference population allele composition
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/is-fixed192-reference-population-allele-composition.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Retrieve pinned artifacts without new external requests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api repos/kimtk94/IS_Analysis_V3/actions/artifacts/14987743346/zip > source.zip || exit 1
+          gh api repos/kimtk94/IS_Analysis_V3/actions/artifacts/15342958271/zip > reference.zip || exit 1
+      - name: Verify full population allele composition at fixed multiallelic rsIDs
+        run: |
+          python - <<'PY'
+          import hashlib,json,math,zipfile,csv
+          from pathlib import Path
+          def check(ok,msg):
+              if not ok:raise ValueError(msg)
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def read(z,name):
+              items=[i for i in z.infolist() if Path(i.filename).name==name]
+              check(len(items)==1 and items[0].file_size<20000000,'Unexpected member '+name)
+              return z.read(items[0])
+          assert sha(Path('source.zip').read_bytes())=='41fc1002cf10b3ac7ab94c7af945822b73dbdd4072b04e549a28eba156f09690'
+          assert sha(Path('reference.zip').read_bytes())=='0ca15e7bd7c05bdc295e2c94f613e328089741d87e4a7bcb6a0898fb50262525'
+          with zipfile.ZipFile('source.zip') as z:d=json.loads(read(z,'contrasts.json'))
+          assert (d['family'],d['matched_cells'],d['matched_contrasts'])==(192,170,158)
+          markers=d['manifest']['rows']; studies=d['studies']
+          missing={k:sorted(s for s,v in studies.items() if v['rows'][k]['status']!='MATCHED_HARMONISED_ROW') for k in markers}
+          missing={k:v for k,v in missing.items() if v}
+          assert len(missing)==6 and sum(map(len,missing.values()))==22
+          control=sorted(k for k in markers if k not in missing)[0]
+          results=[]
+          with zipfile.ZipFile('reference.zip') as z:
+              prev=json.loads(read(z,'audit.json'))
+              by={r['region_id']:r for r in prev['results']}
+              assert len(by)==7 and set(by)==set(missing)|{control}
+              for k in sorted(missing)+[control]:
+                  m=markers[k]; rs=m['rsid']; a=m['ref']; b=m['alt']; old=by[k]
+                  rec={'region_id':k,'rsid':rs,'historical_ref_label':a,'historical_alt_label':b,'role':'CONTROL' if k==control else 'MISSING','missing_studies':missing.get(k,[]),'observed_gwas_alt_eaf':old['observed_gwas_alt_eaf'],'status':'HOLD','populations':{}}
+                  try:
+                      raw=read(z,rs+'.json');check(sha(raw)==old['response_sha256'],'Raw response digest mismatch')
+                      rec['raw_sha256']=sha(raw)
+                      obj=json.loads(raw);check(obj['name']==rs,'rsID mismatch')
+                      maps=[v for v in obj['mappings'] if v.get('assembly_name')=='GRCh38' and str(v.get('seq_region_name'))==str(m['chr']) and v.get('start')==v.get('end')==m['pos'] and v.get('strand')==1]
+                      rec['matching_coordinate_mappings']=maps
+                      check(len(maps)==1,'Unique coordinate mapping not established')
+                      alleles=maps[0]['allele_string'].split('/')
+                      rec['reference_allele_string']=alleles
+                      check(len(set(alleles))==len(alleles) and set(alleles)<=set('ACGT') and {a,b}<=set(alleles) and a!=b and set((a,b)) not in (set('AT'),set('CG')),'Exact nonpalindromic historical pair not contained in mapping')
+                      rec['mapping_status']='MULTIALLELIC_RSID' if len(alleles)>2 else 'SAME_ORDER' if alleles==[a,b] else 'REVERSED_HISTORICAL_LABELS'
+                      rec['reference_genome_ref']=alleles[0]
+                      for pop,expected_n in [('EAS',1008),('EUR',1006)]:
+                          p=[v for v in obj.get('populations',[]) if v.get('population')=='1000GENOMES:phase_3:'+pop]
+                          x={'status':'HOLD_POPULATION','source_rows':p,'expected_diploid_allele_n':expected_n}
+                          try:
+                              check(1<=len(p)<=len(alleles) and len({v['allele'] for v in p})==len(p) and {v['allele'] for v in p}<=set(alleles),'Unexpected or duplicate alleles')
+                              counts={v['allele']:v['allele_count'] for v in p}
+                              check(all(type(v) is int and v>=0 for v in counts.values()),'Invalid count')
+                              n=sum(counts.values());check(n==expected_n,'Full phase 3 count denominator not established')
+                              for v in p:
+                                  f=float(v['frequency'])
+                                  check(math.isfinite(f) and abs(f-counts[v['allele']]/n)<=0.001,'Frequency count discrepancy')
+                              # Singleton only if its explicit count exhausts known full population denominator.
+                              if len(p)==1:
+                                  check(p[0]['allele_count']==expected_n and float(p[0]['frequency'])==1.0,'Singleton not demonstrably complete')
+                              af=counts.get(b,0)/n
+                              other=sum(v for allele,v in counts.items() if allele not in {a,b})
+                              x.update(status='REFERENCE_FREQUENCY_VERIFIED',historical_alt_count=counts.get(b,0),historical_ref_count=counts.get(a,0),other_allele_count=other,all_allele_counts=counts,allele_n=n,historical_alt_frequency=af,alt_vs_all_minor_frequency=min(af,1-af),pair_only_maf=min(af,1-af) if other==0 else None,population_pair_complete=(other==0),singleton_full_count=(len(p)==1))
+                          except (ValueError,KeyError,TypeError) as e:x['reason']=str(e)[:180]
+                          rec['populations'][pop]=x
+                      rec['status']='BOTH_REFERENCE_POPULATIONS_VERIFIED' if all(x['status']=='REFERENCE_FREQUENCY_VERIFIED' for x in rec['populations'].values()) else 'HOLD_POPULATION'
+                  except (ValueError,KeyError,TypeError,IndexError) as e:rec['reason']=str(e)[:180]
+                  results.append(rec)
+          out={'status':'ARCHIVED_REFERENCE_POPULATION_COMPOSITION','scientific_validation':False,'family':192,'evaluable':158,'missing_cells':22,'control_pass':results[-1]['status']=='BOTH_REFERENCE_POPULATIONS_VERIFIED','results':results,'limits':['Same archived Ensembl raw data; no new external calls or release claim. Historical ALT is effect-orientation label, not necessarily reference-genome ALT.','Unreported alleles inferred zero only from exhaustive explicit full-population counts; pair-only MAF omitted if third allele observed. No GWAS frequency imputation. Reference frequencies do not establish why GWAS rows are missing.']}
+          Path('audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: is-fixed192-reference-population-allele-composition
+          path: audit.json
+          if-no-files-found: error
