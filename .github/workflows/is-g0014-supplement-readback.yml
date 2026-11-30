@@ -1,0 +1,94 @@
+name: IS G0014 supplement independent readback
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-g0014-supplement-readback.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  readback:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-g0014-supplement-readback-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Independently audit archived manuscript tables and numerical claims
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import csv, hashlib, io, json, math, re, subprocess, zipfile
+          from pathlib import Path
+          def require(ok, name):
+              if not ok:
+                  raise ValueError(name)
+              checks.append(name)
+          def sha(b):
+              return hashlib.sha256(b).hexdigest()
+          checks=[]
+          def archive(aid, digest):
+              raw=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{aid}/zip'],timeout=45)
+              require(len(raw)<10000000 and sha(raw)==digest,f'archive_sha256_{aid}')
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  items=z.infolist()
+                  require(sum(x.file_size for x in items)<50000000 and len(items)<40,f'archive_bounds_{aid}')
+                  names=[Path(x.filename).name for x in items if not x.is_dir()]
+                  require(len(names)==len(set(names)) and z.testzip() is None,f'archive_crc_unique_{aid}')
+                  return {Path(x.filename).name:z.read(x) for x in items if not x.is_dir()}
+          a=archive(15351073033,'7a399f7852e60cf211be2545ddd01b8fcc63071f43dae81f18e26af6b5bf68ef')
+          m=json.loads(a['manifest.json'])
+          require(m['status']=='MANUSCRIPT_QC_SUPPLEMENT_GENERATED' and m['scientific_validation'] is False and m['publication_ready'] is False and m['fine_mapping']==m['independent_replication']=='HOLD','original_hold_gates')
+          require((m['family'],m['evaluable'],m['regional_family'])==(192,158,1094),'fixed_denominators')
+          require(set(a)==set(m['files'])|{'manifest.json'} and len(a)==14,'exact_member_inventory')
+          for name,meta in m['files'].items():
+              require(len(a[name])==meta['bytes'] and sha(a[name])==meta['sha256'],f'member_sha256_{name}')
+          tables={}
+          expected=[8,4,60,96,110,45,36,6]
+          for i,count in enumerate(expected,1):
+              name=next(k for k in a if k.startswith(f'Table_S_QC_{i}_'))
+              reader=csv.DictReader(io.StringIO(a[name].decode()),delimiter='\t')
+              rows=list(reader)
+              require(len(rows)==count==m['table_rows'][name] and len(reader.fieldnames)==len(set(reader.fieldnames)) and all(None not in row and all(v is not None for v in row.values()) for row in rows),f'table_{i}_schema_count')
+              tables[i]=rows
+          p=json.loads(archive(15347164702,'ea9eb753d40442959619bc963504399adb11717adeddf84160517b27a694260e')['exactld-summary.json'])
+          pr=json.loads(archive(15351481163,'a1dd7e9b05d553d2615c743076a47cc8e328f5f65696b8969f0e50fdbd844663')['precision-audit.json'])
+          cov=json.loads(archive(15350608161,'b0417ae5fa6848d32734dd8f46bb6dc0ce60685feab7e89226c1df1c3a16fb4b')['covariance-audit.json'])
+          def key(row,fields):return tuple(str(row[k]) for k in fields)
+          def check_table(rows,source,fields,values,label):
+              left={key(x,fields):x for x in rows};right={key(x,fields):x for x in source}
+              require(len(left)==len(rows)==len(right)==len(source) and set(left)==set(right),label+'_key_bijection')
+              for k,x in left.items():
+                  for v in values:
+                      if not math.isclose(float(x[v]),float(right[k][v]),rel_tol=1e-12,abs_tol=1e-12):
+                          raise ValueError(label+' numeric mismatch '+str(k)+' '+v)
+              checks.append(label+'_numeric_parity')
+          pairsource=[{'pair_class':k,'ancestry':anc,'union_class_count':v['pair_count'],**v[anc]} for k,v in p['summary'].items() for anc in ('EAS','EUR')]
+          check_table(tables[1],pairsource,['pair_class','ancestry'],['union_class_count','median_abs_gap'],'pair_summary')
+          check_table(tables[4],pr['rows'],['universe','stratum','ancestry','target'],['target_precision_over_peer_median'],'precision')
+          # Covariance table: use explicit numeric tuple key across all scenarios, not rounded plot labels.
+          keys=[k for k in cov['summary'][0] if 'shrink' in k.lower()]
+          require(len(keys)==1,'covariance_shrinkage_column_unique')
+          sk=keys[0]
+          check_table(tables[5],cov['summary'],['ancestry','attenuation_a',sk],['rs1857274_residual','rs2767060_residual','rs994544_residual','rs2767060_delta'],'covariance')
+          base=[x for x in cov['summary'] if x['baseline_grid_best'] and x['ancestry']=='EUR']
+          require(len(base)==5 and all(math.isclose(float(x[sk]),.025,abs_tol=1e-12) for x in base),'figure_D_baseline_label')
+          require({float(x['attenuation_a']) for x in base}=={0,.25,.5,.75,1},'figure_D_grid')
+          require(all(math.isclose(abs(float(x['dosage_r'])),1,abs_tol=1e-12) for x in tables[7]),'phase3_36_absolute_r')
+          require(all(0<=float(x['dosage_r2'])<=1+1e-12 for x in tables[3]),'reference_ld_bounds')
+          require({(x['rsid'],x['assembly']) for x in tables[8]} and len({(x['rsid'],x['assembly']) for x in tables[8]})==6,'variant_build_unique')
+          shared=p['summary']['SHARED_SAME_SIGN']
+          draft=a['Methods_Results_draft.md'].decode()
+          for needle in [f"{p['union_pairs']:,}",f"{shared['pair_count']:,}",f"{shared['EAS']['median_abs_gap']:.5f}",f"{shared['EUR']['median_abs_gap']:.5f}"]:
+              require(needle in draft,'draft_pair_claim_'+needle)
+          require('not sample size' in draft and 'No variant was removed' in draft and 'not publication-ready' in draft,'draft_limitations_present')
+          require(a['Figure_S_QC.pdf'].startswith(b'%PDF-') and a['Figure_S_QC.png'].startswith(bytes.fromhex('89504e470d0a1a0a')) and b'<svg' in a['Figure_S_QC.svg'][:1000],'figure_file_signatures')
+          result={'status':'ARCHIVED_SUPPLEMENT_READBACK_VERIFIED','scientific_validation':False,'publication_ready':False,'family':192,'evaluable':158,'regional_family':1094,'checks':checks,'check_count':len(checks),'table_rows':expected,'source_artifact':15351073033,'figure_visual_review':'HOLD','independent_replication':'HOLD','fine_mapping':'HOLD','limitations':['Only archived aggregate data, selected numerical fields and file integrity verified; not an independent GWAS or full visual/semantic peer review. No new tests or claims.']}
+          Path('evidence').mkdir()
+          Path('evidence/readback.json').write_text(json.dumps(result,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(result,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-g0014-supplement-readback
+          path: evidence/
+          if-no-files-found: error
