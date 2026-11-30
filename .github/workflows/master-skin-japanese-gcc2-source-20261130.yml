@@ -1,0 +1,88 @@
+name: MASTER skin fixed Japanese GCC2 evidence qualification
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/master-skin-japanese-gcc2-source-20261130.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  skin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import hashlib,io,json,os,pathlib,re,subprocess,urllib.request,urllib.parse,xml.etree.ElementTree as ET,zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          r={'task_id':'SKIN-QTL-55','prior_run':46350216849,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap,hosts):
+              req=urllib.request.Request(url,headers={'Accept-Encoding':'identity','User-Agent':'master-public-study-qualification/1.0'})
+              with urllib.request.urlopen(req,timeout=60) as f:
+                  if urllib.parse.urlsplit(f.geturl()).hostname not in hosts:raise ValueError('unexpected redirect')
+                  b=f.read(cap+1)
+              if not b or len(b)>cap:raise ValueError('source cap')
+              r['sources'][label]={'url':url,'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return b
+          try:
+              p=pathlib.Path('prior.zip')
+              subprocess.run(['curl','-fLsS','--max-time','60','--max-filesize','4000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/15345568647/zip','-o',str(p)],check=True)
+              b=p.read_bytes();h=hashlib.sha256(b).hexdigest()
+              if h!='559f3036eac25c1c83871bf54b54bd4bd1826be398afdb6e91c62c0df7567fb8':raise ValueError('prior drift')
+              r['sources']['prior']={'artifact_id':15345568647,'sha256':h,'bytes':len(b)}
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  ms=[m for m in z.infolist() if pathlib.PurePosixPath(m.filename).name=='result.json' and m.file_size<2000000]
+                  if len(ms)!=1:raise ValueError('prior member')
+                  d=json.loads(z.read(ms[0]))
+              doi='10.1038/s41598-018-27145-2';pmid='29895819'
+              if d['task_id']!='SKIN-QTL-54' or not all(q['complete'] for q in d['queries']) or not any(x['pmid']==pmid and x['doi']==doi for x in d['gcc2_explicit_candidates']):raise ValueError('fixed candidate')
+              base='https://www.ebi.ac.uk/europepmc/webservices/rest/'
+              query=base+'search?'+urllib.parse.urlencode({'query':'EXT_ID:'+pmid+' AND SRC:MED','format':'json','resultType':'core','pageSize':10})
+              s=json.loads(get(query,'metadata',2000000,('www.ebi.ac.uk',)))
+              hits=[x for x in s['resultList']['result'] if x.get('pmid')==pmid and x.get('doi','').lower()==doi]
+              if len(hits)!=1:raise ValueError('PMID DOI identity')
+              a=hits[0];pmc=a.get('pmcid')
+              if not pmc or not re.fullmatch(r'PMC\d+',pmc):raise ValueError('public fulltext identifier missing')
+              b=get(base+pmc+'/fullTextXML','article',16000000,('www.ebi.ac.uk',))
+              root=ET.fromstring(b)
+              for e in root.iter():e.tag=e.tag.rsplit('}',1)[-1]
+              meta=root.find('.//article-meta')
+              ids={x.get('pub-id-type'):x.text for x in meta.findall('article-id')}
+              if ids.get('doi','').lower()!=doi or ids.get('pmid')!=pmid:raise ValueError('fulltext identity')
+              def tx(node):return ' '.join(' '.join(node.itertext()).split())
+              body=root.find('body')
+              if body is None:raise ValueError('body missing')
+              r['publication']={'pmid':pmid,'doi':doi,'pmcid':pmc,'title':a.get('title'),'year':a.get('pubYear')}
+              r['gcc2_paragraph_evidence']=[]
+              for p in body.findall('.//p'):
+                  t=tx(p)
+                  if not re.search(r'\bGCC2\b',t,re.I):continue
+                  r['gcc2_paragraph_evidence'].append({'sha256':hashlib.sha256(t.encode()).hexdigest(),'rsids':sorted(set(re.findall(r'\brs\d+\b',t,re.I))),'skin_expression_terms':bool(re.search(r'\b(eQTL|expression quantitative trait|gene expression)\b',t,re.I)),'tissue_terms':sorted(set(x.lower() for x in re.findall(r'\b(skin|blood|fibroblast|keratinocyte|epidermis|dermis)\b',t,re.I))),'association_terms':sorted(set(x.lower() for x in re.findall(r'\b(wrinkles?|pigmentation|perceived age|skin aging|skin age|sagging|spots?|GWAS)\b',t,re.I)))})
+              r['gcc2_table_evidence']=[]
+              for tab in root.findall('.//table-wrap'):
+                  headers=[tx(x)[:100] for x in tab.findall('.//thead//th')]
+                  for row in tab.findall('.//tr'):
+                      t=tx(row)
+                      if not re.search(r'\bGCC2\b',t,re.I):continue
+                      r['gcc2_table_evidence'].append({'table_id':tab.get('id'),'headers':headers,'row_sha256':hashlib.sha256(t.encode()).hexdigest(),'rsids':sorted(set(re.findall(r'\brs\d+\b',t,re.I)))})
+              if not r['gcc2_paragraph_evidence'] and not r['gcc2_table_evidence']:raise ValueError('no explicit body GCC2 evidence')
+              r['supplement_links']=[{'id':x.get('id'),'file_count':len(x.findall('.//media'))+len(x.findall('.//ext-link'))} for x in root.findall('.//supplementary-material')]
+              r['instrument_gate']='HOLD_NO_VERIFIED_ANCESTRY_MATCHED_SKIN_EXPOSURE_EFFECT_SE_OR_SAMPLE_SIZE'
+              r['technical_status']='TECHNICAL_PASS_FIXED_ARTICLE_EVIDENCE_QUALIFICATION'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,http_status=getattr(e,'code',None),reason=str(e)[:160] if isinstance(e,ValueError) else 'source failure')
+          r['limits']='Fixed candidate only; article mention or reported SNP is not a skin-specific eQTL instrument. No exposure effect inferred, no MR or colocalization; supplementary content not downloaded.'
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-skin-japanese-gcc2-source
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
