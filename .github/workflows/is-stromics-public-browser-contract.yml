@@ -1,0 +1,100 @@
+name: IS STROMICS public aggregate SNP search
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/is-stromics-public-browser-contract.yml'
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Install pinned browser tooling
+        run: |
+          python -m pip install playwright==1.55.0
+          python -m playwright install chromium
+      - name: Inspect one exact public rsID search
+        run: |
+          python - <<'PY'
+          import hashlib,json,re
+          from urllib.parse import urlparse
+          from pathlib import Path
+          from playwright.sync_api import sync_playwright
+          home="https://stromics.org.cn/"
+          target="rs2767060"
+          out={"status":"PUBLIC_AGGREGATE_BROWSER_DIAGNOSTIC","scientific_validation":False,"prior_pr":667,"prior_run":46334948830,"prior_artifact":15339272568,"fixed192_unchanged":True,"target":target,"independent_LAS":"HOLD","direct_SVS_CES":"HOLD","home":home,"requests":[]}
+          hosts={"stromics.org.cn","www.stromics.org.cn"}
+          def route_request(route):
+              q=route.request
+              u=urlparse(q.url)
+              if u.scheme!="https" or u.hostname not in hosts or u.username or u.password or u.port not in (None,443) or re.search(r"login|sign.?in|register|auth|download|export|upload",u.path,re.I) or q.method not in ("GET","HEAD"):
+                  route.abort();return
+              if len(out["requests"])<100:
+                  out["requests"].append({"host":u.hostname,"method":q.method,"type":q.resource_type})
+              route.continue_()
+          try:
+              with sync_playwright() as p:
+                  browser=p.chromium.launch(headless=True)
+                  context=browser.new_context(accept_downloads=False,service_workers="block")
+                  context.route("**/*",route_request)
+                  page=context.new_page()
+                  page.set_default_timeout(8000)
+                  response=page.goto(home,wait_until="domcontentloaded",timeout=20000)
+                  out["http_status"]=response.status if response else None
+                  out["title"]=page.title()[:200]
+                  field=page.locator("input[placeholder]").filter(visible=True)
+                  candidates=[]
+                  for i in range(min(field.count(),20)):
+                      x=field.nth(i)
+                      s=x.get_attribute("placeholder") or ""
+                      if re.search(r"rsid|gene symbol|region",s,re.I):
+                          candidates.append((x,s))
+                  out["matching_visible_search_inputs"]=len(candidates)
+                  if len(candidates)!=1:raise ValueError("unique public search input not found")
+                  inp,placeholder=candidates[0]
+                  out["placeholder"]=placeholder[:160]
+                  buttons=page.get_by_text("SEARCH",exact=True).filter(visible=True)
+                  out["matching_visible_search_buttons"]=buttons.count()
+                  if buttons.count()!=1:raise ValueError("unique public SEARCH control not found")
+                  inp.fill(target)
+                  buttons.click(timeout=8000)
+                  try:
+                      page.wait_for_load_state("networkidle",timeout=10000)
+                  except Exception:
+                      out["network_idle_timeout"]=True
+                  u=urlparse(page.url)
+                  if u.scheme!="https" or u.hostname not in hosts or re.search(r"login|auth|register",u.path,re.I):raise ValueError("not a public same-site result")
+                  out["result_host"]=u.hostname
+                  out["result_page_title"]=page.title()[:200]
+                  body=page.locator("body").inner_text(timeout=5000)
+                  out["visible_text_sha256"]=hashlib.sha256(body.encode()).hexdigest()
+                  out["target_visible"]=bool(re.search(r"\brs2767060\b",body,re.I))
+                  out["no_result_indicator"]=bool(re.search(r"no (?:result|data|variant|record)s?|not found",body,re.I))
+                  out["table_headers"]=[]
+                  out["target_rows"]=[]
+                  tables=page.locator("table")
+                  for i in range(min(tables.count(),12)):
+                      table=tables.nth(i)
+                      if not table.is_visible():continue
+                      heads=[s[:100] for s in table.locator("th").all_inner_texts()][:30]
+                      if heads:out["table_headers"].append(heads)
+                      # Only preserve aggregate rows containing the exact requested rsID.
+                      if not re.search(r"allele|frequency|variant|rsid|position|chrom|p.value|beta", " ".join(heads),re.I):continue
+                      if re.search(r"patient|participant|sample.?id|individual.?id|name|contact", " ".join(heads),re.I):continue
+                      for row in table.locator("tr").filter(has_text=re.compile(r"\brs2767060\b",re.I)).all()[:10]:
+                          if row.is_visible():
+                              out["target_rows"].append([s[:100] for s in row.locator("td").all_inner_texts()][:30])
+                  browser.close()
+          except Exception as exc:
+              out["error_type"]=type(exc).__name__
+              out["error_reason"]=str(exc).splitlines()[0][:200]
+          out["limits"]=["One visible public rsID query only; GET/HEAD same-site HTTPS, no login, raw WGS, downloads, guessed endpoints or access-control bypass.","Search echo or aggregate frequency is not LAS case-control or SVS-CES replication. No result is not evidence of absent variant.","No gate promotion; preserve existing fixed192."]
+          Path("stromics_public_browser.json").write_text(json.dumps(out,indent=2,allow_nan=False)+"\n")
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: is-stromics-public-browser
+          path: stromics_public_browser.json
+          if-no-files-found: error
