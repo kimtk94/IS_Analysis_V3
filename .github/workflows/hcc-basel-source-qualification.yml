@@ -18,7 +18,7 @@ jobs:
           python -u - <<'PY'
           import collections, hashlib, io, json, os, pathlib, re, urllib.request, xml.etree.ElementTree as ET, zipfile
           URL='https://www.ebi.ac.uk/europepmc/webservices/rest/PMC9068765/fullTextXML'
-          report={'task_id':'HCC-BASEL-02','run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],
+          report={'task_id':'HCC-BASEL-03','run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],
                   'scientific_status':'HOLD_QUANTITATIVE_SOURCE_AND_SPECIMEN_IDENTITY','source':URL}
           def req(ok,reason):
               if not ok: raise ValueError(reason)
@@ -29,31 +29,37 @@ jobs:
               ids={x.get('pub-id-type'):''.join(x.itertext()).strip() for x in meta.findall('./article-id')}
               req(ids.get('doi')=='10.1038/s41467-022-29960-8' and ids.get('pmid')=='35508466','article identity mismatch')
               ns='{http://www.w3.org/1999/xlink}href'
-              links=[]; targets=[]
+              links=[]; targets=[]; source_targets=[]
+              parent={child:node for node in tree.iter() for child in node}
+              xrefs=collections.defaultdict(set)
+              for el in tree.iter('xref'):
+                  label=' '.join(''.join(el.itertext()).split())
+                  if re.fullmatch(r'(?:Supplementary Data\s*\d+|Source Data(?: file)?)',label,re.I):
+                      for rid in el.get('rid','').split(): xrefs[rid].add(label)
+              evidence=[]
               for el in tree.iter():
-                  if el.tag.split('}')[-1] not in ('supplementary-material','media'): continue
-                  href=el.get(ns)
-                  if not href: continue
-                  # Publish only source file names with an allowlisted grammar, never arbitrary URLs.
+                  href=el.get(ns,'')
                   name=pathlib.PurePosixPath(href).name
-                  if not re.fullmatch(r'[A-Za-z0-9_.-]+',name): continue
-                  label=' '.join(el.findtext('label',default='').split())
-                  if not re.fullmatch(r'(Supplementary (Data|Information|Table|Figure|Fig\.)\s*\d*|Source Data|Peer Review File)',label,re.I): label='unclassified'
-                  links.append((name,label))
-              for sm in tree.iter('supplementary-material'):
-                  # Resolve from the actual JATS parent label/caption, never guessed numbering.
-                  label=' '.join(' '.join(sm.findall('label')[0].itertext()).split()) if sm.findall('label') else ''
-                  caption=' '.join(' '.join(sm.find('caption').itertext()).split()) if sm.find('caption') is not None else ''
-                  title=label+' '+caption
-                  if not re.search(r'\bSupplementary Data\s*2\b',title,re.I): continue
-                  for el in sm.iter():
-                      href=el.get(ns,'')
-                      if re.fullmatch(r'41467_2022_29960_MOESM\d+_ESM\.xlsx',href):
-                          targets.append(href)
+                  if not re.fullmatch(r'41467_2022_29960_MOESM\d+_ESM\.(?:xlsx|pdf)',name): continue
+                  if el.tag.split('}')[-1] not in ('supplementary-material','media','graphic'): continue
+                  labels=set(); node=el
+                  while node is not None and node.tag.split('}')[-1] in ('media','graphic','supplementary-material','caption','p','fig','label'):
+                      if node.get('id'): labels.update(xrefs.get(node.get('id'),set()))
+                      for tag in ('label','caption'):
+                          for part in node.findall(tag):
+                              val=' '.join(''.join(part.itertext()).split())
+                              if re.fullmatch(r'(?:Supplementary Data\s*\d+|Source Data(?: file)?|Supplementary Information|Reporting Summary|Peer Review File|Transparent Peer Review file)',val,re.I):
+                                  labels.add(val)
+                      node=parent.get(node)
+                  if node is not None and node.get('id'): labels.update(xrefs.get(node.get('id'),set()))
+                  for label in sorted(labels) or ['unclassified']: links.append((name,label))
+                  evidence.append({'filename':name,'labels':sorted(labels),'element_type':el.tag.split('}')[-1]})
+                  if name.endswith('.xlsx') and any(re.fullmatch(r'Supplementary Data\s*2',x,re.I) for x in labels): targets.append(name)
+                  if name.endswith('.xlsx') and any(re.fullmatch(r'Source Data(?: file)?',x,re.I) for x in labels): source_targets.append(name)
               unique=sorted(set(links))
               text=' '.join(' '.join(tree.itertext()).split())
               return {'article_ids':{k:ids[k] for k in ('doi','pmid')},'supplementary_members':[{'filename':n,'label':l,'extension':pathlib.PurePosixPath(n).suffix.lower()} for n,l in unique],
-                      'data2_targets':sorted(set(targets)),'accession_presence':{a:a in text for a in ('PXD025705','PXD025836','EGAS00001005073','EGAS00001005074')}}
+                      'data2_targets':sorted(set(targets)),'source_data_targets':sorted(set(source_targets)),'source_label_evidence':evidence,'accession_presence':{a:a in text for a in ('PXD025705','PXD025836','EGAS00001005073','EGAS00001005074')}}
           def bounded(url,cap):
               with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'HCC-research-source-audit/1.0'}),timeout=90) as r:
                   raw=r.read(cap+1)
@@ -65,6 +71,8 @@ jobs:
               with zipfile.ZipFile(io.BytesIO(raw)) as z:
                   req(len(z.infolist())<=2000 and sum(x.file_size for x in z.infolist())<=500_000_000,'xlsx resource cap')
                   wb=ET.fromstring(z.read('xl/workbook.xml'))
+                  names=[x.get('name','') for x in wb.findall('m:sheets/m:sheet',ns)]
+                  figure1f_sheet_names=[x for x in names if re.fullmatch(r'(?:Fig(?:ure)?\.?\s*)?1\s*f',x,re.I)]
                   shared=[]
                   if 'xl/sharedStrings.xml' in z.namelist():
                       root=ET.fromstring(z.read('xl/sharedStrings.xml'))
@@ -89,15 +97,15 @@ jobs:
                               if i<20 and s.lower() in allowed: header_hints.add(s.lower())
                           for g in rowhits: hits[g]+=1
                       sheets.append({'ordinal':len(sheets)+1,'rows_observed':len(rows),'fixed_exact_hit_rows':hits,'allowlisted_header_hints':sorted(header_hints)})
-                  return {'sheet_count':len(sheets),'sheets':sheets}
+                  return {'sheet_count':len(sheets),'figure1f_sheet_name_candidates':figure1f_sheet_names,'sheets':sheets}
           try:
               with urllib.request.urlopen(urllib.request.Request(URL,headers={'User-Agent':'HCC-research-source-audit/1.0'}),timeout=60) as r:
                   raw=r.read(8_000_001)
               req(0<len(raw)<=8_000_000,'article byte cap')
               report.update(bytes=len(raw),sha256=hashlib.sha256(raw).hexdigest(),**inspect(raw))
               req(report['sha256']=='16e8b76f6f668009f8ee34d9831805c6a0c46793b196aaa706a93a1b211d6f22','prior article digest mismatch')
-              req(len(report['data2_targets'])==1,'data2 identity unresolved')
-              target=report['data2_targets'][0]
+              req(len(report['source_data_targets'])==1,'source data identity unresolved')
+              target=report['source_data_targets'][0]
               # Europe PMC documents supplementaryFiles as the public archive endpoint.
               archive=bounded('https://www.ebi.ac.uk/europepmc/webservices/rest/PMC9068765/supplementaryFiles',200_000_000)
               report['archive_bytes']=len(archive);report['archive_sha256']=hashlib.sha256(archive).hexdigest()
@@ -107,18 +115,18 @@ jobs:
                   req(len(members)==1 and members[0].file_size<=80_000_000,'target missing ambiguous or oversized')
                   workbook=z.read(members[0])
               report['target_workbook']={'filename':target,'bytes':len(workbook),'sha256':hashlib.sha256(workbook).hexdigest(),**inventory_xlsx(workbook)}
-              report['technical_status']='TECHNICAL_PASS_PUBLIC_DATA2_WORKBOOK_INVENTORY'
-              report['limits']='Source-linked public Supplementary Data 2 workbook inventory, exact fixed gene token counts only; no effect extraction or inferred schema, controlled EGA access, patient linkage or independence certification. No sample identifiers exported.'
+              report['technical_status']='TECHNICAL_PASS_PUBLIC_SOURCE_DATA_WORKBOOK_INVENTORY'
+              report['limits']='Source-linked public Figure Source Data workbook inventory, exact fixed gene token counts only; no effect extraction or inferred schema, controlled EGA access, patient linkage or independence certification. No sample identifiers exported.'
           except Exception as e:
               report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__)
-              if isinstance(e,ValueError) and str(e) in ('article byte cap','article identity mismatch','missing article metadata','prior article digest mismatch','data2 identity unresolved','download byte cap','archive member cap','target missing ambiguous or oversized','xlsx resource cap'): report['reason']=str(e)
+              if isinstance(e,ValueError) and str(e) in ('article byte cap','article identity mismatch','missing article metadata','prior article digest mismatch','source data identity unresolved','download byte cap','archive member cap','target missing ambiguous or oversized','xlsx resource cap'): report['reason']=str(e)
           pathlib.Path('hcc-basel-source.json').write_text(json.dumps(report,indent=2,sort_keys=True))
           print(json.dumps(report,indent=2,sort_keys=True))
-          if report['technical_status']!='TECHNICAL_PASS_PUBLIC_DATA2_WORKBOOK_INVENTORY': raise SystemExit(1)
+          if report['technical_status']!='TECHNICAL_PASS_PUBLIC_SOURCE_DATA_WORKBOOK_INVENTORY': raise SystemExit(1)
           PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: hcc-basel-data2-inventory
+          name: hcc-basel-source-data-inventory
           path: hcc-basel-source.json
           retention-days: 30
