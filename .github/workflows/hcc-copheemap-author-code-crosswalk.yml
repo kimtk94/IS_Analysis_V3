@@ -19,7 +19,7 @@ jobs:
           path_pin='482df4e73ad35b7f88913f65d7f45cbba0aea11483c0d0a66f45b2c0849f1bcf'
           file_pin='7f17f2e16d1fc747e8f413be20e28908c7dea27513f92a0ac60ed2a5342ae1a7'
           prior_tree_pin='3aede0d5d1fead24b7f7290f754b4182b8b4b878dae36ad151917cb7bbd0eec1'
-          r={'task_id':'HCC-COPHEEMAP-07-R1','failed_prior_run':46417360078,'failed_prior_artifact':15377876089,'prior_run':46416890419,'prior_artifact':15376892001,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'author_revision':revision,'scientific_status':'HOLD_PATIENT_SPECIMEN_IDENTITY','joins':[]}
+          r={'task_id':'HCC-COPHEEMAP-07-R2','failed_prior_run':46417804085,'failed_prior_artifact':15377667173,'prior_run':46416890419,'prior_artifact':15376892001,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'author_revision':revision,'scientific_status':'HOLD_PATIENT_SPECIMEN_IDENTITY','joins':[]}
           def sha(b):return hashlib.sha256(b).hexdigest()
           def get(url,cap):
               with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'HCC-fixed-public-notebook-audit'}),timeout=35) as f:
@@ -56,10 +56,44 @@ jobs:
           def inspect(src):
               t=ast.parse(src)
               return [(x.lineno,classify(x)) for x in ast.walk(t) if isinstance(x,ast.Call) and name(x.func) in methods]
+          def inspect_notebook_cell(src):
+              try:
+                  return inspect(src), {'mode':'raw_ast'}
+              except SyntaxError as e:
+                  lines=src.splitlines(keepends=True)
+                  pos=(e.lineno or 0)-1
+                  line=lines[pos] if 0<=pos<len(lines) else ''
+                  stripped=line.strip()
+                  category=('cell_magic' if stripped.startswith('%%') else
+                            'line_magic' if stripped.startswith('%') else
+                            'shell' if stripped.startswith('!') else
+                            'help' if stripped.startswith('?') or stripped.endswith('?') else
+                            'other_syntax')
+                  diagnostic={'mode':'unresolved','category':category,'line':e.lineno,
+                              'offset':e.offset,'cell_sha256':sha(src.encode('utf-8')),
+                              'line_sha256':sha(line.encode('utf-8'))}
+                  # Only an exact standalone, first nonblank matplotlib directive may be
+                  # represented as a comment. Do not transform code-bearing magics or shell.
+                  first=next((i for i,x in enumerate(lines) if x.strip()),None)
+                  if pos==first and line.rstrip('\r\n') in ('%matplotlib inline','%matplotlib notebook','%matplotlib widget'):
+                      lines[pos]='# static audit: display backend directive'+ ('\r\n' if line.endswith('\r\n') else '\n' if line.endswith('\n') else '')
+                      try:
+                          return inspect(''.join(lines)), {**diagnostic,'mode':'allowlisted_display_magic_ast'}
+                      except SyntaxError:
+                          pass
+                  return None,diagnostic
           assert inspect("a.merge(b,on='patient_id')")[0][1]['explicit_patient_key_lexical_candidate']
           assert inspect("a.merge(b,on='gene_id')")[0][1]['explicit_feature_key_lexical_candidate']
           assert not inspect("a.merge(b,left_index=True,right_index=True)")[0][1]['explicit_patient_key_lexical_candidate']
           assert inspect("pd.concat([a,b],axis=1)")[0][1]['axis']==1
+          recovered,diag=inspect_notebook_cell("%matplotlib inline\na.merge(b,on='patient_id')\n")
+          assert diag['mode']=='allowlisted_display_magic_ast' and recovered[0][0]==2 and recovered[0][1]['explicit_patient_key_lexical_candidate']
+          for invalid in ("%%bash\necho test", "!echo test", "%run notebook.py", "a = (", "%matplotlib inline\n!echo test"):
+              hits,diag=inspect_notebook_cell(invalid)
+              assert hits is None and diag['mode']=='unresolved'
+          hits,diag=inspect_notebook_cell("s = '''\n%matplotlib inline\n'''\na.join(b)")
+          assert diag['mode']=='raw_ast' and hits[0][0]==4
+          r['synthetic_checks']=11
           def git(args,cwd):
               return subprocess.run(['git']+args,cwd=cwd,check=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=90,env={**os.environ,'GIT_TERMINAL_PROMPT':'0','GIT_LFS_SKIP_SMUDGE':'1'}).stdout
           stage='git_public_fetch'
@@ -94,7 +128,7 @@ jobs:
                   if hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()!=oid:raise ValueError('blob identity')
               r['notebook_sha256']=sha(data)
               nb=json.loads(data)
-              r['code_cells']=0;r['parsed_cells']=0;r['unparsed_cells']=0
+              r['code_cells']=0;r['parsed_cells']=0;r['unparsed_cells']=0;r['syntax_diagnostics']=[];r['allowlisted_display_magic_cells']=0
               r['prior_lexical_join_count']=4
               stage='ast'
               for i,c in enumerate(nb.get('cells',[]),1):
@@ -102,10 +136,14 @@ jobs:
                   r['code_cells']+=1
                   source=c.get('source',[])
                   s=''.join(source) if isinstance(source,list) else source
-                  try:found=inspect(s)
-                  except SyntaxError:
+                  found,diagnostic=inspect_notebook_cell(s)
+                  if diagnostic['mode']!='raw_ast':
+                      r['syntax_diagnostics'].append({'cell_ordinal':i,**diagnostic})
+                  if found is None:
                       r['unparsed_cells']+=1
                       continue
+                  if diagnostic['mode']=='allowlisted_display_magic_ast':
+                      r['allowlisted_display_magic_cells']+=1
                   r['parsed_cells']+=1
                   for lineno,info in found:r['joins'].append({'cell_ordinal':i,'line':lineno,**info})
               r['ast_join_count']=len(r['joins'])
@@ -114,7 +152,7 @@ jobs:
               r['technical_status']='TECHNICAL_PASS_FIXED_NOTEBOOK_AST' if r['code_cells'] and r['unparsed_cells']==0 else 'HOLD_INCOMPLETE_AST_COVERAGE'
           except Exception as e:
               r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',failed_stage=stage,error_type=type(e).__name__,http_status=getattr(e,'code',None),process_returncode=getattr(e,'returncode',None))
-          r['limits']='AST lexical semantics only, no author code execution, no raw labels or inferred joins. Index semantics require authoritative source data mapping. Other file formats and implicit transforms not excluded. Scientific HOLD retained.'
+          r['limits']='AST lexical semantics only, no author code execution, no raw labels or inferred joins. Index semantics require authoritative source data mapping. Only exact first-line display backend directives are represented as comments for static inspection; all other syntax remains fail-closed. Other file formats and implicit transforms not excluded. Scientific HOLD retained.'
           pathlib.Path('hcc-fixed-notebook-joins.json').write_text(json.dumps(r,indent=2))
           print(json.dumps(r,indent=2))
           if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
