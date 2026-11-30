@@ -1,0 +1,81 @@
+name: IS OMIX014471 AN bounded nominal archive probe
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/is-omix014471-an-prefix.yml'
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Bounded range and archive prefix inspection
+        run: |
+          python - <<'PY'
+          import hashlib,json,re,urllib.request,urllib.error,zlib,tarfile,io,collections
+          from pathlib import Path,PurePosixPath
+          url="https://download.cncb.ac.cn/OMIX/OMIX014471/OMIX014471-05.txt.tar.gz"
+          cap=2*1024*1024
+          out={"status":"BOUNDED_PREFIX_DIAGNOSTIC","scientific_validation":False,"prior_pr":660,"prior_run":46333620818,"prior_artifact":15339345694,"fixed192_unchanged":True,"region_GRCh38":"10:35333363-36333363","url":url,"compressed_cap":cap,"decompressed_cap":16*1024*1024,"full_nominal":"HOLD","formal_coloc":"HOLD"}
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          op=urllib.request.build_opener(NoRedirect)
+          try:
+              req=urllib.request.Request(url,headers={"Range":f"bytes=0-{cap-1}","Accept-Encoding":"identity","User-Agent":"IS-public-source-audit/1.0"})
+              with op.open(req,timeout=30) as r:
+                  out.update(http_status=r.status,content_range=r.headers.get("Content-Range"),content_length=r.headers.get("Content-Length"),content_type=r.headers.get("Content-Type"),etag=r.headers.get("ETag"),last_modified=r.headers.get("Last-Modified"))
+                  m=re.fullmatch(r"bytes 0-(\d+)/(\d+)",out["content_range"] or "")
+                  if r.status!=206 or not m or int(m[1])+1>cap or int(m[1])>=int(m[2]):
+                      raise ValueError("range contract not verified; no body read")
+                  raw=r.read(cap+1)
+              if len(raw)!=int(m[1])+1:raise ValueError("range length mismatch")
+              out.update(bytes_read=len(raw),prefix_sha256=hashlib.sha256(raw).hexdigest(),total_archive_bytes=int(m[2]),gzip_magic=raw.startswith(b"\x1f\x8b"))
+              if not out["gzip_magic"]:raise ValueError("not gzip")
+              dec=zlib.decompressobj(16+zlib.MAX_WBITS).decompress(raw,16*1024*1024)
+              out["decompressed_prefix_bytes"]=len(dec)
+              entries=[]
+              stream=io.BytesIO(dec)
+              with tarfile.open(fileobj=stream,mode="r:") as tf:
+                  try:
+                      for item in tf:
+                          if len(entries)>=12:break
+                          name=PurePosixPath(item.name)
+                          rec={"name":str(name)[:240],"size":item.size,"regular_file":item.isfile()}
+                          entries.append(rec)
+                          if name.is_absolute() or ".." in name.parts:raise ValueError("unsafe member path")
+                          if not item.isfile():continue
+                          start=item.offset_data
+                          avail=max(0,min(item.size,len(dec)-start,512*1024))
+                          buf=dec[start:start+avail]
+                          if buf.startswith(b"\x1f\x8b"):
+                              buf=zlib.decompressobj(16+zlib.MAX_WBITS).decompress(buf,1024*1024)
+                              rec["nested_gzip"]=True
+                          lines=buf.decode("utf-8",errors="replace").splitlines()
+                          if buf and not buf.endswith(b"\n"):lines=lines[:-1]
+                          rows=[x.split() for x in lines if x.strip()]
+                          rec["complete_prefix_lines"]=len(rows)
+                          rec["column_counts"]=dict(collections.Counter(len(x) for x in rows))
+                          if rows:
+                              first=rows[0]
+                              rec["first_row_tokens"]=first[:25] if all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*",x) for x in first) else None
+                              rec["first_row_looks_header"]=rec["first_row_tokens"] is not None
+                              rec["first_row_token_shapes"]=[("numeric" if re.fullmatch(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?",x) else "text") for x in first]
+                              rec["first_row_token_count"]=len(first)
+                          if start+item.size>len(dec):break
+                  except tarfile.ReadError as e:
+                      out["tar_prefix_end"]=type(e).__name__
+              out["members_in_prefix"]=entries
+          except (OSError,ValueError,zlib.error,tarfile.TarError) as e:
+              out["error_type"]=type(e).__name__
+              out["error_reason"]=str(e)[:240]
+              if isinstance(e,urllib.error.HTTPError):out["http_status"]=e.code
+          out["limits"]=["Exactly one public aggregate archive range; no full transfer, no individual records, no disk extraction.","Prefix does not establish all chromosome coverage, exact allele schema, absence of P-value filtering, or full file hash.","No QTL association or coloc inference."]
+          Path("omix014471_an_prefix.json").write_text(json.dumps(out,indent=2,allow_nan=False)+"\n")
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: is-omix014471-an-prefix
+          path: omix014471_an_prefix.json
+          if-no-files-found: error
