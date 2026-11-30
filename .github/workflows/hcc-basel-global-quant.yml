@@ -20,7 +20,7 @@ jobs:
           import collections,csv,hashlib,html.parser,io,json,math,os,pathlib,re,urllib.parse,urllib.request,zipfile
           import openpyxl
           root='https://ftp.pride.ebi.ac.uk/pride/data/archive/2022/03/PXD025705/'
-          r={'task_id':'BASEL-GLOBAL-04','accession':'PXD025705','prior_run':46441203268,'prior_artifact':15388369141,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD_QUANTITATIVE_SPECIMEN_LINKAGE','files':[]}
+          r={'task_id':'BASEL-GLOBAL-04-R1','accession':'PXD025705','prior_run':46441203268,'prior_artifact':15388369141,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD_QUANTITATIVE_SPECIMEN_LINKAGE','files':[]}
           def sha(x):return hashlib.sha256(x).hexdigest()
           def require(ok,msg):
               if not ok:raise ValueError(msg)
@@ -57,10 +57,20 @@ jobs:
           cloud='https://pmc-oa-opendata.s3.amazonaws.com/'
           version='PMC9068765.1'
           target='41467_2022_29960_MOESM4_ESM.xlsx'
-          def media(url,cap):
+          def canonical_media(url,require_md5=True):
               u=urllib.parse.urlsplit(url)
-              require(u.scheme=='https' and u.netloc=='pmc-oa-opendata.s3.amazonaws.com' and u.path.startswith('/'+version+'/'),'public source contract')
-              return get(url,cap)
+              if u.scheme=='s3' and u.netloc=='pmc-oa-opendata':
+                  url=cloud+u.path.lstrip('/')+('?' + u.query if u.query else '')
+                  u=urllib.parse.urlsplit(url)
+              require(u.scheme=='https' and u.netloc=='pmc-oa-opendata.s3.amazonaws.com' and u.path.startswith('/'+version+'/') and not u.fragment and '..' not in urllib.parse.unquote(u.path).split('/'),'public source contract')
+              md5=urllib.parse.parse_qs(u.query).get('md5',[])
+              if require_md5:require(len(md5)==1 and re.fullmatch('[a-fA-F0-9]{32}',md5[0]) is not None,'publisher md5 absent')
+              return url,md5[0].lower() if require_md5 else None
+          def media(url,cap,require_md5=True):
+              url,expected=canonical_media(url,require_md5)
+              raw=get(url,cap)
+              if expected is not None:require(hashlib.md5(raw).hexdigest()==expected,'publisher md5 mismatch')
+              return raw
           def inspect(raw,raw_names):
               with zipfile.ZipFile(io.BytesIO(raw)) as z:
                   require(len(z.infolist())<=2000 and len(set(z.namelist()))==len(z.namelist()) and sum(i.file_size for i in z.infolist())<=150000000,'OOXML cap')
@@ -90,7 +100,16 @@ jobs:
           fixture=inspect(buf.getvalue(),{'x.raw'})
           assert fixture[0]['raw_basename_unique_keys']==1 and fixture[0]['raw_stem_unique_keys']==0
           assert fixture[0]['header_term_counts']['patient']==1
-          r['synthetic_checks']=3
+          q='?md5='+'a'*32
+          assert canonical_media('s3://pmc-oa-opendata/'+version+'/fixture.xml'+q)==(cloud+version+'/fixture.xml'+q,'a'*32)
+          assert canonical_media(cloud+version+'/fixture.xml'+q)[1]=='a'*32
+          for invalid in ['s3://other/'+version+'/fixture.xml'+q,cloud+version+'/fixture.xml',cloud+'other/fixture.xml'+q]:
+              try:canonical_media(invalid)
+              except ValueError:pass
+              else:raise AssertionError('invalid locator accepted')
+          r['synthetic_checks']=8
+          r['failed_prior_run']=46443303738
+          r['failed_prior_artifact']=15391305801
           stage='inventory'
           try:
               listing=get(root,3000000)
@@ -99,27 +118,31 @@ jobs:
               require(len(raw_names)==197,'raw denominator')
               r['raw_inventory_count']=len(raw_names)
               stage='article_metadata'
-              meta_raw=media(cloud+version+'/'+version+'.json',2000000)
+              meta_raw=media(cloud+version+'/'+version+'.json',2000000,False)
               require(sha(meta_raw)=='fdf5019d521fc998aff8f9f79ab4f9228768d2f2837e3ad64a8107c91fced716','metadata digest')
               meta=json.loads(meta_raw)
               require(str(meta.get('pmcid'))=='PMC9068765' and str(meta.get('doi')).lower()=='10.1038/s41467-022-29960-8','article identity')
               require(str(meta.get('is_pmc_openaccess')).lower() in ('yes','true','1') and str(meta.get('license_code','')).upper().startswith('CC'),'public license')
               stage='article'
+              stage='article_locator_and_publisher_md5'
               xml=media(meta['xml_url'],8000000)
+              stage='article_sha256_and_supplement_link'
               require(sha(xml)=='fb926a98950ac2b3c1d8735e27a601526e42869056740d08ad39b5eea1a2b70f','article digest')
               tree=ET.fromstring(xml)
               require(any(pathlib.PurePosixPath(e.get('{http://www.w3.org/1999/xlink}href','')).name==target for e in tree.iter()),'article supplement link')
               stage='workbook'
               links=[u for u in meta.get('media_urls',[]) if pathlib.PurePosixPath(urllib.parse.unquote(urllib.parse.urlsplit(u).path)).name==target]
               require(len(links)==1,'unique media locator')
+              stage='workbook_locator_and_publisher_md5'
               raw=media(links[0],30000000)
-              r['workbook']={'basename':target,'bytes':len(raw),'sha256':sha(raw),'observed_md5':hashlib.md5(raw).hexdigest()}
+              r['workbook']={'basename':target,'bytes':len(raw),'sha256':sha(raw),'publisher_md5_verified':True,'md5':hashlib.md5(raw).hexdigest()}
               stage='schema'
               r['sheet_profiles']=inspect(raw,raw_names)
               r['technical_status']='TECHNICAL_PASS_AUTHOR_SUPPLEMENT_RUN_KEY_AUDIT'
           except Exception as exc:
               r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',failed_stage=stage,error_type=type(exc).__name__,http_status=getattr(exc,'code',None))
-          r['limits']='Exact whole-cell basename/stem equality only, no patient IDs, clinical values or raw names exported. No inferred filename grouping, tissue, technical replicate, normalization or independent effect. Supplement file observed hashes are not publisher checksum verification. Existing quantitative workbook already validated; no redundant download.'
+              if isinstance(exc,ValueError):r['reason']=str(exc) if str(exc) in ('public source contract','publisher md5 absent','publisher md5 mismatch','article digest','article supplement link','redirect mismatch','prior listing drift','source size contract','response size contract','unique media locator') else 'other_contract_failure'
+          r['limits']='Exact whole-cell basename/stem equality only, no patient IDs, clinical values or raw names exported. No inferred filename grouping, tissue, technical replicate, normalization or independent effect. Publisher XML and supplement MD5 required; prior XML and metadata SHA256 unchanged. Existing quantitative workbook already validated; no redundant download.'
           pathlib.Path('basel-global-specimen-audit.json').write_text(json.dumps(r,indent=2))
           print(json.dumps(r,indent=2))
           if r['technical_status']!='TECHNICAL_PASS_AUTHOR_SUPPLEMENT_RUN_KEY_AUDIT':raise SystemExit(1)
