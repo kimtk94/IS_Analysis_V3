@@ -1,0 +1,105 @@
+name: IS LAS meta-analysis covariance design
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-las-meta-design-covariance.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  design:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-las-meta-design-covariance-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install numpy==2.2.6 scipy==1.15.3
+      - name: Evaluate hypothetical covariance and independent new-cohort information
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import csv, hashlib, io, json, math, subprocess, zipfile
+          from pathlib import Path
+          import numpy as np
+          from scipy.stats import norm
+          from scipy.optimize import brentq
+          raw=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/15353525784/zip'],timeout=45)
+          assert len(raw)<2000000 and hashlib.sha256(raw).hexdigest()=='70adafa0f388c50ad04a299ce4ddc1e967f912c722c03d4eddfec83cbb870e37'
+          with zipfile.ZipFile(io.BytesIO(raw)) as z:
+              prior=json.loads(z.read('power.json'))
+          assert prior['status']=='EXACT_ALLELIC_PLANNING_VERIFIED' and (prior['family'],prior['evaluable'])==(192,158)
+          fixed=[x for x in prior['rows'] if x['family']==24 and x['retained_fraction']==1]
+          assert len(fixed)==3
+          assert [(x['cases'],x['controls']) for x in fixed]==[(72,296),(444,1727),(319,1802)]
+          assert all(x['assumed_control_eaf']==.0596 and x['hypothetical_logOR']==.3582 for x in fixed)
+          f=.0596
+          base=.3582
+          sizes=np.array([[x['cases'],x['controls']] for x in fixed],float)
+          variances=(1/sizes[:,0]+1/sizes[:,1])/(2*f*(1-f))
+          def power(mu,info,alpha):
+              z=norm.isf(alpha/2); delta=abs(mu)*math.sqrt(info)
+              return float(norm.sf(z-delta)+norm.cdf(-z-delta))
+          def information(V):
+              ones=np.ones(len(V)); w=np.linalg.solve(V,ones)
+              return float(ones@w)
+          def required_info(mu,alpha,goal):
+              z=norm.isf(alpha/2)
+              delta=brentq(lambda d: norm.sf(z-d)+norm.cdf(-z-d)-goal,0,20,xtol=1e-12)
+              return float((delta/abs(mu))**2)
+          # New unrelated cohort at 1:4 case:control. No overlap with existing or discovery is established.
+          c=(1+1/4)/(2*f*(1-f))
+          def required_cases(info,target,tau):
+              deficit=target-info
+              if deficit<=0:return 0
+              if tau>0 and deficit>=1/tau**2:return None
+              n=max(1,math.ceil(c/(1/deficit-tau**2)))
+              assert info+1/(c/n+tau**2)>=target-1e-8
+              if n>1:assert info+1/(c/(n-1)+tau**2)<target+1e-8
+              return n
+          rows=[];nulls=[]
+          for rho in (0,.1,.3):
+              R=np.full((3,3),rho);np.fill_diagonal(R,1)
+              S=np.outer(np.sqrt(variances),np.sqrt(variances))*R
+              assert np.linalg.eigvalsh(S).min()>0
+              naive_w=1/variances;naive_w/=naive_w.sum()
+              assumed_var=float(1/(1/variances).sum())
+              actual_var=float(naive_w@S@naive_w)
+              for family in (24,48):
+                  alpha=.05/family
+                  naive_size=float(2*norm.sf(norm.isf(alpha/2)*math.sqrt(assumed_var/actual_var)))
+                  adjusted_size=power(0,information(S),alpha)
+                  assert abs(adjusted_size-alpha)<1e-12
+                  nulls.append({'rho':rho,'family':family,'nominal_alpha':alpha,'naive_type1':naive_size,'covariance_aware_type1':adjusted_size})
+              for tau in (0,.05,.1):
+                  V=S+np.eye(3)*tau**2
+                  info=information(V)
+                  assert info>0
+                  if rho==tau==0:assert abs(info-(1/variances).sum())<1e-10
+                  for retain in (1.,.75,.5):
+                      mu=base*retain
+                      for family in (24,48):
+                          alpha=.05/family
+                          for goal in (.8,.9):
+                              target=required_info(mu,alpha,goal)
+                              n=required_cases(info,target,tau)
+                              standalone=required_cases(0.,target,tau)
+                              rows.append({'sampling_error_rho':rho,'between_study_tau':tau,'retained_fraction':retain,'assumed_mean_logOR':mu,'family':family,'target_power':goal,'hypothetical_existing_information':info,'hypothetical_existing_power':power(mu,info,alpha),'target_information':target,'additional_independent_cases':n,'additional_independent_controls':None if n is None else 4*n,'standalone_cases':standalone,'power_ceiling_one_additional_cohort':power(mu,info+1/tau**2,alpha) if tau else 1.})
+          assert len(rows)==108 and len(nulls)==6
+          assert all(x['naive_type1']>=x['nominal_alpha']-1e-12 for x in nulls)
+          selected=[x for x in rows if x['family']==24 and x['target_power']==.8 and x['retained_fraction'] in (1.,.5)]
+          out={'status':'HYPOTHETICAL_META_INFORMATION_DESIGN_VERIFIED','scientific_validation':False,'independent_replication':'HOLD','family':192,'evaluable':158,'prior_artifact':15353525784,'scenario_count':len(rows),'null_check_count':len(nulls),'rows':rows,'nulls':nulls,'limits':['No observed meta-analysis or actual sample pooling. Cohort sizes are published planning proxies; target effect and control EAF hypothetical.','Sampling error correlation is not the fraction of shared subjects; equicorrelation is assumed rather than estimated. Overlap with discovery is not repaired by this design.','Known covariance and known random-effects tau are idealizations; GLS normal approximation does not account for estimation uncertainty or few-study inference.','Additional cohort assumed independent of all studies and discovery, same EAF and 1:4 controls. Between-study random effects independent; no finite single-cohort size if information ceiling prevents target.','A 24/48-test prospective scenario is not an approved change to the fixed 192 discovery contrasts.']}
+          p=Path('evidence');p.mkdir()
+          (p/'meta_design.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          for name,data in [('meta_design.tsv',rows),('type1.tsv',nulls)]:
+              with (p/name).open('w',newline='') as fh:
+                  w=csv.DictWriter(fh,fieldnames=list(data[0]),delimiter='\t');w.writeheader();w.writerows(data)
+          print(json.dumps({**{k:v for k,v in out.items() if k!='rows'},'selected':selected},indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-las-meta-design-covariance
+          path: evidence/
+          if-no-files-found: error
