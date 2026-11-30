@@ -1,0 +1,568 @@
+name: MASTER six followups 0928k
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/master-six-followups-20261130-0928k.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  glaucoma:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,urllib.error,xml.etree.ElementTree as ET,subprocess,zipfile,math,collections as C,time
+          out=pathlib.Path('evidence');out.mkdir()
+          def get(url,label,cap=8000000,headers=None):
+              h={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}
+              h.update(headers or {})
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(url,headers=h),timeout=60) as f:b=f.read(cap+1)
+              except urllib.error.HTTPError as exc:
+                  r['sources'][label]={'http_status':exc.code}
+                  raise
+              r['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest(),'md5':hashlib.md5(b).hexdigest()}
+              if not b or len(b)>cap:raise ValueError(label+' source cap or empty')
+              return b
+          def search(q,label):
+              return json.loads(get('https://www.ebi.ac.uk/europepmc/webservices/rest/search?'+urllib.parse.urlencode({'query':q,'format':'json','resultType':'core','pageSize':25}),label))
+          def geo(acc):
+              q=urllib.parse.urlencode({'db':'gds','term':acc+'[ACCN]','retmode':'json','retmax':10})
+              d=json.loads(get('https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?'+q,'esearch_'+acc))
+              ids=d['esearchresult']['idlist']
+              if not ids:return []
+              time.sleep(.5)
+              q=urllib.parse.urlencode({'db':'gds','id':','.join(ids),'retmode':'json'})
+              v=json.loads(get('https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?'+q,'esummary_'+acc))['result']
+              return [v[i] for i in ids if v[i].get('accession')==acc]
+          def article(pmc,label):
+              return ET.fromstring(get('https://www.ebi.ac.uk/europepmc/webservices/rest/'+pmc+'/fullTextXML',label,20000000))
+          def artifact(aid,sha,label):
+              p=pathlib.Path(label+'.zip')
+              subprocess.run(['curl','-fLsS','--max-time','90','--max-filesize','4000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/'+str(aid)+'/zip','-o',str(p)],check=True)
+              b=p.read_bytes();h=hashlib.sha256(b).hexdigest();r['sources'][label]={'id':aid,'sha256':h,'bytes':len(b)}
+              if h!=sha or len(b)>4000000:raise ValueError('artifact contract')
+              return zipfile.ZipFile(io.BytesIO(b))
+          def member(z,n):
+              ms=[m for m in z.infolist() if pathlib.PurePosixPath(m.filename).name==n and m.file_size<4000000]
+              if len(ms)!=1:raise ValueError('unique member')
+              return z.read(ms[0])
+          r={'task_id':'GLAU-EXT-35','prior_run':46332418149,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          try:
+              # Previous matched-55 public aggregate only; no donor-level input.
+              p=pathlib.Path('matched55.zip')
+              subprocess.run(['curl','-fLsS','--max-time','90','--max-filesize','25000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/13044762180/zip','-o',str(p)],check=True)
+              raw=p.read_bytes();h=hashlib.sha256(raw).hexdigest()
+              r['sources']['matched55']={'id':13044762180,'sha256':h,'bytes':len(raw)}
+              if h!='59790368f2b81c094c6ffd30e3e93b22a1bcf150adb59f8e1d47e05d2a8fda29' or len(raw)>25000000:raise ValueError('source digest or cap')
+              r['profiles']={}
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  for label in ('BeamA_075','TM_Fibro'):
+                      ms=[m for m in z.infolist() if m.filename.endswith(label+'/p5_all_gene_results.tsv.gz') and m.file_size<10000000]
+                      if len(ms)!=1:raise ValueError('unique table '+label)
+                      with gzip.GzipFile(fileobj=io.BytesIO(z.read(ms[0]))) as f:b=f.read(20000001)
+                      if len(b)>20000000:raise ValueError('table cap')
+                      rows=list(csv.DictReader(io.StringIO(b.decode()),delimiter='\t'))
+                      if not rows or not {'gene_id','gene_symbol','logFC','FDR'}<=set(rows[0]):raise ValueError('schema')
+                      hits=[x for x in rows if x['gene_symbol']=='SEL1L'];rec={'tested':len(rows),'matches':len(hits)}
+                      if len(hits)==1:
+                          x=hits[0];beta=float(x['logFC']);q=float(x['FDR'])
+                          if not math.isfinite(beta) or not 0<=q<=1:raise ValueError('numeric')
+                          rec.update(gene_id=x['gene_id'],logFC=beta,FDR=q,direction_matches_external_reported_down=beta<0)
+                      r['profiles'][label]=rec
+              r['technical_status']='TECHNICAL_PASS_MATCHED55_SEL1L_AGGREGATE_EVIDENCE'
+              r['limits']="Same 55 donors, two annotation models; not independent replication or original 57-donor full discovery model. External p-value not recomputed."
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:180] if not isinstance(e,subprocess.CalledProcessError) else 'artifact command failed; see curl status')
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-0928k-glaucoma
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
+  ocular:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install openpyxl==3.1.5
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,urllib.error,xml.etree.ElementTree as ET,subprocess,zipfile,math,collections as C,time
+          out=pathlib.Path('evidence');out.mkdir()
+          def get(url,label,cap=8000000,headers=None):
+              h={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}
+              h.update(headers or {})
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(url,headers=h),timeout=60) as f:b=f.read(cap+1)
+              except urllib.error.HTTPError as exc:
+                  r['sources'][label]={'http_status':exc.code}
+                  raise
+              r['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest(),'md5':hashlib.md5(b).hexdigest()}
+              if not b or len(b)>cap:raise ValueError(label+' source cap or empty')
+              return b
+          def search(q,label):
+              return json.loads(get('https://www.ebi.ac.uk/europepmc/webservices/rest/search?'+urllib.parse.urlencode({'query':q,'format':'json','resultType':'core','pageSize':25}),label))
+          def geo(acc):
+              q=urllib.parse.urlencode({'db':'gds','term':acc+'[ACCN]','retmode':'json','retmax':10})
+              d=json.loads(get('https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?'+q,'esearch_'+acc))
+              ids=d['esearchresult']['idlist']
+              if not ids:return []
+              time.sleep(.5)
+              q=urllib.parse.urlencode({'db':'gds','id':','.join(ids),'retmode':'json'})
+              v=json.loads(get('https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?'+q,'esummary_'+acc))['result']
+              return [v[i] for i in ids if v[i].get('accession')==acc]
+          def article(pmc,label):
+              return ET.fromstring(get('https://www.ebi.ac.uk/europepmc/webservices/rest/'+pmc+'/fullTextXML',label,20000000))
+          def artifact(aid,sha,label):
+              p=pathlib.Path(label+'.zip')
+              subprocess.run(['curl','-fLsS','--max-time','90','--max-filesize','4000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/'+str(aid)+'/zip','-o',str(p)],check=True)
+              b=p.read_bytes();h=hashlib.sha256(b).hexdigest();r['sources'][label]={'id':aid,'sha256':h,'bytes':len(b)}
+              if h!=sha or len(b)>4000000:raise ValueError('artifact contract')
+              return zipfile.ZipFile(io.BytesIO(b))
+          def member(z,n):
+              ms=[m for m in z.infolist() if pathlib.PurePosixPath(m.filename).name==n and m.file_size<4000000]
+              if len(ms)!=1:raise ValueError('unique member')
+              return z.read(ms[0])
+          r={'task_id':'OCU-DESIGN-37','prior_run':46332418149,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          try:
+              from openpyxl import load_workbook
+              def book(raw,label):
+                  if not raw.startswith(b'PK'):raise ValueError('not XLSX '+label)
+                  with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                      if sum(x.file_size for x in z.infolist())>100000000 or len(z.infolist())>1000:raise ValueError('workbook expansion cap')
+                  return load_workbook(io.BytesIO(raw),read_only=True,data_only=True)
+              def supplement(pmc,expected):
+                  b=get('https://www.ebi.ac.uk/europepmc/webservices/rest/'+pmc+'/supplementaryFiles','supplement_archive',30000000)
+                  with zipfile.ZipFile(io.BytesIO(b)) as z:
+                      if sum(m.file_size for m in z.infolist())>150000000:raise ValueError('archive expansion cap')
+                      out={}
+                      for n in expected:
+                          ms=[m for m in z.infolist() if pathlib.PurePosixPath(m.filename).name==n and m.file_size<20000000]
+                          if len(ms)!=1:raise ValueError('exact supplement '+n)
+                          out[n]=z.read(ms[0]);r['sources'][n]={'bytes':len(out[n]),'sha256':hashlib.sha256(out[n]).hexdigest()}
+                  return out
+              def norm(v):return re.sub(r'[^a-z0-9]','',str(v or '').lower())
+              with artifact(15338197542,'e352879415b79cedd390e798575bcba3dfe2c6e750b71f22ea9c42f507782120','orthologs') as z:d=json.loads(member(z,'result.json'))
+              mapping={x['human_symbol']:x['one_to_one_targets'][0]['id'] for x in d['orthologs'] if x.get('candidate_count')==1 and len(x.get('one_to_one_targets',[]))==1}
+              if len(mapping)!=15:raise ValueError('ECM15 contract')
+              z=article('PMC5222504','paper_xml')
+              if hashlib.sha256(ET.tostring(z)).hexdigest()=='':raise ValueError('xml')
+              r['contrast_clauses']=[]
+              for p in z.iter('p'):
+                  t=' '.join(''.join(p.itertext()).split())
+                  if re.search(r'DEGs?\s*#?\s*[345]\b',t,re.I) and re.search(r'responder|DEX|EtOH',t,re.I):r['contrast_clauses'].append(t[:500])
+              r['contrast_clauses']=r['contrast_clauses'][:10]
+              names=['pone.0169671.s00'+str(i)+'.xlsx' for i in (4,5,6)]
+              raws=supplement('PMC5222504',names);r['tables']=[]
+              for name,raw in raws.items():
+                  w=book(raw,name)
+                  for sh in w:
+                      if (sh.max_row or 0)>100000 or (sh.max_column or 0)>100:raise ValueError('sheet cap')
+                      rec={'file':name,'sheet':sh.title,'rows':sh.max_row,'cols':sh.max_column,'header_candidates':[],'exact_bovine_id_matches':[]}
+                      it=sh.iter_rows(values_only=True)
+                      for i,row in enumerate(it):
+                          if i>=100000:raise ValueError('row cap')
+                          if i<5:rec['header_candidates'].append([str(v)[:100] if v is not None else '' for v in row[:25]])
+                          for symbol,gid in mapping.items():
+                              if any(str(v or '').split('.')[0]==gid for v in row):rec['exact_bovine_id_matches'].append({'human_symbol':symbol,'bovine_id':gid,'row':i+1})
+                      r['tables'].append(rec)
+                  w.close()
+              r['technical_status']='TECHNICAL_PASS_BOVINE_PUBLISHED_DEG_WORKBOOK_COVERAGE'
+              r['limits']="Published selected DEG tables only; exact bovine gene ID coverage, not genome-wide absence, no quantitative contrast until header and direction verified."
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:180] if not isinstance(e,subprocess.CalledProcessError) else 'artifact command failed; see curl status')
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-0928k-ocular
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
+  oral:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install openpyxl==3.1.5
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,urllib.error,xml.etree.ElementTree as ET,subprocess,zipfile,math,collections as C,time
+          out=pathlib.Path('evidence');out.mkdir()
+          def get(url,label,cap=8000000,headers=None):
+              h={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}
+              h.update(headers or {})
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(url,headers=h),timeout=60) as f:b=f.read(cap+1)
+              except urllib.error.HTTPError as exc:
+                  r['sources'][label]={'http_status':exc.code}
+                  raise
+              r['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest(),'md5':hashlib.md5(b).hexdigest()}
+              if not b or len(b)>cap:raise ValueError(label+' source cap or empty')
+              return b
+          def search(q,label):
+              return json.loads(get('https://www.ebi.ac.uk/europepmc/webservices/rest/search?'+urllib.parse.urlencode({'query':q,'format':'json','resultType':'core','pageSize':25}),label))
+          def geo(acc):
+              q=urllib.parse.urlencode({'db':'gds','term':acc+'[ACCN]','retmode':'json','retmax':10})
+              d=json.loads(get('https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?'+q,'esearch_'+acc))
+              ids=d['esearchresult']['idlist']
+              if not ids:return []
+              time.sleep(.5)
+              q=urllib.parse.urlencode({'db':'gds','id':','.join(ids),'retmode':'json'})
+              v=json.loads(get('https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?'+q,'esummary_'+acc))['result']
+              return [v[i] for i in ids if v[i].get('accession')==acc]
+          def article(pmc,label):
+              return ET.fromstring(get('https://www.ebi.ac.uk/europepmc/webservices/rest/'+pmc+'/fullTextXML',label,20000000))
+          def artifact(aid,sha,label):
+              p=pathlib.Path(label+'.zip')
+              subprocess.run(['curl','-fLsS','--max-time','90','--max-filesize','4000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/'+str(aid)+'/zip','-o',str(p)],check=True)
+              b=p.read_bytes();h=hashlib.sha256(b).hexdigest();r['sources'][label]={'id':aid,'sha256':h,'bytes':len(b)}
+              if h!=sha or len(b)>4000000:raise ValueError('artifact contract')
+              return zipfile.ZipFile(io.BytesIO(b))
+          def member(z,n):
+              ms=[m for m in z.infolist() if pathlib.PurePosixPath(m.filename).name==n and m.file_size<4000000]
+              if len(ms)!=1:raise ValueError('unique member')
+              return z.read(ms[0])
+          r={'task_id':'ORAL-EXT-39','prior_run':46332418149,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          try:
+              from openpyxl import load_workbook
+              def book(raw,label):
+                  if not raw.startswith(b'PK'):raise ValueError('not XLSX '+label)
+                  with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                      if sum(x.file_size for x in z.infolist())>100000000 or len(z.infolist())>1000:raise ValueError('workbook expansion cap')
+                  return load_workbook(io.BytesIO(raw),read_only=True,data_only=True)
+              def supplement(pmc,expected):
+                  b=get('https://www.ebi.ac.uk/europepmc/webservices/rest/'+pmc+'/supplementaryFiles','supplement_archive',30000000)
+                  with zipfile.ZipFile(io.BytesIO(b)) as z:
+                      if sum(m.file_size for m in z.infolist())>150000000:raise ValueError('archive expansion cap')
+                      out={}
+                      for n in expected:
+                          ms=[m for m in z.infolist() if pathlib.PurePosixPath(m.filename).name==n and m.file_size<20000000]
+                          if len(ms)!=1:raise ValueError('exact supplement '+n)
+                          out[n]=z.read(ms[0]);r['sources'][n]={'bytes':len(out[n]),'sha256':hashlib.sha256(out[n]).hexdigest()}
+                  return out
+              def norm(v):return re.sub(r'[^a-z0-9]','',str(v or '').lower())
+              a=geo('GSE289930')
+              if len(a)!=1:raise ValueError('exact GEO')
+              s=a[0].get('samples') or []
+              keys=[]
+              for x in s:
+                  m=re.fullmatch(r'(QM\d+)-Tumor-RNAseq',x.get('title',''))
+                  if not m:raise ValueError('exact sample title')
+                  keys.append(m[1])
+              if len(keys)!=33 or len(set(keys))!=33:raise ValueError('sample contract')
+              raw=supplement('PMC11879901',['CTM2-15-e70261-s001.xlsx'])['CTM2-15-e70261-s001.xlsx']
+              w=book(raw,'clinical');r['sheets']=[];qualified=[]
+              for sh in w:
+                  if (sh.max_row or 0)>100000 or (sh.max_column or 0)>200:raise ValueError('sheet cap')
+                  rows=list(sh.iter_rows(values_only=True))
+                  rec={'sheet':sh.title,'rows':len(rows),'cols':sh.max_column,'header_candidates':[],'exact_geo_key_coverage':0}
+                  for i,row in enumerate(rows[:12]):
+                      h=[norm(v) for v in row];ids=[j for j,v in enumerate(h) if v in ('patientid','patient','sampleid','sample','caseid','case','tumorid','id')]
+                      nodes=[j for j,v in enumerate(h) if v in ('lymphnodemetastasis','lnmetastasis','lymphnodestatus','lnstatus','plnstatus','nodalstatus','pn','nstatus','nclassification')]
+                      if ids and nodes:rec['header_candidates'].append({'row':i+1,'id_columns':[h[j] for j in ids],'node_columns':[h[j] for j in nodes]})
+                      if len(ids)!=1 or len(nodes)!=1:continue
+                      ix,nx=ids[0],nodes[0];obs=C.defaultdict(list)
+                      for rr in rows[i+1:]:
+                          if len(rr)>max(ix,nx) and str(rr[ix] or '') in keys:obs[str(rr[ix])].append(norm(rr[nx]))
+                      rec['exact_geo_key_coverage']=max(rec['exact_geo_key_coverage'],len(obs))
+                      if set(obs)==set(keys) and all(len(v)==1 for v in obs.values()):
+                          cc=C.Counter(v[0] for v in obs.values());rec['node_label_counts']=dict(cc)
+                          pos={'positive','yes','plnpositive','lnpositive','n1','n2','n2a','n2b','n2c','n3','n3a','n3b','metastatic','1'};neg={'negative','no','plnnegative','lnnegative','n0','nonmetastatic','0'}
+                          # Numeric 0/1 is not accepted without a codebook.
+                          pos.discard('1');neg.discard('0')
+                          if set(cc)<=pos|neg and sum(cc[x] for x in pos)==9 and sum(cc[x] for x in neg)==24:qualified.append({'sheet':sh.title,'header_row':i+1,'positive':9,'negative':24})
+                  # Report only structural coverage; never export individual keys or row values.
+                  r['sheets'].append(rec)
+              w.close()
+              r['qualified_exact_linkages']=qualified
+              r['technical_status']='TECHNICAL_PASS_ORAL_CLINICAL_WORKBOOK_KEY_AUDIT'
+              r['linkage_status']='EXACT_LABEL_LINKAGE' if len(qualified)==1 else 'HOLD_EXPLICIT_NODE_LABEL_LINKAGE'
+              r['limits']="33 public primary tumour samples; exact author keys and explicit node labels only. No inferred row-order linkage, numeric code semantics, individual patient data export, or expression analysis."
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:180] if not isinstance(e,subprocess.CalledProcessError) else 'artifact command failed; see curl status')
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-0928k-oral
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
+  hcc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,urllib.error,xml.etree.ElementTree as ET,subprocess,zipfile,math,collections as C,time
+          out=pathlib.Path('evidence');out.mkdir()
+          def get(url,label,cap=8000000,headers=None):
+              h={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}
+              h.update(headers or {})
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(url,headers=h),timeout=60) as f:b=f.read(cap+1)
+              except urllib.error.HTTPError as exc:
+                  r['sources'][label]={'http_status':exc.code}
+                  raise
+              r['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest(),'md5':hashlib.md5(b).hexdigest()}
+              if not b or len(b)>cap:raise ValueError(label+' source cap or empty')
+              return b
+          def search(q,label):
+              return json.loads(get('https://www.ebi.ac.uk/europepmc/webservices/rest/search?'+urllib.parse.urlencode({'query':q,'format':'json','resultType':'core','pageSize':25}),label))
+          def geo(acc):
+              q=urllib.parse.urlencode({'db':'gds','term':acc+'[ACCN]','retmode':'json','retmax':10})
+              d=json.loads(get('https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?'+q,'esearch_'+acc))
+              ids=d['esearchresult']['idlist']
+              if not ids:return []
+              time.sleep(.5)
+              q=urllib.parse.urlencode({'db':'gds','id':','.join(ids),'retmode':'json'})
+              v=json.loads(get('https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?'+q,'esummary_'+acc))['result']
+              return [v[i] for i in ids if v[i].get('accession')==acc]
+          def article(pmc,label):
+              return ET.fromstring(get('https://www.ebi.ac.uk/europepmc/webservices/rest/'+pmc+'/fullTextXML',label,20000000))
+          def artifact(aid,sha,label):
+              p=pathlib.Path(label+'.zip')
+              subprocess.run(['curl','-fLsS','--max-time','90','--max-filesize','4000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/'+str(aid)+'/zip','-o',str(p)],check=True)
+              b=p.read_bytes();h=hashlib.sha256(b).hexdigest();r['sources'][label]={'id':aid,'sha256':h,'bytes':len(b)}
+              if h!=sha or len(b)>4000000:raise ValueError('artifact contract')
+              return zipfile.ZipFile(io.BytesIO(b))
+          def member(z,n):
+              ms=[m for m in z.infolist() if pathlib.PurePosixPath(m.filename).name==n and m.file_size<4000000]
+              if len(ms)!=1:raise ValueError('unique member')
+              return z.read(ms[0])
+          r={'task_id':'HCC-EXT-34','prior_run':46332418149,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          try:
+              import html
+              from html.parser import HTMLParser
+              url='https://pmc.ncbi.nlm.nih.gov/articles/PMC5524207/'
+              raw=get(url,'free_pmc_html',5000000)
+              class L(HTMLParser):
+                  def __init__(self):super().__init__();self.links=[]
+                  def handle_starttag(self,t,a):
+                      if t=='a':
+                          d=dict(a);v=d.get('href','')
+                          if re.search(r'\.(xlsx?|csv|tsv|zip|docx?|pdf)(?:\?|$)',v,re.I) or re.search(r'supplement|/bin/',v,re.I):self.links.append(urllib.parse.urljoin(url,html.unescape(v)))
+              p=L();p.feed(raw.decode(errors='replace'))
+              r['official_supplement_links']=sorted(set(v for v in p.links if urllib.parse.urlsplit(v).hostname in ('pmc.ncbi.nlm.nih.gov','www.ncbi.nlm.nih.gov','cdn.ncbi.nlm.nih.gov','europepmc.org')))[:50]
+              r['article_identity_visible']=bool(re.search(r'Common Molecular Subtypes Among Asian Hepatocellular',raw.decode(errors='replace'),re.I))
+              if not r['article_identity_visible'] or not r['official_supplement_links']:raise ValueError('public article supplement links not verified')
+              r['technical_status']='TECHNICAL_PASS_TIGER_LC_PUBLIC_SUPPLEMENT_LINKS'
+              r['limits']="Free public article HTML only, no access circumvention or restricted supplement requests; no clinical linkage or adjusted model."
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:180] if not isinstance(e,subprocess.CalledProcessError) else 'artifact command failed; see curl status')
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-0928k-hcc
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
+  muscle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,urllib.error,xml.etree.ElementTree as ET,subprocess,zipfile,math,collections as C,time
+          out=pathlib.Path('evidence');out.mkdir()
+          def get(url,label,cap=8000000,headers=None):
+              h={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}
+              h.update(headers or {})
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(url,headers=h),timeout=60) as f:b=f.read(cap+1)
+              except urllib.error.HTTPError as exc:
+                  r['sources'][label]={'http_status':exc.code}
+                  raise
+              r['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest(),'md5':hashlib.md5(b).hexdigest()}
+              if not b or len(b)>cap:raise ValueError(label+' source cap or empty')
+              return b
+          def search(q,label):
+              return json.loads(get('https://www.ebi.ac.uk/europepmc/webservices/rest/search?'+urllib.parse.urlencode({'query':q,'format':'json','resultType':'core','pageSize':25}),label))
+          def geo(acc):
+              q=urllib.parse.urlencode({'db':'gds','term':acc+'[ACCN]','retmode':'json','retmax':10})
+              d=json.loads(get('https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?'+q,'esearch_'+acc))
+              ids=d['esearchresult']['idlist']
+              if not ids:return []
+              time.sleep(.5)
+              q=urllib.parse.urlencode({'db':'gds','id':','.join(ids),'retmode':'json'})
+              v=json.loads(get('https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?'+q,'esummary_'+acc))['result']
+              return [v[i] for i in ids if v[i].get('accession')==acc]
+          def article(pmc,label):
+              return ET.fromstring(get('https://www.ebi.ac.uk/europepmc/webservices/rest/'+pmc+'/fullTextXML',label,20000000))
+          def artifact(aid,sha,label):
+              p=pathlib.Path(label+'.zip')
+              subprocess.run(['curl','-fLsS','--max-time','90','--max-filesize','4000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/'+str(aid)+'/zip','-o',str(p)],check=True)
+              b=p.read_bytes();h=hashlib.sha256(b).hexdigest();r['sources'][label]={'id':aid,'sha256':h,'bytes':len(b)}
+              if h!=sha or len(b)>4000000:raise ValueError('artifact contract')
+              return zipfile.ZipFile(io.BytesIO(b))
+          def member(z,n):
+              ms=[m for m in z.infolist() if pathlib.PurePosixPath(m.filename).name==n and m.file_size<4000000]
+              if len(ms)!=1:raise ValueError('unique member')
+              return z.read(ms[0])
+          r={'task_id':'MUS-RT-EXPR-40','prior_run':46332418149,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          try:
+              base='https://api.github.com/repos/eQTL-Catalogue/qtlmap';tag='v26.09.1';sha='1f28925ead1da5b8967c31c48530112d43b0a87c'
+              d=json.loads(get(base+'/releases/tags/'+tag,'official_release'))
+              if d.get('tag_name')!=tag or 'r8' not in str(d.get('name','')):raise ValueError('r8 release')
+              r['release']={k:d.get(k) for k in ('tag_name','name','published_at','body')}
+              c=json.loads(get(base+'/commits/'+sha,'commit'))
+              if c.get('sha')!=sha:raise ValueError('commit')
+              t=json.loads(get(base+'/git/trees/'+c['commit']['tree']['sha']+'?recursive=1','tree',10000000))
+              if t.get('truncated'):raise ValueError('tree truncated')
+              r['files']=[]
+              for path in ('modules/map_qtls.nf','nextflow.config'):
+                  hits=[v for v in t['tree'] if v.get('path')==path and v.get('type')=='blob']
+                  if len(hits)!=1:raise ValueError('release file '+path)
+                  v=hits[0];raw=get('https://raw.githubusercontent.com/eQTL-Catalogue/qtlmap/'+sha+'/'+path,'blob_'+v['sha'],200000)
+                  if hashlib.sha1(('blob '+str(len(raw))+'\0').encode()+raw).hexdigest()!=v['sha']:raise ValueError('blob digest')
+                  lines=raw.decode().splitlines();rec={'path':path,'blob':v['sha'],'method_lines':[{'line':i+1,'text':x[:300]} for i,x in enumerate(lines) if re.search(r'QTLtools|qtltools|tensorqtl|covariate|nominal|conditional|cis_window|permute',x,re.I)][:40]}
+                  r['files'].append(rec)
+              r['dataset_release_link_verified']=False
+              r['technical_status']='TECHNICAL_PASS_R8_PINNED_QTL_METHOD_EVIDENCE'
+              r['limits']="r8 tagged workflow identity only; QTD000285 membership and exact covariates still unverified; no p-value replacement."
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:180] if not isinstance(e,subprocess.CalledProcessError) else 'artifact command failed; see curl status')
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-0928k-muscle
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
+  skin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,urllib.error,xml.etree.ElementTree as ET,subprocess,zipfile,math,collections as C,time
+          out=pathlib.Path('evidence');out.mkdir()
+          def get(url,label,cap=8000000,headers=None):
+              h={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}
+              h.update(headers or {})
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(url,headers=h),timeout=60) as f:b=f.read(cap+1)
+              except urllib.error.HTTPError as exc:
+                  r['sources'][label]={'http_status':exc.code}
+                  raise
+              r['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest(),'md5':hashlib.md5(b).hexdigest()}
+              if not b or len(b)>cap:raise ValueError(label+' source cap or empty')
+              return b
+          def search(q,label):
+              return json.loads(get('https://www.ebi.ac.uk/europepmc/webservices/rest/search?'+urllib.parse.urlencode({'query':q,'format':'json','resultType':'core','pageSize':25}),label))
+          def geo(acc):
+              q=urllib.parse.urlencode({'db':'gds','term':acc+'[ACCN]','retmode':'json','retmax':10})
+              d=json.loads(get('https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?'+q,'esearch_'+acc))
+              ids=d['esearchresult']['idlist']
+              if not ids:return []
+              time.sleep(.5)
+              q=urllib.parse.urlencode({'db':'gds','id':','.join(ids),'retmode':'json'})
+              v=json.loads(get('https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?'+q,'esummary_'+acc))['result']
+              return [v[i] for i in ids if v[i].get('accession')==acc]
+          def article(pmc,label):
+              return ET.fromstring(get('https://www.ebi.ac.uk/europepmc/webservices/rest/'+pmc+'/fullTextXML',label,20000000))
+          def artifact(aid,sha,label):
+              p=pathlib.Path(label+'.zip')
+              subprocess.run(['curl','-fLsS','--max-time','90','--max-filesize','4000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/'+str(aid)+'/zip','-o',str(p)],check=True)
+              b=p.read_bytes();h=hashlib.sha256(b).hexdigest();r['sources'][label]={'id':aid,'sha256':h,'bytes':len(b)}
+              if h!=sha or len(b)>4000000:raise ValueError('artifact contract')
+              return zipfile.ZipFile(io.BytesIO(b))
+          def member(z,n):
+              ms=[m for m in z.infolist() if pathlib.PurePosixPath(m.filename).name==n and m.file_size<4000000]
+              if len(ms)!=1:raise ValueError('unique member')
+              return z.read(ms[0])
+          r={'task_id':'SKIN-QTL-40','prior_run':46332418149,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          try:
+              import struct
+              url='https://pan-ukb-us-east-1.s3.amazonaws.com/sumstats_flat_files/continuous-1757-both_sexes.tsv.bgz'
+              # Fixed range from prior verified index diagnostic; look for observed rows only.
+              lo,hi=258938533,259004068
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'Range':f'bytes={lo}-{hi}','Accept-Encoding':'identity'}),timeout=45) as f:
+                  if f.geturl()!=url or f.status!=206 or f.headers.get('Content-Range')!=f'bytes {lo}-{hi}/2285560789':raise ValueError('exact range')
+                  b=f.read(hi-lo+2)
+              if len(b)!=hi-lo+1 or hashlib.sha256(b).hexdigest()!='58bf690478b2c4cdc6ad434bcfa4d56905250e51ec5b1f439a4a81af103fad42':raise ValueError('fixed range identity')
+              r['sources']['fixed_range']={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              p=0;parts=[];r['blocks']=[]
+              while p+18<=len(b):
+                  if b[p:p+3]!=b'\x1f\x8b\x08' or not b[p+3]&4:raise ValueError('BGZF header')
+                  xl=struct.unpack_from('<H',b,p+10)[0];q=p+12;end=q+xl;bs=None
+                  if end>len(b):break
+                  while q+4<=end:
+                      k=b[q:q+2];n=struct.unpack_from('<H',b,q+2)[0];q+=4
+                      if q+n>end:raise ValueError('extra field')
+                      if k==b'BC' and n==2:bs=struct.unpack_from('<H',b,q)[0]+1
+                      q+=n
+                  if bs is None or not 20<=bs<=65536:raise ValueError('BGZF size')
+                  if p+bs>len(b):break
+                  x=gzip.decompress(b[p:p+bs])
+                  if len(x)>65536:raise ValueError('expanded block')
+                  r['blocks'].append({'relative_offset':p,'compressed_bytes':bs,'uncompressed_bytes':len(x)})
+                  parts.append(x);p+=bs
+              # No index offset correction. Drop boundary lines and identify exact observed rows.
+              body=b''.join(parts)
+              lines=body.split(b'\n')[1:-1];r['complete_lines']=len(lines)
+              rows=[]
+              for l in lines:
+                  v=l.decode('utf-8').split('\t')
+                  if len(v)!=44 or v[0].removeprefix('chr')!='2' or not v[1].isdigit():continue
+                  rows.append(v)
+              r['valid_chr2_rows']=len(rows);r['observed_position_bounds']=[min(int(v[1]) for v in rows),max(int(v[1]) for v in rows)] if rows else None
+              r['exact_anchor_rows']=[]
+              for v in rows:
+                  if int(v[1]) in (109489018,108872562) and set(v[2:4])=={'C','T'}:
+                      r['exact_anchor_rows'].append({'position':int(v[1]),'ref':v[2],'alt':v[3],'beta_EAS':v[23],'beta_EUR':v[24],'se_EAS':v[29],'se_EUR':v[30],'neglog10_pval_EAS':v[35],'neglog10_pval_EUR':v[36],'low_confidence_EAS':v[41],'low_confidence_EUR':v[42]})
+              r['index_validity']='HOLD_PREVIOUS_VIRTUAL_OFFSET_MISMATCH'
+              r['technical_status']='TECHNICAL_PASS_OBSERVED_BGZF_BLOCK_DIAGNOSTICS'
+              r['limits']="Observed complete rows inside the single prior range only, no index correction, no completeness or genome build claim. EUR QC pass and EAS QC fail remain; no MR."
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:180] if not isinstance(e,subprocess.CalledProcessError) else 'artifact command failed; see curl status')
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-0928k-skin
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
