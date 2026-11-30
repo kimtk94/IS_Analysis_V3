@@ -156,7 +156,7 @@ jobs:
                   out.append(v.value if v is not None and v.info.type==T.CHAR and isinstance(v.value,bytes) else None)
               return out
           
-          report={'status':'HOLD','stage':'fixtures','prior_runs':[46455999370,46454327841,46458234659,46459145731],'limits':'Exact source-bound labels only. No patient identifiers, row labels, clinical or individual measurements exported. No inferred tissue/patient crosswalk or RNA access.'}
+          report={'status':'HOLD','stage':'fixtures','prior_runs':[46455999370,46454327841,46458234659,46459145731,46459480444],'limits':'Exact source-bound labels only. No patient identifiers, row labels, clinical or individual measurements exported. No inferred tissue/patient crosswalk or RNA access.'}
           def require(ok,reason):
               if not ok: raise ValueError(reason)
           def key(v):
@@ -173,6 +173,20 @@ jobs:
               x=np.asarray(x,dtype=float);y=np.asarray(y,dtype=float)
               xf=np.isfinite(x);yf=np.isfinite(y);both=xf&yf
               return {'cells':int(x.size),'both_finite':int(both.sum()),'both_nan':int((np.isnan(x)&np.isnan(y)).sum()),'finite_mask_disagreement':int((xf!=yf).sum()),'exact_finite_matches':int((x[both]==y[both]).sum()),'close_finite_matches_rtol_1e_8_atol_1e_10':int(np.isclose(x[both],y[both],rtol=1e-8,atol=1e-10).sum()),'infinite_cells':int((np.isinf(x)|np.isinf(y)).sum())}
+          def discrepancy_profile(x,y):
+              x=np.asarray(x,dtype=float);y=np.asarray(y,dtype=float)
+              both=np.isfinite(x)&np.isfinite(y)
+              a=x[both];b=y[both]
+              if a.size==0: return {'finite_pairs':0}
+              d=np.abs(a-b)
+              unequal=d[d>0]
+              return {'finite_pairs':int(a.size),'exact_matches':int((d==0).sum()),'s2_greater':int((a>b).sum()),'rdata_greater':int((a<b).sum()),'absolute_delta_bins':{'zero':int((d==0).sum()),'gt0_le1e-8':int(((d>0)&(d<=1e-8)).sum()),'gt1e-8_le1e-6':int(((d>1e-8)&(d<=1e-6)).sum()),'gt1e-6_le1e-4':int(((d>1e-6)&(d<=1e-4)).sum()),'gt1e-4_le1e-2':int(((d>1e-4)&(d<=1e-2)).sum()),'gt1e-2':int((d>1e-2).sum())},'round_both_equal_counts':{str(p):int((np.round(a,p)==np.round(b,p)).sum()) for p in (2,4,6,8,10)},'nonzero_absolute_delta_quantiles':([float(v) for v in np.quantile(unequal,[0.25,0.5,0.75,0.95])] if unequal.size else [])}
+          def axis_classes(x,y,axis):
+              both=np.isfinite(x)&np.isfinite(y)
+              n=both.sum(axis=axis)
+              exact=(both&(x==y)).sum(axis=axis)
+              near=(both&np.isclose(x,y,rtol=1e-8,atol=1e-10)).sum(axis=axis)
+              return {'no_finite':int((n==0).sum()),'all_exact':int(((n>0)&(exact==n)).sum()),'all_close_not_all_exact':int(((n>0)&(near==n)&(exact<n)).sum()),'some_outside_tolerance':int(((n>0)&(near<n)).sum())}
           def role(v):
               if not isinstance(v,str): return ''
               return re.sub(r'[^a-z0-9]','',v.lower())
@@ -208,7 +222,11 @@ jobs:
               assert retry_delay(404,1) is None and retry_delay(403,1) is None
               assert retry_delay(429,1,'30')==30 and retry_delay(429,1,'120') is None
               assert retry_delay(503,1,'Tue, 01 Dec 2026 00:00:00 GMT') is None
-              report['synthetic_checks']=13
+              assert discrepancy_profile([1,2,np.nan],[1,2.001,np.nan])['absolute_delta_bins']['gt1e-4_le1e-2']==1
+              assert discrepancy_profile([1,np.nan],[1,2])['finite_pairs']==1
+              assert discrepancy_profile([np.nan],[np.nan])=={'finite_pairs':0}
+              assert axis_classes(np.array([[1.,2.],[np.nan,3.]]),np.array([[1.,2.],[np.nan,4.]]),0)=={'no_finite':0,'all_exact':1,'all_close_not_all_exact':0,'some_outside_tolerance':1}
+              report['synthetic_checks']=17
               report['stage']='publisher_article_xml'
               base='https://www.ebi.ac.uk/europepmc/webservices/rest/PMC10783603/'
               xml=fetch(base+'fullTextXML',4_000_000)
@@ -308,6 +326,15 @@ jobs:
                       require(len(xv)==report['subset_expected_cells'],'subset_cell_count')
                       result=compare(xv,yv)
                       report['exact_subset_comparison']=result
+                      # Require the prior observed exact aggregate before a distinct discrepancy audit.
+                      require(len(matched)==6506 and len(cc)==304 and result=={'cells':1977824,'both_finite':1310194,'both_nan':667630,'finite_mask_disagreement':0,'exact_finite_matches':858260,'close_finite_matches_rtol_1e_8_atol_1e_10':884598,'infinite_cells':0},'prior_aggregate_drift')
+                      a=np.asarray(xv,dtype=float).reshape(304,6506)
+                      b=np.asarray(yv,dtype=float).reshape(304,6506)
+                      report['discrepancy_profile']=discrepancy_profile(a,b)
+                      report['axis_discrepancy_counts']={'protein_rows':axis_classes(a,b,0),'specimen_columns':axis_classes(a,b,1)}
+                      rowpos={k:j for j,(_,k) in enumerate(matched)}
+                      report['fixed_accession_discrepancy']={k:discrepancy_profile(a[:,rowpos[k]],b[:,rowpos[k]]) for k in ('Q14534','Q13085') if k in rowpos}
+                      report['interpretation']='Diagnostic rounding comparison only; no transformation, scale certification, tissue assignment or biological inference.'
                       complete_agreement=(result['both_finite']+result['both_nan']==result['cells'] and result['exact_finite_matches']==result['both_finite'] and result['infinite_cells']==0)
                       report['exact_subset_value_identity']='PASS' if complete_agreement else 'HOLD_VALUE_DIFFERENCES'
                       if len(matched)==6512 and len(sset)==6512:
@@ -319,7 +346,7 @@ jobs:
               report['stage']='complete';report['technical_audit']='PASS'
           except Exception as e:
               report['error_type']=type(e).__name__
-              allowed={'article_drift','workbook_member','workbook_sha256','s1_schema','zenodo_metadata_drift','record_contract','archive_contract','archive_host','archive_integrity','workspace_member','workspace_cap','workspace_drift','object_identity','rdata_schema','rdata_duplicate','rdata_numeric_schema','s2_sheet_count','s2_sheet_identity','s2_bounds','uniprot_column_ambiguous','unexpected_host','source_size_cap','unsafe_member','zip_cap','article_identity','supplement_link_ambiguity','physical_cell_cap','populated_rectangle_cap','subset_duplicate','subset_cell_count'}
+              allowed={'article_drift','workbook_member','workbook_sha256','s1_schema','zenodo_metadata_drift','record_contract','archive_contract','archive_host','archive_integrity','workspace_member','workspace_cap','workspace_drift','object_identity','rdata_schema','rdata_duplicate','rdata_numeric_schema','s2_sheet_count','s2_sheet_identity','s2_bounds','uniprot_column_ambiguous','unexpected_host','source_size_cap','unsafe_member','zip_cap','article_identity','supplement_link_ambiguity','physical_cell_cap','populated_rectangle_cap','subset_duplicate','subset_cell_count','prior_aggregate_drift'}
               report['reason']=str(e) if str(e) in allowed else 'unclassified'
           finally:
               Path('hcc-xing57-crosswalk.json').write_text(json.dumps(report,indent=2,sort_keys=True))
