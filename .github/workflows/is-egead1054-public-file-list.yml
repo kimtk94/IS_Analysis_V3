@@ -1,0 +1,74 @@
+name: IS E-GEAD-1054 public file manifest audit
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/is-egead1054-public-file-list.yml'
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - name: Inventory official URL manifest without archive download
+        run: |
+          python - <<'PY'
+          import hashlib,json,re,urllib.request,urllib.error
+          from urllib.parse import urlparse,unquote
+          from pathlib import Path
+          source="https://humandbs-production.ddbj.nig.ac.jp/dataset/E-GEAD-1054/files.txt"
+          result={"status":"PUBLIC_MANIFEST_ONLY","scientific_validation":False,"prior_pr":634,
+                  "prior_run":46327775248,"prior_artifact":15336487618,"source":source,
+                  "fixed192_unchanged":True,"full_nominal":"HOLD","formal_coloc":"HOLD"}
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):
+                  return None
+          try:
+              req=urllib.request.Request(source,headers={"User-Agent":"IS-public-source-audit/1.0"})
+              with urllib.request.build_opener(NoRedirect).open(req,timeout=20) as r:
+                  raw=r.read(2000001)
+                  result.update(http_status=r.status,bytes_read=len(raw),content_type=r.headers.get("Content-Type"))
+              if len(raw)>2000000:raise ValueError("manifest cap exceeded")
+              result["sha256"]=hashlib.sha256(raw).hexdigest()
+              t=raw.decode("utf-8-sig",errors="strict")
+              urls=[]
+              for m in re.finditer(r"(?:https?|ftp)://[^\s<>\"']+",t):
+                  u=urlparse(m.group(0))
+                  if u.hostname and not u.username and not u.password and not u.query and not u.fragment:
+                      urls.append(u.geturl())
+              urls=sorted(set(urls))
+              rows=[]
+              for url in urls:
+                  u=urlparse(url)
+                  name=unquote(u.path.rsplit("/",1)[-1])
+                  kind="other"
+                  if re.search(r"\.(?:tbi|csi|bai|fai)$",name,re.I):kind="index"
+                  elif re.search(r"\.(?:tar\.gz|tgz|tar|zip)$",name,re.I):kind="archive"
+                  elif re.search(r"\.(?:tsv|txt|csv|parquet|bgz|gz)$",name,re.I):kind="data_or_metadata"
+                  rows.append({"url":url,"name":name,"kind":kind,
+                               "chr10_literal":bool(re.search(r"(?:^|[._-])chr10(?:[._-]|$)",name,re.I)),
+                               "nominal_literal":bool(re.search(r"nominal|all.?pairs",name,re.I))})
+              result["nonempty_line_count"]=sum(bool(x.strip()) for x in t.splitlines())
+              result["unique_url_count"]=len(rows)
+              result["kind_counts"]={k:sum(x["kind"]==k for x in rows) for k in ("archive","index","data_or_metadata","other")}
+              result["hosts"]=sorted(set(urlparse(u).hostname for u in urls))
+              result["entries"]=rows[:150]
+              result["entry_inventory_truncated"]=len(rows)>150
+              result["chr10_file_count"]=sum(x["chr10_literal"] for x in rows)
+              result["nominal_filename_count"]=sum(x["nominal_literal"] for x in rows)
+              result["manifest_verified"]=bool(rows)
+          except (OSError,ValueError) as exc:
+              result.update(manifest_verified=False,error_type=type(exc).__name__)
+              if isinstance(exc,urllib.error.HTTPError):result["http_status"]=exc.code
+          result["limits"]=["One bounded GET of the exact published URL list; no archive or index transfer.",
+                            "File names and extensions are not proof of content, indexing, nominal completeness or allele schema.",
+                            "No individual records, authentication, guessed paths or association tests.",
+                            "No scientific gate promotion."]
+          Path("egead1054_public_file_list.json").write_text(json.dumps(result,indent=2,allow_nan=False)+"\n")
+          print(json.dumps(result,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-egead1054-public-file-list
+          path: egead1054_public_file_list.json
+          if-no-files-found: error
