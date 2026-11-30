@@ -1,0 +1,217 @@
+name: MASTER ACACA joint observation and independent TGF beta explant panel
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/master-acaca-ocular-tgfb2-20261130.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  analysis:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        track: [hcc, ocular]
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install openpyxl==3.1.5 scipy==1.15.3
+      - name: Evaluate fixed candidates without inferring donor or patient identity
+        env:
+          TRACK: ${{ matrix.track }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import os, json, hashlib, urllib.request, urllib.error, re, io, zipfile, collections, math, csv, gzip, subprocess, statistics
+          from pathlib import Path
+          import openpyxl
+          from scipy.stats import spearmanr
+          track=os.environ['TRACK']
+          out={'task_id':{'hcc':'HCC-NOVELTY-13','ocular':'OCU-TGFB2-01'}[track],'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'sources':{},'scientific_status':'HOLD'}
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def require(v,msg):
+              if not v:raise ValueError(msg)
+          def get(url,label,pin=None,cap=20000000):
+              rec={'url':url};out['sources'][label]=rec
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'MASTER-research/1.0'}),timeout=75) as res:
+                      raw=res.read(cap+1);rec['http_status']=res.status
+              except urllib.error.HTTPError as e:
+                  rec['http_status']=e.code;raise
+              require(0<len(raw)<=cap,'source size')
+              rec.update(bytes=len(raw),sha256=sha(raw))
+              if pin:require(sha(raw)==pin,'source checksum mismatch')
+              return raw
+          def artifact(aid,pin,member):
+              dest=Path(str(aid)+'.zip')
+              subprocess.run(['curl','-fLsS','--max-time','90','--max-filesize','4000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/'+str(aid)+'/zip','-o',str(dest)],check=True)
+              raw=dest.read_bytes()
+              require(sha(raw)==pin,'artifact digest mismatch')
+              out['sources'][str(aid)]={'artifact_id':aid,'sha256':sha(raw)}
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  hits=[i for i in z.infolist() if Path(i.filename).name==member and i.file_size<4000000]
+                  require(len(hits)==1,'unique artifact member')
+                  return z.read(hits[0])
+          def gz(raw):
+              with gzip.GzipFile(fileobj=io.BytesIO(raw)) as f:b=f.read(100000001)
+              require(len(b)<=100000000,'expanded source cap')
+              return b.decode('utf-8-sig')
+          try:
+              if track=='hcc':
+                  out['prior_run']=46372096248
+                  inner=get('https://pmc-oa-opendata.s3.amazonaws.com/PMC13705115.1/ijms-27-08977-s001.zip','supplement','fd748d618ce222ef9ee6a2eecfd7a730a4934522cf2484216f3465bc31138972')
+                  with zipfile.ZipFile(io.BytesIO(inner)) as z:
+                      mm=[i for i in z.infolist() if Path(i.filename).name=='Supplementary Table.xlsx']
+                      require(len(mm)==1 and mm[0].file_size<20000000,'workbook member')
+                      raw=z.read(mm[0])
+                  require(sha(raw)=='9b36d450e24cf758b723ae20ce5082e504999442ac21df925702e831588aaf43','workbook checksum')
+                  wb=openpyxl.load_workbook(io.BytesIO(raw),read_only=True,data_only=True)
+                  fixed={'ACACA':'Q13085','SQLE':'Q14534'}
+                  layer={};out['row_context']={}
+                  def finite(x):return isinstance(x,(int,float)) and not isinstance(x,bool) and math.isfinite(x)
+                  for name,start in [('Table S1',19),('Table S3',32)]:
+                      ws=wb[name]
+                      hdr=next(ws.iter_rows(min_row=2,max_row=2,values_only=True))
+                      keys=[str(x).strip() for x in hdr[start-1:]]
+                      require(len(keys)==len(set(keys))==30,'fixed 30 columns')
+                      hits={g:[] for g in fixed}
+                      for row in ws.iter_rows(min_row=3,values_only=True):
+                          annotation=row[:start-1]
+                          tokens={t for v in annotation if v is not None for t in re.findall(r'[A-Za-z0-9]+',str(v))}
+                          for g,acc in fixed.items():
+                              if acc not in tokens:continue
+                              context=[]
+                              for i,v in enumerate(annotation):
+                                  if v is None:continue
+                                  label=str(hdr[i] or '')
+                                  if re.search(r'position|site|residue|sequence|localization|protein group|accession',label,re.I):
+                                      text=str(v)
+                                      if len(text)<=200:context.append({'field':label,'value':text})
+                              values={k:float(v) for k,v in zip(keys,row[start-1:]) if finite(v)}
+                              hits[g].append((values,context))
+                      require({g:len(v) for g,v in hits.items()}==({'ACACA':1,'SQLE':1} if name=='Table S1' else {'ACACA':1,'SQLE':0}),'prior accession denominator drift')
+                      out['row_context'][name]={g:[c for _,c in v] for g,v in hits.items()}
+                      layer[name]=(set(keys),{g:v[0][0] for g,v in hits.items() if len(v)==1})
+                  keys,p=layer['Table S1'];keys2,q=layer['Table S3']
+                  require(keys==keys2 and len(p['ACACA'])==len(q['ACACA'])==16 and len(p['SQLE'])==7,'prior coverage drift')
+                  def group(k):
+                      m=re.fullmatch(r'([A-Za-z][A-Za-z _-]*?)[ _-]*(\d+)[ _-]*([A-Za-z][A-Za-z _-]*?)[ _-]*(\d+)(?:\.raw)?',k)
+                      require(m is not None,'header grammar')
+                      return (re.sub(r'[ _-]+','',m[1].lower()),int(m[2])),int(m[4])
+                  groups=collections.defaultdict(list)
+                  for k in keys:
+                      g,rep=group(k);groups[g].append(k)
+                  require(len(groups)==10 and all(len(v)==3 for v in groups.values()),'injection grouping')
+                  a,b=set(p['ACACA']),set(q['ACACA'])
+                  out['acaca_joint_observation']={'both':len(a&b),'proteome_only':len(a-b),'phosphoproteome_only':len(b-a),'neither':len(keys-(a|b)),'total':len(keys)}
+                  out['aggregate_injection_groups']={}
+                  for g,values in [('ACACA_proteome',a),('ACACA_phosphoproteome',b),('ACACA_joint',a&b),('SQLE_proteome',set(p['SQLE']))]:
+                      strata={}
+                      for name in ('hcc','other'):
+                          counts=[sum(k in values for k in kk) for (prefix,_),kk in groups.items() if (prefix=='hcc')==(name=='hcc')]
+                          require(len(counts)==5,'five groups per prefix')
+                          strata[name]={'groups_by_number_of_observed_injections':dict(sorted(collections.Counter(counts).items()))}
+                      out['aggregate_injection_groups'][g]=strata
+                  out['technical_status']='TECHNICAL_PASS_FIXED_JOINT_OBSERVATION'
+                  out['gate']='HOLD_PATIENT_PAIR_KEY_AND_SCALE'
+                  out['limits']='Exact shared quantitative headers identify common injections, not patient pairs. No individual values, patient keys, statistical effects or imputation. Other prefix is not assigned a tissue role.'
+              else:
+                  base='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE236nnn/GSE236302/'
+                  matrix=get(base+'matrix/GSE236302_series_matrix.txt.gz','geo_matrix',cap=4000000)
+                  counts=get(base+'suppl/GSE236302_raw_counts.csv.gz','counts',cap=15000000)
+                  meta=get(base+'suppl/GSE236302_sample_metadata.csv.gz','sample_metadata',cap=1000000)
+                  h=collections.defaultdict(list)
+                  for line in gz(matrix).splitlines():
+                      if line.startswith('!'):
+                          row=next(csv.reader([line],delimiter='\t'));h[row[0]].append(row[1:])
+                  require(h['!Series_geo_accession']==[['GSE236302']],'GEO accession')
+                  gsm=h['!Sample_geo_accession'][0];titles=h['!Sample_title'][0]
+                  require(len(gsm)==len(set(gsm))==len(titles)==15,'15 fixed samples')
+                  labels={}
+                  for t,g in zip(titles,gsm):
+                      m=re.fullmatch(r'HTMEx (control|TGF-treated) sample (\d+)',t)
+                      require(m is not None,'explicit GEO title treatment contract')
+                      labels[g]=('control' if m[1]=='control' else 'tgfb2',int(m[2]))
+                  require(collections.Counter(x[0] for x in labels.values())=={'control':8,'tgfb2':7},'fixed group counts')
+                  mrows=list(csv.reader(io.StringIO(gz(meta))))
+                  cr=csv.reader(io.StringIO(gz(counts)));head=next(cr)
+                  out['source_contract']={'geo_group_counts':dict(collections.Counter(x[0] for x in labels.values())),'metadata_header':mrows[0],'metadata_rows':len(mrows)-1,'count_header':head,'metadata_row_widths':sorted(set(map(len,mrows))),'explicit_characteristic_keys':sorted({x.split(':',1)[0].strip() for v in h['!Sample_characteristics_ch1'] for x in v if ':' in x})}
+                  require(len(mrows)==16 and len(head)>=16,'source shape')
+                  samples=set(head[1:])
+                  # Only explicit table identity and treatment labels; never pair using title numbers.
+                  idx=None;groupcol=None;groups={}
+                  for i in range(len(mrows[0])):
+                      if len({r[i] for r in mrows[1:]})==15 and {r[i] for r in mrows[1:]}==samples:
+                          require(idx is None,'ambiguous sample identifier column');idx=i
+                  if idx is not None:
+                      for i in range(len(mrows[0])):
+                          def arm(s):
+                              x=re.sub(r'[^a-z0-9]','',s.lower())
+                              if x in ('control','ctrl','untreated','ct','ctl','vehicle'):return 'control'
+                              if x in ('tgf','tgfb','tgfb2','tgf2','treated','tgftreated','tgfb2treated'):return 'tgfb2'
+                              return None
+                          trial={r[idx]:arm(r[i]) for r in mrows[1:]}
+                          if collections.Counter(trial.values())=={'control':8,'tgfb2':7}:
+                              require(groupcol is None,'ambiguous treatment fields');groupcol=i;groups=trial
+                  if set(head[1:])==set(gsm):
+                      explicit={g:a for g,(a,n) in labels.items()}
+                      if groups:require(groups==explicit,'metadata/GEO treatment disagreement')
+                      groups=explicit
+                  out['source_contract']['count_metadata_exact_id_bijection']=idx is not None
+                  out['source_contract']['explicit_group_column']=groupcol
+                  out['source_contract']['groups_resolved']=bool(groups)
+                  panel_raw=artifact(14912728421,'5ad39d6fb293130492e66c713ff7d155d03d752f31cac84c98f78c42671bd606','strong_241.tsv')
+                  panel={r['donor_symbol']:float(r['donor_log2fc']) for r in csv.DictReader(io.StringIO(panel_raw.decode()),delimiter='\t')}
+                  require(len(panel)==241,'panel size')
+                  e=json.loads(artifact(15328020993,'57339193348babe4f55286b8f7d6e8585089548cab9f191778bae853d5f6b2d6','result.json'))
+                  ecm=set(e['ecm_panel']['both_aligned_symbols'])|set(e['ecm_panel']['both_opposite_symbols'])
+                  require(len(ecm)==16 and ecm<=set(panel),'ECM contract')
+                  rows=collections.defaultdict(list);library=[0]*15;row_count=0;bad=0
+                  require(len(head)==16 and len(samples)==15,'fixed count columns')
+                  for r in cr:
+                      if not r:continue
+                      row_count+=1
+                      require(len(r)==16,'count row width')
+                      try:
+                          vals=[float(v) for v in r[1:]]
+                          require(all(math.isfinite(v) and v>=0 and v.is_integer() for v in vals),'noninteger count')
+                      except (ValueError,TypeError):bad+=1;continue
+                      library=[x+y for x,y in zip(library,vals)]
+                      if r[0] in panel:rows[r[0]].append(vals)
+                  out['count_rows']=row_count;out['invalid_count_rows']=bad;out['exact_panel_symbol_matches']=len(rows)
+                  out['unique_panel_symbol_matches']=sum(len(v)==1 for v in rows.values())
+                  out['technical_status']='TECHNICAL_PASS_FIXED_TGFB2_SOURCE_CONTRACT'
+                  out['gate']='HOLD_EXPLICIT_SAMPLE_OR_GENE_ID_MAPPING'
+                  if groups and not bad and all(v>0 for v in library) and rows:
+                      # Descriptive group mean logCPM, fixed pseudocount 1 CPM, not a donor-paired test.
+                      effects={}
+                      for gene,vals in rows.items():
+                          if len(vals)!=1:continue
+                          x=[math.log2(v/l*1e6+1) for v,l in zip(vals[0],library)]
+                          effects[gene]=statistics.mean(x[i] for i,k in enumerate(head[1:]) if groups[k]=='tgfb2')-statistics.mean(x[i] for i,k in enumerate(head[1:]) if groups[k]=='control')
+                      out['panel_descriptive']={}
+                      for label,universe in [('all241',set(panel)),('ECM16',ecm),('other225',set(panel)-ecm)]:
+                          mapped=sorted(universe&set(effects))
+                          a=[panel[g] for g in mapped];b=[effects[g] for g in mapped]
+                          rho=float(spearmanr(a,b).statistic) if len(mapped)>2 and len(set(a))>1 and len(set(b))>1 else None
+                          out['panel_descriptive'][label]={'mapped':len(mapped),'aligned':sum(x*y>0 for x,y in zip(a,b)),'opposite':sum(x*y<0 for x,y in zip(a,b)),'ties':sum(x*y==0 for x,y in zip(a,b)),'spearman_rho':rho if rho is None or math.isfinite(rho) else None}
+                      out['technical_status']='TECHNICAL_PASS_FIXED_TGFB2_DESCRIPTIVE_PANEL'
+                      out['gate']='HOLD_DONOR_INDEPENDENCE_AND_PERTURBATION_SPECIFICITY'
+                  out['limits']='TGF-beta2 explant is a distinct perturbation, not DEX replication. No donor matching by numeric title, no inferential p-values, no gene-ID guessing or changed panel.'
+          except Exception as exc:
+              out['technical_status']='HOLD_SOURCE_OR_CONTRACT';out['error_type']=type(exc).__name__;out['reason']=str(exc)[:180] if isinstance(exc,ValueError) else 'source or parser failure'
+          Path('evidence').mkdir(exist_ok=True)
+          Path('evidence/result.json').write_text(json.dumps(out,indent=2,allow_nan=False,default=str))
+          print(json.dumps(out,indent=2,allow_nan=False,default=str))
+          if not out['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-acaca-ocular-tgfb2-${{ matrix.track }}
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
