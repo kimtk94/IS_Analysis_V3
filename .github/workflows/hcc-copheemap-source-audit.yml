@@ -49,7 +49,17 @@ jobs:
               req(len(cols)>0 and all(cols),'blank column')
               return {'declared_rows':nums[0],'columns':len(cols),'unique_columns':len(set(cols))},set(cols)
           def txt_matrix(stream):
-              reader=csv.reader(io.TextIOWrapper(stream,encoding='utf-8-sig',newline=''),delimiter='\t',strict=True)
+              digest=hashlib.sha256()
+              def lines():
+                  first=True
+                  while True:
+                      raw=stream.readline(4194305)
+                      if not raw: break
+                      req(len(raw)<=4194304,'matrix line cap')
+                      digest.update(raw)
+                      yield raw.decode('utf-8-sig' if first else 'utf-8')
+                      first=False
+              reader=csv.reader(lines(),delimiter='\t',strict=True)
               h=next(reader)
               req(len(h)>=2 and len(h)<=10000,'matrix header width')
               cols=h[1:]
@@ -77,13 +87,25 @@ jobs:
                     'missing_cells':missing,'nonfinite_cells':nonfinite,'nonnumeric_cells':nonnumeric,
                     'first_header_role_hint':h[0].strip().lower() if h[0].strip().lower() in ('','gene','symbol','gene_symbol','id','name','protein','phosphosite','site','sample','sample_id','patient','patient_id') else 'other'}
               info['rectangular_numeric_candidate']=bool(rows and numeric and not (bad_width or nonnumeric or nonfinite or info['blank_columns'] or len(cols)!=len(set(cols))))
+              info['member_sha256']=digest.hexdigest()
               return info,set(cols),keys
           # Offline fixtures only: not biological evidence.
           a,ak,ar=txt_matrix(io.BytesIO(b'gene\tS1\tS2\nG1\t1\tNA\nG2\t2\t3\n'))
           req(a['rectangular_numeric_candidate'] and a['rows_observed']==2 and a['missing_cells']==1 and ak=={'S1','S2'},'fixture valid')
           a,_,_=txt_matrix(io.BytesIO(b'gene\tS1\tS1\nG1\t1\t2\nG1\t3\n'))
           req(not a['rectangular_numeric_candidate'] and a['width_mismatch_rows']==1,'fixture duplicate width')
-          report['synthetic_checks_passed']=2
+          packed=io.BytesIO()
+          raw=b'gene\tS1\tS2\nG1\t1\tNA\nG2\t2\t3\n'
+          with tarfile.open(fileobj=packed,mode='w:gz') as t:
+              m=tarfile.TarInfo('fixture.txt');m.size=len(raw)
+              t.addfile(m,io.BytesIO(raw))
+          packed.seek(0)
+          with tarfile.open(fileobj=packed,mode='r|gz') as t:
+              with t.extractfile(next(iter(t))) as s:
+                  a,ak,ar=txt_matrix(s)
+              req(a['rectangular_numeric_candidate'] and a['member_sha256']==hashlib.sha256(raw).hexdigest() and ak=={'S1','S2'},'fixture tar stream')
+          report['synthetic_checks_passed']=3
+          phase='download'
           try:
               with tempfile.TemporaryDirectory() as td:
                   f=pathlib.Path(td)/'source.tar.gz'
@@ -95,6 +117,7 @@ jobs:
                   report.update(bytes=size,md5=md5.hexdigest(),sha256=sha.hexdigest())
                   req(md5.hexdigest()==MD5,'publisher MD5 mismatch')
                   req(sha.hexdigest()=='96f894f787df1bc32e19842e4e8399b5cbbf0f653ff288418d2aa50ed733c4e6','prior archive SHA256 mismatch')
+                  phase='archive_inventory'
                   inventory=collections.Counter(); candidates=[]; sets=collections.defaultdict(list); total=0; members=0; txt=[]; txtkeys=[]
                   with tarfile.open(f,'r|gz') as tar:
                       for m in tar:
@@ -107,6 +130,7 @@ jobs:
                           k=kind(m.name)
                           inventory[(k,ext)]+=1
                           if ext=='.txt':
+                              phase='txt_member_'+str(len(txt)+1)
                               with tar.extractfile(m) as s:
                                   info,ck,rk=txt_matrix(s)
                               ordinal=len(txt)+1
@@ -137,8 +161,8 @@ jobs:
                   report['technical_status']='TECHNICAL_PASS_TXT_SCHEMA_AUDIT'
                   report['limits']='TXT full row census and exact axis overlap only. Orientation, units, tissue labels and patient/specimen identity are not inferred. No independent cohort or statistical claim. No identifiers or raw data exported.'
           except Exception as e:
-              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__)
-              if isinstance(e,ValueError) and str(e) in ('compressed size cap','publisher MD5 mismatch','member count cap','unexpected nonregular member','uncompressed size cap','header cap','gct12 dimensions','gct13 dimensions','blank column','prior archive SHA256 mismatch','matrix header width','matrix row cap','prior inventory mismatch'):
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,failure_phase=phase)
+              if isinstance(e,ValueError) and str(e) in ('compressed size cap','publisher MD5 mismatch','member count cap','unexpected nonregular member','uncompressed size cap','header cap','gct12 dimensions','gct13 dimensions','blank column','prior archive SHA256 mismatch','matrix header width','matrix row cap','prior inventory mismatch','matrix line cap'):
                   report['reason']=str(e)
           pathlib.Path('hcc-copheemap-audit.json').write_text(json.dumps(report,indent=2,sort_keys=True))
           print(json.dumps(report,indent=2,sort_keys=True))
