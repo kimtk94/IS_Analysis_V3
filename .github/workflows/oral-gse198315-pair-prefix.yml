@@ -61,20 +61,36 @@ jobs:
                       b=f.read(8388609)
                   need(len(b)==8388608 and b[:2]==b"\x1f\x8b","gzip prefix contract")
                   report["prefix_sha256"]=hashlib.sha256(b).hexdigest()
-                  dec=zlib.decompressobj(31)
-                  plain=dec.decompress(b,80_000_000).decode("utf-8",errors="strict")
-                  report["expanded_prefix_bytes"]=len(plain.encode("utf-8"))
+                  # A gzip file can consist of concatenated members. Process unused_data, not just the first member.
+                  def expand_prefix(blob,cap):
+                      pieces=[];remaining=blob;total=0;complete=0
+                      while remaining and total<cap:
+                          need(len(remaining)<2 or remaining[:2]==b"\x1f\x8b","member magic")
+                          dec=zlib.decompressobj(31)
+                          chunk=dec.decompress(remaining,cap-total)
+                          pieces.append(chunk);total+=len(chunk)
+                          if not dec.eof:break
+                          complete+=1
+                          tail=dec.unused_data
+                          need(len(tail)<len(remaining),"member progress")
+                          remaining=tail
+                      return b"".join(pieces),complete
+                  fixture=gzip.compress(b"a\n")+gzip.compress(b"b\n")+gzip.compress(b"c\n")[:-5]
+                  need(expand_prefix(fixture,100)==(b"a\nb\nc\n",2),"concatenated gzip fixture")
+                  need(expand_prefix(gzip.compress(b"x"*200),12)[0]==b"x"*12,"expanded cap fixture")
+                  expanded,complete=expand_prefix(b,80_000_000)
+                  plain=expanded.decode("utf-8",errors="strict")
+                  report["expanded_prefix_bytes"]=len(expanded)
+                  report["complete_gzip_members"]=complete
                   report["newline_count"]=plain.count("\n")
                   report["tab_count"]=plain.count("\t")
                   report["comma_count"]=plain.count(",")
-                  report["unconsumed_compressed_bytes"]=len(dec.unconsumed_tail)
-                  report["gzip_member_finished"]=dec.eof
                   rows=plain.split("\n")[:-1]
                   need(len(rows)>=3,"complete header and rows")
-                  header=rows[0].rstrip("\r").split("\t")
+                  header=next(csv.reader([rows[0].rstrip("\r")],delimiter="\t"))
                   report["header_width"]=len(header)
                   report["first_header_field"]=header[0] if len(header[0])<30 and not re.search(r"[ACGT]{12}",header[0]) else "REDACTED"
-                  report["first_data_width"]=len(rows[1].rstrip("\r").split("\t"))
+                  report["first_data_width"]=len(next(csv.reader([rows[1].rstrip("\r")],delimiter="\t")))
                   # Preserve both possible header conventions, require exact width relationship.
                   width=report["first_data_width"]
                   need(width in (len(header),len(header)+1),"header/data width")
@@ -87,7 +103,7 @@ jobs:
                   # Require integer nonnegative counts only for complete sampled rows; no whole matrix claim.
                   widths=collections.Counter();integer=0;checked=0
                   for line in rows[1: min(len(rows),21)]:
-                      rr=line.rstrip("\r").split("\t");widths[len(rr)]+=1
+                      rr=next(csv.reader([line.rstrip("\r")],delimiter="\t"));widths[len(rr)]+=1
                       need(len(rr)==width,"sample row width")
                       vals=rr[1:];checked+=len(vals)
                       integer+=sum(bool(re.fullmatch(r"\d+",x)) for x in vals)
