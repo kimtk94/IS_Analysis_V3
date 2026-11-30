@@ -1,0 +1,82 @@
+name: IS LAS VGHTPE design and ICAD mixed citations
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-las-vghtpe-icad-mixed-citation.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-las-vghtpe-icad-mixed-citation-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify fixed source artifacts and conditional cohort feasibility
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import hashlib,io,json,re,math,subprocess,zipfile,xml.etree.ElementTree as ET
+          from pathlib import Path
+          from statistics import NormalDist
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def load(aid,digest):
+              b=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{aid}/zip'],timeout=60)
+              assert len(b)<1_000_000 and sha(b)==digest
+              z=zipfile.ZipFile(io.BytesIO(b));assert len(z.namelist())==len(set(z.namelist())) and sum(x.file_size for x in z.infolist())<10_000_000
+              return z
+          def member(z,n):
+              m=[x for x in z.namelist() if Path(x).name==n];assert len(m)==1
+              return z.read(m[0])
+          def txt(e):return ' '.join(' '.join(e.itertext()).split()) if e is not None else ''
+          out={'status':'HOLD_SOURCE','scientific_validation':False,'family':192,'evaluable':158,'direct_replication':'HOLD','citation_rows':[],'design_scenarios':[]}
+          with load(15359847248,'117348a1a83e257b31d79632bad8329bb9f52be41593f5144d6ae04a1b1378a4') as z:
+              p=json.loads(member(z,'audit.json'));b=member(z,'ICAD_REVIEW-xml.xml')
+          with load(15359698379,'7acbd06ec948f7fc118ea341ed69979d81f279e220564fafeedee18766dc8aac') as z:q=json.loads(member(z,'audit.json'))
+          assert p['status']=='FIXED_TWO_SOURCE_INVENTORY_COMPLETE' and q['status']=='PARTIAL_SOURCE_FOLLOWUP_HOLD'
+          assert sha(b)==p['sources']['ICAD_REVIEW-xml']['sha256']
+          assert q['taiwan']['status']=='HOLD_XML'
+          a=ET.fromstring(b);a=a if a.tag=='article' else a.find('.//article')
+          assert a is not None
+          fixed=p['records'][1]['selection_xrefs']
+          assert len(fixed)==len(set(fixed))==13 and [x['ref_id'] for x in q['icad']['references']]==fixed
+          refs={x.get('id'):x for x in a.findall('.//ref-list/ref')}
+          for rid in fixed:
+              x=refs[rid];s=txt(x)
+              assert s
+              urls=[v for y in x.iter() for k,v in y.attrib.items() if k.rsplit('}',1)[-1]=='href']
+              doi=sorted(set(re.findall(r'10\.\d{4,9}/[-._;()/:A-Za-z0-9]+',' '.join([s]+urls),re.I)))
+              pmid=sorted(set(re.findall(r'(?:pubmed\.ncbi\.nlm\.nih\.gov/|PMID\s*:?\s*)(\d{5,10})',' '.join([s]+urls),re.I)))
+              years=sorted(set(re.findall(r'\b(?:19|20)\d{2}\b',s)))
+              out['citation_rows'].append({'ref_id':rid,'mixed_citation':s,'hrefs':urls,'doi_candidates':[v.rstrip('.,;') for v in doi],'pmid_candidates':pmid,'year_tokens':years,'identity_status':'UNSTRUCTURED_CITATION_READBACK_ONLY'})
+          assert len(out['citation_rows'])==13
+          # Human readback of the publicly visible PMC HTML, not a runner XML retrieval.
+          source={'url':'https://pmc.ncbi.nlm.nih.gov/articles/PMC13239414/','pmid':'42224635','doi':'10.1212/WNL.0000000000218126','locator':'Methods and Table 2, IS etiology rows','provenance':'MANUAL_PUBLIC_HTML_TRANSCRIPTION_NOT_INDEPENDENT_CI_SOURCE_RETRIEVAL','TPMI_subtypes_available':False,'external_cohort_role':'IS_CASE_ONLY_GENOTYPE_PHENOTYPE','stroke_free_controls_for_external_cohort':'NOT_ESTABLISHED','target_statistics':'NOT_ESTABLISHED','discovery_nonoverlap':'NOT_ESTABLISHED'}
+          rows={'LAA':(62,256),'SVO':(39,131),'CE':(14,107),'Other':(77,127),'Undetermined':(25,78),'CVT':(6,7)}
+          total=[227,716];classified=[sum(x[i] for x in rows.values()) for i in (0,1)]
+          assert classified==[223,706]
+          out['taiwan_manual_table']={'source':source,'columns':['early','all'],'total':total,'classified':classified,'missing':[a-b for a,b in zip(total,classified)],'rows':rows,'LAA_fraction_classified':[rows['LAA'][i]/classified[i] for i in (0,1)]}
+          # Planning only: assumed EAF and idealized additive information, not observed VGHTPE genotypes.
+          nd=NormalDist()
+          for label,i in [('early',0),('all',1)]:
+              ncase=rows['LAA'][i]
+              for comparator,ncontrol in [('OTHER_CLASSIFIED_CASES',classified[i]-ncase),('OTHER_CLASSIFIED_EXCLUDING_CVT',classified[i]-ncase-rows['CVT'][i])]:
+                  for freq in (.0596,.0734):
+                      for alpha in (.05,.05/48):
+                          for info in (.5,1.):
+                              se=math.sqrt((1/ncase+1/ncontrol)/(2*freq*(1-freq)*info))
+                              zcrit=nd.inv_cdf(1-alpha/2)
+                              mde=(zcrit+nd.inv_cdf(.8))*se
+                              out['design_scenarios'].append({'cohort':label,'comparator':comparator,'ncase':ncase,'ncontrol_other_stroke':ncontrol,'assumed_EAF':freq,'assumed_information_fraction':info,'two_sided_alpha':alpha,'approx_positive_log_OR_for_80pct_power':mde,'approx_positive_OR_for_80pct_power':math.exp(mde),'estimand':'CASE_CASE_NOT_LAS_VS_STROKE_FREE'})
+          assert len(out['design_scenarios'])==32
+          out['status']='MIXED_CITATION_AND_CONDITIONAL_DESIGN_COMPLETE'
+          out['limits']=['Taiwan numbers manually transcribed from public HTML, CI verifies arithmetic only; previous XML timeout retained. No direct source-byte validation for Taiwan HTML.','13 mixed citations are not 14 independently resolved studies; DOI and year tokens are candidates only.','Idealized case-case detectable effect calculations are planning scenarios, not GWAS power based on an observed target effect, cohort matched genotype data or a new test family. No replication, new association, external request, access bypass or main change.']
+          Path('audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: is-las-vghtpe-icad-mixed-citation
+          path: audit.json
+          if-no-files-found: error
