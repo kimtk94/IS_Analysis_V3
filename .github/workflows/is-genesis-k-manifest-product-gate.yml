@@ -1,0 +1,82 @@
+name: IS GENESIS-K exact manifest product gate
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-genesis-k-manifest-product-gate.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-genesis-k-manifest-product-gate-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify vendor product versions and preserve exact fixed marker eligibility
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import csv,hashlib,io,json,re,subprocess,zipfile
+          from pathlib import Path
+          from html.parser import HTMLParser
+          from urllib.request import Request,urlopen
+          from urllib.parse import urlsplit
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          repo='kimtk94/IS_Analysis_V3'
+          raw=subprocess.check_output(['gh','api',f'repos/{repo}/actions/artifacts/15353443053/zip'],timeout=40)
+          assert sha(raw)=='a78c1fda18f09ac2b92a3f71b6d2e8ff3b3afc98075a9d262bb93c10b25fdb2c'
+          with zipfile.ZipFile(io.BytesIO(raw)) as z: prior=json.loads(z.read('audit.json'))
+          assert prior['status']=='ABSTRACT_AND_NEW_PROTOCOL_METADATA_VERIFIED' and (prior['family'],prior['evaluable'])==(192,158)
+          assert prior['sources']['KSE102978']['feature_checks']['array_v2']
+          raw=subprocess.check_output(['gh','api','-H','Accept: application/vnd.github.raw+json',f'repos/{repo}/contents/docs/is/external_las/aggregate_response_template.tsv?ref=a1e73db8beda7c34e7311d58559c5d9ce304c678'],timeout=40)
+          assert hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\x00'+raw).hexdigest()=='69a1d8d8516dabc215efb8fd74fc272d40cc4a99'
+          records=list(csv.DictReader(io.StringIO(raw.decode()),delimiter='\t'))
+          assert len(records)==48 and all(x['status']=='NOT_RECEIVED' and x['phenotype']=='LAS' for x in records)
+          fixed=[x for x in records if x['ancestry']=='EAS']
+          assert len(fixed)==24 and len({x['rsid'] for x in fixed})==24
+          assert {'rs2767060','rs7203740','rs2129981'}<={x['rsid'] for x in fixed}
+          class Parser(HTMLParser):
+              def __init__(self):super().__init__();self.parts=[]
+              def handle_data(self,s):self.parts.append(s)
+          pages=[
+              ('asian','https://support.illumina.com/array/array_kits/infinium-asian-global-screening-array/downloads.html'),
+              ('global','https://support.illumina.com/ko-kr/downloads/infinium-global-screening-array-v2-0-product-files.html')]
+          out={'status':'HOLD_EXACT_CUSTOM_MANIFEST','scientific_validation':False,'family':192,'evaluable':158,'prior_artifact':15353443053,'fixed_template_blob':'69a1d8d8516dabc215efb8fd74fc272d40cc4a99','checks':['prior_artifact','frozen_24_markers'],'sources':{},'errors':[],'direct_las_replication':'HOLD'}
+          for key,url in pages:
+              try:
+                  with urlopen(Request(url,headers={'User-Agent':'IS-public-product-metadata/1.0','Accept-Encoding':'identity'}),timeout=25) as f:
+                      assert f.status==200 and urlsplit(f.geturl()).scheme=='https' and urlsplit(f.geturl()).hostname.endswith('.illumina.com')
+                      b=f.read(4000001)
+                  assert 0<len(b)<=4000000
+                  p=Parser();p.feed(b.decode('utf-8',errors='replace'));t=' '.join(' '.join(p.parts).split())
+                  pat=r'Infinium\s+(Asian|Global)\s+Screening\s+Array\s+v(\d+\.\d+)\s+Manifest\s+File\s*\((CSV|BPM)\s+Format\s*[-–]\s*(GRCh3[78])\)'
+                  matches=sorted(set(tuple(x) for x in re.findall(pat,t,re.I)))
+                  expected={(('Asian' if key=='asian' else 'Global'),('1.0' if key=='asian' else '2.0'),fmt,build) for fmt in ('CSV','BPM') for build in ('GRCh37','GRCh38')}
+                  assert expected<=set(matches),matches
+                  out['sources'][key]={'url':url,'sha256':sha(b),'bytes':len(b),'listed_manifest_labels':matches,'exact_ASA_v2_label_found':any(x[0].lower()=='asian' and x[1]=='2.0' for x in matches)}
+                  out['checks'].append(key+'_vendor_listing')
+              except Exception as e:out['errors'].append({'source':key,'type':type(e).__name__,'message':str(e)[:180]})
+          # A version name on a listing cannot certify the exact custom assay used.
+          rows=[]
+          for x in fixed:
+              row={k:x[k] for k in ('marker_id','rsid','requested_build','chromosome','position','requested_effect_allele','requested_other_allele','historical_GRCh37_key')}
+              row.update(direct_genotyping='UNKNOWN',imputation='UNKNOWN',manifest_identity='HOLD',association='NOT_RECEIVED')
+              rows.append(row)
+          assert len(rows)==24 and all(x['direct_genotyping']=='UNKNOWN' for x in rows)
+          out['checks'].append('all_24_fail_closed')
+          out['marker_count']=24
+          out['direct_genotyping_verified']=0
+          out['imputation_verified']=0
+          out['limits']=['Product listing audit only, not an exhaustive proof that no Asian v2 manifest exists. No substitute Asian v1 or Global v2 manifest accepted.','No manifest binary, genotype, individual records or proxy LD downloaded. No measured/imputed SNP classification without exact assay provenance.','No new association, denominator change, external contact or independence claim.']
+          p=Path('evidence');p.mkdir()
+          (p/'audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          with (p/'marker_eligibility.tsv').open('w',newline='') as f:
+              w=csv.DictWriter(f,fieldnames=list(rows[0]),delimiter='\t');w.writeheader();w.writerows(rows)
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-genesis-k-manifest-product-gate
+          path: evidence/
+          if-no-files-found: error
