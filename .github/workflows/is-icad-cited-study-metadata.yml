@@ -1,0 +1,94 @@
+name: IS ICAD fixed cited study metadata
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-icad-cited-study-metadata.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-icad-cited-study-metadata-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Resolve 13 fixed citations and qualify three source candidates
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import hashlib,io,json,re,subprocess,zipfile,xml.etree.ElementTree as ET
+          from pathlib import Path
+          from urllib.request import Request,urlopen
+          from urllib.parse import urlencode,urlsplit,parse_qs
+          from urllib.error import HTTPError
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          out={'status':'HOLD_SOURCE','scientific_validation':False,'family':192,'evaluable':158,'direct_replication':'HOLD','rows':[],'priority_sources':[]}
+          Path('evidence').mkdir()
+          def get(url,label,cap=5_000_000):
+              assert urlsplit(url).scheme=='https' and urlsplit(url).hostname=='www.ebi.ac.uk'
+              with urlopen(Request(url,headers={'User-Agent':'IS-public-source-audit/1.0','Accept-Encoding':'identity'}),timeout=35) as f:
+                  assert f.status==200 and urlsplit(f.geturl()).hostname=='www.ebi.ac.uk'
+                  b=f.read(cap+1)
+              assert 0<len(b)<=cap
+              Path('evidence',label).write_bytes(b)
+              return b
+          def txt(e):return ' '.join(' '.join(e.itertext()).split()) if e is not None else ''
+          def hits(text,words):
+              return {w:bool(re.search(r'(?<![A-Za-z0-9])'+re.escape(w)+r'(?![A-Za-z0-9])',text,re.I)) for w in words}
+          fixed=['18301447','22045424','24125428','26965845','27224208','35259553','28797616','30367981','34073619','34844011','34880113','32686731','35701560']
+          priority={'30367981':'TAIWAN_TARGETED_SUBTYPE','34880113':'CHINESE_SYMPTOMATIC_ICAD_SEQUENCING','35701560':'JAPANESE_ICAS_GWAS'}
+          targets=['rs2767060','rs2767061','rs7203740','rs2129981','rs994544']
+          try:
+              b=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/15360625544/zip'],timeout=60)
+              assert len(b)<1_000_000 and sha(b)=='98d47a84b3b520a70957fe60e7ad37877ea8714d5d3cc891b7c7bd1cb67a77a8'
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  assert z.namelist()==['audit.json'] and z.getinfo('audit.json').file_size<1_000_000
+                  d=json.loads(z.read('audit.json'))
+              assert d['status']=='MIXED_CITATION_AND_CONDITIONAL_DESIGN_COMPLETE' and (d['family'],d['evaluable'])==(192,158)
+              rows=d['citation_rows'];assert len(rows)==13
+              for i,x in enumerate(rows):
+                  params=[parse_qs(h) for h in x['hrefs'] if h.startswith('journal=')]
+                  assert len(params)==1 and len(params[0]['pmid'])==len(params[0]['doi'])==1
+                  pmid=params[0]['pmid'][0];doi=params[0]['doi'][0]
+                  assert pmid==fixed[i] and pmid in x['hrefs'] and doi.lower() in [y.lower() for y in x['doi_candidates']]
+                  out['rows'].append({'ref_id':x['ref_id'],'pmid':pmid,'doi':doi,'citation_title':params[0]['title'][0],'status':'CITATION_ID_PARITY_ONLY'})
+              base='https://www.ebi.ac.uk/europepmc/webservices/rest/'
+              query='SRC:MED AND ('+' OR '.join('EXT_ID:'+i for i in fixed)+')'
+              b=get(base+'search?'+urlencode({'query':query,'format':'json','resultType':'core','pageSize':50}),'metadata.json')
+              out['metadata_sha256']=sha(b)
+              found=json.loads(b)['resultList']['result']
+              assert len(found)==len(fixed) and {x['id'] for x in found}==set(fixed)
+              for rec in out['rows']:
+                  v=next(x for x in found if x['id']==rec['pmid'])
+                  assert v['source']=='MED' and v.get('doi','').lower()==rec['doi'].lower()
+                  rec.update(status='REGISTRY_ID_VERIFIED',title=v.get('title'),pmcid=v.get('pmcid'),oa=v.get('isOpenAccess'),date=v.get('firstPublicationDate'),abstract_target_mentions=hits(v.get('abstractText',''),targets))
+                  if rec['pmid'] not in priority:continue
+                  p={'pmid':rec['pmid'],'role':priority[rec['pmid']],'pmcid':rec['pmcid'],'abstract_indicators':hits(v.get('abstractText',''),['GWAS','genome-wide','whole genome','whole-genome','ischemic stroke','intracranial artery stenosis','TOAST','controls','Biobank Japan','Taiwan','Chinese','Japanese','summary statistics']),'target_mentions':rec['abstract_target_mentions'],'direct_LAS_replication':'NOT_ESTABLISHED','nonoverlap':'NOT_ESTABLISHED','target_statistics':'NOT_ESTABLISHED','fulltext':'NOT_ATTEMPTED'}
+                  out['priority_sources'].append(p)
+                  if rec['pmcid'] and rec['oa']=='Y':
+                      try:
+                          xml=get(base+rec['pmcid']+'/fullTextXML','fulltext-'+rec['pmid']+'.xml',8_000_000)
+                          root=ET.fromstring(xml);a=root if root.tag=='article' else root.find('.//article')
+                          assert a is not None
+                          ids={x.get('pub-id-type'):txt(x) for x in a.findall('./front/article-meta/article-id')}
+                          assert ids.get('doi','').lower()==rec['doi'].lower()
+                          body=txt(a.find('body'));assert body
+                          p.update(fulltext='VERIFIED',fulltext_sha256=sha(xml),body_target_mentions=hits(body,targets),data_sections=[{'title':txt(x.find('title')),'indicators':hits(txt(x),['public','request','available','restricted','accession','repository','summary statistics'])} for x in a.findall('.//sec') if re.search(r'data availability|data sharing|availability of data',txt(x.find('title')),re.I)])
+                      except HTTPError as e:
+                          p.update(fulltext='HOLD_HTTP',http_status=e.code)
+                          if e.code in (401,403,429):break
+                      except Exception as e:p.update(fulltext='HOLD_XML',reason=type(e).__name__+': '+str(e)[:160])
+              assert sum(x['status']=='REGISTRY_ID_VERIFIED' for x in out['rows'])==13 and len(out['priority_sources'])==3
+              out['status']='FIXED_13_REGISTRY_AND_PRIORITY_SOURCE_INVENTORY_COMPLETE'
+          except Exception as e:out['reason']=type(e).__name__+': '+str(e)[:200]
+          out['limits']=['Fixed 13 citations only; not asserted to equal all review studies. Candidate phenotypes and target-token checks do not establish clinical LAS replication, accessible genome-wide summary statistics or cohort nonoverlap. No controlled data, supplementary downloads, external requests, access bypass, new association tests or change to fixed192/158.']
+          Path('evidence/audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: is-icad-cited-study-metadata
+          path: evidence/
+          if-no-files-found: error
