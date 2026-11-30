@@ -1,0 +1,136 @@
+name: Oral GSE234933 all eleven primary matrix audit
+on:
+  push:
+    branches: [research/oral-gse234933-metadata-20261130]
+    paths: [.github/workflows/oral-gse234933-cohort-matrix.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  archive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Pin annotation and scan official archive without extracting arbitrary paths
+        shell: bash
+        run: |
+          python - <<'PY'
+          import collections,csv,gzip,hashlib,io,json,pathlib,re,tarfile,urllib.request
+          out=pathlib.Path("oral-archive-audit");out.mkdir()
+          tmp=pathlib.Path("oral-archive-local");tmp.mkdir()
+          root="https://ftp.ncbi.nlm.nih.gov/geo/series/GSE234nnn/GSE234933/suppl/"
+          r={"technical_status":"HOLD","scientific_status":"HOLD_DONOR_DISJOINTNESS_AND_EXTERNAL_TRANSFER","limits":"Series-level public count archive, not FASTQ. Exact sample token only, no guessed patient suffix mapping. All eleven fixed primary annotation samples, no expression-based selection. Only aggregate results uploaded."}
+          def annotation(kind,digest,cap):
+              with urllib.request.urlopen(root+"GSE234933_MGH_HNSCC_"+kind+"_annotation.txt.gz",timeout=90) as f:b=f.read(cap+1)
+              assert len(b)<=cap and hashlib.sha256(b).hexdigest()==digest,"annotation digest"
+              with gzip.GzipFile(fileobj=io.BytesIO(b)) as g: raw=g.read(100_000_001)
+              assert len(raw)<=100_000_000
+              return list(csv.DictReader(io.StringIO(raw.decode("utf-8-sig")),delimiter="\t"))
+          def token(name):
+              m=re.fullmatch(r"(?:GSE234933_)?(.+)_gex_raw_counts\.rds",pathlib.PurePosixPath(name).name)
+              return m.group(1) if m else None
+          assert token("data/HN1_gex_raw_counts.rds")=="HN1"
+          assert token("HN1_totalseq_raw_counts.rds") is None
+          try:
+              sr=annotation("sample","53e3c6daa8092c875a166a54b374019bbbfd3cf382f3b12c1cbfa183e99c964a",128*1024)
+              cr=annotation("cell","b292d020d1388973785427ad50ed7cea7a77c0843b0753c4f2639788b3e307f9",8*1024*1024)
+              assert len(sr)==52 and len(cr)==187399
+              allkeys={x["Sample"] for x in sr}
+              elig={x["Sample"] for x in sr if x["Original anatomic site"]=="Oral cavity" and x["HPV-Status"]=="Negative" and x["Anatomic location of scRNA-seq specimen"]=="Primary"}
+              assert len(elig)==11
+              selected=sorted(elig)
+              url=root+"GSE234933_MGH_HNSCC_gex_raw_counts.tar.gz"
+              r["archive_url"]=url
+              cap=1400*1024*1024;h=hashlib.sha256();n=0
+              local=tmp/"gex.tar.gz"
+              with urllib.request.urlopen(url,timeout=120) as f,local.open("wb") as o:
+                  assert f.status==200
+                  if f.headers.get("Content-Length"):assert int(f.headers["Content-Length"])<=cap,"archive size cap"
+                  while True:
+                      b=f.read(2*1024*1024)
+                      if not b:break
+                      n+=len(b);assert n<=cap,"archive size cap"
+                      h.update(b);o.write(b)
+              r.update(archive_bytes=n,archive_sha256=h.hexdigest())
+              assert n==1090860145 and h.hexdigest()=="07350517bef9b5d7e1606f78abf072329630cfc1cb49e1a3c73442abf467bcf6","archive identity"
+              counts=collections.Counter();total=0;expanded=0;regular=0;manifest=[]
+              with tarfile.open(local,"r|gz") as tar:
+                  for member in tar:
+                      total+=1;assert total<=300,"member cap"
+                      if not member.isfile():continue
+                      regular+=1;expanded+=member.size
+                      assert expanded<=4*1024**3,"expanded cap"
+                      k=token(member.name)
+                      if k is None:continue
+                      counts[k]+=1
+                      if k not in elig:continue
+                      assert counts[k]==1 and 0<member.size<=300*1024**2,"member size/duplicate"
+                      idx=selected.index(k)+1
+                      f=tar.extractfile(member);hh=hashlib.sha256();written=0
+                      with (tmp/f"{idx:02d}.rds").open("wb") as o:
+                          while True:
+                              b=f.read(1024*1024)
+                              if not b:break
+                              written+=len(b);assert written<=member.size
+                              hh.update(b);o.write(b)
+                      assert written==member.size
+                      if idx==1:assert hh.hexdigest()=="cd237cb588a11d8a4f27a99ec98c1821ed0f3745808105830faef1049d81eed8","first matrix drift"
+                      keys=[x["sample_barcode"] for x in cr if x["sample"]==k]
+                      assert keys and len(keys)==len(set(keys))
+                      (tmp/f"{idx:02d}.keys").write_text("\n".join(keys)+"\n")
+                      manifest.append({"index":idx,"bytes":written,"sha256":hh.hexdigest(),"annotated_cells":len(keys)})
+              assert len(counts)==52 and set(counts)==allkeys and all(v==1 for v in counts.values()),"archive member bijection"
+              assert len(manifest)==11 and sum(x["annotated_cells"] for x in manifest)==45638,"eligible annotation coverage"
+              r.update(tar_members=total,regular_members=regular,gex_members=sum(counts.values()),eligible_exact_sample_matches=11,manifest=sorted(manifest,key=lambda x:x["index"]))
+              r["technical_status"]="TECHNICAL_PASS_PINNED_COHORT_EXTRACTION"
+          except Exception as e:
+              r["error_type"]=type(e).__name__
+              r["error"]=str(e)[:160] if isinstance(e,AssertionError) else "source/archive processing failure"
+          (out/"archive.json").write_text(json.dumps(r,indent=2)+"\n");print(json.dumps(r,indent=2))
+          if not r["technical_status"].startswith("TECHNICAL_PASS"):raise SystemExit(1)
+          PY
+      - name: Inspect eleven sparse RDS and exact cell key coverage
+        shell: bash
+        run: |
+          if ! command -v Rscript >/dev/null || ! Rscript -e 'quit(status=if(requireNamespace("Matrix",quietly=TRUE)) 0 else 1)'; then
+            sudo apt-get update && sudo apt-get install -y r-base r-cran-matrix || exit 1
+          fi
+          ulimit -v 6000000
+          Rscript - <<'RS'
+          suppressPackageStartupMessages(library(Matrix))
+          reference <- NULL
+          results <- list()
+          for (i in seq_len(11)) {
+            path <- sprintf("oral-archive-local/%02d.rds",i)
+            x <- readRDS(path)
+            stopifnot(inherits(x,"sparseMatrix"),length(dim(x))==2)
+            stopifnot(!is.null(rownames(x)),!is.null(colnames(x)),!anyDuplicated(rownames(x)),!anyDuplicated(colnames(x)),all(nzchar(rownames(x))),all(nzchar(colnames(x))))
+            stopifnot("x" %in% slotNames(x))
+            v <- slot(x,"x")
+            stopifnot(all(is.finite(v)),all(v>=0),all(v==floor(v)))
+            keys <- readLines(sprintf("oral-archive-local/%02d.keys",i))
+            stopifnot(length(keys)>0,!anyDuplicated(keys))
+            idx <- match(keys,colnames(x))
+            stopifnot(!anyNA(idx),!anyDuplicated(idx))
+            if (is.null(reference)) reference <- rownames(x)
+            aligned <- identical(rownames(x),reference)
+            same_set <- setequal(rownames(x),reference)
+            positive <- sum(Matrix::colSums(x[,idx,drop=FALSE])>0)
+            results[[i]] <- data.frame(index=i,features=nrow(x),raw_barcode_columns=ncol(x),stored_values=length(v),annotated_cells=length(keys),exact_matches=sum(!is.na(idx)),positive_annotated_cells=positive,identical_feature_order=aligned,same_feature_set=same_set)
+            print(results[[i]],row.names=FALSE)
+            write.table(do.call(rbind,results),"oral-archive-audit/matrix.tsv",sep="\t",row.names=FALSE,quote=FALSE)
+            rm(x,v);gc()
+          }
+          z <- do.call(rbind,results)
+          stopifnot(nrow(z)==11,sum(z$exact_matches)==45638,all(z$positive_annotated_cells==z$annotated_cells),all(z$same_feature_set))
+          cat("TECHNICAL_PASS_ALL_11_ANNOTATED_MATRICES\n")
+          cat("SCIENTIFIC_HOLD_DONOR_DISJOINTNESS_AND_EXTERNAL_TRANSFER\n")
+          RS
+      - name: Preserve aggregate results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: oral-gse234933-cohort-matrix-audit
+          path: oral-archive-audit/
+          if-no-files-found: error
+          retention-days: 30
