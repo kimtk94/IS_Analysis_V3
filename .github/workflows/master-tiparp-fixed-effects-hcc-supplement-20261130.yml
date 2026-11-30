@@ -1,0 +1,207 @@
+name: MASTER TIPARP fixed effects and HCC supplement recovery
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/master-tiparp-fixed-effects-hcc-supplement-20261130.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  ocular:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import hashlib,json,os,pathlib,re,time,urllib.parse,urllib.request,urllib.error
+          out=pathlib.Path('evidence');out.mkdir(exist_ok=True)
+          r={'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,host,cap):
+              rec={'url':url,'attempts':[]};r['sources'][label]=rec
+              for i in range(2):
+                  try:
+                      req=urllib.request.Request(url,headers={'User-Agent':'master-public-evidence/1.0','Accept-Encoding':'identity','Accept':'application/json' if 'api' in url else '*/*'})
+                      with urllib.request.urlopen(req,timeout=60) as f:
+                          if urllib.parse.urlsplit(f.geturl()).hostname!=host:raise ValueError('redirect host')
+                          b=f.read(cap+1)
+                      if not b or len(b)>cap:raise ValueError('source size cap')
+                      rec.update(bytes=len(b),sha256=hashlib.sha256(b).hexdigest());rec['attempts'].append(200);return b
+                  except urllib.error.HTTPError as e:
+                      rec['attempts'].append(e.code)
+                      if e.code not in (429,500,502,503,504) or i==1:raise
+                      time.sleep(5)
+          r['task_id']='OCU-DESIGN-67'
+          try:
+              import csv,gzip,io,collections,math,zipfile,subprocess,statistics
+              r.update(task_id='OCU-DESIGN-67',prior_run=46365557751)
+              url='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE218nnn/GSE218153/suppl/GSE218153_FPKM_allsamples.txt.gz'
+              b=get(url,'fpkm','ftp.ncbi.nlm.nih.gov',30000000)
+              with gzip.GzipFile(fileobj=io.BytesIO(b)) as f:raw=f.read(100000001)
+              if len(raw)>100000000:raise ValueError('expanded file cap')
+              rows=csv.reader(io.StringIO(raw.decode('utf-8-sig')),delimiter='\t')
+              head=next(rows);r['header']=head
+              r['row_count']=0;r['row_widths']=collections.Counter()
+              r['first_row_fields']=[]
+              for row in rows:
+                  if not row:continue
+                  r['row_count']+=1;r['row_widths'][str(len(row))]+=1
+                  if r['row_count']==1:r['first_row_fields']=[v[:100] for v in row[:12]]
+              if r['row_count']<1 or set(r['row_widths'])!={str(len(head))}:raise ValueError('expression table shape')
+              # Freeze both public sources. Group labels are justified by exact deposited genotype/treatment fields;
+              # do not claim that numbered samples have proven individual GSM identity or pairing.
+              if hashlib.sha256(b).hexdigest()!='ccb1152a40e340257f1b033b0a5c8ae4077b564792048bdde61e792c2e7f22db':raise ValueError('FPKM digest')
+              meta=get('https://ftp.ncbi.nlm.nih.gov/geo/series/GSE218nnn/GSE218153/matrix/GSE218153_series_matrix.txt.gz','series_matrix','ftp.ncbi.nlm.nih.gov',1000000)
+              if hashlib.sha256(meta).hexdigest()!='8b4e4576fceb28d3dbbbee8e92bc6d16e6f7949ef33102f74ca78cea5b8dd0aa':raise ValueError('GEO digest')
+              h=collections.defaultdict(list)
+              for line in gzip.decompress(meta).decode('utf-8-sig').splitlines():
+                  if line.startswith('!'):
+                      rr=next(csv.reader([line],delimiter='\t'));h[rr[0]].append(rr[1:])
+              if h['!Series_geo_accession']!=[['GSE218153']]:raise ValueError('GEO accession')
+              gsm=h['!Sample_geo_accession'][0];titles=h['!Sample_title'][0]
+              if len(gsm)!=6 or len(set(gsm))!=6 or len(titles)!=6:raise ValueError('six unique samples')
+              gen=[v for v in h['!Sample_characteristics_ch1'] if len(v)==6 and all(x.startswith('genotype: ') for x in v)]
+              tr=[v for v in h['!Sample_characteristics_ch1'] if len(v)==6 and all(x.startswith('treatment: ') for x in v)]
+              if len(gen)!=1 or len(tr)!=1:raise ValueError('explicit design fields')
+              groups=collections.Counter()
+              for t,g,a in zip(titles,gen[0],tr[0]):
+                  if re.fullmatch(r'HTM cells, LV-GFP, rep [123]',t) and g=='genotype: NC' and a=='treatment: lentivirus-GFP':groups['GFP']+=1
+                  elif re.fullmatch(r'HTM cells, LV-TIPARP, rep [123]',t) and g=='genotype: TIPARP upregulated' and a=='treatment: lentivirus-GFP-TIPARP':groups['TIPARP']+=1
+                  else:raise ValueError('unmatched metadata group')
+              if groups!={'GFP':3,'TIPARP':3} or len(set(titles))!=6:raise ValueError('group counts')
+              if head!=['gene_id','NC1','NC2','NC3','TIPARP1','TIPARP2','TIPARP3'] or r['row_count']!=16832:raise ValueError('pinned table schema')
+              columns={i:('GFP' if v.startswith('NC') else 'TIPARP',int(v[-1])) for i,v in enumerate(head) if re.fullmatch(r'(?:NC|TIPARP)[123]',v)}
+              r['group_mapping']='Explicit NC genotype vs TIPARP upregulated and corresponding LV treatments; group-level only, no asserted GSM identity'
+              r['group_counts']=dict(groups)
+              r['technical_status']='TECHNICAL_PASS_FPKM_GROUP_MAPPING'
+              r['gate']='HOLD_EXPLICIT_PANEL_EFFECTS'
+              if len(columns)==6 and len(set(columns.values()))==6:
+                  sym=[0]
+                  if len(sym)==1:
+                      p=pathlib.Path('frozen.zip')
+                      subprocess.run(['curl','-fLsS','--max-time','90','--max-filesize','4000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/14912728421/zip','-o',str(p)],check=True)
+                      bb=p.read_bytes()
+                      if hashlib.sha256(bb).hexdigest()!='5ad39d6fb293130492e66c713ff7d155d03d752f31cac84c98f78c42671bd606':raise ValueError('frozen panel digest')
+                      r['sources']['panel']={'id':14912728421,'sha256':hashlib.sha256(bb).hexdigest()}
+                      with zipfile.ZipFile(io.BytesIO(bb)) as z:
+                          hits=[x for x in z.infolist() if pathlib.PurePosixPath(x.filename).name=='strong_241.tsv' and x.file_size<4000000]
+                          if len(hits)!=1:raise ValueError('frozen member')
+                          panel={x['donor_symbol']:float(x['donor_log2fc']) for x in csv.DictReader(io.StringIO(z.read(hits[0]).decode()),delimiter='\t')}
+                      if len(panel)!=241:raise ValueError('panel size')
+                      p2=pathlib.Path('ecm.zip')
+                      subprocess.run(['curl','-fLsS','--max-time','90','--max-filesize','4000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/15328020993/zip','-o',str(p2)],check=True)
+                      bb=p2.read_bytes()
+                      if hashlib.sha256(bb).hexdigest()!='57339193348babe4f55286b8f7d6e8585089548cab9f191778bae853d5f6b2d6':raise ValueError('ECM digest')
+                      r['sources']['ecm']={'id':15328020993,'sha256':hashlib.sha256(bb).hexdigest()}
+                      with zipfile.ZipFile(io.BytesIO(bb)) as z:
+                          hits=[x for x in z.infolist() if pathlib.PurePosixPath(x.filename).name=='result.json' and x.file_size<4000000]
+                          if len(hits)!=1:raise ValueError('ECM member')
+                          e=json.loads(z.read(hits[0]))
+                      ecm=set(e['ecm_panel']['both_aligned_symbols'])|set(e['ecm_panel']['both_opposite_symbols'])
+                      if len(ecm)!=16 or not ecm<=set(panel):raise ValueError('ECM panel contract')
+                      vals=collections.defaultdict(list)
+                      rr=csv.reader(io.StringIO(raw.decode('utf-8-sig')),delimiter='\t');next(rr)
+                      for row in rr:
+                          if not row:continue
+                          g=row[sym[0]]
+                          if g not in panel and g!='TIPARP':continue
+                          try:v={columns[i]:float(row[i]) for i in columns}
+                          except ValueError:continue
+                          if any(not math.isfinite(x) or x<0 for x in v.values()):continue
+                          vals[g].append(v)
+                      r['duplicate_panel_symbols']=sum(len(vals[g])>1 for g in panel)
+                      effects={}
+                      for g,vs in vals.items():
+                          if len(vs)!=1:continue
+                          v=vs[0]
+                          effects[g]=statistics.mean(math.log2(v['TIPARP',i]+1) for i in range(1,4))-statistics.mean(math.log2(v['GFP',i]+1) for i in range(1,4))
+                      r['panel_effects']={g:effects[g] for g in sorted(panel) if g in effects}
+                      r['tiparp_log2_fpkm_plus1_difference']=effects.get('TIPARP')
+                      r['strata']={k:{'mapped':sum(g in effects for g in genes),'aligned':sum(g in effects and effects[g]*panel[g]>0 for g in genes),'opposite':sum(g in effects and effects[g]*panel[g]<0 for g in genes)} for k,genes in [('all241',set(panel)),('ECM16',ecm),('other225',set(panel)-ecm)]}
+                      if 'TIPARP' not in effects or not r['panel_effects']:raise ValueError('missing target or panel effects')
+                      r['technical_status']='TECHNICAL_PASS_FIXED_PANEL_DESCRIPTIVE_EFFECTS'
+                      r['gate']='HOLD_REPLICATE_INDEPENDENCE_AND_DEX_MECHANISM'
+              r['limits']='Group-level mapping only; individual GSM identity or pairing not asserted. FPKM log2(x+1) descriptive differences, not count-model DE or DEX replication. No donor independence inferred.'
+          except Exception as e:
+              r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,http_status=getattr(e,'code',None),reason=str(e)[:160] if isinstance(e,ValueError) else 'source failure')
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-tiparp-fixed-effects
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
+  hcc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import hashlib,json,os,pathlib,re,time,urllib.request,urllib.parse,urllib.error,xml.etree.ElementTree as ET
+          out=pathlib.Path('evidence');out.mkdir(exist_ok=True)
+          r={'task_id':'HCC-NOVELTY-05-R1','prior_run':46365557751,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','attempts':[]}
+          try:
+              url='https://www.ebi.ac.uk/europepmc/webservices/rest/PMC13705115/fullTextXML'
+              for i in range(3):
+                  try:
+                      req=urllib.request.Request(url,headers={'User-Agent':'master-public-evidence/1.0','Accept-Encoding':'identity'})
+                      with urllib.request.urlopen(req,timeout=75) as f:
+                          if urllib.parse.urlsplit(f.geturl()).hostname!='www.ebi.ac.uk':raise ValueError('redirect host')
+                          b=f.read(20000001)
+                      if len(b)>20000000 or not b:raise ValueError('source cap')
+                      r['attempts'].append(200);break
+                  except urllib.error.HTTPError as e:
+                      r['attempts'].append(e.code)
+                      if e.code not in (429,500,502,503,504) or i==2:raise
+                      time.sleep(5*(i+1))
+                  except (TimeoutError,urllib.error.URLError) as e:
+                      r['attempts'].append(type(e).__name__)
+                      if i==2:raise
+                      time.sleep(5*(i+1))
+              sha=hashlib.sha256(b).hexdigest()
+              r['source']={'url':url,'bytes':len(b),'sha256':sha}
+              if sha!='3a79d5e357608e5215713457764f34cffc88208dfe02ee0ea7d25550869c7d38':raise ValueError('prior XML digest drift')
+              root=ET.fromstring(b)
+              for x in root.iter():x.tag=x.tag.rsplit('}',1)[-1]
+              if not any('PXD081942' in ''.join(x.itertext()) for x in root.findall('.//p')):raise ValueError('accession linkage')
+              r['supplementary_links']=[]
+              for x in root.iter():
+                  if x.tag not in ('supplementary-material','media','ext-link'):continue
+                  for k,v in x.attrib.items():
+                      if k.rsplit('}',1)[-1]!='href':continue
+                      if x.tag=='ext-link' and not re.search(r'\.xlsx|\.xls|\.csv|\.tsv|supplement|figshare|zenodo',v,re.I):continue
+                      r['supplementary_links'].append({'tag':x.tag,'href':v[:500],'caption':' '.join(' '.join(x.itertext()).split())[:300]})
+              r['supplementary_links']=r['supplementary_links'][:100]
+              r['method_evidence']=[]
+              for sec in root.findall('.//body//sec'):
+                  title=' '.join(sec.findtext('title','').split())
+                  if not re.search(r'method|sample|patient|clinical|tissue|quantif|proteom',title,re.I):continue
+                  for p in sec.findall('./p'):
+                      t=' '.join(' '.join(p.itertext()).split())
+                      if re.search(r'patient|paired|adjacent|normal|tumor|tumour|phosphosite|protein abundance|phosphopeptide',t,re.I):
+                          r['method_evidence'].append({'section':title,'sha256':hashlib.sha256(t.encode()).hexdigest(),'excerpt':t[:450]})
+              r['method_evidence']=r['method_evidence'][:30]
+              r['technical_status']='TECHNICAL_PASS_PINNED_ARTICLE_SUPPLEMENT_INVENTORY'
+              r['gate']='HOLD_ACTUAL_QUANTIFICATION_AND_PATIENT_PAIR_MAPPING'
+          except Exception as e:
+              r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,http_status=getattr(e,'code',None),reason=str(e)[:160] if isinstance(e,ValueError) else 'source failure')
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-hcc-pinned-supplements
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
