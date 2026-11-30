@@ -1,0 +1,82 @@
+name: MASTER HCC iProX deposit recovery
+on:
+  pull_request:
+    paths: ['.github/workflows/master-hcc-iprox-deposit-recovery-20261130.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  hcc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import os,json,hashlib,io,zipfile,subprocess,pathlib,urllib.request,urllib.error,urllib.parse,re,collections,xml.etree.ElementTree as ET
+          p=pathlib.Path('evidence');p.mkdir()
+          r={'task_id':'HCC-NOVELTY-20-R1','prior_run':46383782889,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def req(ok,msg):
+              if not ok: raise ValueError(msg)
+          def get(url,key,cap=12000000):
+              r['sources'][key]={'url':url}
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'MASTER-public-research/1.0','Accept':'application/json, application/xml, */*'}),timeout=45) as f:
+                  b=f.read(cap+1);r['sources'][key]['http_status']=f.status
+              req(0<len(b)<=cap,'source cap')
+              r['sources'][key].update(bytes=len(b),sha256=hashlib.sha256(b).hexdigest())
+              return b
+          def leaves(obj):
+              if isinstance(obj,dict):
+                  for k,v in obj.items():
+                      if isinstance(v,str):yield k,v
+                      else:yield from leaves(v)
+              elif isinstance(obj,list):
+                  for x in obj:yield from leaves(x)
+          try:
+              subprocess.run(['curl','-fLsS','--max-time','90','--max-filesize','1000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/15359947092/zip','-o','prior.zip'],check=True)
+              b=pathlib.Path('prior.zip').read_bytes()
+              req(hashlib.sha256(b).hexdigest()=='cdb6b4f1ce36ef4c4c9f0ec95d4d720ad1965b8cb62f2ef3ad49d8fd0ea8d36f','prior digest')
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  h=[x for x in z.infolist() if pathlib.Path(x.filename).name=='result.json'];req(len(h)==1,'prior member');old=json.loads(z.read(h[0]))
+              req(old['task_id']=='HCC-NOVELTY-20' and '404' in old['reason'],'prior failure contract')
+              b=get(old['sources']['article']['url'],'article')
+              req(hashlib.sha256(b).hexdigest()==old['sources']['article']['sha256'],'article source drift')
+              root=ET.fromstring(b)
+              for x in root.iter():x.tag=x.tag.rsplit('}',1)[-1]
+              context=[' '.join(' '.join(x.itertext()).split()) for x in root.findall('.//body//p')+root.findall('.//back//p')]
+              req(any(re.search(r'\biProX\b',x,re.I) and 'PXD058966' in x for x in context),'explicit iProX deposition absent')
+              r['deposit_partner']='iProX'
+              q=json.loads(get('https://www.iprox.cn/proxi/datasets/PXD058966','iprox_proxi'))
+              req(isinstance(q,dict),'PROXI response schema')
+              kv=list(leaves(q))
+              req(any(v=='PXD058966' and k.lower() in ('accession','value','identifier','id','pxd','pxid','datasetaccession') for k,v in kv),'exact structured accession missing')
+              r['project_keys']=sorted(q.keys())
+              r['publication_doi_present']=any('10.1186/s12943-024-02199-1' in v.lower() for _,v in kv)
+              candidates=set();urls=set()
+              for k,v in kv:
+                  if k.lower() in ('name','filename','file_name','filepath','fileurl','url','value','location','downloadlink','downloadurl','download_url'):
+                      name=urllib.parse.unquote(urllib.parse.urlsplit(v).path).split('/')[-1]
+                      ext=pathlib.PurePosixPath(name).suffix.lower()
+                      if ext in ('.raw','.mzml','.wiff','.d','.xlsx','.xls','.tsv','.csv','.txt','.zip','.gz','.mgf','.pdf','.xml','.pep','.msf'):
+                          candidates.add(name)
+                          if v.startswith(('https://','ftp://','http://')):urls.add(name)
+              r['inventory']={'unique_file_like_names':len(candidates),'names_with_url':len(urls),'extensions':dict(collections.Counter(pathlib.PurePosixPath(x).suffix.lower() for x in candidates)),'quant_candidate_count':sum(bool(re.search(r'quant|protein|phospho|report|matrix|abundance|intensity',x,re.I)) and pathlib.PurePosixPath(x).suffix.lower() in ('.xlsx','.xls','.tsv','.csv','.txt','.zip','.gz') for x in candidates)}
+              r['technical_status']='TECHNICAL_PASS_IPROX_PROJECT' if candidates else 'TECHNICAL_PASS_IPROX_IDENTITY_ONLY'
+              r['gate']='HOLD_COMPLETE_FILE_INVENTORY_MATRIX_SCHEMA_PAIRING_INDEPENDENCE'
+              r['limits']='PROXI public metadata only; file-like entries are not an exhaustive inventory or proof of usable matrix. No patient rows, raw files, inferred pairing or replication.'
+          except Exception as e:
+              r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',reason=str(e)[:180],error_type=type(e).__name__,http_status=getattr(e,'code',None))
+          (p/'result.json').write_text(json.dumps(r,indent=2));print(json.dumps(r,indent=2))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-hcc-iprox-deposit-recovery
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
