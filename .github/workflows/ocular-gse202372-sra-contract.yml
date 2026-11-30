@@ -1,0 +1,85 @@
+name: Ocular GSE202372 raw RNA-seq source contract
+on:
+  pull_request:
+    paths: ['.github/workflows/ocular-gse202372-sra-contract.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Reconcile GEO sample labels with ENA run manifest
+        run: |
+          python -u - <<'PY'
+          import csv,gzip,hashlib,io,json,pathlib,re,urllib.parse,urllib.request,collections
+          out=pathlib.Path("evidence");out.mkdir()
+          r={"accession":"GSE202372","bioproject":"PRJNA820984","technical_status":"HOLD","scientific_status":"HOLD_DONOR_LEVEL_EXPRESSION","sources":{}}
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          def get(name,url,cap):
+              with urllib.request.urlopen(url,timeout=60) as f:b=f.read(cap+1)
+              need(0<len(b)<=cap,"size cap "+name)
+              r["sources"][name]={"url":url,"bytes":len(b),"sha256":hashlib.sha256(b).hexdigest()}
+              return b
+          try:
+              base="https://ftp.ncbi.nlm.nih.gov/geo/series/GSE202nnn/GSE202372/"
+              raw=get("soft",base+"soft/GSE202372_family.soft.gz",5_000_000)
+              with gzip.GzipFile(fileobj=io.BytesIO(raw)) as f:b=f.read(20_000_001)
+              need(len(b)<=20_000_000,"SOFT decompression cap")
+              s=b.decode("utf-8-sig");need("!Series_geo_accession = GSE202372" in s,"series identity")
+              samples={}
+              for block in re.split(r"(?m)^\^SAMPLE = ",s)[1:]:
+                  gsm=block.splitlines()[0].strip()
+                  title=re.findall(r"(?m)^!Sample_title = (.*)$",block)
+                  rel=re.findall(r"(?m)^!Sample_relation = (.*)$",block)
+                  chars=re.findall(r"(?m)^!Sample_characteristics_ch1 = (.*)$",block)
+                  need(len(title)==1 and gsm not in samples,"sample identity")
+                  exp=sorted(set(re.findall(r"\b(?:SRX|ERX|DRX)[0-9]+\b"," ".join(rel))))
+                  bios=sorted(set(re.findall(r"\bSAM[NED][A-Z]?[0-9]+\b"," ".join(rel))))
+                  samples[gsm]={"title":title[0],"experiment":exp,"biosample":bios,"characteristics":chars}
+              expected={f"GSM{6112147+i}":("CK_Control" if i%2==0 else "TK_Treated")+";"+chr(65+i//2) for i in range(10)}
+              need({k:v["title"] for k,v in samples.items()}==expected,"fixed ten GEO labels")
+              r["geo_samples"]=samples
+              fields="run_accession,experiment_accession,sample_accession,secondary_sample_accession,study_accession,secondary_study_accession,library_strategy,library_layout,instrument_platform,read_count,base_count,fastq_ftp,fastq_md5,fastq_bytes"
+              url="https://www.ebi.ac.uk/ena/portal/api/filereport?"+urllib.parse.urlencode({"accession":"PRJNA820984","result":"read_run","fields":fields,"format":"tsv","limit":100})
+              text=get("ena",url,2_000_000).decode()
+              reader=csv.DictReader(io.StringIO(text),delimiter="\t");rows=list(reader)
+              need(set(fields.split(","))<=set(reader.fieldnames or []),"manifest schema")
+              need(0<len(rows)<100 and len({x["run_accession"] for x in rows})==len(rows),"run cardinality")
+              r["manifest_rows"]=len(rows)
+              by=collections.defaultdict(list)
+              for x in rows:by[x["experiment_accession"]].append(x)
+              need(all(len(v["experiment"])==1 for v in samples.values()),"single GEO experiment reference")
+              need(len({v["experiment"][0] for v in samples.values()})==10 and set(by)=={v["experiment"][0] for v in samples.values()},"exact experiment join")
+              r["joined_runs"]=[]
+              total=0
+              for gsm,v in samples.items():
+                  for x in by[v["experiment"][0]]:
+                      ftp=x["fastq_ftp"].split(";");md5=x["fastq_md5"].split(";");size=x["fastq_bytes"].split(";")
+                      need(x["library_strategy"]=="RNA-Seq" and x["library_layout"] in ("SINGLE","PAIRED"),"library contract")
+                      need(len(ftp)==len(md5)==len(size)>0 and all(re.fullmatch(r"[0-9a-f]{32}",z) for z in md5) and all(z.isdigit() and int(z)>0 for z in size),"declared FASTQ manifest contract")
+                      need(all(z.startswith("ftp.sra.ebi.ac.uk/") for z in ftp),"official ENA host")
+                      need(int(x["base_count"])>0 and int(x["read_count"])>0,"positive counts")
+                      n=sum(map(int,size));total+=n
+                      r["joined_runs"].append({"gsm":gsm,"title":v["title"],"run":x["run_accession"],"experiment":x["experiment_accession"],"biosample":x["sample_accession"],"layout":x["library_layout"],"platform":x["instrument_platform"],"files":len(ftp),"bytes":n,"reads":int(x["read_count"]),"bases":int(x["base_count"])})
+              r["declared_total_fastq_bytes"]=total
+              r["matched_label_pairs"]=5
+              r["technical_status"]="TECHNICAL_PASS_GEO_ENA_MANIFEST_JOIN"
+              r["limits"]="Manifest declaration only, no FASTQ transfer or actual MD5 validation, no new count matrix, no certified unique donors or independence, no DEG or causal claim. Five label pairs not automatically five independent donors."
+          except Exception as e:r["error"]=str(e)
+          finally:
+              (out/"summary.json").write_text(json.dumps(r,indent=2)+"\n")
+              print(json.dumps(r,indent=2))
+          if not r["technical_status"].startswith("TECHNICAL_PASS"):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ocular-gse202372-sra-contract
+          path: evidence/
+          if-no-files-found: error
