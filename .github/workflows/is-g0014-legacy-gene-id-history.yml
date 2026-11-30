@@ -1,0 +1,75 @@
+name: IS G0014 legacy gene ID history
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-g0014-legacy-gene-id-history.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-g0014-legacy-gene-id-history-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: a1e73db8beda7c34e7311d58559c5d9ce304c678
+          persist-credentials: false
+      - name: Resolve frozen legacy IDs with official Ensembl archive and lookup endpoints
+        run: |
+          python3 - <<'PY'
+          import hashlib,json,re,time
+          from pathlib import Path
+          from urllib.request import Request,urlopen
+          from urllib.error import HTTPError
+          from urllib.parse import urlsplit
+          p=Path('docs/is/evidence/IS_G0014_GENE_SCOPE_RECONCILIATION_20261128.json')
+          raw=p.read_bytes();scope=json.loads(raw)
+          assert (scope['legacy_gene_count'],scope['newer_gene_count'],scope['union_count'])==(9,15,18)
+          ids=scope['legacy_only']
+          assert set(ids)=={'ENSG00000108100','ENSG00000264780','ENSG00000271335'}
+          assert scope['legacy_symbols']['ENSG00000271335']=='RP11-324I22.4'
+          assert scope['newer_genes']['ENSG00000284265']['symbol']=='MIR4683'
+          ids=sorted(ids)+['ENSG00000284265']
+          blocked=False
+          def request(path):
+              global blocked
+              if blocked:return {'status':'NOT_RUN_ACCESS_DENIED'},None
+              assert re.fullmatch(r'/((archive|lookup)/id/ENSG[0-9]{11}|info/data)',path)
+              time.sleep(1.2)
+              u='https://rest.ensembl.org'+path
+              try:
+                  with urlopen(Request(u,headers={'Accept':'application/json','Content-Type':'application/json','User-Agent':'IS-public-gene-id-audit/1.0'}),timeout=15) as r:
+                      assert r.status==200 and urlsplit(r.geturl()).hostname=='rest.ensembl.org'
+                      b=r.read(1000001)
+                  assert 0<len(b)<=1000000
+                  d=json.loads(b);assert isinstance(d,dict)
+                  return {'status':'HTTP_200_JSON','sha256':hashlib.sha256(b).hexdigest()},d
+              except HTTPError as e:
+                  if e.code in (401,403,429):blocked=True
+                  return {'status':'HTTP_ERROR','http_status':e.code},None
+              except Exception as e:return {'status':'HOLD_SOURCE_OR_SCHEMA','error_type':type(e).__name__},None
+          meta,d=request('/info/data')
+          if d is not None:meta['releases']=d.get('releases')
+          rows=[]
+          for gid in ids:
+              a,d=request('/archive/id/'+gid)
+              if d is not None:
+                  a.update({k:d[k] for k in ('id','release','version','latest','assembly','is_current','type','possible_replacement') if k in d})
+                  if d.get('id')!=gid:a['status']='HOLD_ID_MISMATCH'
+              l,d=request('/lookup/id/'+gid)
+              if d is not None:
+                  l.update({k:d[k] for k in ('id','version','display_name','biotype','assembly_name','seq_region_name','start','end','strand','object_type') if k in d})
+                  if d.get('id')!=gid:l['status']='HOLD_ID_MISMATCH'
+              rows.append({'gene_id':gid,'historical_symbol':scope['legacy_symbols'].get(gid),'newer_scope_symbol':scope['newer_genes'].get(gid,{}).get('symbol'),'archive':a,'lookup':l})
+          assert len(rows)==4 and len({x['gene_id'] for x in rows})==4
+          out={'status':'GENE_ID_HISTORY_INVENTORY','scientific_validation':False,'family':192,'evaluable':158,'legacy_gene_family':9,'additional_descriptive_cells':18,'scope_source_sha256':hashlib.sha256(raw).hexdigest(),'release_metadata':meta,'rows':rows,'limits':['Three fixed legacy-only IDs plus newer MIR4683 ID; this is an annotation audit, not a new candidate panel.','Missing or HTTP-error response is not evidence of retirement; suggested replacements and shared symbols do not establish biological identity or interchangeable QTL estimates.','Current lookup and archive metadata may describe different annotation releases; no automatic remapping, QTL reinterpretation, formal coloc or causal claim.']}
+          p=Path('evidence');p.mkdir()
+          (p/'audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-g0014-legacy-gene-id-history
+          path: evidence/
+          if-no-files-found: error
