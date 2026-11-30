@@ -1,0 +1,187 @@
+name: MASTER HCC JATS identity recovery and GOLGB1 cis window
+on:
+  pull_request:
+    paths: ['.github/workflows/master-hcc-jats-skin-cis-20261130.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  hcc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import json,hashlib,io,zipfile,subprocess,os,pathlib,urllib.request,urllib.error,re,xml.etree.ElementTree as ET,collections,time
+          p=pathlib.Path('evidence');p.mkdir()
+          r={'task_id':'HCC-NOVELTY-19-R1','prior_run':46382587912,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','results':[]}
+          targets={'PMC13333458':'10.3389/fgene.2026.1848528','PMC13272525':'10.1016/j.mcpro.2026.101584','PMC11681642':'10.1186/s12943-024-02199-1','PMC13400313':'10.1038/s42255-026-01543-7','PMC12989690':'10.2147/ijgm.s573963'}
+          known={'PDC000198','PDC000199','PXD025705','PXD025836','OEP000321','GSE121248'}
+          def req(v,m):
+              if not v:raise ValueError(m)
+          def get(url,cap):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'MASTER-public-research/1.0'}),timeout=45) as f:b=f.read(cap+1)
+              req(0<len(b)<=cap,'size cap');return b
+          def txt(x):return ' '.join(' '.join(x.itertext()).split())
+          try:
+              subprocess.run(['curl','-fLsS','--max-time','90','--max-filesize','4000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/15358269402/zip','-o','prior.zip'],check=True)
+              b=pathlib.Path('prior.zip').read_bytes();req(hashlib.sha256(b).hexdigest()=='afb4de070fa56e4a747e25d2513c0b9b8620b8226a83c9ac288caf9cd5a08e18','prior digest')
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  h=[x for x in z.infolist() if pathlib.Path(x.filename).name=='result.json'];req(len(h)==1,'member');j=json.loads(z.read(h[0]))
+              req(j['task_id']=='HCC-NOVELTY-18' and j['candidate_count']==48,'prior identity')
+              req(all(any(x.get('pmcid')==k and x.get('doi')==v for x in j['candidates']) for k,v in targets.items()),'fixed candidates')
+              for pmc,doi in targets.items():
+                  a={'pmcid':pmc,'doi':doi,'status':'HOLD'};r['results'].append(a)
+                  url='https://www.ebi.ac.uk/europepmc/webservices/rest/'+pmc+'/fullTextXML'
+                  a['url']=url
+                  try:
+                      b=get(url,12000000);a.update(bytes=len(b),sha256=hashlib.sha256(b).hexdigest())
+                      pins={'PMC13333458':'7aaf3352e5aad70d6153c9864197dbbbc887e455d26fdd5a6e8bde7ea50dfe28','PMC13272525':'3f75d94c77b6ed197a495fd8d9cbad2718fb78a59980cacfb60a3a64e4e4d28a','PMC11681642':'e6a24ce499271382429f12ab0b9bc697c9f6f18839b6f5c16aa6beddb3ff6ef7','PMC13400313':'bd20b7b21ebe35199413005f5971e3306ac937b608db04aa3c4a6e2e49951997','PMC12989690':'9cd14856ec9e565f2b972d7771d565d8feac44cecbaa141ef041a202a72aaba7'}
+                      req(a['sha256']==pins[pmc],'prior XML digest')
+                      root=ET.fromstring(b)
+                      for el in root.iter():el.tag=el.tag.rsplit('}',1)[-1]
+                      ids=collections.defaultdict(set)
+                      for el in root.findall('./front/article-meta/article-id'):
+                          ids[str(el.get('pub-id-type','')).lower()].add(txt(el))
+                      a['article_id_types']=sorted(ids)
+                      pmcs={v.upper().removeprefix('PMC') for k in ('pmc','pmcid') for v in ids[k]}
+                      dois={v.lower() for v in ids['doi']}
+                      a['pmcid_candidates']=sorted(pmcs);a['doi_exact']=dois=={doi.lower()}
+                      req(dois=={doi.lower()} and pmcs=={pmc.removeprefix('PMC')},'JATS identity with strict aliases')
+                      groups={'availability':[],'methods':[],'other_body':[]}
+                      for el in root.findall('.//body//p')+root.findall('.//back//p'):
+                          # classify by containing section separately below; body/back text only, not bibliography
+                          groups['other_body'].append(txt(el))
+                      for sec in root.findall('.//sec'):
+                          title=txt(sec.find('title')) if sec.find('title') is not None else ''
+                          if re.search(r'data availability|data access|availability of data',title,re.I):groups['availability'].append(txt(sec))
+                          if re.search(r'^methods?$|materials and methods|experimental procedures',title,re.I):groups['methods'].append(txt(sec))
+                      for el in root.findall('.//custom-meta'):
+                          t=txt(el)
+                          if re.search(r'data availability|availability of data',t,re.I):groups['availability'].append(t)
+                      pat=r'\b(?:PXD\d{6}|PDC\d{6}|IPX\d{9}|OEP\d{6}|GSE\d{4,}|HRA\d{6}|PRJNA\d{5,})\b'
+                      by={k:sorted(set(re.findall(pat,' '.join(v),re.I))) for k,v in groups.items()}
+                      a['accessions_by_section']={k:[x.upper() for x in v] for k,v in by.items()}
+                      allids=set(x.upper() for v in by.values() for x in v)
+                      a['known_overlap']=sorted(allids&known);a['unadjudicated_accessions']=sorted(allids-known)
+                      method=' '.join(groups['methods'])
+                      a['method_flags']={k:bool(re.search(v,method,re.I)) for k,v in {'paired':r'\bpaired\b','adjacent':r'\badjacent\b','proteomics':r'proteom|mass spectrom','reused':r'publicly available|previously published|downloaded|public dataset'}.items()}
+                      a['status']='TECHNICAL_PASS_ARTICLE_ACCESSION_INVENTORY'
+                  except Exception as exc:a.update(error_type=type(exc).__name__,http_status=getattr(exc,'code',None),reason=str(exc)[:140])
+              r['technical_status']='TECHNICAL_PASS_FIXED_ARTICLE_INVENTORY' if all(a['status'].startswith('TECHNICAL_PASS') for a in r['results']) else 'HOLD_PARTIAL_ARTICLE_INVENTORY'
+              r['gate']='HOLD_ACTUAL_MATRIX_AND_COHORT_INDEPENDENCE'
+              r['limits']='Fixed five post-discovery candidates. Body/back references excluded only structurally, section mentions not proven study-owned accession. No patient identity, no actual matrix access, no novelty or independent cohort certification.'
+          except Exception as exc:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',reason=str(exc)[:160])
+          (p/'result.json').write_text(json.dumps(r,indent=2));print(json.dumps(r,indent=2))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-hcc-jats-alias-readback
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
+
+  skin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 040eee7a16e3a1079e4ab5e2bcbd74ac3bea9bc7
+          path: indexed
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install PyYAML==6.0.2 scipy==1.15.3
+      - env:
+          PYTHONPATH: indexed/scripts:indexed/scripts/is
+        run: |
+          python -u - <<'PY'
+          import csv,json,math,os,pathlib,collections,urllib.request,hashlib
+          import fixed_subtype_indexed as idx
+          from scipy.stats import spearmanr
+          out=pathlib.Path('evidence');out.mkdir()
+          center=120866468;gene='ENSG00000173230';low=120663189;high=122749966
+          r={'task_id':'SKIN-QTL-80','run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','gene':gene,'window':['3',low,high],'window_definition':'gene body plus 1Mb each flank; TSS +/-1Mb subset reported','results':[]}
+          try:
+              u='https://rest.ensembl.org/lookup/id/'+gene+'?content-type=application/json'
+              with urllib.request.urlopen(urllib.request.Request(u,headers={'Accept':'application/json'}),timeout=60) as f:b=f.read(1000001)
+              if not 0<len(b)<=1000000:raise ValueError('annotation size')
+              j=json.loads(b)
+              if (j.get('id'),j.get('assembly_name'),str(j.get('seq_region_name')),j.get('start'),j.get('end'),j.get('strand')) not in [(gene,'GRCh38','3',121663189,121749966,1),(gene,'GRCh38','3',121663189,121749966,-1)]:raise ValueError('annotation contract')
+              tss=j['start'] if j['strand']==1 else j['end']
+              r['annotation']={'sha256':hashlib.sha256(b).hexdigest(),'strand':j['strand'],'tss':tss,'tss_window':[tss-1000000,tss+1000000]}
+          except Exception as e:
+              r.update(technical_status='HOLD_ANNOTATION',reason=str(e)[:140]);(out/'result.json').write_text(json.dumps(r,indent=2));print(json.dumps(r,indent=2));raise SystemExit(1)
+          base='https://ftp.ebi.ac.uk/pub/databases/spot/eQTL/'
+          sources={'GTEx_non_sun':base+'imported/GTEx_V8/ge/Skin_Not_Sun_Exposed_Suprapubic.tsv.gz','GTEx_sun':base+'imported/GTEx_V8/ge/Skin_Sun_Exposed_Lower_leg.tsv.gz','TwinsUK':base+'sumstats/QTS000029/QTD000544/QTD000544.all.tsv.gz'}
+          for name,url in sources.items():
+              a={'source':name,'url':url,'status':'HOLD'};r['results'].append(a)
+              try:
+                  ir,_=idx.get(url+'.tbi',12000000);tbi=idx.parse_index(ir)
+                  first,cr=idx.get(url,65536,(0,65535));total=int(cr.rsplit('/',1)[1])
+                  a.update(index_sha256=idx.sha(ir),header_sha256=idx.sha(first),remote_bytes=total)
+                  pins={'GTEx_non_sun':('b0e5041354f62762efec43ccc53ad610b204130d9d6013ee98df6df24b94e3c9','002da0fd9a00deb9bc573623d3349609d864ca08f86e4727b8f4865c41782859',3948682301),'GTEx_sun':('91415fd6bee31041ae880facf889aa1516838777e128ba6de191167f9575e4a2','bef1091641b2d05e1cb0e2569a442cb5c9fd32faba22925a8e9a05a75cceefd9',3952418124),'TwinsUK':('ff62517a5b3561c01f3a70c6414c970200f0bdf6684d9cf0f99d2be58a641c76','157e7a7f811cdc8961dbd1612b73dda22f261df7a797b5f5037a9d8da06596f5',4329392676)}
+                  if (idx.sha(ir),idx.sha(first),total)!=pins[name]:raise ValueError('prior source drift')
+                  h=idx.parse_bgzf_range(first,0,0)['data_lines'].readline().lstrip('#').rstrip('\r\n').split('\t')
+                  req={'variant','chromosome','position','ref','alt','molecular_trait_id','gene_id','beta','se','pvalue','maf','an'}
+                  if not req<=set(h) or len(h)!=len(set(h)) or h[tbi['seq']-1]!='chromosome' or h[tbi['begin']-1]!='position' or tbi['format']&0x10000:raise ValueError('schema')
+                  span=idx.indexed_span(tbi,'3',low,high,total)
+                  if span is None:raise ValueError('no index span')
+                  lo,hi,x,y=span
+                  if hi-lo+1>32000000:raise ValueError('range cap')
+                  b,rc=idx.get(url,hi-lo+1,(lo,hi));a.update(range=rc,range_sha256=idx.sha(b))
+                  counts=collections.Counter();rows={};bad=[]
+                  for row in csv.reader(idx.parse_bgzf_range(b,x,y)['data_lines'],delimiter='\t'):
+                      if len(row)!=len(h):continue
+                      d=dict(zip(h,row))
+                      if d['chromosome'].removeprefix('chr')!='3' or not low<=int(d['position'])<=high:continue
+                      counts['window_rows']+=1
+                      if d['gene_id'].split('.')[0]!=gene or d['molecular_trait_id'].split('.')[0]!=gene:continue
+                      counts['gene_rows']+=1
+                      ref,alt=d['ref'],d['alt'];pos=int(d['position']);key=f'3_{pos}_{ref}_{alt}'
+                      if len(ref)!=1 or len(alt)!=1 or ref not in 'ACGT' or alt not in 'ACGT' or ref==alt or {ref,alt} in ({'A','T'},{'C','G'}) or d['variant'] not in (key,'chr'+key):
+                          counts['noneligible_allele_rows']+=1;continue
+                      try:
+                          beta,se,pv,maf,an=map(float,(d['beta'],d['se'],d['pvalue'],d['maf'],d['an']))
+                          if not all(map(math.isfinite,(beta,se,pv,maf,an))) or se<=0 or not 0<=pv<=1 or not 0<maf<=.5 or an<2 or not an.is_integer():raise ValueError('stats')
+                      except ValueError:bad.append(key);continue
+                      if key in rows:raise ValueError('duplicate allele')
+                      rows[key]={'beta_alt':beta,'se':se,'p':pv}
+                  a['counts']=dict(counts);a['invalid_statistics']=len(bad);a['rows']=rows
+                  a['local_rows']=sum(abs(int(k.split('_')[1])-center)<=100000 for k in rows)
+                  a['tss_window_rows']=sum(abs(int(k.split('_')[1])-tss)<=1000000 for k in rows)
+                  if a['local_rows']!={'GTEx_non_sun':533,'GTEx_sun':533,'TwinsUK':509}[name]:raise ValueError('prior local count drift')
+                  anchor=rows.get('3_120866468_C_T')
+                  expected={'GTEx_non_sun':(-.0830571,.0238932,.000558298),'GTEx_sun':(-.0665146,.0221705,.00282432),'TwinsUK':(-.113562,.0606226,.0618548)}[name]
+                  if anchor is None or any(abs(anchor[k]-v)>1e-10 for k,v in zip(('beta_alt','se','p'),expected)):raise ValueError('prior exact anchor drift')
+                  a['status']='TECHNICAL_PASS_GENE_WINDOW' if not bad else 'HOLD_INVALID_GENE_ROWS'
+              except Exception as e:a.update(reason=str(e)[:160])
+          r['comparisons']=[]
+          for a,b in [(r['results'][0],r['results'][2]),(r['results'][1],r['results'][2]),(r['results'][0],r['results'][1])]:
+              keys=sorted(k for k in set(a.get('rows',{}))&set(b.get('rows',{})) if abs(int(k.split('_')[1])-tss)<=1000000)
+              vals=[(a['rows'][k]['beta_alt'],b['rows'][k]['beta_alt']) for k in keys]
+              rho=float(spearmanr([x[0] for x in vals],[x[1] for x in vals]).statistic) if len(vals)>=3 else None
+              r['comparisons'].append({'sources':[a['source'],b['source']],'shared_exact_nonpal_snv':len(keys),'same_direction':sum(x*y>0 for x,y in vals),'spearman_beta':rho if rho is not None and math.isfinite(rho) else None})
+          r['technical_status']='TECHNICAL_PASS_FIXED_GENE_WINDOW' if all(a['status']=='TECHNICAL_PASS_GENE_WINDOW' for a in r['results']) else 'HOLD_GENE_WINDOW'
+          r['gate']='HOLD_OUTCOME_LD_AND_INDEPENDENCE'
+          r['limits']='Gene body plus 1Mb flank inventory, exact shared TSS +/-1Mb subset comparison. Source coverage and nonpalindromic allele filters do not certify complete tested cis universe or LD. Descriptive LD-correlated effects only; no coloc, causal claim or instrument selection.'
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False))
+          print(json.dumps({**r,'results':[{**{k:v for k,v in a.items() if k!='rows'},'valid_rows':len(a.get('rows',{}))} for a in r['results']]},indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-skin-golgb1-gene-window
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
