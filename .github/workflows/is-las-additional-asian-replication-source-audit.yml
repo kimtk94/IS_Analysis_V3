@@ -1,0 +1,71 @@
+name: IS additional Asian LAS replication source qualification
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/is-las-additional-asian-replication-source-audit.yml'
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - name: Qualify three exact publications using public Europe PMC evidence
+        run: |
+          python - <<'PY'
+          import hashlib,json,re,time
+          from pathlib import Path
+          from urllib.request import Request,urlopen
+          from urllib.parse import urlencode,urlsplit
+          from xml.etree import ElementTree as ET
+          sources=[
+              ('Singapore_2026','10.1038/s41598-026-62350-4','42448752',None,'TARGETED_29_SNP_AIS'),
+              ('BBJ_2026','10.3389/fneur.2026.1664594',None,None,'STROKE_CASE_ONLY_GRS'),
+              ('KyushuU_JPJM_2017','10.1161/STROKEAHA.116.014506','28034966','PMC5266416','PRS_VALIDATION')]
+          base='https://www.ebi.ac.uk/europepmc/webservices/rest/'
+          def get(url,cap):
+              assert urlsplit(url).scheme=='https' and urlsplit(url).hostname=='www.ebi.ac.uk'
+              with urlopen(Request(url,headers={'Accept-Encoding':'identity','User-Agent':'IS-LAS-source-audit/1.0'}),timeout=30) as r:
+                  assert r.status==200 and urlsplit(r.geturl()).hostname=='www.ebi.ac.uk'
+                  b=r.read(cap+1)
+              assert 0<len(b)<=cap
+              return b
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def clean(x):return ' '.join(''.join(x.itertext()).split())
+          rows=[]
+          for label,doi,pmid,pmc,design in sources:
+              x={'candidate':label,'doi':doi,'design_preliminary':design,'status':'HOLD','target_las_statistics_verified':False,'independence_verified':False}
+              try:
+                  raw=get(base+'search?'+urlencode({'query':'DOI:'+doi,'format':'json','resultType':'core','pageSize':10}),2000000)
+                  d=json.loads(raw);hits=[r for r in d['resultList']['result'] if r.get('doi','').lower()==doi.lower() and (pmid is None or r.get('pmid')==pmid)]
+                  assert len(hits)==1,'Publication identity'
+                  r=hits[0];assert pmc is None or r.get('pmcid')==pmc
+                  x.update(status='PUBLICATION_METADATA_VERIFIED',metadata_sha256=sha(raw),pmid=r.get('pmid'),pmcid=r.get('pmcid'),title=r.get('title'),year=r.get('pubYear'),open_access=r.get('isOpenAccess'),has_supplement=r.get('hasSuppl'))
+                  a=r.get('abstractText','')
+                  x['abstract_target_mentions']={rs:len(re.findall(r'\b'+rs+r'\b',a,re.I)) for rs in ('rs2767060','rs7203740','rs2129981')}
+                  x['abstract_design_terms']={v:bool(re.search(v,a,re.I)) for v in ('polygenic','genetic risk score','case.control','large.artery','ischemic stroke','genotyp')}
+                  if r.get('pmcid') and re.fullmatch(r'PMC[0-9]+',r['pmcid']):
+                      time.sleep(3)
+                      try:
+                          b=get(base+r['pmcid']+'/fullTextXML',12000000);root=ET.fromstring(b)
+                          ids=[clean(v) for v in root.findall('.//article-id') if v.get('pub-id-type')=='doi']
+                          assert doi.lower() in [v.lower() for v in ids],'XML DOI'
+                          body=root.find('body');assert body is not None,'No body'
+                          tx=clean(body)
+                          x.update(status='PUBLICATION_XML_VERIFIED',xml_sha256=sha(b),xml_bytes=len(b),body_target_mentions={rs:len(re.findall(r'\b'+rs+r'\b',tx,re.I)) for rs in ('rs2767060','rs7203740','rs2129981')})
+                          x['body_design_terms']={v:len(re.findall(v,tx,re.I)) for v in ('KyushuU','JPJM','TOAST','large.artery','large.vessel','case.control','polygenic','genetic risk score','MassARRAY','GIGASTROKE')}
+                          x['target_table_rows']=[{'target':rs,'table_id':t.get('id'),'row_sha256':sha(clean(tr).encode())} for t in body.findall('.//table-wrap') for tr in t.findall('.//tr') for rs in ('rs2767060','rs7203740','rs2129981') if re.search(r'\b'+rs+r'\b',clean(tr),re.I)][:30]
+                          x['supplement_count']=len(root.findall('.//supplementary-material'))
+                          x['availability_section_count']=sum(1 for s in root.findall('.//sec') if re.search(r'data availability',clean(s.find('title')) if s.find('title') is not None else '',re.I))
+                      except (OSError,ValueError,AssertionError,ET.ParseError) as e:x['xml_hold_reason']=str(e)[:200]
+              except (OSError,ValueError,AssertionError,KeyError,TypeError) as e:x['reason']=str(e)[:200]
+              rows.append(x);time.sleep(3)
+          out={'status':'REPLICATION_SOURCE_QUALIFICATION_ONLY','scientific_validation':False,'family':192,'evaluable':158,'independent_las_replication_verified':0,'results':rows,'limits':['Three previously untested publication sources, not exhaustive literature search. Design labels preliminary from published abstract or article.','Exact target token search in available body and tables only, not downloadable supplements or genotypes. No target mention is not proof of absence.','PRS validation, AIS, and stroke case-only associations cannot substitute for LAS case-control target SNP replication. No cohort nonoverlap certification, no external contact or new tests.']}
+          Path('audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: is-las-additional-asian-replication-source-audit
+          path: audit.json
+          if-no-files-found: error
