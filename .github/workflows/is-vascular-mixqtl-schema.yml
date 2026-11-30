@@ -1,0 +1,84 @@
+name: IS vascular mixQTL source schema qualification
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-vascular-mixqtl-schema.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-vascular-mixqtl-schema-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Audit archived article and immutable public source scripts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import csv,hashlib,io,json,re,subprocess,urllib.request,urllib.error,zipfile,xml.etree.ElementTree as ET
+          from pathlib import Path
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def blob(b):return hashlib.sha1(b'blob '+str(len(b)).encode()+b'\0'+b).hexdigest()
+          def txt(e):return ' '.join(' '.join(e.itertext()).split())
+          out={'status':'HOLD_SOURCE_OR_SCHEMA','scientific_validation':False,'formal_coloc':'HOLD','family':192,'evaluable':158,'scripts':[],'supplements':[],'target_statistics':'NOT_ACQUIRED','EAS_specific_QTL':'NOT_ESTABLISHED'}
+          paths={'mixQTL/run_mixqtl.R':'3ca8c749cf54fd4f07546e9275691e653eaeb463','mixQTL/run_mixqtl.sh':'7c18a9175a743bbec2044dceb92b3f6b73ce5549','SMR/run_SMR.sh':'256d4015e16b9a68d5ec218eb486c5e09af60ef8','paintor/make_paintor_Zscore_input.R':'d150a2be391979f4388ef139692c84b01fa204ab'}
+          commit='03f380657883f53d523445a7f8f0f4f7c40f6de2'
+          fixed_genes=['CCNY','FZD8','GJD4','RP11-382K22.1','RP11-309N24.1','RP11-810B23.1','MIR4683','RP11-324I22.4','RP11-425A6.5']
+          fixed_rs=['rs2767060','rs2767061','rs994544']
+          Path('evidence').mkdir(exist_ok=True)
+          try:
+              raw=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/15361151505/zip'],timeout=60)
+              assert len(raw)<500000 and sha(raw)=='03f4b5bcfa5be26cd764d26b5f3f28dc206e46d6dfc41aad7afbc06d88e96926'
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  names=[n for n in z.namelist() if Path(n).name=='CORONARY_MULTI_ANCESTRY.xml']
+                  assert len(names)==1 and z.getinfo(names[0]).file_size<2000000
+                  xml=z.read(names[0])
+              assert sha(xml)=='6bc47f91f49143c7f2b9ed649182c386f63729cbc4fb2e16c96b2d90711c4d8b'
+              root=ET.fromstring(xml); meta=root.find('./front/article-meta')
+              ids={e.get('pub-id-type'):txt(e) for e in meta.findall('article-id')}
+              assert ids.get('doi')=='10.1016/j.xgen.2023.100465' and ids.get('pmid')=='38190101'
+              out['article_sha256']=sha(xml)
+              for e in root.iter('supplementary-material'):
+                  out['supplements'].append({'id':e.get('id'),'label':txt(e.find('label')) if e.find('label') is not None else '', 'caption':txt(e.find('caption'))[:1200] if e.find('caption') is not None else '', 'hrefs':[v for x in e.iter() for k,v in x.attrib.items() if k.endswith('}href') or k=='href']})
+              out['article_methods_context']=[]
+              for e in root.iter('p'):
+                  s=txt(e)
+                  if re.search(r'GRCh38|hg38|GENCODE|mixQTL|local ancestry',s,re.I) and re.search(r'window|reference|ancestry|genome build|annotation|effect|covariate',s,re.I):
+                      out['article_methods_context'].append(s[:1500])
+              out['article_methods_context']=out['article_methods_context'][:40]
+              for path,expected in paths.items():
+                  url='https://raw.githubusercontent.com/MillerLab-CPHG/CAD_QTL/'+commit+'/'+path
+                  try:
+                      with urllib.request.urlopen(url,timeout=20) as res: b=res.read(250001)
+                      assert len(b)<=250000 and blob(b)==expected
+                      f=path.replace('/','__');Path('evidence',f).write_bytes(b)
+                      lines=b.decode().splitlines()
+                      matches=[{'line':i+1,'text':s[:500]} for i,s in enumerate(lines) if re.search(r'write.table|data.frame|stat.meta|hg38|window 500000|nominal|allele|variant_annotation|output mixQTL|gene_id|bind_cols|cbind',s,re.I)]
+                      out['scripts'].append({'path':path,'status':'EXACT_GIT_BLOB_VERIFIED','blob_sha1':expected,'sha256':sha(b),'matches':matches})
+                  except urllib.error.HTTPError as e:
+                      out['scripts'].append({'path':path,'status':'HOLD_HTTP','http':e.code})
+                      if e.code in (401,403,429):break
+                  except Exception as e:
+                      out['scripts'].append({'path':path,'status':'HOLD_SOURCE','reason':str(e)[:200]})
+              assert len(out['scripts'])==4 and all(x['status']=='EXACT_GIT_BLOB_VERIFIED' for x in out['scripts'])
+              contents={x:Path('evidence',x.replace('/','__')).read_text() for x in paths}
+              assert 'gene = gene$gene_id' in contents['mixQTL/run_mixqtl.R'] and 'gene_name = gene$gene_name' in contents['mixQTL/run_mixqtl.R'] and 'variant = colnames(genotypes_1)' in contents['mixQTL/run_mixqtl.R']
+              assert 'write.table' in contents['mixQTL/run_mixqtl.R'] and 'gzfile' in contents['mixQTL/run_mixqtl.R']
+              assert '-window 500000' in contents['mixQTL/run_mixqtl.sh'] and 'stat.meta' in contents['paintor/make_paintor_Zscore_input.R']
+              out['expected_from_code']={'fields':['gene','gene_name','variant'],'tabular_gzip_writer':True,'chromosome_partitioned_output':True,'window_parameter':500000,'downstream_Z_field':'stat.meta','actual_archive_member_schema':'NOT_VERIFIED','effect_allele_coding':'NOT_VERIFIED'}
+              out['fixed_genes']=fixed_genes;out['alias_only']='CCNY-AS1';out['fixed_rsids']=fixed_rs
+              out['status']='PINNED_VASCULAR_SOURCE_CODE_SCHEMA_QUALIFIED'
+          except Exception as e:out['reason']=type(e).__name__+': '+str(e)[:300]
+          out['limits']=['Public source code describes intended schema, not verified archive headers, signed allele semantics or actual target QTL statistics. Archived article supplement inventory is not the supplement contents. No requests to previously rate-limited Zenodo; no bulk download, access bypass, association, causal claim or replication.']
+          Path('evidence/audit.json').write_text(json.dumps(out,indent=2)+'\n')
+          print(json.dumps({k:v for k,v in out.items() if k not in ('article_methods_context','scripts')},indent=2))
+          if out['status']!='PINNED_VASCULAR_SOURCE_CODE_SCHEMA_QUALIFIED':raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: is-vascular-mixqtl-schema
+          path: evidence/
+          if-no-files-found: error
