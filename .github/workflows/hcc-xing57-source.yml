@@ -1,4 +1,4 @@
-name: HCC Xing57 public archive qualification
+name: HCC Xing57 static analysis input audit
 on:
   pull_request:
     paths:
@@ -14,10 +14,10 @@ jobs:
         shell: bash
         run: |
           python -u - <<'PY'
-          import hashlib, io, json, re, stat, urllib.request, urllib.parse, zipfile
+          import hashlib, io, json, re, stat, gzip, bz2, lzma, urllib.request, urllib.parse, zipfile
           from pathlib import Path, PurePosixPath
           from collections import Counter
-          report={'status':'HOLD','stage':'fixtures','prior_evidence':{'xing_run':46451082127,'xing_artifact':15394022553,'xing_xml_sha256':'785b1fe7c2a2eef8345637833a42c2102e3b744bb2c14d87411e317561fb9aaa','wee1_run':46450673800,'wee1_artifact':15393073824},'limits':'Public author archive central directory only; no extraction, code execution, sample identifiers, matrix values, crosswalk certification or controlled data.'}
+          report={'status':'HOLD','stage':'fixtures','prior_evidence':{'xing_run':46451082127,'xing_artifact':15394022553,'xing_xml_sha256':'785b1fe7c2a2eef8345637833a42c2102e3b744bb2c14d87411e317561fb9aaa','wee1_run':46450673800,'wee1_artifact':15393073824},'limits':'Pinned public archive static source text, CSV header roles, and bounded R serialization magic only; no R deserialization, author code execution, sample identifiers, matrix values or crosswalk certification.'}
           def check_url(u):
               p=urllib.parse.urlsplit(u)
               if p.scheme!='https' or p.hostname!='zenodo.org' or p.username or p.password:
@@ -55,6 +55,65 @@ jobs:
                   for name,pattern in [('rna_name_hint',r'rna|transcript|fpkm|tpm'),('protein_name_hint',r'protein|proteom'),('phospho_name_hint',r'phospho'),('mapping_name_hint',r'crosswalk|mapping|sample|clinical|patient|metadata|annotation'),('matrix_name_hint',r'matrix|expression|abundance|quant|count')]:
                       categories[name]+=bool(re.search(pattern,key))
               return {'member_count':len(items),'file_count':sum(extensions.values()),'uncompressed_bytes':uncompressed,'extensions':dict(extensions),'filename_hint_counts':dict(categories)}
+          def inspect_members(z):
+              out={'rdata':[],'code':[],'csv':[]}
+              patterns={'rna':r'\brna(?:seq|_seq)?\b|transcriptom|fpkm|tpm|readcounts','protein':r'proteom|protein','phospho':r'phospho','mapping':r'crosswalk|sample.?id|patient.?id|specimen.?id|match\s*\(|merge\s*\(|(?:inner|left|full)_join\s*\(','load':r'\bload\s*\(|readRDS\s*\(','matrix':r'as\.matrix|expression|abundance|count.?matrix'}
+              total=0
+              for member in z.infolist():
+                  if member.is_dir():
+                      continue
+                  ext=PurePosixPath(member.filename).suffix.lower()
+                  key=hashlib.sha256(member.filename.encode()).hexdigest()
+                  if ext in {'.rdata','.rda','.rds'}:
+                      with z.open(member) as r:
+                          prefix=r.read(8)
+                      fmt='unknown'
+                      with z.open(member) as r:
+                          if prefix.startswith(b'\x1f\x8b'):
+                              with gzip.GzipFile(fileobj=r) as q:
+                                  head=q.read(16)
+                              fmt='gzip'
+                          elif prefix.startswith(b'BZh'):
+                              with bz2.BZ2File(r) as q:
+                                  head=q.read(16)
+                              fmt='bzip2'
+                          elif prefix.startswith(b'\xfd7zXZ\x00'):
+                              with lzma.LZMAFile(r) as q:
+                                  head=q.read(16)
+                              fmt='xz'
+                          else:
+                              head=r.read(16)
+                              fmt='uncompressed'
+                      magic='R_workspace' if re.match(rb'RD[ABX][23]\n',head) else ('R_serialization' if head.startswith((b'X\n',b'A\n',b'B\n')) else 'unknown')
+                      out['rdata'].append({'member_key_sha256':key,'declared_bytes':member.file_size,'compression':fmt,'magic_category':magic})
+                  elif ext in {'.r','.rmd','.md','.csv'}:
+                      if member.file_size>8_000_000:
+                          raise ValueError('static_member_cap')
+                      total+=member.file_size
+                      if total>20_000_000:
+                          raise ValueError('static_total_cap')
+                      with z.open(member) as r:
+                          raw=r.read(member.file_size+1)
+                      if len(raw)!=member.file_size:
+                          raise ValueError('static_member_size')
+                      text=raw.decode('utf-8-sig',errors='strict')
+                      base={'member_key_sha256':key,'sha256':hashlib.sha256(raw).hexdigest(),'bytes':len(raw),'extension':ext}
+                      if ext=='.csv':
+                          import csv
+                          rows=csv.reader(io.StringIO(text))
+                          header=next(rows,[])
+                          normalized=[re.sub(r'[^a-z0-9]','',x.lower()) for x in header]
+                          allowed={'patientid','sampleid','specimenid','gene','geneid','symbol','protein','proteinid','tissue','condition','rnaid','proteomicsid'}
+                          base.update({'header_width':len(header),'recognized_header_roles':sorted(set(normalized)&allowed),'nonempty_data_rows':sum(bool(row) for row in rows)})
+                          out['csv'].append(base)
+                      else:
+                          base['lexical_counts']={k:len(re.findall(p,text,re.I)) for k,p in patterns.items()}
+                          literal_refs=re.findall(r'''["']([^"'\r\n]{1,300}\.(?:RData|rda|rds|csv))["']''',text,re.I)
+                          names={PurePosixPath(x.filename).name for x in z.infolist() if not x.is_dir()}
+                          base['exact_archive_basename_refs']=sum(PurePosixPath(x).name in names for x in literal_refs)
+                          base['literal_data_refs']=len(literal_refs)
+                          out['code'].append(base)
+              return out
           try:
               for name,expected in [('rna_matrix.csv',True),('../bad.csv',False),('C:/bad.txt',False)]:
                   b=io.BytesIO()
@@ -67,7 +126,18 @@ jobs:
                       assert expected and result['file_count']==1 and result['filename_hint_counts']['rna_name_hint']==1
                   except ValueError:
                       assert not expected
-              report['synthetic_checks']=3
+              b=io.BytesIO()
+              with zipfile.ZipFile(b,'w') as z:
+                  z.writestr('fixture.RData',gzip.compress(b'RDX3\nX\n123456'))
+                  z.writestr('fixture.R','load("fixture.RData")\nmerge(x,y,by="patient_id")')
+                  z.writestr('fixture.csv','patient_id,gene\nx,y\n')
+              b.seek(0)
+              with zipfile.ZipFile(b) as z:
+                  fixture=inspect_members(z)
+              assert fixture['rdata'][0]['magic_category']=='R_workspace'
+              assert fixture['code'][0]['exact_archive_basename_refs']==1
+              assert fixture['csv'][0]['recognized_header_roles']==['gene','patientid']
+              report['synthetic_checks']=6
               report['stage']='metadata'
               with request('https://zenodo.org/api/records/10053446') as r:
                   raw=r.read(4_000_001)
@@ -107,17 +177,21 @@ jobs:
               report['publisher_md5_verified']=md5.hexdigest()==checksum[4:].lower()
               if n!=size or not report['publisher_md5_verified']:
                   raise ValueError('archive_integrity')
+              if report['archive_sha256']!='05f1e1851f35c3c620a52a06b733764803aeb4097fe7b818d42922f1409c422d':
+                  raise ValueError('archive_sha256_drift')
               report['stage']='central_directory'
               with zipfile.ZipFile('author_archive.zip') as z:
                   report['inventory']=inventory(z)
+                  report['stage']='static_member_audit'
+                  report['static_members']=inspect_members(z)
               report['stage']='complete'
               report['technical_archive_inventory']='PASS'
           except Exception as e:
               report['error_type']=type(e).__name__
-              allowed={'unexpected_download_host','member_count_cap','unsafe_or_duplicate_member','uncompressed_cap','metadata_drift','record_or_file_count','archive_contract','archive_size_exceeded','archive_integrity'}
+              allowed={'unexpected_download_host','member_count_cap','unsafe_or_duplicate_member','uncompressed_cap','metadata_drift','record_or_file_count','archive_contract','archive_size_exceeded','archive_integrity','archive_sha256_drift','static_member_cap','static_total_cap','static_member_size'}
               report['reason']=str(e) if str(e) in allowed else 'unclassified'
           finally:
-              Path('hcc-xing57-archive.json').write_text(json.dumps(report,indent=2,sort_keys=True))
+              Path('hcc-xing57-static.json').write_text(json.dumps(report,indent=2,sort_keys=True))
               print(json.dumps(report,indent=2,sort_keys=True))
               Path('author_archive.zip').unlink(missing_ok=True)
           if report['stage']!='complete':
@@ -127,7 +201,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: hcc-xing57-archive
-          path: hcc-xing57-archive.json
+          name: hcc-xing57-static
+          path: hcc-xing57-static.json
           if-no-files-found: error
           retention-days: 30
