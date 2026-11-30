@@ -1,0 +1,208 @@
+name: MASTER TIPARP FPKM and HCC PRIDE quantitative file qualification
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/master-tiparp-fpkm-hcc-pride-20261130.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  ocular:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import hashlib,json,os,pathlib,re,time,urllib.parse,urllib.request,urllib.error
+          out=pathlib.Path('evidence');out.mkdir(exist_ok=True)
+          r={'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,host,cap):
+              rec={'url':url,'attempts':[]};r['sources'][label]=rec
+              for i in range(2):
+                  try:
+                      req=urllib.request.Request(url,headers={'User-Agent':'master-public-evidence/1.0','Accept-Encoding':'identity','Accept':'application/json' if 'api' in url else '*/*'})
+                      with urllib.request.urlopen(req,timeout=60) as f:
+                          if urllib.parse.urlsplit(f.geturl()).hostname!=host:raise ValueError('redirect host')
+                          b=f.read(cap+1)
+                      if not b or len(b)>cap:raise ValueError('source size cap')
+                      rec.update(bytes=len(b),sha256=hashlib.sha256(b).hexdigest());rec['attempts'].append(200);return b
+                  except urllib.error.HTTPError as e:
+                      rec['attempts'].append(e.code)
+                      if e.code not in (429,500,502,503,504) or i==1:raise
+                      time.sleep(5)
+          r['task_id']='OCU-DESIGN-66'
+          try:
+              import csv,gzip,io,collections,math,zipfile,subprocess,statistics
+              r.update(task_id='OCU-DESIGN-66',prior_run=46364943214)
+              url='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE218nnn/GSE218153/suppl/GSE218153_FPKM_allsamples.txt.gz'
+              b=get(url,'fpkm','ftp.ncbi.nlm.nih.gov',30000000)
+              with gzip.GzipFile(fileobj=io.BytesIO(b)) as f:raw=f.read(100000001)
+              if len(raw)>100000000:raise ValueError('expanded file cap')
+              rows=csv.reader(io.StringIO(raw.decode('utf-8-sig')),delimiter='\t')
+              head=next(rows);r['header']=head
+              r['row_count']=0;r['row_widths']=collections.Counter()
+              r['first_row_fields']=[]
+              for row in rows:
+                  if not row:continue
+                  r['row_count']+=1;r['row_widths'][str(len(row))]+=1
+                  if r['row_count']==1:r['first_row_fields']=[v[:100] for v in row[:12]]
+              if r['row_count']<1 or set(r['row_widths'])!={str(len(head))}:raise ValueError('expression table shape')
+              # Strict sample labels from official matrix; do not map by position.
+              def norm(s):return re.sub(r'[^a-z0-9]','',s.lower())
+              expected={norm('HTM cells, LV-'+arm+', rep '+str(i)):(arm,i) for arm in ['GFP','TIPARP'] for i in range(1,4)}
+              columns={i:expected[norm(v)] for i,v in enumerate(head) if norm(v) in expected}
+              r['exact_sample_label_matches']=len(columns)
+              r['technical_status']='TECHNICAL_PASS_FPKM_TABLE_INVENTORY'
+              r['gate']='HOLD_EXPLICIT_SAMPLE_COLUMN_MAPPING'
+              if len(columns)==6 and len(set(columns.values()))==6:
+                  sym=[i for i,v in enumerate(head) if norm(v) in ('genesymbol','symbol','genename')]
+                  if len(sym)==1:
+                      p=pathlib.Path('frozen.zip')
+                      subprocess.run(['curl','-fLsS','--max-time','90','--max-filesize','4000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/14912728421/zip','-o',str(p)],check=True)
+                      bb=p.read_bytes()
+                      if hashlib.sha256(bb).hexdigest()!='5ad39d6fb293130492e66c713ff7d155d03d752f31cac84c98f78c42671bd606':raise ValueError('frozen panel digest')
+                      r['sources']['panel']={'id':14912728421,'sha256':hashlib.sha256(bb).hexdigest()}
+                      with zipfile.ZipFile(io.BytesIO(bb)) as z:
+                          hits=[x for x in z.infolist() if pathlib.PurePosixPath(x.filename).name=='strong_241.tsv' and x.file_size<4000000]
+                          if len(hits)!=1:raise ValueError('frozen member')
+                          panel={x['donor_symbol']:float(x['donor_log2fc']) for x in csv.DictReader(io.StringIO(z.read(hits[0]).decode()),delimiter='\t')}
+                      if len(panel)!=241:raise ValueError('panel size')
+                      p2=pathlib.Path('ecm.zip')
+                      subprocess.run(['curl','-fLsS','--max-time','90','--max-filesize','4000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/15328020993/zip','-o',str(p2)],check=True)
+                      bb=p2.read_bytes()
+                      if hashlib.sha256(bb).hexdigest()!='57339193348babe4f55286b8f7d6e8585089548cab9f191778bae853d5f6b2d6':raise ValueError('ECM digest')
+                      r['sources']['ecm']={'id':15328020993,'sha256':hashlib.sha256(bb).hexdigest()}
+                      with zipfile.ZipFile(io.BytesIO(bb)) as z:
+                          hits=[x for x in z.infolist() if pathlib.PurePosixPath(x.filename).name=='result.json' and x.file_size<4000000]
+                          if len(hits)!=1:raise ValueError('ECM member')
+                          e=json.loads(z.read(hits[0]))
+                      ecm=set(e['ecm_panel']['both_aligned_symbols'])|set(e['ecm_panel']['both_opposite_symbols'])
+                      if len(ecm)!=16 or not ecm<=set(panel):raise ValueError('ECM panel contract')
+                      vals=collections.defaultdict(list)
+                      rr=csv.reader(io.StringIO(raw.decode('utf-8-sig')),delimiter='\t');next(rr)
+                      for row in rr:
+                          if not row:continue
+                          g=row[sym[0]]
+                          if g not in panel and g!='TIPARP':continue
+                          try:v={columns[i]:float(row[i]) for i in columns}
+                          except ValueError:continue
+                          if any(not math.isfinite(x) or x<0 for x in v.values()):continue
+                          vals[g].append(v)
+                      r['duplicate_panel_symbols']=sum(len(vals[g])>1 for g in panel)
+                      effects={}
+                      for g,vs in vals.items():
+                          if len(vs)!=1:continue
+                          v=vs[0]
+                          effects[g]=statistics.mean(math.log2(v['TIPARP',i]+1) for i in range(1,4))-statistics.mean(math.log2(v['GFP',i]+1) for i in range(1,4))
+                      r['panel_effects']={g:effects[g] for g in sorted(panel) if g in effects}
+                      r['tiparp_log2_fpkm_plus1_difference']=effects.get('TIPARP')
+                      r['strata']={k:{'mapped':sum(g in effects for g in genes),'aligned':sum(g in effects and effects[g]*panel[g]>0 for g in genes),'opposite':sum(g in effects and effects[g]*panel[g]<0 for g in genes)} for k,genes in [('all241',set(panel)),('ECM16',ecm),('other225',set(panel)-ecm)]}
+                      r['technical_status']='TECHNICAL_PASS_FIXED_PANEL_DESCRIPTIVE_EFFECTS'
+                      r['gate']='HOLD_REPLICATE_INDEPENDENCE_AND_DEX_MECHANISM'
+              r['limits']='Exact source label matching only; if mapping absent, no effect computation. FPKM log2(x+1) descriptive differences, not count-model DE or DEX replication. No donor independence inferred.'
+          except Exception as e:
+              r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,http_status=getattr(e,'code',None),reason=str(e)[:160] if isinstance(e,ValueError) else 'source failure')
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-fpkm-pride-ocular
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
+  hcc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import hashlib,json,os,pathlib,re,time,urllib.parse,urllib.request,urllib.error
+          out=pathlib.Path('evidence');out.mkdir(exist_ok=True)
+          r={'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,host,cap):
+              rec={'url':url,'attempts':[]};r['sources'][label]=rec
+              for i in range(2):
+                  try:
+                      req=urllib.request.Request(url,headers={'User-Agent':'master-public-evidence/1.0','Accept-Encoding':'identity','Accept':'application/json' if 'api' in url else '*/*'})
+                      with urllib.request.urlopen(req,timeout=60) as f:
+                          if urllib.parse.urlsplit(f.geturl()).hostname!=host:raise ValueError('redirect host')
+                          b=f.read(cap+1)
+                      if not b or len(b)>cap:raise ValueError('source size cap')
+                      rec.update(bytes=len(b),sha256=hashlib.sha256(b).hexdigest());rec['attempts'].append(200);return b
+                  except urllib.error.HTTPError as e:
+                      rec['attempts'].append(e.code)
+                      if e.code not in (429,500,502,503,504) or i==1:raise
+                      time.sleep(5)
+          r['task_id']='HCC-NOVELTY-05'
+          try:
+              import xml.etree.ElementTree as ET
+              r.update(task_id='HCC-NOVELTY-05',prior_run=46364216818)
+              acc='PXD081942';host='www.ebi.ac.uk'
+              base='https://www.ebi.ac.uk/pride/ws/archive/v2/'
+              d=json.loads(get(base+'projects/'+acc,'pride_project',host,5000000))
+              if d.get('accession')!=acc:raise ValueError('project accession mismatch')
+              r['project']={k:d.get(k) for k in ['accession','title','projectDescription','sampleProcessingProtocol','dataProcessingProtocol','organisms','sampleAttributes','publicationDate']}
+              r['file_pages']=[];files=[]
+              for page in range(5):
+                  q=urllib.parse.urlencode({'page':page,'pageSize':100})
+                  v=json.loads(get(base+'projects/'+acc+'/files?'+q,'files_'+str(page),host,10000000))
+                  if isinstance(v,list):batch=v
+                  elif isinstance(v,dict):
+                      emb=v.get('_embedded',{})
+                      batch=emb.get('files',v.get('files',v.get('content')))
+                      if batch is None and len(emb)==1:batch=next(iter(emb.values()))
+                  else:raise ValueError('files schema')
+                  if not isinstance(batch,list):raise ValueError('files list')
+                  r['file_pages'].append({'page':page,'n':len(batch)})
+                  for f in batch:
+                      name=f.get('fileName') or f.get('name')
+                      if not isinstance(name,str):raise ValueError('file name')
+                      files.append({'name':name,'size':f.get('fileSize',f.get('size')),'category':f.get('fileCategory',f.get('category'))})
+                  if len(batch)<100:break
+              r['files_examined']=len(files)
+              r['pagination_complete']=len(r['file_pages'])<5 or r['file_pages'][-1]['n']<100
+              r['unique_filenames']=len({x['name'] for x in files})
+              r['quantification_candidates']=[x for x in files if re.search(r'phospho|protein|quant|intensity|reporter|evidence|peptide|sdrf|sample|design|annotation',x['name'],re.I) and not re.search(r'\.raw$|\.mzml$',x['name'],re.I)][:100]
+              r['extensions']={}
+              for x in files:
+                  ext=pathlib.PurePosixPath(x['name']).suffix.lower()
+                  r['extensions'][ext]=r['extensions'].get(ext,0)+1
+              b=get('https://www.ebi.ac.uk/europepmc/webservices/rest/PMC13705115/fullTextXML','publication',host,20000000)
+              root=ET.fromstring(b)
+              r['cohort_method_evidence']=[]
+              for sec in root.findall('.//body//sec'):
+                  t=sec.find('title')
+                  title=' '.join(' '.join(t.itertext()).split()) if t is not None else ''
+                  if not re.search(r'method|sample|patient|clinical|tissue|quantif|proteom',title,re.I):continue
+                  for p in sec.findall('./p'):
+                      t=' '.join(' '.join(p.itertext()).split())
+                      if re.search(r'patient|paired|adjacent|normal|tumor|tumour|phosphosite|protein abundance|phosphopeptide',t,re.I):
+                          r['cohort_method_evidence'].append({'section':title,'sha256':hashlib.sha256(t.encode()).hexdigest(),'excerpt':t[:650]})
+              r['cohort_method_evidence']=r['cohort_method_evidence'][:30]
+              r['technical_status']='TECHNICAL_PASS_PRIDE_FILE_QUALIFICATION' if files else 'HOLD_EMPTY_FILE_LIST'
+              r['gate']='HOLD_QUANTIFICATION_MAPPING_AND_INDEPENDENT_COHORT'
+              r['limits']='Bounded public file inventory and methods, not actual quantitative matrix, verified pairing, or independent patient replication.'
+          except Exception as e:
+              r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,http_status=getattr(e,'code',None),reason=str(e)[:160] if isinstance(e,ValueError) else 'source failure')
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-fpkm-pride-hcc
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
