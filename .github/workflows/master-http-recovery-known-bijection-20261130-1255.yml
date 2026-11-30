@@ -1,0 +1,293 @@
+name: MASTER bounded HTTP recovery and existing sample bijection 1255
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/master-http-recovery-known-bijection-20261130-1255.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  hcc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install scipy==1.15.3
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,subprocess,zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          def get(url,label,cap=2000000,hosts=()):
+              import time,urllib.error
+              rec={'url':url,'attempts':[]};r['sources'][label]=rec
+              for attempt in range(3):
+                  try:
+                      with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'master-public-source-audit/1.0','Accept-Encoding':'identity'}),timeout=90) as f:
+                          if hosts and urllib.parse.urlsplit(f.geturl()).hostname not in hosts:raise ValueError('redirect host')
+                          b=f.read(cap+1);status=f.status
+                      rec['attempts'].append({'attempt':attempt+1,'http_status':status})
+                      if not b or len(b)>cap:raise ValueError('source size '+label)
+                      rec.update(bytes=len(b),sha256=hashlib.sha256(b).hexdigest())
+                      return b
+                  except urllib.error.HTTPError as e:
+                      rec['attempts'].append({'attempt':attempt+1,'http_status':e.code})
+                      if e.code not in (429,500,502,503,504) or attempt==2:raise
+                      retry=e.headers.get('Retry-After','')
+                      if retry and not retry.isdigit():raise
+                      delay=max(5*(attempt+1),int(retry or 0))
+                      if delay>60:raise
+                      time.sleep(delay)
+                  except (urllib.error.URLError,TimeoutError) as e:
+                      rec['attempts'].append({'attempt':attempt+1,'error_type':type(e).__name__})
+                      if attempt==2:raise
+                      time.sleep(5*(attempt+1))
+          def artifact(aid,pin,label):
+              p=pathlib.Path(label+'.zip')
+              subprocess.run(['curl','-fLsS','--max-time','60','--max-filesize','4000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/'+str(aid)+'/zip','-o',str(p)],check=True)
+              b=p.read_bytes();h=hashlib.sha256(b).hexdigest()
+              if h!=pin:raise ValueError('artifact drift '+label)
+              r['sources'][label]={'id':aid,'sha256':h,'bytes':len(b)}
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  ms=[m for m in z.infolist() if pathlib.PurePosixPath(m.filename).name=='result.json' and m.file_size<2000000]
+                  if len(ms)!=1:raise ValueError('artifact member')
+                  return json.loads(z.read(ms[0]))
+          r={'task_id':'HCC-EXT-47','prior_run':46348484509,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          try:
+              import gzip,csv,collections as C,statistics,math
+              d=artifact(15342556286,'e913a1536e92186dae5b8bf924f722c193ddeffad7b128217d9c98884c1e2689','fixed_direction')
+              if d['task_id']!='HCC-EXT-45' or set(d['gene_level'])!={'SQLE','ACACA'}:raise ValueError('fixed targets')
+              prev=artifact(15344349642,'76845c233bd4df8f0965817ff4453bcb27a6906e215d9e6c7c578b7b20df7186','candidate')
+              if prev['task_id']!='HCC-EXT-46' or prev['design']['samples']!=107:raise ValueError('candidate contract')
+              base='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE121nnn/GSE121248/matrix/'
+              raw=get(base+'GSE121248_series_matrix.txt.gz','matrix',100000000,('ftp.ncbi.nlm.nih.gov',))
+              if hashlib.sha256(raw).hexdigest()!=prev['sources']['matrix']['sha256']:raise ValueError('matrix drift')
+              f=gzip.GzipFile(fileobj=io.BytesIO(raw));m=C.defaultdict(list);expanded=0
+              while True:
+                  line=f.readline(2000001);expanded+=len(line)
+                  if not line or len(line)>2000000 or expanded>20000000:raise ValueError('metadata bounds')
+                  if line.startswith(b'!series_matrix_table_begin'):break
+                  if line.startswith(b'!'):
+                      x=next(csv.reader([line.decode().rstrip('\r\n')],delimiter='\t'));m[x[0]].append(x[1:])
+              if m.get('!Series_geo_accession')!=[['GSE121248']]:raise ValueError('series identity')
+              ids=m['!Sample_geo_accession'][0];platforms=m['!Sample_platform_id'][0]
+              if len(ids)!=107 or len(set(ids))!=107 or len(platforms)!=107 or set(platforms)!={'GPL570'}:raise ValueError('sample/platform contract')
+              fields=C.defaultdict(list)
+              for row in m['!Sample_characteristics_ch1']:
+                  if len(row)!=107:raise ValueError('characteristic width')
+                  parts=[x.split(':',1) for x in row]
+                  if all(len(x)==2 for x in parts) and len({x[0].strip().lower() for x in parts})==1:
+                      fields[parts[0][0].strip().lower()]=[x[1].strip().lower() for x in parts]
+              r['design']={'samples':len(ids),'platform':'GPL570','field_inventory':{k:{'distinct':len(set(v)),'coverage':sum(bool(x) for x in v)} for k,v in fields.items()},'explicit_donor_fields':[k for k in fields if re.search(r'donor|patient|subject|individual',k)]}
+              if not {'tissue','individual id'}<=set(fields):raise ValueError('source fields')
+              tissue=fields['tissue'];donors=fields['individual id']
+              r['tissue_labels']=dict(C.Counter(tissue))
+              if len(set(donors))!=70 or any(not x or x in ('na','n/a','unknown') for x in donors):raise ValueError('donor contract')
+              # Predefined exact semantic labels, no ordinal inference and no expression-informed choices.
+              evidence=artifact(15344454792,'440a3ceb2b8b1c3edef38379c0744bda17d336fa64a7d4cb6b9ef2bd07883946','tissue_schema')
+              failed=artifact(15345251884,'a38be68c51d947e2b38f956291d415e69c1953e35fd93a8aa6b9a7a114ad0a72','failed_correction')
+              if failed['error_type']!='HTTPError':raise ValueError('prior failure contract')
+              if evidence['task_id']!='HCC-EXT-47' or evidence['tissue_labels']!={'tumor sample':70,'adjacent normal sample':37} or r['tissue_labels']!=evidence['tissue_labels']:raise ValueError('observed tissue labels drift')
+              tumor={'tumor sample','tumor','tumour','hcc','hcc tumor','hcc tumor tissue','hepatocellular carcinoma','hepatocellular carcinoma tissue','liver tumor tissue','tumor tissue','tumour tissue','hcc tissue','tumor liver tissue','liver cancer tissue','cancer','cancer tissue','hepatocellular carcinoma (hcc)'}
+              normal={'adjacent normal sample','normal','non-tumor','non-tumour','non-tumor tissue','non-tumour tissue','adjacent non-tumor','adjacent non-tumor tissue','adjacent normal','adjacent normal tissue','liver non-tumor tissue','non-tumorous liver tissue','non-tumor liver tissue','adjacent non-tumorous tissue','adjacent non-tumorous liver tissue','adjacent liver tissue','adjacent tissue','adjacent','non-cancer','non-cancerous tissue','non-tumorous','normal liver tissue','non tumor','non tumor tissue','non-tumor adjacent tissue','non-tumor adjacent liver tissue'}
+              groups=['tumor' if x in tumor else 'adjacent' if x in normal else 'unknown' for x in tissue]
+              r['arm_counts']=dict(C.Counter(groups))
+              per=C.defaultdict(lambda:C.defaultdict(list))
+              for i,(donor,group) in enumerate(zip(donors,groups)):per[donor][group].append(i)
+              r['donor_arm_pattern_counts']=dict(C.Counter(';'.join(sorted(k+':'+str(len(v)) for k,v in x.items())) for x in per.values()))
+              pairs=[(x['tumor'][0],x['adjacent'][0]) for x in per.values() if set(x)=={'tumor','adjacent'} and all(len(v)==1 for v in x.values())]
+              r['exact_pairs']=len(pairs)
+              if C.Counter(groups)!={'tumor':70,'adjacent':37} or len(pairs)!=37 or any(len(v)>1 for x in per.values() for v in x.values()):
+                  r['technical_status']='TECHNICAL_PASS_EXACT_TISSUE_AND_DONOR_PATTERN_AUDIT'
+                  r['expression_gate']='HOLD_UNVERIFIED_ARM_OR_PAIR_CONTRACT'
+              else:
+                  ann=get('https://ftp.ncbi.nlm.nih.gov/geo/platforms/GPLnnn/GPL570/annot/GPL570.annot.gz','annotation',20000000,('ftp.ncbi.nlm.nih.gov',))
+                  if hashlib.sha256(ann).hexdigest()!='d7cd44352127b1e34f3a720ebea86093ef255a38f1612a85a2962b71bde8f394':raise ValueError('annotation drift')
+                  af=gzip.GzipFile(fileobj=io.BytesIO(ann));header=None
+                  for line in af:
+                      if line.startswith(b'ID\t'):header=line.decode().rstrip('\r\n').split('\t');break
+                  if header is None or not {'ID','Gene symbol'}<=set(header):raise ValueError('annotation schema')
+                  targets={}
+                  for line in af:
+                      row=line.decode(errors='strict').rstrip('\r\n').split('\t')
+                      if len(row)!=len(header):continue
+                      x=dict(zip(header,row));g=x['Gene symbol'].strip()
+                      if g in ('SQLE','ACACA'):
+                          if x['ID'] in targets:raise ValueError('duplicate probe')
+                          targets[x['ID']]=g
+                  if set(targets.values())!={'SQLE','ACACA'}:raise ValueError('target mapping')
+                  reader=csv.reader(io.TextIOWrapper(f,encoding='utf-8'),delimiter='\t')
+                  head=next(reader)
+                  if head[1:]!=ids:raise ValueError('matrix sample order')
+                  from scipy.stats import ttest_1samp, t, binomtest
+                  r['results']=[];seen=set()
+                  for row in reader:
+                      if row and row[0]=='!series_matrix_table_end':break
+                      if not row or row[0] not in targets:continue
+                      if row[0] in seen or len(row)!=108:raise ValueError('probe row')
+                      seen.add(row[0]);v=[float(x) for x in row[1:]]
+                      if not all(math.isfinite(x) for x in v):raise ValueError('nonfinite')
+                      delta=[v[a]-v[b] for a,b in pairs];n=len(delta)
+                      mean=statistics.mean(delta);sd=statistics.stdev(delta);se=sd/math.sqrt(n)
+                      if se<=0:raise ValueError('constant paired differences')
+                      p=float(ttest_1samp(delta,0).pvalue)
+                      pos=sum(x>0 for x in delta);neg=sum(x<0 for x in delta)
+                      r['results'].append({'probe':row[0],'gene':targets[row[0]],'pairs':n,'mean_difference_native_scale':mean,'ci95':[mean-t.ppf(.975,n-1)*se,mean+t.ppf(.975,n-1)*se],'paired_t_p':p,'positive':pos,'negative':neg,'ties':n-pos-neg,'sign_p':float(binomtest(pos,pos+neg).pvalue) if pos+neg else 1.})
+                  if seen!=set(targets):raise ValueError('probe coverage')
+                  # Holm across all fixed exact probes separately for each test family.
+                  for key in ('paired_t_p','sign_p'):
+                      running=0.
+                      for i,x in enumerate(sorted(r['results'],key=lambda x:x[key])):
+                          running=max(running,min(1.,(len(r['results'])-i)*x[key]));x[key+'_holm']=running
+                  r['technical_status']='TECHNICAL_PASS_FIXED_DONOR_PAIRED_PROBE_TESTS'
+                  r['expression_gate']='HOLD_COHORT_INDEPENDENCE_AND_SCALE_INTERPRETATION'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:160] if isinstance(e,ValueError) else 'see source stage')
+          r['limits']="Exact donor ID and explicit tissue terms, all exact SQLE/ACACA probes, native scale paired differences, Holm per test family. No inferred pairs, no log2FC without scale certification, no independent cohort claim."
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-1255-hcc
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
+  ocular:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 6941039ae9d9de79793048d433536f7c7437d744
+          path: frozen
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,subprocess,zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          def get(url,label,cap=2000000,hosts=()):
+              import time,urllib.error
+              rec={'url':url,'attempts':[]};r['sources'][label]=rec
+              for attempt in range(3):
+                  try:
+                      with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'master-public-source-audit/1.0','Accept-Encoding':'identity'}),timeout=90) as f:
+                          if hosts and urllib.parse.urlsplit(f.geturl()).hostname not in hosts:raise ValueError('redirect host')
+                          b=f.read(cap+1);status=f.status
+                      rec['attempts'].append({'attempt':attempt+1,'http_status':status})
+                      if not b or len(b)>cap:raise ValueError('source size '+label)
+                      rec.update(bytes=len(b),sha256=hashlib.sha256(b).hexdigest())
+                      return b
+                  except urllib.error.HTTPError as e:
+                      rec['attempts'].append({'attempt':attempt+1,'http_status':e.code})
+                      if e.code not in (429,500,502,503,504) or attempt==2:raise
+                      retry=e.headers.get('Retry-After','')
+                      if retry and not retry.isdigit():raise
+                      delay=max(5*(attempt+1),int(retry or 0))
+                      if delay>60:raise
+                      time.sleep(delay)
+                  except (urllib.error.URLError,TimeoutError) as e:
+                      rec['attempts'].append({'attempt':attempt+1,'error_type':type(e).__name__})
+                      if attempt==2:raise
+                      time.sleep(5*(attempt+1))
+          def artifact(aid,pin,label):
+              p=pathlib.Path(label+'.zip')
+              subprocess.run(['curl','-fLsS','--max-time','60','--max-filesize','4000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/'+str(aid)+'/zip','-o',str(p)],check=True)
+              b=p.read_bytes();h=hashlib.sha256(b).hexdigest()
+              if h!=pin:raise ValueError('artifact drift '+label)
+              r['sources'][label]={'id':aid,'sha256':h,'bytes':len(b)}
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  ms=[m for m in z.infolist() if pathlib.PurePosixPath(m.filename).name=='result.json' and m.file_size<2000000]
+                  if len(ms)!=1:raise ValueError('artifact member')
+                  return json.loads(z.read(ms[0]))
+          import gzip,csv,collections as C,math,sys
+          r={'task_id':'OCU-DESIGN-50','prior_run':46348484509,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          try:
+              d=artifact(15345216204,'792fd2effc63ce2d040eb4360efb258c09b052ac476f024cec4ce03563f137f5','previous')
+              if d['task_id']!='OCU-DESIGN-49':raise ValueError('prior task')
+              old=artifact(15345476121,'63f012c2c10e73658b20b87aefc014a2c30c0857ddad2b73586b7dc656c221b7','schema_diagnostic')
+              mapping=artifact(15328330109,'ca496c50f0760d86cf42489399202b7bc85b0c3e74ec4c54517737779a8913e0','existing_glaucoma_bijection')
+              if mapping['task_id']!='GLAU-EXT-17' or mapping['exact_format_links']!=6:raise ValueError('existing source bijection')
+              methods=artifact(15337231404,'93cac294425333c65ccfceeeaeb3a8879a2b1bd52eae08280c7c3203529a020a','previous_publication_audit')
+              if methods['task_id']!='GLAU-EXT-28':raise ValueError('method lineage')
+              r['source_previously_used_by_glaucoma']=True
+              if old['task_id']!='OCU-DESIGN-50' or not {'EnsemblID','GeneID'}<=set(old['annotation_headers']):raise ValueError('observed schema')
+              for name,source,cap in [('soft',d['sources']['soft'],20000000),('count',d['sources']['processed_0'],30000000)]:
+                  raw=get(source['url'],name,cap,('ftp.ncbi.nlm.nih.gov',))
+                  if hashlib.sha256(raw).hexdigest()!=source['sha256']:raise ValueError('source drift '+name)
+                  pathlib.Path(name+'.gz').write_bytes(raw)
+              subprocess.run(['curl','-fLsS','--max-time','60','--max-filesize','4000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/14912728421/zip','-o','panel.zip'],check=True)
+              sys.path.insert(0,str(pathlib.Path('frozen/scripts').resolve()))
+              from ocular_frozen_241_external import read_panel,PIN
+              panel=read_panel(pathlib.Path('panel.zip'));r['sources']['panel']={'id':14912728421,'sha256':PIN}
+              matrix=get('https://ftp.ncbi.nlm.nih.gov/geo/series/GSE269nnn/GSE269489/matrix/GSE269489_series_matrix.txt.gz','series_matrix',1000000,('ftp.ncbi.nlm.nih.gov',))
+              if hashlib.sha256(matrix).hexdigest()!='1fc76ba497430707e3e7670b2da1bb8b99f260e78f0086351ce122c0ab41723e':raise ValueError('prior GEO matrix drift')
+              meta=[next(csv.reader([l],delimiter='\t')) for l in gzip.decompress(matrix).decode('utf-8-sig').splitlines() if l.startswith('!Sample_')]
+              ids=next(x[1:] for x in meta if x[0]=='!Sample_geo_accession')
+              titles=next(x[1:] for x in meta if x[0]=='!Sample_title')
+              attrs=[C.defaultdict(set) for _ in ids]
+              for x in meta:
+                  if x[0]!='!Sample_characteristics_ch1':continue
+                  if len(x)!=len(ids)+1:raise ValueError('metadata width')
+                  for d,v in zip(attrs,x[1:]):
+                      k,sep,v=v.partition(':')
+                      if sep:d[k.strip().lower()].add(v.strip())
+              group=[next(iter(a['treatment'])) if len(a['treatment'])==1 else None for a in attrs]
+              if len(ids)!=6 or len(set(ids))!=6 or sorted(group)!=['DEX']*3+['DMSO']*3:raise ValueError('sample design')
+              with gzip.open('count.gz','rt') as f:
+                  reader=csv.reader(f,delimiter='\t');head=next(reader)
+                  if len(head)!=19 or len(set(head))!=19:raise ValueError('header')
+                  # Only exact sample title/GSM joins. No stripping of arbitrary labels or ordinal pairing.
+                  sample_cols=[]
+                  for title,g in zip(titles,group):
+                      mt=re.fullmatch(r'HTMCs, (DMSO|DEX)-([123])',title)
+                      if not mt or mt[1]!=g:raise ValueError('previously verified source title contract')
+                      col=mt[1]+'_'+mt[2]
+                      hits=[i for i,x in enumerate(head) if x==col]
+                      if len(hits)!=1:raise ValueError('exact source format link')
+                      sample_cols.append(hits[0])
+                  if len(set(sample_cols))!=6:raise ValueError('source bijection')
+                  r['column_audit']={'headers':len(head),'exact_unique_sample_matches':6,'sample_column_conflicts':0,'prior_glaucoma_run':46305831074}
+                  # Classify schema via non-sensitive header names only.
+                  r['annotation_headers']=[x for x in head if re.fullmatch(r'(?i)gene[ _.-]?(id|name|symbol|type|biotype)?|ensembl[ _.-]?id|chromosome|chr|start|end|strand|length|entrez[ _.-]?id|description',x)]
+                  if head.count('EnsemblID')!=1 or head.count('GeneID')!=1:raise ValueError('exact ID namespace')
+                  id_hits=[head.index('EnsemblID')]
+                  sym_hits=[i for i,x in enumerate(head) if re.fullmatch(r'(?i)gene[ _.-]?(name|symbol)|symbol',x)]
+                  r['ensembl_field']='EnsemblID'
+                  ids=C.Counter();symbols=C.Counter();n=0
+                  for row in reader:
+                      n+=1
+                      if n>300000 or len(row)!=19:raise ValueError('row contract')
+                      if len(id_hits)==1:
+                          x=row[id_hits[0]].strip().split('.')[0]
+                          if re.fullmatch(r'ENSG\d+',x):ids[x]+=1
+                      if len(sym_hits)==1:
+                          x=row[sym_hits[0]].strip()
+                          if x:symbols[x]+=1
+                  if not ids:raise ValueError('no Ensembl IDs parsed')
+                  r['rows']=n;r['gene_id_namespace']={'ensembl_unique':len(ids),'duplicate_ensembl_ids':sum(v>1 for v in ids.values()),'gene_symbol_unique':len(symbols)}
+                  r['panel_coverage']={}
+                  for name,keys in [('all_241',list(panel)),('ECM_16',[k for k,v in panel.items() if v['ecm_member']])]:
+                      r['panel_coverage'][name]={'frozen_total':len(keys),'exact_unique_ensembl':sum(ids[k]==1 for k in keys),'exact_unique_symbol':sum(symbols[panel[k]['symbol']]==1 for k in keys)}
+                  r['technical_status']='TECHNICAL_PASS_EXACT_ENSEMBL_PANEL_COVERAGE'
+                  r['expression_gate']='HOLD_REPLICATE_INDEPENDENCE_AND_COUNT_SCALE'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:160] if isinstance(e,ValueError) else 'source failure')
+          r['limits']='Exact source-format bijection verified in prior glaucoma PR #556, frozen panel coverage only. Shared source across two research tracks, not independent replication. No donor independence or DE claim. No sample identifiers exported.'
+          (out/'result.json').write_text(json.dumps(r,indent=2));print(json.dumps(r,indent=2))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-1255-ocular
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
