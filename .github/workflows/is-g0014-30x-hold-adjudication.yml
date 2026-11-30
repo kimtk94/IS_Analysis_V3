@@ -1,0 +1,123 @@
+name: IS G0014 30X seven HOLD adjudication
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-g0014-30x-hold-adjudication.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-g0014-30x-hold-adjudication-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install numpy==2.2.6
+      - name: Independently adjudicate fixed regional membership and old reference LD
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import csv,hashlib,io,json,math,subprocess,zipfile,traceback
+          from pathlib import Path
+          from collections import Counter
+          import numpy as np
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          pins={'new':(15357784818,'f8ca512aade4525fcdd2f3aa80957667a8b0aa4e14bd7b04767e25e56069bb17',2_000_000),'old':(15319398363,'32e50f457f14c8bf8f799c06938d31c56bc0ce2f0378a9d0a41b91452e1d10af',30_000_000),'gwas':(14998202102,'6553d594e883a5edc57a8533ff8e6b37432b3df8d6227e7838d22afd90874226',2_000_000)}
+          def get(k):
+              aid,digest,cap=pins[k]
+              raw=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{aid}/zip'],timeout=90)
+              assert len(raw)<=cap and sha(raw)==digest
+              z=zipfile.ZipFile(io.BytesIO(raw))
+              assert len(z.namelist())==len(set(z.namelist())) and sum(i.file_size for i in z.infolist())<40_000_000
+              return z
+          def member(z,name):
+              hits=[n for n in z.namelist() if Path(n).name==name]
+              assert len(hits)==1
+              return z.read(hits[0])
+          out={'status':'HOLD_SOURCE_OR_SCHEMA','scientific_validation':False,'fine_mapping':'HOLD','family':192,'evaluable':158,'rows':[],'pins':pins}
+          try:
+              with get('new') as z:
+                  d=json.loads(member(z,'regional-audit.json'))
+                  order=member(z,'variant-order.tsv')
+                  assert not any(n.endswith('.npz') for n in z.namelist())
+              assert d['status']=='FIXED_REGIONAL_COVERAGE_INVENTORY_COMPLETE' and (d['family'],d['evaluable'])==(192,158)
+              assert sha(order)==d['order_sha256']=='404ba6f80f610425677a6006d5599d0a15bef82e114cadd3e67b5cc18ec494c1'
+              with get('old') as z:
+                  prior=json.loads(member(z,'signed-ld-audit.json'));o=member(z,'variant-order.tsv');m=member(z,'signed-dosage-ld.npz')
+              assert prior['status']=='REFERENCE_SIGNED_LD_MATRIX_QC_PASS'
+              assert sha(o)==prior['order_sha256'] and sha(m)==prior['matrix_file_sha256']
+              with get('gwas') as z:g=json.loads(member(z,'las-region.json'))
+              assert g['status']=='DESCRIPTIVE_POST_READOUT_LAS_REGION' and g['region']=='10:35333363-36333363'
+              gw={x['rsid']:x for x in g['rows']};assert len(gw)==1099
+              rows=d['rows'];ids=[x['rsid'] for x in rows]
+              assert len(ids)==len(set(ids))==1099 and set(ids)==set(gw)
+              neworder=list(csv.DictReader(io.StringIO(order.decode()),delimiter='\t'))
+              assert [x['rsid'] for x in neworder]==ids
+              oldorder=list(csv.DictReader(io.StringIO(o.decode()),delimiter='\t'));oi=[x['rsid'] for x in oldorder]
+              assert len(oi)==len(set(oi))==1094 and set(oi)<=set(ids)
+              for x,y in zip(rows,neworder):
+                  v=gw[x['rsid']]
+                  assert int(v['pos'])==x['pos38']==int(y['pos38'])
+                  assert v['effect_allele']==x['effect_allele']==y['effect_allele'] and v['other_allele']==x['other_allele']==y['other_allele']
+              for x in oldorder:
+                  v=gw[x['rsid']]
+                  assert int(x['GRCh38_pos'])==int(v['pos']) and x['effect_allele']==v['effect_allele'] and x['other_allele']==v['other_allele']
+              counts=Counter(x['status'] for x in rows)
+              assert counts==d['status_counts']=={'ELIGIBLE_COMPLETE_PAIR':1092,'HOLD_MISSING_EXTRA_OR_MONOMORPHIC':3,'HOLD_NO_UNIQUE_PAIR':4}
+              eligible={x['rsid'] for x in rows if x['status']=='ELIGIBLE_COMPLETE_PAIR'}
+              hold=set(ids)-eligible;recovered=set(ids)-set(oi)
+              assert recovered==set(prior['excluded_reference_rsids']) and recovered<=eligible and hold<=set(oi)
+              assert len(hold)==7 and len(eligible&set(oi))==1087
+              out['membership']={'both_eligible':1087,'old_only':7,'new_only':5,'neither':0,'union':1099,'new_eligible':1092,'old_eligible':1094}
+              out['range_bytes']=sum(x['bytes'] for x in d['tiles'])
+              assert out['range_bytes']==d['range_bytes']==15834954
+              leads=['rs2767060','rs994544'];assert set(leads)<=eligible
+              reasons=Counter()
+              with np.load(io.BytesIO(m),allow_pickle=False) as matrices:
+                  for p in ('EAS','EUR'):
+                      R=matrices[p]
+                      assert R.shape==(1094,1094) and np.isfinite(R).all() and np.max(np.abs(R-R.T))<1e-12 and np.max(np.abs(np.diag(R)-1))<1e-10
+                  for x in rows:
+                      rs=x['rsid'];v=gw[rs]
+                      if rs not in hold:continue
+                      why=[]
+                      if x['status']=='HOLD_NO_UNIQUE_PAIR':
+                          assert x['candidate_rows']!=1
+                          why.append('NO_SITE_RECORD' if x['site_rows']==0 else 'NO_COMPATIBLE_PAIR' if x['candidate_rows']==0 else 'MULTIPLE_COMPATIBLE_ROWS')
+                      else:
+                          assert set(x['groups'])=={'EAS','EUR'}
+                          for p,t in x['groups'].items():
+                              if t['missing_or_bad']:why.append(p+'_MISSING_OR_BAD')
+                              if t['extra_allele_count']:why.append(p+'_EXTRA_ALLELE')
+                              if not t['polymorphic']:why.append(p+'_MONOMORPHIC_OR_UNCALLED')
+                          assert why
+                      reasons.update(why)
+                      rec={'rsid':rs,'pos38':x['pos38'],'effect_allele':x['effect_allele'],'other_allele':x['other_allele'],'new_status':x['status'],'site_rows':x['site_rows'],'candidate_rows':x['candidate_rows'],'groups':x['groups'],'reasons':why,'old_reference_and_gwas':{}}
+                      k=oi.index(rs)
+                      for p in ('EAS','EUR'):
+                          R=matrices[p];beta=v[p+'_beta'];se=v[p+'_se'];pv=v[p+'_p']
+                          assert math.isfinite(beta) and math.isfinite(se) and se>0 and 0<=pv<=1
+                          rec['old_reference_and_gwas'][p]={'beta':beta,'se':se,'p':pv,'z':beta/se,'lead_signed_r':{lead:float(R[k,oi.index(lead)]) for lead in leads},'lead_r2':{lead:float(R[k,oi.index(lead)]**2) for lead in leads}}
+                      out['rows'].append(rec)
+              assert len(out['rows'])==7
+              out['reason_counts']=dict(reasons)
+              out['status']='FIXED_REGIONAL_HOLD_ADJUDICATION_COMPLETE'
+          except Exception as e:
+              out['reason']=type(e).__name__+': '+str(e)[:250]
+              out['traceback']=traceback.format_exc(limit=3)
+          out['limits']=['Same fixed 1099 denominator; seven HOLD identities and reasons read from pinned 30X audit, not new genotype or raw reference scan. Old Phase3 LD and observed GWAS statistics are descriptive context only.','No matrix built, no automatic exclusions, mixed releases, new tests, causal independence, formal fine-mapping or independent replication.']
+          Path('audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: is-g0014-30x-hold-adjudication
+          path: audit.json
+          if-no-files-found: error
