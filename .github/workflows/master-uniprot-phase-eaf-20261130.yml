@@ -1,0 +1,153 @@
+name: MASTER candidate protein mapping MRI acquisition grouping and population allele frequencies
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/master-uniprot-phase-eaf-20261130.yml'
+permissions:
+  contents: read
+jobs:
+  source:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        track: [hcc, radiomics, muscle]
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install openpyxl==3.1.5
+      - name: Evaluate fixed candidates and patient-level acquisition coverage
+        env:
+          TRACK: ${{ matrix.track }}
+        run: |
+          python -u - <<'PY'
+          import os, json, hashlib, urllib.request, urllib.parse, urllib.error, re, io, zipfile, collections, math
+          from pathlib import Path
+          import openpyxl
+          track=os.environ['TRACK']
+          out={'task_id':{'hcc':'HCC-NOVELTY-12','radiomics':'RAD-PHASE-02','muscle':'MUS-RT-EXPR-81'}[track],'prior_run':46371454226,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'sources':{},'scientific_status':'HOLD'}
+          def sha(b): return hashlib.sha256(b).hexdigest()
+          def require(v,msg):
+              if not v:raise ValueError(msg)
+          def get(url,label,pin=None,cap=20000000):
+              rec={'url':url};out['sources'][label]=rec
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'MASTER-research/1.0','Accept':'application/json' if 'rest.' in url else '*/*'}),timeout=75) as res:
+                      data=res.read(cap+1)
+                      rec['http_status']=res.status
+              except urllib.error.HTTPError as e:
+                  rec['http_status']=e.code
+                  raise
+              require(0<len(data)<=cap,'source size')
+              rec.update(bytes=len(data),sha256=sha(data))
+              if pin:require(sha(data)==pin,'source checksum mismatch')
+              return data
+          base='https://pmc-oa-opendata.s3.amazonaws.com/'
+          try:
+              if track=='hcc':
+                  inner=get(base+'PMC13705115.1/ijms-27-08977-s001.zip','supplement','fd748d618ce222ef9ee6a2eecfd7a730a4934522cf2484216f3465bc31138972')
+                  with zipfile.ZipFile(io.BytesIO(inner)) as z:
+                      members=[i for i in z.infolist() if Path(i.filename).name=='Supplementary Table.xlsx']
+                      require(len(members)==1 and members[0].file_size<20000000,'workbook member')
+                      raw=z.read(members[0])
+                  require(sha(raw)=='9b36d450e24cf758b723ae20ce5082e504999442ac21df925702e831588aaf43','workbook checksum')
+                  wb=openpyxl.load_workbook(io.BytesIO(raw),read_only=True,data_only=True)
+                  genes=['SQLE','ACACA']
+                  mapping={}
+                  for gene in genes:
+                      query=urllib.parse.urlencode({'query':f'(gene_exact:{gene}) AND (organism_id:9606) AND (reviewed:true)','format':'json','size':25})
+                      j=json.loads(get('https://rest.uniprot.org/uniprotkb/search?'+query,'uniprot_'+gene,cap=5000000))
+                      entries=[]
+                      for hit in j.get('results',[]):
+                          gene_names=[g.get('geneName',{}).get('value') for g in hit.get('genes',[])]
+                          if gene not in gene_names or hit.get('organism',{}).get('taxonId')!=9606:continue
+                          entries.append({'primary':hit['primaryAccession'],'secondary':hit.get('secondaryAccessions',[]),'gene':gene})
+                      require(len(entries)==1,'reviewed human gene mapping not unique')
+                      mapping[gene]=entries[0]
+                  out['uniprot_mapping']=mapping
+                  accessions={g:set([m['primary']]+m['secondary']) for g,m in mapping.items()}
+                  out['candidate_coverage']={}
+                  for sheet,start in [('Table S1',19),('Table S3',32)]:
+                      ws=wb[sheet]
+                      header=next(ws.iter_rows(min_row=2,max_row=2,values_only=True))
+                      require(len(header[start-1:])==30,'fixed sample columns')
+                      # Accession matching requires exact alphanumeric token, permits UniProt isoform suffix.
+                      hits={g:[] for g in genes}
+                      for row in ws.iter_rows(min_row=3,values_only=True):
+                          tokens={t for v in row[:start-1] if v is not None for t in re.findall(r'[A-Za-z0-9]+',str(v))}
+                          for g,allowed in accessions.items():
+                              found=sorted(tokens&allowed)
+                              if found:
+                                  vals=[float(v) for v in row[start-1:] if isinstance(v,(int,float)) and not isinstance(v,bool) and math.isfinite(v)]
+                                  hits[g].append({'accessions':found,'finite_quant_values':len(vals),'negative_count':sum(v<0 for v in vals),'zero_count':sum(v==0 for v in vals)})
+                      out['candidate_coverage'][sheet]={g:{'matched_rows':len(v),'rows':v[:30],'truncated':len(v)>30} for g,v in hits.items()}
+                  out['gate']='HOLD_PAIR_KEY_SCALE_AND_PROTEIN_GROUP_SPECIFICITY'
+                  out['limits']='Accession matches do not prove unique protein quantification or phosphosite assignment. No patient values or biological effects exported.'
+              elif track=='radiomics':
+                  raw=get('https://zenodo.org/records/8179129/files/LiverHccSeg_MetaData.xlsx?download=1','metadata','c8e7ae9ca77e1c58f72f0da841b7ac0ba1a9dc88ce47fe454e1aa3715e2e0dc4',1000000)
+                  require(hashlib.md5(raw).hexdigest()=='37806f09955aa198ab8e50e0e2929da7','publisher MD5')
+                  wb=openpyxl.load_workbook(io.BytesIO(raw),read_only=True,data_only=True)
+                  ws=wb.worksheets[0]
+                  rows=list(ws.iter_rows(values_only=True))
+                  cases=collections.defaultdict(list)
+                  for row in rows[1:]:
+                      if row and re.fullmatch(r'TCGA-[A-Z0-9]{2}-[A-Z0-9]{4}',str(row[0]).strip()):
+                          cases[str(row[0]).strip()].append(row)
+                  require(len(cases)==17 and sum(map(len,cases.values()))==19,'fixed cohort denominator')
+                  out['case_row_multiplicity']=dict(collections.Counter(map(len,cases.values())))
+                  out['columns']=[]
+                  for col in (6,7,8,9,18,20):
+                      i=col-1
+                      h=str(rows[0][i] or '')
+                      require(re.search(r'contrast|field strength|portal',h,re.I),'metadata header drift')
+                      by_case={k:{str(row[i]).strip().lower() for row in rr if len(row)>i and row[i] is not None and str(row[i]).strip()} for k,rr in cases.items()}
+                      out['columns'].append({'column':col,'header':h,'cases_with_value':sum(bool(v) for v in by_case.values()),'cases_without_value':sum(not v for v in by_case.values()),'cases_with_multiple_distinct_values':sum(len(v)>1 for v in by_case.values()),'duplicate_row_cases_with_conflict':sum(len(v)>1 and len(cases[k])>1 for k,v in by_case.items())})
+                  # Compare row-level acquisition signatures, no identifier or dates emitted.
+                  out['duplicate_case_signatures']={'duplicate_cases':sum(len(v)>1 for v in cases.values()),'identical_selected_acquisition_signatures':sum(len(rr)>1 and len({tuple(str(r[c-1] or '').strip().lower() for c in (6,7,8,9,18,20)) for r in rr})==1 for rr in cases.values())}
+                  out['gate']='HOLD_DICOM_SERIES_LINKAGE_AND_PHASE_TIMING'
+                  out['limits']='Case-level coverage and conflict only. Workbook row order is not acquisition identity. No patient identifiers, dates, raw values or outcome modeling.'
+              else:
+                  variants={'rs2131183':('G','C',0.1944),'rs75968146':('C','A',0.07738)}
+                  pops={'1000GENOMES:phase_3:'+p for p in ('EAS','EUR','CHB','CHS','JPT','CDX','KHV','CEU','GBR','FIN','IBS','TSI')}
+                  out['variant_population_evidence']={}
+                  for rs,(oa,ea,maf) in variants.items():
+                      j=json.loads(get('https://rest.ensembl.org/variation/human/'+rs+'?pops=1','ensembl_'+rs,cap=8000000))
+                      require(j.get('name')==rs or rs in j.get('synonyms',[]),'variant identity')
+                      maps=[m for m in j.get('mappings',[]) if m.get('assembly_name')=='GRCh38' and str(m.get('seq_region_name'))=='8']
+                      require(maps,'GRCh38 mapping unavailable')
+                      freq=collections.defaultdict(dict)
+                      for p in j.get('populations',[]):
+                          pop=p.get('population')
+                          if pop not in pops:continue
+                          a=str(p.get('allele'))
+                          f=p.get('frequency')
+                          if f is None:continue
+                          f=float(f)
+                          require(0<=f<=1,'invalid reference frequency')
+                          if a in freq[pop]:require(abs(freq[pop][a]-f)<1e-6,'conflicting reference allele frequency')
+                          freq[pop][a]=f
+                      require('1000GENOMES:phase_3:EAS' in freq and '1000GENOMES:phase_3:EUR' in freq,'reference superpopulation missing')
+                      out['variant_population_evidence'][rs]={'published_maf':maf,'published_effect_allele_label':ea,'published_other_allele_label':oa,'GRCh38_mappings':[{'location':m.get('location'),'allele_string':m.get('allele_string'),'strand':m.get('strand')} for m in maps],'reference_allele_frequencies':dict(freq),'reference_population_sums':{p:sum(f.values()) for p,f in freq.items()}}
+                  out['direction_harmonized']=False
+                  out['signed_ld_estimated']=False
+                  out['gate']='HOLD_DISCOVERY_STRAND_AND_SIGNED_LD'
+                  out['limits']='Reference allele frequencies are not discovery-cohort EAF. Palindromic and multiallelic identity is not resolved by MAF. Prior pairwise LD audit is not rerun; no LD estimate or direction assumed.'
+              out['technical_status']='TECHNICAL_PASS_FIXED_SOURCE_ANALYSIS'
+          except Exception as exc:
+              out['technical_status']='HOLD_SOURCE_OR_CONTRACT'
+              out['error_type']=type(exc).__name__
+              out['reason']=str(exc)[:180] if isinstance(exc,ValueError) else 'source or parser failure'
+          Path('evidence').mkdir(exist_ok=True)
+          Path('evidence/result.json').write_text(json.dumps(out,indent=2,allow_nan=False,default=str))
+          print(json.dumps(out,indent=2,allow_nan=False,default=str))
+          if not out['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-uniprot-phase-eaf-${{ matrix.track }}
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
