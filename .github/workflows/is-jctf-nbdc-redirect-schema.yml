@@ -1,0 +1,119 @@
+name: IS JCTF NBDC public redirect and schema audit
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/is-jctf-nbdc-redirect-schema.yml'
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Resolve official public metadata and documented header
+        run: |
+          python - <<'PY'
+          import hashlib,json,re,urllib.request,urllib.error
+          from urllib.parse import urljoin,urlparse
+          from html.parser import HTMLParser
+          from pathlib import Path
+          sources={"hum0197-v25":"https://humandbs.dbcls.jp/en/hum0197-v25",
+                   "hum0343-v3":"https://humandbs.dbcls.jp/en/hum0343-v3",
+                   "hum0343-v2":"https://humandbs.dbcls.jp/en/hum0343-v2",
+                   "finemap_header":"https://humandbs.dbcls.jp/files/hum0197/hum0197_v5_finemap_v1_header.html"}
+          allowed={"humandbs.dbcls.jp","humandbs.biosciencedbc.jp"}
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):
+                  return None
+          opener=urllib.request.build_opener(NoRedirect)
+          def safe(url):
+              u=urlparse(url)
+              return u.scheme=="https" and u.hostname in allowed and u.port in (None,443) and not u.username and not u.password and not u.query and not u.fragment and not re.search(r"login|signin|oauth|auth/|sso|apply|register",u.path,re.I)
+          class Inventory(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.text=[]
+                  self.rows=[]
+                  self.row=None
+                  self.cell=None
+                  self.skip=0
+                  self.links=[]
+                  self.anchor=None
+              def handle_starttag(self,t,a):
+                  if t in ("script","style"):self.skip+=1
+                  if self.skip:return
+                  if t=="tr":self.row=[]
+                  if t in ("td","th") and self.row is not None:self.cell=[]
+                  if t=="a":self.anchor=[dict(a).get("href",""),[]]
+              def handle_data(self,d):
+                  if self.skip:return
+                  if d.strip():self.text.append(d.strip())
+                  if self.cell is not None:self.cell.append(d)
+                  if self.anchor is not None:self.anchor[1].append(d)
+              def handle_endtag(self,t):
+                  if t in ("script","style"):self.skip=max(0,self.skip-1)
+                  if self.skip:return
+                  if t=="a" and self.anchor is not None:
+                      self.links.append((self.anchor[0]," ".join(" ".join(self.anchor[1]).split())))
+                      self.anchor=None
+                  if t in ("td","th") and self.cell is not None:
+                      self.row.append(" ".join(" ".join(self.cell).split()))
+                      self.cell=None
+                  if t=="tr" and self.row is not None:
+                      self.rows.append(self.row)
+                      self.row=None
+          result={"status":"PUBLIC_METADATA_SCHEMA_AUDIT_ONLY","scientific_validation":False,
+                  "prior_pr":622,"prior_run":46326642089,"prior_artifact":15336462047,
+                  "fixed192_unchanged":True,"full_nominal":"HOLD","formal_coloc":"HOLD","sources":{}}
+          pattern=re.compile(r"eQTL|pQTL|nominal|summary stat|controlled|unrestricted|public access|open access|JGA[SD]\d+|JGAS\d+|GRCh3[78]|hg19|hg38|beta|effect allele|standard error|allele frequency|PIP|credible set|p.value|non.?controlled|access type",re.I)
+          for name,start in sources.items():
+              row={"start":start,"redirects":[]}
+              result["sources"][name]=row
+              url=start
+              try:
+                  for hop in range(4):
+                      if not safe(url):
+                          row["stop"]="DESTINATION_NOT_ALLOWLISTED"
+                          break
+                      try:
+                          req=urllib.request.Request(url,headers={"User-Agent":"IS-public-source-audit/1.0"})
+                          with opener.open(req,timeout=15) as response:
+                              raw=response.read(2000001)
+                              row.update(http_status=response.status,final_url=url,bytes_read=len(raw),content_type=response.headers.get("Content-Type"))
+                          if len(raw)>2000000:raise ValueError("cap exceeded")
+                          row["sha256"]=hashlib.sha256(raw).hexdigest()
+                          p=Inventory()
+                          p.feed(raw.decode("utf-8",errors="replace"))
+                          row["relevant_rows"]=[[c[:250] for c in rr[:10]] for rr in p.rows if name=="finemap_header" or pattern.search(" ".join(rr))][:65]
+                          row["relevant_text"]=[s[:200] for s in p.text if pattern.search(s) and len(s)<=200][:60]
+                          row["schema_fields_only"]=name=="finemap_header"
+                          row["access_classification"]="HOLD_REQUIRES_DATASET_LEVEL_REVIEW"
+                          break
+                      except urllib.error.HTTPError as e:
+                          row["http_status"]=e.code
+                          if e.code not in (301,302,303,307,308):
+                              row["stop"]="HTTP_ERROR"
+                              break
+                          target=urljoin(url,e.headers.get("Location",""))
+                          u=urlparse(target)
+                          row["redirects"].append({"status":e.code,"host":u.hostname,"allowlisted":safe(target)})
+                          if not safe(target):
+                              row["stop"]="DESTINATION_NOT_ALLOWLISTED"
+                              break
+                          url=target
+                  else:
+                      row["stop"]="REDIRECT_LIMIT"
+              except (OSError,ValueError) as e:
+                  row["error_type"]=type(e).__name__
+          result["limits"]=["At most four public metadata GETs per source, official allowlist HTTPS only; stop at authentication or non-allowlisted redirect.",
+                            "No login, restricted file, or individual-level data access.",
+                            "Header documentation alone does not establish full nominal coverage or effect allele orientation.",
+                            "No association test or scientific gate promotion."]
+          Path("jctf_nbdc_redirect_schema.json").write_text(json.dumps(result,indent=2,allow_nan=False)+"\n")
+          print(json.dumps(result,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-jctf-nbdc-redirect-schema
+          path: jctf_nbdc_redirect_schema.json
+          if-no-files-found: error
