@@ -1,0 +1,93 @@
+name: IS E-GEAD-1054 pinned author methods and workbook links
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/is-egead1054-author-nominal-workbook.yml'
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Install workbook reader
+        run: python -m pip install xlrd==2.0.2
+      - name: Validate pinned source blobs and inspect workbook hyperlink metadata
+        run: |
+          python - <<'PY'
+          import hashlib,json,re,urllib.request,urllib.error
+          from urllib.parse import urlparse
+          from pathlib import Path
+          import xlrd
+          commit="45f77e64361c0d17d27d18e4dca28b9b7e520f12"
+          files={
+              "scripts/cis-eQTL_mapping/tensorQTL_cis_nominal.py":"5158f6c4429b1e5c8f43400664ce02b4afb94a7b",
+              "scripts/cis-eQTL_mapping/tensorQTL_cis_permutation.py":"155cde9ddb1ec95e4af2823276e2d724c4f38a5d",
+              "scripts/colocalization/coloc.R":"26159f9681df73fbf72547893b7183da3a1297f5",
+              "README.md":"6e5bd0333ccfa7471c036413cc48610cf12e668e"}
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):
+                  return None
+          opener=urllib.request.build_opener(NoRedirect)
+          def get(url,cap=1000000):
+              req=urllib.request.Request(url,headers={"User-Agent":"IS-public-source-audit/1.0"})
+              with opener.open(req,timeout=20) as r:
+                  raw=r.read(cap+1)
+                  if len(raw)>cap:raise ValueError("byte cap")
+                  return raw
+          result={"status":"PINNED_AUTHOR_METHOD_AND_WORKBOOK_ONLY","scientific_validation":False,
+                  "prior_pr":638,"prior_run":46328064965,"prior_artifact":15337105053,
+                  "author_commit":commit,"fixed192_unchanged":True,"full_nominal":"HOLD","formal_coloc":"HOLD","author_files":{}}
+          patterns={"map_nominal":r"\bmap_nominal\b","map_cis":r"\bmap_cis\b","window":r"\bwindow\b","maf_threshold":r"\bmaf_threshold\b","write_stats":r"\bwrite_stats\b","write_top":r"\bwrite_top\b","parquet":r"\bparquet\b","permutation":r"permut","fdr":r"\bfdr\b|qvalue","coloc_abf":r"coloc\.abf","coloc_susie":r"coloc\.susie","beta":r"\bbeta\b|\bslope\b","varbeta":r"\bvarbeta\b","pval":r"pval","sample_size":r"\bN\s*="}
+          for path,expected in files.items():
+              row={"expected_blob":expected}
+              result["author_files"][path]=row
+              try:
+                  raw=get("https://raw.githubusercontent.com/REdahiro/OASIS_project/"+commit+"/"+path)
+                  blob=hashlib.sha1(("blob "+str(len(raw))+"\0").encode()+raw).hexdigest()
+                  row.update(bytes=len(raw),blob_sha=blob,blob_match=blob==expected,sha256=hashlib.sha256(raw).hexdigest())
+                  if blob!=expected:continue
+                  lines=raw.decode("utf-8").splitlines()
+                  row["method_token_lines"]={k:[i+1 for i,l in enumerate(lines) if re.search(p,l,re.I)][:30] for k,p in patterns.items()}
+              except (OSError,ValueError) as exc:
+                  row["error_type"]=type(exc).__name__
+          url="https://humandbs-production.ddbj.nig.ac.jp/files/hum0197/Description_hum0197.xls"
+          wb={"url":url}
+          result["workbook"]=wb
+          try:
+              raw=get(url)
+              wb.update(bytes=len(raw),sha256=hashlib.sha256(raw).hexdigest())
+              book=xlrd.open_workbook(file_contents=raw,formatting_info=True)
+              wb["sheets"]=[]
+              for sh in book.sheets():
+                  row={"sheet":sh.name,"rows":sh.nrows,"columns":sh.ncols,"hyperlink_count":len(sh.hyperlink_list),"links":[]}
+                  for h in sh.hyperlink_list:
+                      target=h.url_or_path or ""
+                      u=urlparse(target)
+                      if u.scheme in ("https","http","ftp") and u.hostname and not u.query and not u.fragment and not u.username and not u.password:
+                          row["links"].append({"row":h.frowx+1,"column":h.fcolx+1,"url":target})
+                  row["cell_url_count"]=0
+                  for i in range(min(sh.nrows,1000)):
+                      for j in range(min(sh.ncols,60)):
+                          v=str(sh.cell_value(i,j)).strip()
+                          u=urlparse(v)
+                          if u.scheme in ("https","http","ftp") and u.hostname and not u.query and not u.fragment and not u.username and not u.password:
+                              row["cell_url_count"]+=1
+                              row["links"].append({"row":i+1,"column":j+1,"url":v})
+                  row["links"]=row["links"][:100]
+                  wb["sheets"].append(row)
+          except (OSError,ValueError,xlrd.biffh.XLRDError) as exc:
+              wb["error_type"]=type(exc).__name__
+          result["blob_matches"]=sum(x.get("blob_match",False) for x in result["author_files"].values())
+          result["limits"]=["Only public pinned source and small metadata workbook fetched. Remote source not executed or reproduced.",
+                            "Method tokens show analysis implementation, not actual public release completeness.",
+                            "Workbook hyperlinks are candidates, not verified data access.",
+                            "No archive, individual records, new association or scientific gate promotion."]
+          Path("egead1054_author_nominal_workbook.json").write_text(json.dumps(result,indent=2,allow_nan=False)+"\n")
+          print(json.dumps(result,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-egead1054-author-nominal-workbook
+          path: egead1054_author_nominal_workbook.json
+          if-no-files-found: error
