@@ -17,10 +17,10 @@ jobs:
         shell: bash
         run: |
           python -u - <<'PY'
-          import collections, csv, hashlib, json, os, pathlib, re, tarfile, tempfile, urllib.request
+          import collections, csv, hashlib, io, itertools, json, math, os, pathlib, re, tarfile, tempfile, urllib.request
           URL = 'https://zenodo.org/records/14553766/files/copheemap_hcc.tar.gz?download=1'
           MD5 = '6b67ac84db568b9fc6b77950d7f06a70'
-          report = {'task_id':'HCC-COPHEEMAP-01','run_id':os.environ['GITHUB_RUN_ID'],
+          report = {'task_id':'HCC-COPHEEMAP-02','run_id':os.environ['GITHUB_RUN_ID'],
                     'commit':os.environ['GITHUB_SHA'],'source':URL,'source_pmid':'31585088',
                     'publication_doi':'10.1038/s41467-025-57993-2',
                     'scientific_status':'HOLD_PATIENT_SPECIMEN_IDENTITY_AND_INDEPENDENCE'}
@@ -48,6 +48,42 @@ jobs:
                   cols=h[1+nums[2]:]
               req(len(cols)>0 and all(cols),'blank column')
               return {'declared_rows':nums[0],'columns':len(cols),'unique_columns':len(set(cols))},set(cols)
+          def txt_matrix(stream):
+              reader=csv.reader(io.TextIOWrapper(stream,encoding='utf-8-sig',newline=''),delimiter='\t',strict=True)
+              h=next(reader)
+              req(len(h)>=2 and len(h)<=10000,'matrix header width')
+              cols=h[1:]
+              keys=set(); rows=0; duplicates=0; blank_keys=0; bad_width=0; missing=0; numeric=0; nonnumeric=0; nonfinite=0
+              for row in reader:
+                  rows+=1
+                  req(rows<=500000,'matrix row cap')
+                  if len(row)!=len(h):
+                      bad_width+=1;continue
+                  key=row[0]
+                  if not key: blank_keys+=1
+                  elif key in keys: duplicates+=1
+                  keys.add(key)
+                  for val in row[1:]:
+                      if val.strip().lower() in ('','na','nan','null','n/a'):
+                          missing+=1;continue
+                      try:
+                          v=float(val)
+                          if math.isfinite(v): numeric+=1
+                          else: nonfinite+=1
+                      except ValueError: nonnumeric+=1
+              info={'header_width':len(h),'column_count_excluding_first':len(cols),'unique_column_count':len(set(cols)),
+                    'blank_columns':sum(not x for x in cols),'rows_observed':rows,'duplicate_first_field':duplicates,
+                    'blank_first_field':blank_keys,'width_mismatch_rows':bad_width,'numeric_cells':numeric,
+                    'missing_cells':missing,'nonfinite_cells':nonfinite,'nonnumeric_cells':nonnumeric,
+                    'first_header_role_hint':h[0].strip().lower() if h[0].strip().lower() in ('','gene','symbol','gene_symbol','id','name','protein','phosphosite','site','sample','sample_id','patient','patient_id') else 'other'}
+              info['rectangular_numeric_candidate']=bool(rows and numeric and not (bad_width or nonnumeric or nonfinite or info['blank_columns'] or len(cols)!=len(set(cols))))
+              return info,set(cols),keys
+          # Offline fixtures only: not biological evidence.
+          a,ak,ar=txt_matrix(io.BytesIO(b'gene\tS1\tS2\nG1\t1\tNA\nG2\t2\t3\n'))
+          req(a['rectangular_numeric_candidate'] and a['rows_observed']==2 and a['missing_cells']==1 and ak=={'S1','S2'},'fixture valid')
+          a,_,_=txt_matrix(io.BytesIO(b'gene\tS1\tS1\nG1\t1\t2\nG1\t3\n'))
+          req(not a['rectangular_numeric_candidate'] and a['width_mismatch_rows']==1,'fixture duplicate width')
+          report['synthetic_checks_passed']=2
           try:
               with tempfile.TemporaryDirectory() as td:
                   f=pathlib.Path(td)/'source.tar.gz'
@@ -58,7 +94,8 @@ jobs:
                           md5.update(chunk);sha.update(chunk);out.write(chunk)
                   report.update(bytes=size,md5=md5.hexdigest(),sha256=sha.hexdigest())
                   req(md5.hexdigest()==MD5,'publisher MD5 mismatch')
-                  inventory=collections.Counter(); candidates=[]; sets=collections.defaultdict(list); total=0; members=0
+                  req(sha.hexdigest()=='96f894f787df1bc32e19842e4e8399b5cbbf0f653ff288418d2aa50ed733c4e6','prior archive SHA256 mismatch')
+                  inventory=collections.Counter(); candidates=[]; sets=collections.defaultdict(list); total=0; members=0; txt=[]; txtkeys=[]
                   with tarfile.open(f,'r|gz') as tar:
                       for m in tar:
                           members+=1;req(members<=2000,'member count cap')
@@ -69,6 +106,12 @@ jobs:
                           if ext not in ('.gct','.tsv','.txt','.csv','.rds','.rdata','.gz','.json','.xlsx','.md','.pdf'): ext='other'
                           k=kind(m.name)
                           inventory[(k,ext)]+=1
+                          if ext=='.txt':
+                              with tar.extractfile(m) as s:
+                                  info,ck,rk=txt_matrix(s)
+                              ordinal=len(txt)+1
+                              txt.append(dict(ordinal=ordinal,modality_filename_hint=k,member_bytes=m.size,**info))
+                              txtkeys.append((ordinal,k,ck,rk,info['rectangular_numeric_candidate']))
                           if ext=='.gct':
                               with tar.extractfile(m) as s:
                                   result=gct_header(s)
@@ -88,19 +131,22 @@ jobs:
                               report['exact_header_overlap'][a+'__'+b]=len(sets[a][0]&sets[b][0])
                   if all(len(sets[k])==1 for k in mods):
                       report['triple_exact_header_overlap']=len(set.intersection(*(sets[k][0] for k in mods)))
-                  report['technical_status']='TECHNICAL_PASS_ARCHIVE_INVENTORY'
-                  report['limits']='Filename-based modality hints and GCT declared dimensions only; no row completeness, biological identity, patient counts, sample timing, independent cohort or statistical claim. No identifiers or raw data exported.'
+                  report['txt_matrix_diagnostics']=txt
+                  report['txt_exact_axis_overlap']=[{'left':a[0],'right':b[0],'column_overlap':len(a[2]&b[2]),'first_field_overlap':len(a[3]&b[3]),'both_numeric_candidates':a[4] and b[4]} for a,b in itertools.combinations(txtkeys,2)]
+                  req(len(txt)==6 and collections.Counter(x['modality_filename_hint'] for x in txt)=={'rna':2,'proteome':2,'phosphoproteome':2},'prior inventory mismatch')
+                  report['technical_status']='TECHNICAL_PASS_TXT_SCHEMA_AUDIT'
+                  report['limits']='TXT full row census and exact axis overlap only. Orientation, units, tissue labels and patient/specimen identity are not inferred. No independent cohort or statistical claim. No identifiers or raw data exported.'
           except Exception as e:
               report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__)
-              if isinstance(e,ValueError) and str(e) in ('compressed size cap','publisher MD5 mismatch','member count cap','unexpected nonregular member','uncompressed size cap','header cap','gct12 dimensions','gct13 dimensions','blank column'):
+              if isinstance(e,ValueError) and str(e) in ('compressed size cap','publisher MD5 mismatch','member count cap','unexpected nonregular member','uncompressed size cap','header cap','gct12 dimensions','gct13 dimensions','blank column','prior archive SHA256 mismatch','matrix header width','matrix row cap','prior inventory mismatch'):
                   report['reason']=str(e)
           pathlib.Path('hcc-copheemap-audit.json').write_text(json.dumps(report,indent=2,sort_keys=True))
           print(json.dumps(report,indent=2,sort_keys=True))
-          if report['technical_status']!='TECHNICAL_PASS_ARCHIVE_INVENTORY': raise SystemExit(1)
+          if report['technical_status']!='TECHNICAL_PASS_TXT_SCHEMA_AUDIT': raise SystemExit(1)
           PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: hcc-copheemap-source-audit
+          name: hcc-copheemap-txt-schema-audit
           path: hcc-copheemap-audit.json
           retention-days: 30
