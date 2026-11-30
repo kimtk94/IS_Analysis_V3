@@ -1,0 +1,82 @@
+name: MASTER oral sensitivity artifact readback
+on:
+  pull_request:
+    paths: ['.github/workflows/master-oral-sensitivity-readback-20261130.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  readback:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import os,json,hashlib,io,zipfile,csv,subprocess,math,base64
+          from pathlib import Path
+          p=Path('evidence');p.mkdir()
+          r={'task_id':'ORAL-PB-08-R1','prior_run':46378245009,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD_PRIMARY_SUBSITE_AND_INDEPENDENCE'}
+          def require(v,m):
+              if not v:raise ValueError(m)
+          def get(suffix):
+              subprocess.run(['curl','-fLsS','--max-time','90','--max-filesize','4000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/'+suffix,'-o','readback.bin'],check=True)
+              return Path('readback.bin').read_bytes()
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def holm(a):
+              out=[0.0]*len(a);prev=0.0
+              for i,k in enumerate(sorted(range(len(a)),key=lambda k:a[k])):
+                  prev=max(prev,min(1,(len(a)-i)*a[k]));out[k]=prev
+              return out
+          try:
+              run=json.loads(get('actions/runs/46378245009'))
+              require(run['head_sha']=='2497c1e9f7ad9ffd8ba7211e6fdb0737dcd65b9c' and run['conclusion']=='failure','prior run identity')
+              wf=json.loads(get('contents/.github/workflows/master-oral-pseudobulk-sensitivity-20261130.yml?ref=2497c1e9f7ad9ffd8ba7211e6fdb0737dcd65b9c'))
+              raw=base64.b64decode(wf['content']);s=raw.decode()
+              require('status="TECHNICAL_PASS_CONDITIONAL_PSEUDOBULK_SENSITIVITY"' in s and 'if(!identical(result$status,"TECHNICAL_PASS_CONDITIONAL_PSEUDOBULK")) quit(status=1)' in s,'exact stale exit predicate')
+              r['prior_workflow_sha256']=sha(raw)
+              b=get('actions/artifacts/15357816129/zip');require(sha(b)=='ba84778e19095600d0449df4e61fe480673b5a6c476c9757cc361f63c3111ea9','artifact digest')
+              r['prior_artifact']={'id':15357816129,'sha256':sha(b)}
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  def member(name):
+                      hits=[x for x in z.infolist() if Path(x.filename).name==name and x.file_size<4000000]
+                      require(len(hits)==1,'member '+name);return z.read(hits[0]).decode()
+                  status={x['key']:x['value'] for x in csv.DictReader(io.StringIO(member('counts.tsv')),delimiter='\t')}
+                  source=json.loads(member('source.json'));cohort=json.loads(member('conditional-cohort.json'))
+                  rows=list(csv.DictReader(io.StringIO(member('paired-expression.tsv')),delimiter='\t'))
+              require(status['status']=='TECHNICAL_PASS_CONDITIONAL_PSEUDOBULK_SENSITIVITY' and int(status['pairs'])==6 and int(status['features'])==23148 and int(status['cells'])==53459,'status contract')
+              require(source['task_id']=='ORAL-PB-08' and source['technical_status']=='SOURCE_TRANSFER_PASS' and cohort['cohort']['oral_exact']==6 and cohort['cohort']['oral_cells']==47013,'source cohort contract')
+              require(len(rows)==8 and {(x['gene'],x['cell_type'],float(x['pseudocount'])) for x in rows}=={(g,t,pc) for g,t in [('SPP1','TAMs'),('CXCR4','T cells')] for pc in (.1,.5,1,5)},'fixed endpoints')
+              ps=[];pf=[]
+              for x in rows:
+                  n,pos,neg,ties=[int(x[k]) for k in ('pairs','positive','negative','ties')]
+                  require(n==6 and pos+neg+ties==n,'pair denominator')
+                  m=pos+neg
+                  exact=min(1,2*sum(math.comb(m,i) for i in range(min(pos,neg)+1))/2**m) if m else 1
+                  require(abs(float(x['exact_sign_p'])-exact)<1e-12,'exact sign p')
+                  f=float(x['paired_signflip_mean_p']);require(0<=f<=1 and abs(f*64-round(f*64))<1e-10,'signflip grid')
+                  ps.append(exact);pf.append(f)
+                  require(all(math.isfinite(float(x[k])) for k in ('mean_log2_cpm_delta','median_log2_cpm_delta','loo_mean_min','loo_mean_max')),'finite aggregate')
+              for field,values in [('holm_sign_p_all8',ps),('holm_signflip_p_all8',pf)]:
+                  require(all(abs(float(x[field])-v)<1e-10 for x,v in zip(rows,holm(values))),'Holm '+field)
+              r['summary']={}
+              for g in ('SPP1','CXCR4'):
+                  v=[x for x in rows if x['gene']==g]
+                  r['summary'][g]={'mean_delta_range':[min(float(x['mean_log2_cpm_delta']) for x in v),max(float(x['mean_log2_cpm_delta']) for x in v)],'loo_mean_range':[min(float(x['loo_mean_min']) for x in v),max(float(x['loo_mean_max']) for x in v)],'sign_p':sorted(set(float(x['exact_sign_p']) for x in v)),'holm_sign_p':sorted(set(float(x['holm_sign_p_all8']) for x in v)),'holm_signflip_p':sorted(set(float(x['holm_signflip_p_all8']) for x in v))}
+              r['technical_status']='TECHNICAL_PASS_AGGREGATE_READBACK'
+              r['limits']='Original run remains failure. Exact sign and Holm recalculated from aggregate counts, signflip grid only (donor deltas not exported). No raw-count rerun, independent replication, or symmetry certification. New run validates preserved output and stale exit predicate only.'
+          except Exception as e:r.update(technical_status='HOLD_READBACK',reason=str(e)[:160])
+          (p/'result.json').write_text(json.dumps(r,indent=2));print(json.dumps(r,indent=2))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-oral-sensitivity-readback
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
