@@ -1,0 +1,59 @@
+name: IS GIGASTROKE QC reference frequency sensitivity
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/is-gigastroke-qc-reference-sensitivity.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Retrieve pinned frequency artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api repos/kimtk94/IS_Analysis_V3/actions/artifacts/15343751784/zip > reference.zip
+      - name: Evaluate conditional QC sensitivity for all six missing markers
+        run: |
+          python - <<'PY'
+          import csv,hashlib,json,zipfile
+          from fractions import Fraction
+          from pathlib import Path
+          raw=Path('reference.zip').read_bytes()
+          assert hashlib.sha256(raw).hexdigest()=='288fa1ee450caeb0ef1252ef01144621e6c5cc8955b1b9b3f86c4f3f1d7b76f8'
+          with zipfile.ZipFile('reference.zip') as z:
+              files=[i for i in z.infolist() if Path(i.filename).name=='audit.json']
+              assert len(files)==1 and files[0].file_size<20000000
+              d=json.loads(z.read(files[0]))
+          assert d['control_pass'] and d['family']==192 and d['evaluable']==158
+          m=[x for x in d['results'] if x['role']=='MISSING']
+          assert len(m)==6 and sum(len(x['missing_studies']) for x in m)==22
+          rows=[]
+          for x in m:
+              assert x['status']=='BOTH_REFERENCE_POPULATIONS_VERIFIED'
+              for pop,n in [('EAS',1008),('EUR',1006)]:
+                  p=x['populations'][pop]
+                  assert p['allele_n']==n and p['population_pair_complete'] and p['other_allele_count']==0
+                  a=p['historical_alt_count']; maf=Fraction(min(a,n-a),n)
+                  assert abs(float(maf)-p['pair_only_maf'])<1e-12
+                  for info in (Fraction(1,2),Fraction(4,5),Fraction(1,1)):
+                      threshold=Fraction(3,1)/(maf*info) if maf else None
+                      min_n=(threshold.numerator+threshold.denominator-1)//threshold.denominator if threshold is not None else None
+                      rows.append({'rsid':x['rsid'],'population':pop,'reference_maf':float(maf),'scenario_info':float(info),'reference_maf_below_1pct':maf<Fraction(1,100),'conditional_min_cases_for_EAC_ge_6':min_n,'maf_gate_if_reference_equals_cohort':'FAIL' if maf<Fraction(1,100) else 'PASS','missing_eur_cells':len(x['missing_studies']),'actual_cohort_qc':'UNKNOWN'})
+          assert len(rows)==36
+          assert sum(x['missing_eur_cells'] for x in rows if x['population']=='EUR' and x['scenario_info']==1 and x['reference_maf_below_1pct'])==12
+          with Path('qc_sensitivity.tsv').open('w',newline='') as f:
+              w=csv.DictWriter(f,fieldnames=list(rows[0]),delimiter='\t');w.writeheader();w.writerows(rows)
+          out={'status':'CONDITIONAL_QC_REFERENCE_SENSITIVITY','scientific_validation':False,'paper_doi':'10.1038/s41586-022-05165-3','source_url':'https://pmc.ncbi.nlm.nih.gov/articles/PMC9524349/','source_artifact':15343751784,'family':192,'evaluable':158,'missing_cells':22,'reference_maf_below_1pct_cells':12,'actual_qc_causes_confirmed':0,'rows':rows,'output_sha256':hashlib.sha256(Path('qc_sensitivity.tsv').read_bytes()).hexdigest(),'limits':['Published pre-meta-analysis filters: cohort MAF below 0.01, INFO below 0.50, EAC below 6, abs(log OR) above 5.','Reference frequencies substituted only for conditional sensitivity, not cohort MAF; INFO scenarios are hypothetical, not observed. Minimum cases are algebraic EAC thresholds, not association power estimates.','EAC threshold cannot rescue a failing MAF gate. No missingness cause confirmed; no new association or denominator change.']}
+          Path('audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: is-gigastroke-qc-reference-sensitivity
+          path: |
+            audit.json
+            qc_sensitivity.tsv
+          if-no-files-found: error
