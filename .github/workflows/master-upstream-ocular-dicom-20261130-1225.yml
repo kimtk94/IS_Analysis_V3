@@ -1,0 +1,309 @@
+name: MASTER upstream allele QC, ocular design and full DICOM checksum 1225
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/master-upstream-ocular-dicom-20261130-1225.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  muscle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,subprocess,zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          def get(url,label,cap=2000000,hosts=()):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'master-public-source-audit/1.0','Accept-Encoding':'identity'}),timeout=60) as f:
+                  if hosts and urllib.parse.urlsplit(f.geturl()).hostname not in hosts:raise ValueError('redirect host')
+                  b=f.read(cap+1)
+              if not b or len(b)>cap:raise ValueError('source size '+label)
+              r['sources'][label]={'url':url,'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return b
+          def artifact(aid,pin,label):
+              p=pathlib.Path(label+'.zip')
+              subprocess.run(['curl','-fLsS','--max-time','60','--max-filesize','4000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/'+str(aid)+'/zip','-o',str(p)],check=True)
+              b=p.read_bytes();h=hashlib.sha256(b).hexdigest()
+              if h!=pin:raise ValueError('artifact drift '+label)
+              r['sources'][label]={'id':aid,'sha256':h,'bytes':len(b)}
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  ms=[m for m in z.infolist() if pathlib.PurePosixPath(m.filename).name=='result.json' and m.file_size<2000000]
+                  if len(ms)!=1:raise ValueError('artifact member')
+                  return json.loads(z.read(ms[0]))
+          r={'task_id':'MUS-RT-EXPR-56','prior_run':46346362444,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          try:
+              import gzip,struct
+              from html.parser import HTMLParser
+              d=artifact(15343878382,'e17dd9e626a30e4e423aab8796453119e4fea5f9b63d4dd16abaea62c9ed8c12','release_policy')
+              if d['task_id']!='MUS-RT-EXPR-55' or not any('FILTER=PASS' in e['context'] for doc in d['documents'] for e in doc['evidence']):raise ValueError('publisher QC evidence')
+              fixed=[(108576561,'T','C'),(108656282,'T','G')]
+              src=artifact(15343487937,'4a473d140a03869db21c96f89e603836168fed817cf8075351a27215470aeb32','fixed_loci')
+              if src['task_id']!='MUS-RT-EXPR-52' or [(x['position'],x['expected_ref'],x['expected_alt']) for x in src['loci']]!=fixed:raise ValueError('fixed locus drift')
+              base='https://ftp.1000genomes.ebi.ac.uk/vol1/ftp/data_collections/1000G_2504_high_coverage/working/20201028_3202_raw_GT_with_annot/'
+              listing=get(base,'upstream_listing',3000000,('ftp.1000genomes.ebi.ac.uk',))
+              class L(HTMLParser):
+                  def __init__(self):super().__init__();self.links=[]
+                  def handle_starttag(self,tag,attrs):
+                      if tag=='a':self.links.extend(v for k,v in attrs if k=='href' and v)
+              h=L();h.feed(listing.decode('utf-8',errors='replace'))
+              names={urllib.parse.unquote(urllib.parse.urlsplit(v).path.rsplit('/',1)[-1]) for v in h.links}
+              targets=sorted(x for x in names if re.search(r'(?:_|\.)chr2[._]',x) and x.endswith('.recalibrated_variants.vcf.gz'))
+              r['upstream_candidates']=[{'file':x,'tbi':x+'.tbi' in names,'csi':x+'.csi' in names} for x in targets]
+              if len(targets)!=1:raise ValueError('unique upstream chr2 VCF')
+              name=targets[0];url=base+urllib.parse.quote(name);r['sources']['vcf']={'url':url,'full_file_checksum_verified':False}
+              if name+'.tbi' not in names:raise ValueError('upstream TBI not listed; CSI requires separate parser')
+              idx=get(url+'.tbi','index',12000000,('ftp.1000genomes.ebi.ac.uk',))
+              def sha(b):return hashlib.sha256(b).hexdigest()
+              # Decode standard TBI bins and virtual offsets, do not download whole chromosome.
+              t=gzip.decompress(idx);stream=io.BytesIO(t)
+              def unpack(fmt):
+                  n=struct.calcsize('<'+fmt);return struct.unpack('<'+fmt,stream.read(n))
+              if stream.read(4)!=b'TBI\x01':raise ValueError('TBI magic')
+              nr,fmt,seqcol,begcol,endcol,meta,skip,ln=unpack('8i')
+              names=stream.read(ln).rstrip(b'\0').decode().split('\0')
+              if len(names)!=nr or sum(x in ('chr2','2') for x in names)!=1 or fmt&65535!=2:raise ValueError('TBI schema')
+              chrom=next(x for x in names if x in ('chr2','2'))
+              refs={}
+              for name in names:
+                  nb,=unpack('i');bins={}
+                  for _ in range(nb):
+                      bi,nc=unpack('Ii');bins[bi]=[unpack('QQ') for _ in range(nc)]
+                  ni,=unpack('i');linear=[unpack('Q')[0] for _ in range(ni)]
+                  refs[name]=(bins,linear)
+              transferred=0;budget=20_000_000;range_log=[]
+              def fetch_range(lo,hi):
+                  global transferred
+                  if lo<0 or hi<lo or hi-lo+1>budget-transferred:raise ValueError('range budget')
+                  req=urllib.request.Request(url,headers={'Range':f'bytes={lo}-{hi}','Accept-Encoding':'identity','User-Agent':'master-allele-reference/1.0'})
+                  with urllib.request.urlopen(req,timeout=60) as f:
+                      if urllib.parse.urlsplit(f.geturl()).hostname!='ftp.1000genomes.ebi.ac.uk' or f.status!=206:raise ValueError('range source/status')
+                      m=re.fullmatch(r'bytes (\d+)-(\d+)/(\d+)',f.headers.get('Content-Range',''))
+                      if not m or int(m[1])!=lo or int(m[2])!=hi:raise ValueError('range response mismatch')
+                      raw=f.read(hi-lo+2)
+                  if len(raw)!=hi-lo+1:raise ValueError('range length')
+                  transferred+=len(raw);range_log.append({'start':lo,'end':hi,'sha256':sha(raw)})
+                  return raw
+              def blocks(raw,base):
+                  p=0
+                  while p+18<=len(raw):
+                      if raw[p:p+3]!=b'\x1f\x8b\x08' or raw[p+3]&4==0:raise ValueError('BGZF magic')
+                      xl=struct.unpack_from('<H',raw,p+10)[0];i=p+12;lim=i+xl;size=None
+                      while i+4<=lim:
+                          tag=raw[i:i+2];sl=struct.unpack_from('<H',raw,i+2)[0]
+                          if tag==b'BC' and sl==2:size=struct.unpack_from('<H',raw,i+4)[0]+1
+                          i+=4+sl
+                      if size is None or not 26<=size<=65536:raise ValueError('BGZF block size')
+                      if p+size>len(raw):break
+                      yield base+p,gzip.decompress(raw[p:p+size]);p+=size
+              header=b''.join(x for _,x in blocks(fetch_range(0,1048575),0))
+              headers=[x for x in header.splitlines() if x.startswith(b'#')]
+              columns=[x for x in headers if x.startswith(b'#CHROM\t')]
+              if len(columns)!=1 or not any(re.search(rb'ID=(?:chr)?2,length=242193529(?:,|>)',x,re.I) for x in headers):raise ValueError('GRCh38 header/contig contract')
+              cols=columns[0].decode().split('\t');v_samples=cols[9:]
+              if len(v_samples)!=len(set(v_samples)) or len(v_samples)!=3202:raise ValueError('upstream sample cardinality')
+              r['sources']['vcf']['header_sha256']=sha(b'\n'.join(headers))
+              bins,linear=refs[chrom]
+              def exact_rows(pos,ref,alt):
+                  beg=pos-1;end=beg
+                  candidates=[0]+[off+(beg>>shift) for off,shift in ((1,26),(9,23),(73,20),(585,17),(4681,14))]
+                  lower=linear[beg>>14] if (beg>>14)<len(linear) else 0
+                  chunks=sorted((max(a,lower),b) for bi in candidates for a,b in bins.get(bi,[]) if b>lower and b>max(a,lower))
+                  if not chunks:raise ValueError('no indexed chunks')
+                  merged=[]
+                  for a,b in chunks:
+                      if merged and a<=merged[-1][1]:merged[-1][1]=max(merged[-1][1],b)
+                      else:merged.append([a,b])
+                  found=set()
+                  for a,b in merged:
+                      lo=a>>16;hi=(b>>16)+65535
+                      raw=fetch_range(lo,hi);pieces=[];last=None
+                      for off,plain in blocks(raw,lo):
+                          if off>(b>>16):break
+                          left=a&65535 if off==lo else 0
+                          right=b&65535 if off==b>>16 else len(plain)
+                          if left>len(plain) or right>len(plain):raise ValueError('virtual offset')
+                          pieces.append(plain[left:right]);last=off
+                      if last!=b>>16:raise ValueError('incomplete end block')
+                      for line in b''.join(pieces).splitlines():
+                          f=line.split(b'\t')
+                          if len(f)!=len(cols) or f[0]!=chrom.encode() or f[1]!=str(pos).encode() or f[3]!=ref.encode() or f[6]!=b'PASS':continue
+                          if f[4].decode().split(',').count(alt)==1:found.add(line)
+                  return sorted(found)
+
+              r['loci']=[]
+              for pos,ref,alt in fixed:
+                  rows=exact_rows(pos,ref,alt)
+                  r['loci'].append({'position':pos,'ref':ref,'alt':alt,'strict_pass_row_count':len(rows),'row_sha256':[sha(x) for x in rows]})
+              r['sources']['vcf']['range_requests']=range_log;r['sources']['vcf']['bounded_bytes']=transferred
+              r['upstream_pass_gate']=all(x['strict_pass_row_count']==1 for x in r['loci'])
+              r['technical_status']='TECHNICAL_PASS_UPSTREAM_FIXED_ALLELE_QC_AUDIT'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:160] if isinstance(e,ValueError) else 'see source stage')
+          r['limits']="Checks exact PASS in publisher-described upstream raw GT callset, not complete individual genotype QC; no LD, no identifiers, no changed threshold. 20 MB indexed VCF cap."
+          (out/'result.json').write_text(json.dumps(r,indent=2));print(json.dumps(r,indent=2))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-1225-muscle
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
+  ocular:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,subprocess,zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          def get(url,label,cap=2000000,hosts=()):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'master-public-source-audit/1.0','Accept-Encoding':'identity'}),timeout=60) as f:
+                  if hosts and urllib.parse.urlsplit(f.geturl()).hostname not in hosts:raise ValueError('redirect host')
+                  b=f.read(cap+1)
+              if not b or len(b)>cap:raise ValueError('source size '+label)
+              r['sources'][label]={'url':url,'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return b
+          def artifact(aid,pin,label):
+              p=pathlib.Path(label+'.zip')
+              subprocess.run(['curl','-fLsS','--max-time','60','--max-filesize','4000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/'+str(aid)+'/zip','-o',str(p)],check=True)
+              b=p.read_bytes();h=hashlib.sha256(b).hexdigest()
+              if h!=pin:raise ValueError('artifact drift '+label)
+              r['sources'][label]={'id':aid,'sha256':h,'bytes':len(b)}
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  ms=[m for m in z.infolist() if pathlib.PurePosixPath(m.filename).name=='result.json' and m.file_size<2000000]
+                  if len(ms)!=1:raise ValueError('artifact member')
+                  return json.loads(z.read(ms[0]))
+          r={'task_id':'OCU-DESIGN-48','prior_run':46346362444,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          try:
+              import gzip,csv,collections
+              d=artifact(15343579406,'e96b27b5ac84c46a5dc1ad4eea87ae703840633495294008f1428ca36c067f54','prior')
+              if d['task_id']!='OCU-DESIGN-47' or not any(x['accession']=='GSE269489' for x in d['candidates']):raise ValueError('candidate provenance')
+              # GSE301517 already analyzed in PR #335, artifact 14916031829. Never count it as new.
+              r['excluded_prior_candidate']={'accession':'GSE301517','pr':335,'artifact':14916031829}
+              base='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE269nnn/GSE269489/'
+              b=get(base+'soft/GSE269489_family.soft.gz','family_soft',20000000,('ftp.ncbi.nlm.nih.gov',))
+              samples=[];cur=None;series={}
+              with gzip.GzipFile(fileobj=io.BytesIO(b)) as f:
+                  for line in f:
+                      if len(line)>2000000:raise ValueError('SOFT line cap')
+                      t=line.decode('utf-8',errors='replace').rstrip('\r\n')
+                      if t.startswith('^SAMPLE = '):
+                          cur=collections.defaultdict(list);samples.append(cur)
+                      elif t.startswith('^'):
+                          cur=None
+                      elif ' = ' in t and t.startswith('!'):
+                          k,v=t.split(' = ',1)
+                          if cur is not None and k.startswith('!Sample_'):cur[k].append(v)
+                          if k.startswith('!Series_'):series.setdefault(k,[]).append(v)
+              if len(samples)!=6 or series.get('!Series_geo_accession')!=['GSE269489']:raise ValueError('fixed accession/sample count')
+              fields=collections.defaultdict(list);titles=[];platforms=set()
+              for i,x in enumerate(samples):
+                  title=' '.join(x.get('!Sample_title',[]));titles.append(title)
+                  platforms.update(x.get('!Sample_platform_id',[]))
+                  for t in x.get('!Sample_characteristics_ch1',[]):
+                      if ':' in t:k,v=t.split(':',1);fields[k.strip().lower()].append((i,v.strip()))
+              r['sample_count']=len(samples);r['platforms']=sorted(platforms)
+              r['characteristic_inventory']={k:{'coverage':len(set(i for i,v in vals)),'distinct_values':len(set(v.lower() for i,v in vals))} for k,vals in fields.items()}
+              r['title_arm_counts']={'dex':sum(bool(re.search(r'\bdex\b|dexamethasone',v,re.I)) for v in titles),'control':sum(bool(re.search(r'control|vehicle|dmso|untreated',v,re.I)) for v in titles)}
+              r['explicit_donor_fields']=[k for k in fields if re.search(r'donor|patient|subject|individual',k)]
+              r['explicit_treatment_fields']=[k for k in fields if re.search(r'treat|condition|stimulat|drug|group',k)]
+              r['public_supplementary_file_types']=sorted(set(pathlib.PurePosixPath(urllib.parse.urlsplit(v).path).name.rsplit('.',1)[-1] for v in series.get('!Series_supplementary_file',[]) if v.lower()!='none'))
+              r['series_methods_terms']={k:bool(re.search(k,' '.join(series.get('!Series_summary',[])+series.get('!Series_overall_design',[])),re.I)) for k in ('donor','paired','primary','dexamethasone','replicate','vehicle','control','RNA-seq','cell line','pool')}
+              r['technical_status']='TECHNICAL_PASS_GSE269489_EXACT_DESIGN_INVENTORY'
+              r['independence_gate']='HOLD_UNTIL_DONOR_AND_SOURCE_PROVENANCE_CONFIRMED'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:160] if isinstance(e,ValueError) else 'see source stage')
+          r['limits']="Exact public family SOFT metadata only. No sample IDs, donor values, expression effects or independence claim. Prior GSE301517 excluded."
+          (out/'result.json').write_text(json.dumps(r,indent=2));print(json.dumps(r,indent=2))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-1225-ocular
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
+  radiomics:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,subprocess,zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          def get(url,label,cap=2000000,hosts=()):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'master-public-source-audit/1.0','Accept-Encoding':'identity'}),timeout=60) as f:
+                  if hosts and urllib.parse.urlsplit(f.geturl()).hostname not in hosts:raise ValueError('redirect host')
+                  b=f.read(cap+1)
+              if not b or len(b)>cap:raise ValueError('source size '+label)
+              r['sources'][label]={'url':url,'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return b
+          def artifact(aid,pin,label):
+              p=pathlib.Path(label+'.zip')
+              subprocess.run(['curl','-fLsS','--max-time','60','--max-filesize','4000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/'+str(aid)+'/zip','-o',str(p)],check=True)
+              b=p.read_bytes();h=hashlib.sha256(b).hexdigest()
+              if h!=pin:raise ValueError('artifact drift '+label)
+              r['sources'][label]={'id':aid,'sha256':h,'bytes':len(b)}
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  ms=[m for m in z.infolist() if pathlib.PurePosixPath(m.filename).name=='result.json' and m.file_size<2000000]
+                  if len(ms)!=1:raise ValueError('artifact member')
+                  return json.loads(z.read(ms[0]))
+          r={'task_id':'RAD-MASK-32','prior_run':46345687845,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          try:
+              import shutil
+              d=artifact(15343543613,'56fd2cc5c69f4f35d368e4977264a506458ad7e09d48ea4f3030902ea20eb1c1','conversion')
+              if d['task_id']!='RAD-MASK-31' or d['doi']!='10.5281/zenodo.8179129':raise ValueError('source contract')
+              raw=get('https://zenodo.org/api/records/8179129','record',3000000,('zenodo.org','www.zenodo.org'))
+              doc=json.loads(raw);m=[x for x in doc.get('files',[]) if x.get('key')=='dicoms.zip']
+              if len(m)!=1 or m[0].get('checksum')!='md5:1ff9f35e77d2892909dd2c67eea196b3':raise ValueError('publisher MD5 drift')
+              expected=int(m[0]['size']);cap=2200000000
+              if not 1000000000<expected<=cap or shutil.disk_usage('.').free<expected+500000000:raise ValueError('disk or source budget')
+              u=m[0]['links']['self'];p=pathlib.Path('dicoms.zip');n=0;md=hashlib.md5();sha=hashlib.sha256()
+              with urllib.request.urlopen(urllib.request.Request(u,headers={'User-Agent':'master-dicom-integrity/1.0','Accept-Encoding':'identity'}),timeout=120) as f,p.open('wb') as w:
+                  if urllib.parse.urlsplit(f.geturl()).hostname not in ('zenodo.org','www.zenodo.org'):raise ValueError('redirect host')
+                  while True:
+                      b=f.read(4*1024*1024)
+                      if not b:break
+                      n+=len(b)
+                      if n>cap or n>expected:raise ValueError('archive cap')
+                      md.update(b);sha.update(b);w.write(b)
+              r['sources']['dicoms']={'bytes':n,'publisher_bytes':expected,'md5':md.hexdigest(),'sha256':sha.hexdigest()}
+              if n!=expected or md.hexdigest()!=m[0]['checksum'].split(':')[1]:raise ValueError('publisher archive checksum')
+              with zipfile.ZipFile(p) as z:
+                  files=[x for x in z.infolist() if not x.is_dir()]
+                  if not files or len(files)>150000 or sum(x.file_size for x in files)>20000000000:raise ValueError('zip inventory cap')
+                  names=[x.filename for x in files]
+                  if len(set(names))!=len(names) or any(pathlib.PurePosixPath(x).is_absolute() or '..' in pathlib.PurePosixPath(x).parts for x in names):raise ValueError('archive member contract')
+                  r['inventory']={'files':len(files),'compressed_bytes':sum(x.compress_size for x in files),'uncompressed_bytes':sum(x.file_size for x in files),'dcm_suffix_count':sum(x.lower().endswith('.dcm') for x in names),'duplicate_names':0}
+              r['technical_status']='TECHNICAL_PASS_FULL_PUBLISHER_DICOM_ARCHIVE_CHECKSUM'
+              r['scientific_gate']='HOLD_CONVERSION_REPRODUCTION_AND_CLINICAL_VALIDATION'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:160] if isinstance(e,ValueError) else 'see source stage')
+          r['limits']="Full archive MD5 and SHA256, bounded 2.2 GB transfer; no raw data export or extraction, no individual filenames, no complete per-member CRC or new conversion, no clinical inference."
+          (out/'result.json').write_text(json.dumps(r,indent=2));print(json.dumps(r,indent=2))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-1225-radiomics
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
