@@ -1,0 +1,470 @@
+name: MASTER expression matrix QC and bounded public source recovery
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/master-expression-qc-and-source-recovery-20261130.yml']
+permissions:
+  contents: read
+jobs:
+  glaucoma:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,urllib.error,xml.etree.ElementTree as ET,zipfile
+          out=pathlib.Path('evidence');out.mkdir(exist_ok=True)
+          def get(url,label,cap,hosts):
+              r['sources'][label]={'url':url}
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept-Encoding':'identity','User-Agent':'master-public-evidence/1.0'}),timeout=75) as f:
+                  if urllib.parse.urlsplit(f.geturl()).hostname not in hosts:raise ValueError('redirect host')
+                  b=f.read(cap+1)
+              if not b or len(b)>cap:raise ValueError('source size cap '+label)
+              r['sources'][label].update(bytes=len(b),sha256=hashlib.sha256(b).hexdigest())
+              return b
+          def tx(x):return ' '.join(' '.join(x.itertext()).split()) if x is not None else ''
+          def xml(b):
+              root=ET.fromstring(b)
+              for n in root.iter():n.tag=n.tag.rsplit('}',1)[-1]
+              return root
+          def sha(v):return hashlib.sha256(v).hexdigest()
+          def workbook_inventory(raw,limit=200000):
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  if sum(x.file_size for x in z.infolist())>120000000:raise ValueError('expanded workbook cap')
+                  ss=[tx(x) for x in xml(z.read('xl/sharedStrings.xml')).findall('si')] if 'xl/sharedStrings.xml' in z.namelist() else []
+                  result=[]
+                  for p in sorted(x for x in z.namelist() if re.fullmatch(r'xl/worksheets/sheet\d+\.xml',x)):
+                      root=xml(z.read(p));cells=root.findall('./sheetData/row/c')
+                      if len(cells)>limit:raise ValueError('stored cells cap')
+                      rows=collections.defaultdict(list)
+                      for c in cells:
+                          v=tx(c.find('v'))
+                          if c.get('t')=='s':
+                              if not v.isdigit() or int(v)>=len(ss):raise ValueError('shared string index')
+                              v=ss[int(v)]
+                          elif c.get('t')=='inlineStr':v=tx(c.find('is'))
+                          if v:rows[int(re.search(r'\d+$',c.get('r','')).group())].append(v)
+                      yield p,rows
+          
+          import time
+          def retry_get(url,label,cap,hosts):
+              attempts=[]
+              for attempt in range(1,4):
+                  try:
+                      b=get(url,label,cap,hosts)
+                      attempts.append({'attempt':attempt,'status':200})
+                      r['sources'][label]['attempts']=attempts
+                      return b
+                  except urllib.error.HTTPError as e:
+                      attempts.append({'attempt':attempt,'status':e.code})
+                      r['sources'][label]['attempts']=attempts
+                      if e.code not in (500,502,503,504) or attempt==3:raise
+                      time.sleep(5*attempt)
+          
+          r={'task_id':'GLAU-EXT-54','prior_run':46357108764,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          try:
+              import csv
+              m=get('https://ftp.ncbi.nlm.nih.gov/geo/series/GSE336nnn/GSE336386/matrix/GSE336386_series_matrix.txt.gz','matrix',1000000,('ftp.ncbi.nlm.nih.gov',))
+              if sha(m)!='426c7c37c6976c2bcbb21bd7fb0e0fbcf43757efc9a4ea2d5ac22a605d2f46c8':raise ValueError('matrix digest')
+              r['sample_relations']=[]
+              for line in gzip.decompress(m).decode().splitlines():
+                  if line.startswith(('!Series_relation','!Sample_relation')):
+                      f=next(csv.reader([line],delimiter='\t'))
+                      r['sample_relations'].append({'field':f[0],'values':sorted(set(f[1:]))})
+              q='TITLE_ABS:RaNAseq OR TITLE_ABS:BioJupies'
+              u='https://www.ebi.ac.uk/europepmc/webservices/rest/search?'+urllib.parse.urlencode({'query':q,'format':'json','resultType':'core','pageSize':100})
+              d=json.loads(retry_get(u,'tool_publications',4000000,('www.ebi.ac.uk',)))
+              hits=d.get('resultList',{}).get('result',[])
+              if d.get('hitCount')!=len(hits):raise ValueError('incomplete method publication search')
+              r['method_candidates']=[]
+              for x in hits:
+                  a=x.get('abstractText','');t=x.get('title','')
+                  if re.search(r'RaNAseq|BioJupies',t,re.I):
+                      r['method_candidates'].append({'pmid':x.get('id'),'pmcid':x.get('pmcid'),'doi':x.get('doi'),'title':t,'quantification_terms':sorted(set(y.lower() for y in re.findall(r'Salmon|kallisto|RSEM|TPM|FPKM|estimated counts|raw counts|normaliz\w*|count matrix',a,re.I)))})
+              r['technical_status']='TECHNICAL_PASS_RAW_RELATION_AND_METHOD_SOURCE_INVENTORY'
+              r['gate']='HOLD_EXACT_STUDY_QUANTIFICATION_CONTRACT'
+              r['limits']='Tool publication defaults do not establish the exact submitted pipeline; no raw download or DE.'
+          except Exception as e:
+              r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,http_status=getattr(e,'code',None),reason=str(e)[:160] if isinstance(e,ValueError) else 'source failure')
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-expression-glaucoma
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
+  ocular:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,urllib.error,xml.etree.ElementTree as ET,zipfile
+          out=pathlib.Path('evidence');out.mkdir(exist_ok=True)
+          def get(url,label,cap,hosts):
+              r['sources'][label]={'url':url}
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept-Encoding':'identity','User-Agent':'master-public-evidence/1.0'}),timeout=75) as f:
+                  if urllib.parse.urlsplit(f.geturl()).hostname not in hosts:raise ValueError('redirect host')
+                  b=f.read(cap+1)
+              if not b or len(b)>cap:raise ValueError('source size cap '+label)
+              r['sources'][label].update(bytes=len(b),sha256=hashlib.sha256(b).hexdigest())
+              return b
+          def tx(x):return ' '.join(' '.join(x.itertext()).split()) if x is not None else ''
+          def xml(b):
+              root=ET.fromstring(b)
+              for n in root.iter():n.tag=n.tag.rsplit('}',1)[-1]
+              return root
+          def sha(v):return hashlib.sha256(v).hexdigest()
+          def workbook_inventory(raw,limit=200000):
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  if sum(x.file_size for x in z.infolist())>120000000:raise ValueError('expanded workbook cap')
+                  ss=[tx(x) for x in xml(z.read('xl/sharedStrings.xml')).findall('si')] if 'xl/sharedStrings.xml' in z.namelist() else []
+                  result=[]
+                  for p in sorted(x for x in z.namelist() if re.fullmatch(r'xl/worksheets/sheet\d+\.xml',x)):
+                      root=xml(z.read(p));cells=root.findall('./sheetData/row/c')
+                      if len(cells)>limit:raise ValueError('stored cells cap')
+                      rows=collections.defaultdict(list)
+                      for c in cells:
+                          v=tx(c.find('v'))
+                          if c.get('t')=='s':
+                              if not v.isdigit() or int(v)>=len(ss):raise ValueError('shared string index')
+                              v=ss[int(v)]
+                          elif c.get('t')=='inlineStr':v=tx(c.find('is'))
+                          if v:rows[int(re.search(r'\d+$',c.get('r','')).group())].append(v)
+                      yield p,rows
+          
+          import time
+          def retry_get(url,label,cap,hosts):
+              attempts=[]
+              for attempt in range(1,4):
+                  try:
+                      b=get(url,label,cap,hosts)
+                      attempts.append({'attempt':attempt,'status':200})
+                      r['sources'][label]['attempts']=attempts
+                      return b
+                  except urllib.error.HTTPError as e:
+                      attempts.append({'attempt':attempt,'status':e.code})
+                      r['sources'][label]['attempts']=attempts
+                      if e.code not in (500,502,503,504) or attempt==3:raise
+                      time.sleep(5*attempt)
+          
+          r={'task_id':'OCU-DESIGN-57','prior_run':46357108764,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          try:
+              import csv,math
+              u='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE236nnn/GSE236016/matrix/GSE236016_series_matrix.txt.gz'
+              r['sources']['matrix']={'url':u}
+              h=hashlib.sha256();header=bytearray();total=0;n=0;missing=0;bad=0;lo=float('inf');hi=float('-inf');seen=set();matrix_header=None;end=False;integer=0;valid=0;mins=[float('inf')]*36;maxs=[float('-inf')]*36
+              with urllib.request.urlopen(u,timeout=90) as response:
+                  if urllib.parse.urlsplit(response.geturl()).hostname!='ftp.ncbi.nlm.nih.gov':raise ValueError('host')
+                  with gzip.GzipFile(fileobj=response) as f:
+                      for line in f:
+                          total+=len(line);h.update(line)
+                          if total>120000000 or len(line)>1000000:raise ValueError('matrix cap')
+                          if matrix_header is None:
+                              if line.strip()==b'!series_matrix_table_begin':
+                                  if sha(header)!='11a94b87ace6a7348d87dc31b8a98d0c973e51d3e98a69b1bb2ad6505e2bed38':raise ValueError('header digest')
+                                  v=next(f);total+=len(v);h.update(v);matrix_header=next(csv.reader([v.decode()],delimiter='\t'))
+                                  if len(matrix_header)!=37 or matrix_header[0]!='ID_REF' or len(set(matrix_header[1:]))!=36:raise ValueError('matrix columns')
+                                  gs=[next(csv.reader([x],delimiter='\t'))[1:] for x in header.decode().splitlines() if x.startswith('!Sample_geo_accession')]
+                                  if len(gs)!=1 or matrix_header[1:]!=gs[0]:raise ValueError('GSM order mismatch')
+                              else:header.extend(line)
+                              if len(header)>1000000:raise ValueError('header cap')
+                              continue
+                          if line.strip()==b'!series_matrix_table_end':end=True;break
+                          vals=next(csv.reader([line.decode()],delimiter='\t'))
+                          if len(vals)!=37 or not vals[0] or vals[0] in seen:raise ValueError('probe row contract')
+                          seen.add(vals[0]);n+=1
+                          if n>100000:raise ValueError('probe cap')
+                          for k,t in enumerate(vals[1:]):
+                              if t.strip().upper() in ('','NA','NULL','NAN'):missing+=1;continue
+                              try:v=float(t)
+                              except ValueError:bad+=1;continue
+                              if not math.isfinite(v):bad+=1;continue
+                              lo=min(lo,v);hi=max(hi,v);mins[k]=min(mins[k],v);maxs[k]=max(maxs[k],v);valid+=1;integer+=abs(v-round(v))<1e-8
+              if not end or not n or bad or valid+missing!=36*n:raise ValueError('incomplete expression matrix')
+              r['sources']['matrix'].update(decompressed_through_end_bytes=total,sha256_through_end=h.hexdigest())
+              r['qc']={'samples':36,'unique_probes':n,'valid_values':valid,'missing_values':missing,'integer_values':integer,'min':lo,'max':hi,'sample_range_min':min(maxs[k]-mins[k] for k in range(36)),'sample_range_max':max(maxs[k]-mins[k] for k in range(36))}
+              r['technical_status']='TECHNICAL_PASS_FULL_MATRIX_PROBE_AND_SAMPLE_QC'
+              r['gate']='HOLD_EXPRESSION_SCALE_AND_FIXED_PANEL_ANNOTATION'
+              r['limits']='QC only, no log-scale assumption or DE, no individual expression values exported.'
+          except Exception as e:
+              r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,http_status=getattr(e,'code',None),reason=str(e)[:160] if isinstance(e,ValueError) else 'source failure')
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-expression-ocular
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
+  skin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,urllib.error,xml.etree.ElementTree as ET,zipfile
+          out=pathlib.Path('evidence');out.mkdir(exist_ok=True)
+          def get(url,label,cap,hosts):
+              r['sources'][label]={'url':url}
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept-Encoding':'identity','User-Agent':'master-public-evidence/1.0'}),timeout=75) as f:
+                  if urllib.parse.urlsplit(f.geturl()).hostname not in hosts:raise ValueError('redirect host')
+                  b=f.read(cap+1)
+              if not b or len(b)>cap:raise ValueError('source size cap '+label)
+              r['sources'][label].update(bytes=len(b),sha256=hashlib.sha256(b).hexdigest())
+              return b
+          def tx(x):return ' '.join(' '.join(x.itertext()).split()) if x is not None else ''
+          def xml(b):
+              root=ET.fromstring(b)
+              for n in root.iter():n.tag=n.tag.rsplit('}',1)[-1]
+              return root
+          def sha(v):return hashlib.sha256(v).hexdigest()
+          def workbook_inventory(raw,limit=200000):
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  if sum(x.file_size for x in z.infolist())>120000000:raise ValueError('expanded workbook cap')
+                  ss=[tx(x) for x in xml(z.read('xl/sharedStrings.xml')).findall('si')] if 'xl/sharedStrings.xml' in z.namelist() else []
+                  result=[]
+                  for p in sorted(x for x in z.namelist() if re.fullmatch(r'xl/worksheets/sheet\d+\.xml',x)):
+                      root=xml(z.read(p));cells=root.findall('./sheetData/row/c')
+                      if len(cells)>limit:raise ValueError('stored cells cap')
+                      rows=collections.defaultdict(list)
+                      for c in cells:
+                          v=tx(c.find('v'))
+                          if c.get('t')=='s':
+                              if not v.isdigit() or int(v)>=len(ss):raise ValueError('shared string index')
+                              v=ss[int(v)]
+                          elif c.get('t')=='inlineStr':v=tx(c.find('is'))
+                          if v:rows[int(re.search(r'\d+$',c.get('r','')).group())].append(v)
+                      yield p,rows
+          
+          import time
+          def retry_get(url,label,cap,hosts):
+              attempts=[]
+              for attempt in range(1,4):
+                  try:
+                      b=get(url,label,cap,hosts)
+                      attempts.append({'attempt':attempt,'status':200})
+                      r['sources'][label]['attempts']=attempts
+                      return b
+                  except urllib.error.HTTPError as e:
+                      attempts.append({'attempt':attempt,'status':e.code})
+                      r['sources'][label]['attempts']=attempts
+                      if e.code not in (500,502,503,504) or attempt==3:raise
+                      time.sleep(5*attempt)
+          
+          r={'task_id':'SKIN-OUTCOME-64','prior_run':46357108764,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          try:
+              for pmc,expected in [('PMC13059621','SAMD5'),('PMC10785522','Vietnamese population')]:
+                  u='https://www.ebi.ac.uk/europepmc/webservices/rest/'+pmc+'/fullTextXML'
+                  root=xml(retry_get(u,pmc,4000000,('www.ebi.ac.uk',)))
+                  title=tx(root.find('.//article-title'))
+                  if expected.lower() not in title.lower():raise ValueError('fixed title '+pmc)
+                  rec={'pmcid':pmc,'title':title,'availability':[],'supplement_manifest':[]}
+                  for e in root.iter():
+                      if e.tag in ('sec','fn') and (re.search(r'data availability|data access',tx(e.find('title')),re.I) or e.get('fn-type')=='data-availability'):
+                          v=tx(e);rec['availability'].append({'sha256':sha(v.encode()),'excerpt':v[:700]})
+                      if e.tag=='supplementary-material':
+                          rec['supplement_manifest'].append({'label':tx(e.find('label')),'caption':tx(e.find('caption'))[:240],'links':[pathlib.PurePosixPath(n.get('{http://www.w3.org/1999/xlink}href','')).name for n in e.iter() if n.get('{http://www.w3.org/1999/xlink}href')]})
+                  r.setdefault('publications',[]).append(rec)
+              r['technical_status']='TECHNICAL_PASS_TWO_FIXED_OPEN_SKIN_DATA_MANIFESTS'
+              r['gate']='HOLD_OUTCOME_SUMMARY_STATISTICS_AND_ANCESTRY_QC'
+              r['limits']='Availability text and supplement metadata only; no restricted file requests or MR.'
+          except Exception as e:
+              r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,http_status=getattr(e,'code',None),reason=str(e)[:160] if isinstance(e,ValueError) else 'source failure')
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-expression-skin
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
+  hcc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,urllib.error,xml.etree.ElementTree as ET,zipfile
+          out=pathlib.Path('evidence');out.mkdir(exist_ok=True)
+          def get(url,label,cap,hosts):
+              r['sources'][label]={'url':url}
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept-Encoding':'identity','User-Agent':'master-public-evidence/1.0'}),timeout=75) as f:
+                  if urllib.parse.urlsplit(f.geturl()).hostname not in hosts:raise ValueError('redirect host')
+                  b=f.read(cap+1)
+              if not b or len(b)>cap:raise ValueError('source size cap '+label)
+              r['sources'][label].update(bytes=len(b),sha256=hashlib.sha256(b).hexdigest())
+              return b
+          def tx(x):return ' '.join(' '.join(x.itertext()).split()) if x is not None else ''
+          def xml(b):
+              root=ET.fromstring(b)
+              for n in root.iter():n.tag=n.tag.rsplit('}',1)[-1]
+              return root
+          def sha(v):return hashlib.sha256(v).hexdigest()
+          def workbook_inventory(raw,limit=200000):
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  if sum(x.file_size for x in z.infolist())>120000000:raise ValueError('expanded workbook cap')
+                  ss=[tx(x) for x in xml(z.read('xl/sharedStrings.xml')).findall('si')] if 'xl/sharedStrings.xml' in z.namelist() else []
+                  result=[]
+                  for p in sorted(x for x in z.namelist() if re.fullmatch(r'xl/worksheets/sheet\d+\.xml',x)):
+                      root=xml(z.read(p));cells=root.findall('./sheetData/row/c')
+                      if len(cells)>limit:raise ValueError('stored cells cap')
+                      rows=collections.defaultdict(list)
+                      for c in cells:
+                          v=tx(c.find('v'))
+                          if c.get('t')=='s':
+                              if not v.isdigit() or int(v)>=len(ss):raise ValueError('shared string index')
+                              v=ss[int(v)]
+                          elif c.get('t')=='inlineStr':v=tx(c.find('is'))
+                          if v:rows[int(re.search(r'\d+$',c.get('r','')).group())].append(v)
+                      yield p,rows
+          
+          import time
+          def retry_get(url,label,cap,hosts):
+              attempts=[]
+              for attempt in range(1,4):
+                  try:
+                      b=get(url,label,cap,hosts)
+                      attempts.append({'attempt':attempt,'status':200})
+                      r['sources'][label]['attempts']=attempts
+                      return b
+                  except urllib.error.HTTPError as e:
+                      attempts.append({'attempt':attempt,'status':e.code})
+                      r['sources'][label]['attempts']=attempts
+                      if e.code not in (500,502,503,504) or attempt==3:raise
+                      time.sleep(5*attempt)
+          
+          r={'task_id':'HCC-GCT-JOIN-28-R1','prior_run':46357108764,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          try:
+              b=retry_get('https://www.ebi.ac.uk/europepmc/webservices/rest/PMC13641348/fullTextXML','article',1000000,('www.ebi.ac.uk',))
+              if sha(b)!='71918d9006c7b0368402bb59baeabc81d6c4c6fa3f1374b049140d506c8d0685':raise ValueError('article digest')
+              root=xml(b)
+              r['data_availability']=[]
+              for e in root.iter():
+                  if e.tag not in ('sec','custom-meta','fn'):continue
+                  title=tx(e.find('title'))+' '+tx(e.find('meta-name'))
+                  if not re.search(r'data availability|data access|data and code|code availability',title,re.I) and e.get('fn-type')!='data-availability':continue
+                  v=tx(e)
+                  r['data_availability'].append({'title':title.strip(),'sha256':sha(v.encode()),'accessions':sorted(set(re.findall(r'(?:PDC|GSE|GCST)\d+',v))),'public_links':sorted(set(re.findall(r'https?://[^\s<>()]+',v)))[:30]})
+              r['availability_section_count']=len(r['data_availability'])
+              r['technical_status']='TECHNICAL_PASS_ARTICLE_DATA_AVAILABILITY_LINK_INVENTORY'
+              r['gate']='HOLD_OFFICIAL_ALIQUOT_BIJECTION'
+              r['limits']='Article availability section only; no patient identifiers, no external link execution, no inferred crosswalk.'
+          except Exception as e:
+              r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,http_status=getattr(e,'code',None),reason=str(e)[:160] if isinstance(e,ValueError) else 'source failure')
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-expression-hcc
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
+  muscle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,urllib.error,xml.etree.ElementTree as ET,zipfile
+          out=pathlib.Path('evidence');out.mkdir(exist_ok=True)
+          def get(url,label,cap,hosts):
+              r['sources'][label]={'url':url}
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept-Encoding':'identity','User-Agent':'master-public-evidence/1.0'}),timeout=75) as f:
+                  if urllib.parse.urlsplit(f.geturl()).hostname not in hosts:raise ValueError('redirect host')
+                  b=f.read(cap+1)
+              if not b or len(b)>cap:raise ValueError('source size cap '+label)
+              r['sources'][label].update(bytes=len(b),sha256=hashlib.sha256(b).hexdigest())
+              return b
+          def tx(x):return ' '.join(' '.join(x.itertext()).split()) if x is not None else ''
+          def xml(b):
+              root=ET.fromstring(b)
+              for n in root.iter():n.tag=n.tag.rsplit('}',1)[-1]
+              return root
+          def sha(v):return hashlib.sha256(v).hexdigest()
+          def workbook_inventory(raw,limit=200000):
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  if sum(x.file_size for x in z.infolist())>120000000:raise ValueError('expanded workbook cap')
+                  ss=[tx(x) for x in xml(z.read('xl/sharedStrings.xml')).findall('si')] if 'xl/sharedStrings.xml' in z.namelist() else []
+                  result=[]
+                  for p in sorted(x for x in z.namelist() if re.fullmatch(r'xl/worksheets/sheet\d+\.xml',x)):
+                      root=xml(z.read(p));cells=root.findall('./sheetData/row/c')
+                      if len(cells)>limit:raise ValueError('stored cells cap')
+                      rows=collections.defaultdict(list)
+                      for c in cells:
+                          v=tx(c.find('v'))
+                          if c.get('t')=='s':
+                              if not v.isdigit() or int(v)>=len(ss):raise ValueError('shared string index')
+                              v=ss[int(v)]
+                          elif c.get('t')=='inlineStr':v=tx(c.find('is'))
+                          if v:rows[int(re.search(r'\d+$',c.get('r','')).group())].append(v)
+                      yield p,rows
+          
+          import time
+          def retry_get(url,label,cap,hosts):
+              attempts=[]
+              for attempt in range(1,4):
+                  try:
+                      b=get(url,label,cap,hosts)
+                      attempts.append({'attempt':attempt,'status':200})
+                      r['sources'][label]['attempts']=attempts
+                      return b
+                  except urllib.error.HTTPError as e:
+                      attempts.append({'attempt':attempt,'status':e.code})
+                      r['sources'][label]['attempts']=attempts
+                      if e.code not in (500,502,503,504) or attempt==3:raise
+                      time.sleep(5*attempt)
+          
+          r={'task_id':'MUS-RT-EXPR-66-R1','prior_run':46357108764,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          try:
+              u='https://www.ebi.ac.uk/europepmc/webservices/rest/PMC13371584/fullTextXML'
+              b=retry_get(u,'alternative_article',4000000,('www.ebi.ac.uk',))
+              root=xml(b)
+              if not re.search(r'Lean Body Mass Response to Resistance Training in Young Asians',tx(root.find('.//article-title')),re.I):raise ValueError('article identity')
+              r['supplement_manifest']=[]
+              for e in root.findall('.//supplementary-material'):
+                  r['supplement_manifest'].append({'label':tx(e.find('label')),'caption':tx(e.find('caption'))[:300],'links':[pathlib.PurePosixPath(n.get('{http://www.w3.org/1999/xlink}href','')).name for n in e.iter() if n.get('{http://www.w3.org/1999/xlink}href')]})
+              r['availability_sections']=[]
+              for e in root.iter():
+                  if e.tag not in ('sec','fn'):continue
+                  if re.search(r'data availability|data access',tx(e.find('title')),re.I) or e.get('fn-type')=='data-availability':
+                      v=tx(e);r['availability_sections'].append({'sha256':sha(v.encode()),'excerpt':v[:800]})
+              r['technical_status']='TECHNICAL_PASS_ALTERNATIVE_GWAS_FULLTEXT_DATA_MANIFEST'
+              r['gate']='HOLD_REGIONAL_SUMMARY_STATISTICS_AND_ALTERNATIVE_DESIGN_APPROVAL'
+              r['limits']='Open fulltext only; no phenotype substitution, no requested or restricted data transfer.'
+          except Exception as e:
+              r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,http_status=getattr(e,'code',None),reason=str(e)[:160] if isinstance(e,ValueError) else 'source failure')
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-expression-muscle
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
