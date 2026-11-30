@@ -1,0 +1,95 @@
+name: Oral source metadata donor crosswalk gate
+on:
+  push:
+    branches: [research/oral-gse234933-metadata-20261130]
+    paths: [.github/workflows/oral-gse234933-donor-crosswalk.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  source:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Audit explicit source specimen identifiers and published recruitment provenance
+        shell: bash
+        run: |
+          python - <<'PY'
+          import collections,csv,gzip,hashlib,io,json,pathlib,re,urllib.request,xml.etree.ElementTree as ET
+          out=pathlib.Path("donor-audit");out.mkdir()
+          r={"technical_status":"HOLD","scientific_status":"HOLD_INDIVIDUAL_DONOR_CROSSWALK","limits":"Only author-issued pseudonymous source identifiers, no cross-study personal identity matching, no demographic linkage, no guessed suffix or positional matching. Aggregate results only."}
+          def get(url,cap,digest=None):
+              with urllib.request.urlopen(url,timeout=60) as f:
+                  assert f.status==200
+                  b=f.read(cap+1)
+              assert 0<len(b)<=cap
+              h=hashlib.sha256(b).hexdigest()
+              if digest:assert h==digest,"source digest drift"
+              return b,h
+          def exact_key(v):
+              # Exact full value, or explicit sample/specimen/library identifier field only.
+              m=re.fullmatch(r"(?i)(?:sample|specimen|library)(?:[ _-]?(?:id|identifier|name|number))?\s*:\s*(.+)",v.strip())
+              return m.group(1).strip() if m else v.strip()
+          assert exact_key("sample id: A_1")=="A_1" and exact_key("patient HN1")=="patient HN1"
+          try:
+              root="https://ftp.ncbi.nlm.nih.gov/geo/series/GSE234nnn/GSE234933/"
+              b,_=get(root+"suppl/GSE234933_MGH_HNSCC_sample_annotation.txt.gz",128*1024,"53e3c6daa8092c875a166a54b374019bbbfd3cf382f3b12c1cbfa183e99c964a")
+              sr=list(csv.DictReader(io.StringIO(gzip.decompress(b).decode("utf-8-sig")),delimiter="\t"))
+              ids={x["Sample"] for x in sr};eligible={x["Sample"] for x in sr if x["Original anatomic site"]=="Oral cavity" and x["HPV-Status"]=="Negative" and x["Anatomic location of scRNA-seq specimen"]=="Primary"}
+              assert len(ids)==52 and len(eligible)==11
+              z,_=get(root+"soft/GSE234933_family.soft.gz",16*1024*1024,"83664fe60240cadc5b4b43a692d78bb64a425b5a0a8b63a5b283e5bbd7d31e68")
+              soft=gzip.decompress(z).decode();rec={};cur=None
+              for line in soft.splitlines():
+                  if line.startswith("^SAMPLE = "):
+                      cur=line.split(" = ",1)[1];assert cur not in rec;rec[cur]=collections.defaultdict(list)
+                  elif line.startswith("^"):cur=None
+                  elif cur and line.startswith("!Sample_") and " = " in line:
+                      k,v=line.split(" = ",1);rec[cur][k].append(v)
+              assert len(rec)==52
+              matches=collections.defaultdict(set);fields=collections.Counter();subjects=collections.defaultdict(set);titles=collections.defaultdict(set)
+              for gsm,row in rec.items():
+                  for v in row.get("!Sample_title",[]):
+                      m=re.search(r"\bpatient\s+(HN\d+)\b",v,re.I)
+                      if m:titles[gsm].add(m.group(1).upper())
+                  for v in row.get("!Sample_characteristics_ch1",[]):
+                      m=re.fullmatch(r"(?i)subject:\s*patient\s+(HN\d+)",v.strip())
+                      if m:subjects[gsm].add(m.group(1).upper())
+                  for field in ("!Sample_title","!Sample_source_name_ch1","!Sample_characteristics_ch1","!Sample_description"):
+                      for v in row.get(field,[]):
+                          k=exact_key(v)
+                          if k in ids:
+                              matches[k].add(gsm);fields[field]+=1
+              agreement=sum(len(subjects[g])==1 and subjects[g]==titles[g] for g in rec)
+              donors={next(iter(subjects[g])) for g in rec if len(subjects[g])==1}
+              unique_eligible={k:next(iter(matches[k])) for k in eligible if len(matches[k])==1}
+              linked_subjects={next(iter(subjects[g])) for g in unique_eligible.values() if len(subjects[g])==1 and subjects[g]==titles[g]}
+              r.update(gsm_records=len(rec),title_subject_agreement=agreement,distinct_explicit_subject_codes=len(donors),annotation_exact_match_fields=dict(fields),all_annotation_unique_matches=sum(len(matches[k])==1 for k in ids),eligible_annotation_unique_matches=len(unique_eligible),eligible_linked_distinct_subjects=len(linked_subjects),sample_key_shape_counts=dict(collections.Counter("numeric" if k.isdigit() else "HN_numeric" if re.fullmatch(r"HN\d+",k) else "other" for k in ids)))
+              # Full-text metadata only: publication recruitment statements and supplement inventory.
+              pubs={}
+              for pmc in ("PMC10755760","PMC9958029"):
+                  try:
+                      raw,h=get("https://www.ebi.ac.uk/europepmc/webservices/rest/"+pmc+"/fullTextXML",15*1024*1024)
+                      doc=ET.fromstring(raw)
+                      text=" ".join(" ".join(p.itertext()) for p in doc.findall(".//p"))
+                      normalized=" ".join(text.lower().split())
+                      supplements=[]
+                      for el in doc.findall(".//supplementary-material"):
+                          label=" ".join(" ".join(x.itertext()) for x in el.findall("label"))
+                          links=[v for child in el.iter() for k,v in child.attrib.items() if k.endswith("}href")]
+                          supplements.append({"label":label[:100],"file_types":[pathlib.PurePosixPath(v).suffix.lower() for v in links]})
+                      pubs[pmc]={"xml_sha256":h,"mgh_phrase":("massachusetts general hospital" in normalized or "mgh/mee" in normalized),"ajou_hospital_phrase":"ajou university hospital" in normalized,"supplement_inventory":supplements[:40]}
+                  except Exception as e:pubs[pmc]={"status":"HOLD_PUBLICATION_SOURCE","error_type":type(e).__name__}
+              r["publications"]=pubs
+              r["technical_status"]="TECHNICAL_PASS_SOURCE_DONOR_INVENTORY"
+              r["crosswalk_status"]="EXACT_SOURCE_KEYS_CANDIDATE" if len(unique_eligible)==len(linked_subjects)==11 else "HOLD_NO_FULL_EXPLICIT_ANNOTATION_GSM_CROSSWALK"
+          except Exception as e:r["error_type"]=type(e).__name__;r["error"]=str(e)[:150] if isinstance(e,AssertionError) else "source processing failed"
+          (out/"summary.json").write_text(json.dumps(r,indent=2)+"\n");print(json.dumps(r,indent=2))
+          if not r["technical_status"].startswith("TECHNICAL_PASS"):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-gse234933-donor-crosswalk
+          path: donor-audit/
+          if-no-files-found: error
+          retention-days: 30
