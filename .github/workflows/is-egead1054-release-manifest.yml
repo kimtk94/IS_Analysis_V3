@@ -1,0 +1,90 @@
+name: IS E-GEAD-1054 release manifest qualification
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/is-egead1054-release-manifest.yml'
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Install pinned XLS reader
+        run: python -m pip install xlrd==2.0.2
+      - name: Verify public metadata, description workbook and article
+        run: |
+          python - <<'PY'
+          import hashlib,json,re,urllib.request,urllib.error
+          import xml.etree.ElementTree as ET
+          from html.parser import HTMLParser
+          from pathlib import Path
+          import xlrd
+          sources={"dataset":"https://humandbs-production.ddbj.nig.ac.jp/en/dataset/E-GEAD-1054",
+                   "description":"https://humandbs-production.ddbj.nig.ac.jp/files/hum0197/Description_hum0197.xls",
+                   "article":"https://www.ebi.ac.uk/europepmc/webservices/rest/PMC12339405/fullTextXML"}
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):
+                  return None
+          class Plain(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.parts=[]
+                  self.skip=0
+              def handle_starttag(self,t,a):
+                  if t in ("script","style"):self.skip+=1
+              def handle_endtag(self,t):
+                  if t in ("script","style"):self.skip=max(0,self.skip-1)
+              def handle_data(self,d):
+                  if not self.skip:self.parts.append(d)
+          result={"status":"EGEAD1054_METADATA_ONLY","scientific_validation":False,"prior_pr":629,
+                  "prior_run":46327201223,"prior_artifact":15336675706,
+                  "fixed192_unchanged":True,"full_nominal":"HOLD","formal_coloc":"HOLD","sources":{}}
+          opener=urllib.request.build_opener(NoRedirect)
+          for name,url in sources.items():
+              row={"url":url}
+              result["sources"][name]=row
+              try:
+                  with opener.open(urllib.request.Request(url,headers={"User-Agent":"IS-public-source-audit/1.0"}),timeout=20) as r:
+                      raw=r.read(2000001)
+                      row.update(http_status=r.status,bytes_read=len(raw))
+                  if len(raw)>2000000:raise ValueError("cap exceeded")
+                  row["sha256"]=hashlib.sha256(raw).hexdigest()
+                  if name=="dataset":
+                      p=Plain()
+                      p.feed(raw.decode("utf-8"))
+                      t=" ".join(" ".join(p.parts).split())
+                      patterns={"access":r"Unrestricted-access","cell_types":r"40 immune cell types","n234":r"234\s*\(Individual\)","covid88":r"88 cases","control146":r"146 individuals","build":r"GRCh38","tensorqtl":r"tensorQTL","size":r"39\.3\s*GB"}
+                      row["checks"]={k:bool(re.search(v,t,re.I)) for k,v in patterns.items()}
+                  elif name=="description":
+                      w=xlrd.open_workbook(file_contents=raw,on_demand=True)
+                      row["sheets"]=[]
+                      for sh in w.sheets():
+                          entry={"name":sh.name,"rows":sh.nrows,"columns":sh.ncols,"file_literals":[],"keyword_hits":{}}
+                          cells=[str(sh.cell_value(i,j)) for i in range(min(sh.nrows,1000)) for j in range(min(sh.ncols,60))]
+                          for k,pat in {"nominal":r"nominal","significant":r"significant","all_pairs":r"all.{0,20}(?:pairs|variants|SNPs)","permutation":r"permut","tensorqtl":r"tensorQTL","pval":r"pval|p.value","slope":r"slope|beta","grch38":r"GRCh38|hg38"}.items():
+                              entry["keyword_hits"][k]=sum(bool(re.search(pat,v,re.I)) for v in cells)
+                          entry["file_literals"]=sorted(set(v.strip() for v in cells if len(v)<180 and re.fullmatch(r"[\w.-]+\.(?:tar(?:\.gz)?|txt(?:\.gz)?|tsv(?:\.gz)?|parquet|tbi|zip)",v.strip(),re.I)))[:100]
+                          row["sheets"].append(entry)
+                  else:
+                      root=ET.fromstring(raw)
+                      ids={e.attrib.get("pub-id-type"):e.text for e in root.findall(".//article-id")}
+                      row["pmid_match"]=ids.get("pmid")=="40721531"
+                      text=" ".join(root.itertext())
+                      row["literal_counts"]={k:len(re.findall(v,text,re.I)) for k,v in {"tensorqtl":r"tensorQTL","nominal":r"\bnominal\b","permutation":r"permutation","hum0197":r"hum0197","all_pairs":r"all.{0,20}(?:variant.gene pairs|SNP.gene pairs)","coloc":r"colocalization"}.items()}
+              except (OSError,ValueError,ET.ParseError,xlrd.biffh.XLRDError) as exc:
+                  row["error_type"]=type(exc).__name__
+                  if isinstance(exc,urllib.error.HTTPError):row["http_status"]=exc.code
+          result["limits"]=["Public metadata and description only; no 39.3 GB archive download.",
+                            "Literal counts are discovery evidence, not complete nominal coverage.",
+                            "234 release subjects not per-cell-type or per-SNP sample size.",
+                            "Immune-cell QTL not brain tissue or independent stroke replication.",
+                            "No association test or scientific gate promotion."]
+          Path("egead1054_release_manifest.json").write_text(json.dumps(result,indent=2,allow_nan=False)+"\n")
+          print(json.dumps(result,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-egead1054-release-manifest
+          path: egead1054_release_manifest.json
+          if-no-files-found: error
