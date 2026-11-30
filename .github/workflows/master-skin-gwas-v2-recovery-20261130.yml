@@ -16,7 +16,7 @@ jobs:
           python -u - <<'PY'
           import os,json,hashlib,urllib.request,urllib.error,urllib.parse,re
           from pathlib import Path
-          r={'task_id':'SKIN-OUTCOME-72-R1','prior_run':46374061879,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','queries':[]}
+          r={'task_id':'SKIN-OUTCOME-72-R2','prior_run':46374272445,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','queries':[]}
           targets=['rs6542772','rs322458','rs2066853','rs11979919']
           studies=['GCST90094903','GCST90094904','GCST90502802']
           base='https://www.ebi.ac.uk/gwas/rest/api/v2/associations'
@@ -24,14 +24,23 @@ jobs:
               with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept':'application/json','User-Agent':'MASTER-research/1.0'}),timeout=45) as f:
                   b=f.read(4000001)
               if not 0<len(b)<=4000000:raise ValueError('response cap')
-              return json.loads(b),hashlib.sha256(b).hexdigest()
+              return json.loads(b),hashlib.sha256(b).hexdigest(),b
           def unpack(j):
-              if isinstance(j,list):return j,{}
+              if isinstance(j,list):raise ValueError('unpaged list not accepted')
               if not isinstance(j,dict):raise ValueError('response type')
               candidates=[(k,j[k]) for k in ('data','results','associations','content','items') if isinstance(j.get(k),list)]
               if isinstance(j.get('_embedded'),dict):
                   candidates.extend((k,v) for k,v in j['_embedded'].items() if k=='associations' and isinstance(v,list))
+              page=j.get('page')
+              if not isinstance(page,dict):raise ValueError('missing explicit page metadata')
+              total=page.get('total_elements'); pages=page.get('total_pages'); number=page.get('number')
+              if any(type(x) is not int for x in (total,pages,number)) or number!=0 or total<0 or pages<0:raise ValueError('invalid page metadata')
+              links=j.get('_links',{})
+              if not isinstance(links,dict) or 'next' in links:raise ValueError('additional or unknown page links')
+              if not candidates and set(j)=={'_links','page'} and total==0 and pages==0:
+                  return [],{'page':page,'_links':links}
               if len(candidates)!=1:raise ValueError('unrecognized association envelope '+','.join(j.keys())[:120])
+              if total!=len(candidates[0][1]) or pages not in (0,1) or (total>0 and pages!=1):raise ValueError('incomplete page')
               meta={k:j[k] for k in ('total','total_elements','totalElements','total_pages','totalPages','page','pagination','count','next','_links','metadata') if k in j}
               return candidates[0][1],meta
           for acc in studies:
@@ -39,7 +48,10 @@ jobs:
                   url=base+'?'+urllib.parse.urlencode({'accession_id':acc,'rs_id':rs,'size':100})
                   q={'study':acc,'rsid':rs,'url':url};r['queries'].append(q)
                   try:
-                      j,digest=fetch(url);q['sha256']=digest;q['http_status']=200
+                      j,digest,raw_bytes=fetch(url);q['sha256']=digest;q['http_status']=200
+                      Path('evidence/raw').mkdir(parents=True,exist_ok=True)
+                      Path('evidence/raw',acc+'_'+rs+'.json').write_bytes(raw_bytes)
+                      if isinstance(j,dict):q['raw_page']=j.get('page')
                       q['response_keys']=sorted(j.keys()) if isinstance(j,dict) else ['list']
                       rows,meta=unpack(j);q['pagination']=meta;q['returned_rows']=len(rows)
                       if len(rows)>=100:raise ValueError('possible truncation')
@@ -47,11 +59,12 @@ jobs:
                       for a in rows:
                           if not isinstance(a,dict):raise ValueError('row schema')
                           raw=json.dumps(a)
-                          if not re.search(r'(?<![A-Za-z0-9])'+rs+r'(?![0-9])',raw) or acc not in raw:raise ValueError('exact study/SNP identity unverified')
+                          if not re.search(r'(?<![A-Za-z0-9])'+rs+r'(?![0-9])',raw) or a.get('accession_id')!=acc:raise ValueError('exact study/SNP identity unverified')
                           # Preserve exact public row; no beta sign inferred from risk label.
                           checked.append(a)
                       q['exact_rows']=checked
                       q['status']='PASS_EXACT_CURATED_QUERY'
+                      q['interpretation']='CURATED_ROWS_PRESENT' if checked else 'EMPTY_CURATED_PAGE_NOT_NULL_GWAS'
                   except urllib.error.HTTPError as e:q.update(status='HOLD_HTTP',http_status=e.code)
                   except Exception as e:q.update(status='HOLD_SCHEMA',error_type=type(e).__name__,reason=str(e)[:160])
           r['successful_queries']=sum(q['status']=='PASS_EXACT_CURATED_QUERY' for q in r['queries'])
