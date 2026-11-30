@@ -1,0 +1,106 @@
+name: MASTER oral decoy reference staged recovery
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/master-oral-index-checkpoints-20261130.yml']
+permissions:
+  contents: read
+jobs:
+  oral:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: sudo apt-get update && sudo apt-get install -y salmon
+      - name: Build fixed decoy-aware reference with checkpoints
+        timeout-minutes: 48
+        run: |
+          python -u - <<'PY'
+          import hashlib,os,pathlib,json,urllib.request,urllib.parse,re,gzip,shutil,subprocess,time
+          out=pathlib.Path('evidence');out.mkdir()
+          r={'task_id':'ORAL-EXT-49','prior_run':46345217549,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{},'stage':'reference'}
+          def checkpoint(stage):
+              r['stage']=stage
+              r['technical_status']='HOLD_INCOMPLETE_STAGE'
+              (out/'result.json').write_text(json.dumps(r,indent=2))
+              print('CHECKPOINT',stage,flush=True)
+          def transfer(url,path,cap):
+              h=hashlib.sha256();n=0;deadline=time.monotonic()+720
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept-Encoding':'identity','User-Agent':'oral-reference-index/1.0'}),timeout=90) as f,open(path,'wb') as w:
+                  if urllib.parse.urlsplit(f.geturl()).hostname!='ftp.ensembl.org':raise ValueError('source redirect')
+                  while True:
+                      if time.monotonic()>deadline:raise TimeoutError('bounded reference transfer')
+                      b=f.read(1048576)
+                      if not b:break
+                      n+=len(b)
+                      if n>cap:raise ValueError('transfer cap')
+                      w.write(b);h.update(b)
+              if n==0:raise ValueError('empty')
+              return {'url':url,'bytes':n,'sha256':h.hexdigest()}
+          try:
+              r['available_disk_bytes']=shutil.disk_usage('.').free
+              if r['available_disk_bytes']<12_000_000_000:raise ValueError('disk budget')
+              root='https://ftp.ensembl.org/pub/release-113/fasta/homo_sapiens/'
+              files=[('cdna/','Homo_sapiens.GRCh38.cdna.all.fa.gz',600000000),('dna/','Homo_sapiens.GRCh38.dna.primary_assembly.fa.gz',1400000000)]
+              for folder,name,cap in files:
+                  label=folder.rstrip('/');manifest=label+'.CHECKSUMS'
+                  checkpoint(label+'_manifest')
+                  r['sources'][label+'_manifest']=transfer(root+folder+'CHECKSUMS',manifest,1000000)
+                  lines=[x.split() for x in pathlib.Path(manifest).read_text().splitlines()]
+                  hits=[x for x in lines if len(x)==3 and x[2].removeprefix('./')==name and x[0].isdigit() and x[1].isdigit()]
+                  if len(hits)!=1:raise ValueError('publisher checksum entry '+label)
+                  checkpoint(label+'_transfer')
+                  r['sources'][label]=transfer(root+folder+name,name,cap)
+                  observed=subprocess.check_output(['sum','-r',name],text=True).split()[:2]
+                  if list(map(int,observed))!=list(map(int,hits[0][:2])):raise ValueError('publisher BSD checksum mismatch '+label)
+                  r['sources'][label]['publisher_bsd_sum_verified']=True
+                  checkpoint(label+'_verified')
+              if r['sources']['cdna']['sha256']!='34f848e2dd9c2a4e30d6ff2c7918a3e06c51fe1716c1e955e71e0c36ce28d5ad':raise ValueError('pilot transcriptome drift')
+              checkpoint('gentrome')
+              names=set();counts={}
+              with open('gentrome.fa','wb') as w,open('decoys.txt','w') as dec:
+                  for folder,name,cap in files:
+                      n=0
+                      with gzip.open(name,'rb') as f:
+                          for line in f:
+                              if line.startswith(b'>'):
+                                  ident=line[1:].split()[0].decode()
+                                  if ident in names:raise ValueError('duplicate FASTA ID')
+                                  names.add(ident);n+=1
+                                  if folder=='dna/':dec.write(ident+'\n')
+                              w.write(line if line.endswith(b'\n') else line+b'\n')
+                      counts[folder]=n
+              if counts['cdna/']<100000 or counts['dna/']<24:raise ValueError('reference target count')
+              r['reference_counts']=counts
+              r['decoy_list_sha256']=hashlib.sha256(pathlib.Path('decoys.txt').read_bytes()).hexdigest()
+              checkpoint('index')
+              with open('index.log','wb') as log:
+                  p=subprocess.run(['salmon','index','-t','gentrome.fa','-d','decoys.txt','-i','idx','-p','2','-k','31'],stdout=log,stderr=log,timeout=1200)
+              r['index_exit_code']=p.returncode
+              r['salmon_version']=subprocess.check_output(['salmon','--version'],text=True).strip()
+              if p.returncode:raise ValueError('salmon index nonzero')
+              info=json.loads(pathlib.Path('idx/versionInfo.json').read_text())
+              r['index_version_info']=info
+              r['index_file_count']=sum(x.is_file() for x in pathlib.Path('idx').rglob('*'))
+              r['index_bytes']=sum(x.stat().st_size for x in pathlib.Path('idx').rglob('*') if x.is_file())
+              if r['index_bytes']<=0:raise ValueError('empty index')
+              r['technical_status']='TECHNICAL_PASS_DECOY_AWARE_REFERENCE_INDEX'
+          except Exception as e:r.update(technical_status='HOLD_REFERENCE_OR_INDEX',error_type=type(e).__name__,http_status=getattr(e,'code',None),reason=str(e)[:150] if isinstance(e,(ValueError,TimeoutError)) else 'see stage and exit code')
+          if pathlib.Path('index.log').exists():
+              log=pathlib.Path('index.log')
+              r['index_log_bytes']=log.stat().st_size
+              with log.open('rb') as f:
+                  f.seek(max(0,log.stat().st_size-8192));(out/'index-tail.log').write_bytes(f.read(8192))
+          r['limits']='Publisher BSD checksum plus recorded SHA256, same cDNA as pilot; full primary-assembly decoys. No reads re-downloaded, no quantification or clinical inference, index itself not exported due storage. Index recipe and aggregate QC retained.'
+          (out/'result.json').write_text(json.dumps(r,indent=2));print(json.dumps(r,indent=2))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-oral-index-checkpoints
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
