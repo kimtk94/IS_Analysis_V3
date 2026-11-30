@@ -20,22 +20,59 @@ jobs:
             '50f0d78a0d17b9e2e5a897803a96ca32ea3695687f59b87fff519f503025b56f':'.xlsx',
             'befd9fbdd0d34bea81d836518399199b158ad285ed1d56078b53638191838e41':'.tsv',
             'b01eeed0ec6fc4f4799e44c7b4084e649d6eee4f1aca52ac935553ff82108398':'.txt'}
-          r={'task_id':'HCC-BASEL-05-R1','failed_prior_run':46420130971,'failed_prior_artifact':15377994462,'prior_run':46419694830,'prior_artifact':15377299456,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'accession':'PXD025836','scientific_status':'HOLD_SPECIMEN_LINKAGE_AND_QUANTITATIVE_ELIGIBILITY','files':[]}
+          r={'task_id':'HCC-BASEL-05-R2','failed_prior_run':46420468859,'failed_prior_artifact':15378411777,'prior_run':46419694830,'prior_artifact':15377299456,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'accession':'PXD025836','scientific_status':'HOLD_SPECIMEN_LINKAGE_AND_QUANTITATIVE_ELIGIBILITY','files':[]}
           def sha(b):return hashlib.sha256(b).hexdigest()
           def require(ok,msg):
               if not ok:raise ValueError(msg)
           r['transfers']=[]
-          def get(url,cap):
+          def transfer_class(status,length,observed,expected,range_present,encoding):
+              if encoding not in ('','identity'):return 'unexpected_encoding'
+              if status!=200 or range_present:return 'partial_or_unexpected_http_status'
+              if length is not None and length!=observed:return 'content_length_mismatch'
+              if expected is not None and observed<expected:return 'short_against_prior'
+              if expected is not None and observed>expected:return 'oversize_against_prior'
+              return 'size_contract_pass'
+          assert transfer_class(200,10,10,10,False,'identity')=='size_contract_pass'
+          assert transfer_class(200,10,4,10,False,'identity')=='content_length_mismatch'
+          assert transfer_class(200,4,4,10,False,'identity')=='short_against_prior'
+          assert transfer_class(206,4,4,10,True,'identity')=='partial_or_unexpected_http_status'
+          assert transfer_class(200,11,11,10,False,'identity')=='oversize_against_prior'
+          assert transfer_class(200,10,10,10,False,'gzip')=='unexpected_encoding'
+          r['transfer_fixture_checks']=6
+          def get(url,cap,expected=None,expected_sha=None):
               entry={'target_sha256':sha(url.encode()),'attempts':[]}
               r['transfers'].append(entry)
               for attempt in range(1,4):
                   try:
-                      with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'HCC-fixed-public-table-audit'}),timeout=80) as f:
+                      with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'HCC-fixed-public-table-audit','Accept-Encoding':'identity'}),timeout=80) as f:
                           require(urllib.parse.urlsplit(f.geturl()).hostname=='ftp.pride.ebi.ac.uk','host')
                           require(urllib.parse.unquote(urllib.parse.urlsplit(f.geturl()).path)==urllib.parse.unquote(urllib.parse.urlsplit(url).path),'path')
+                          declared=f.headers.get('Content-Length')
+                          length=int(declared) if declared is not None and declared.isdigit() else None
+                          status=f.status
+                          content_type=f.headers.get_content_type()
+                          range_present=bool(f.headers.get('Content-Range'))
+                          encoding=f.headers.get('Content-Encoding','').lower().strip()
                           b=f.read(cap+1)
                       require(0<len(b)<=cap,'byte cap')
-                      entry['attempts'].append({'attempt':attempt,'status':'success','bytes':len(b)})
+                      verdict=transfer_class(status,length,len(b),expected,range_present,encoding)
+                      info={'attempt':attempt,'status':verdict,'bytes':len(b),'expected_bytes':expected,
+                            'observed_sha256':sha(b),'observed_md5':hashlib.md5(b).hexdigest(),
+                            'http_status':status,'declared_content_length':length,'content_range_present':range_present,
+                            'content_encoding':encoding if encoding in ('','identity','gzip','deflate','br') else 'other',
+                            'content_type':content_type if content_type in ('application/octet-stream','application/zip','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet','text/html','text/plain','text/tab-separated-values') else 'other',
+                            'zip_signature':b.startswith(b'PK\x03\x04'),'zip_valid':zipfile.is_zipfile(io.BytesIO(b)),
+                            'expected_sha256':expected_sha}
+                      entry['attempts'].append(info)
+                      if verdict in ('content_length_mismatch','short_against_prior','partial_or_unexpected_http_status'):
+                          if attempt==3:raise ValueError('bounded short or partial response unresolved')
+                          time.sleep(2**attempt)
+                          continue
+                      require(verdict=='size_contract_pass','unexpected transfer contract')
+                      if expected_sha is not None and sha(b)!=expected_sha:
+                          info['status']='full_size_hash_mismatch'
+                          raise ValueError('full size file bytes drift')
+                      info['status']='success'
                       return b
                   except (urllib.error.URLError,http.client.HTTPException,TimeoutError,ConnectionError,socket.timeout) as e:
                       status=getattr(e,'code',None)
@@ -149,6 +186,11 @@ jobs:
               '712db3414dad3b7b6a72a3bfa66d33d5113bb9538d62ca80130d17fb88397ea9':'f850296919e25494f0622969b73859763b0b301b9ce6baa5dacadd943f2b2db4',
               '50f0d78a0d17b9e2e5a897803a96ca32ea3695687f59b87fff519f503025b56f':'8306a6b0209e4e3b3e04341a07c888e85866672a88a891bd06c5b665729701c5',
               'befd9fbdd0d34bea81d836518399199b158ad285ed1d56078b53638191838e41':'572da9d7ac46b0b0787c8a680cbb19db0ad2b9c8bec9bf5e50b14b2996b6e71f'}
+          size_pins={
+              '4e6a66b851f1f575de1073f9399201ef277da072b3004a623892c1ea8c53fdeb':13314126,
+              '712db3414dad3b7b6a72a3bfa66d33d5113bb9538d62ca80130d17fb88397ea9':10602126,
+              '50f0d78a0d17b9e2e5a897803a96ca32ea3695687f59b87fff519f503025b56f':21329556,
+              'befd9fbdd0d34bea81d836518399199b158ad285ed1d56078b53638191838e41':163657}
           tsv_pin='befd9fbdd0d34bea81d836518399199b158ad285ed1d56078b53638191838e41'
           def read_sdrf(b):
               rows=list(csv.reader(io.StringIO(b.decode('utf-8-sig')),delimiter='\t'))
@@ -212,8 +254,9 @@ jobs:
               selected={sha(n.encode()):n for n in names(raw) if sha(n.encode()) in byte_pins}
               require(set(selected)==set(byte_pins),'fixed file set')
               def fixed(pin):
-                  b=get(root+urllib.parse.quote(selected[pin],safe=''),40_000_000)
-                  require(sha(b)==byte_pins[pin],'file bytes drift')
+                  r['current_file_name_sha256']=pin
+                  b=get(root+urllib.parse.quote(selected[pin],safe=''),40_000_000,expected=size_pins[pin],expected_sha=byte_pins[pin])
+                  require(len(b)==size_pins[pin] and sha(b)==byte_pins[pin],'file bytes drift')
                   return b
               stage='sdrf'
               groups,r['sdrf_columns'],body=read_sdrf(fixed(tsv_pin))
@@ -231,7 +274,7 @@ jobs:
           except Exception as e:
               r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',failed_stage=stage,error_type=type(e).__name__,http_status=getattr(e,'code',None))
               if isinstance(e,ValueError):r['reason']=str(e)[:100]
-          r['limits']='Exact unmodified header to SDRF strings only. No inferred prefix/suffix mapping, no patient or sample identifiers exported, no pairing or quantitative effect claim. Source digest pinned to prior bytes, not publisher checksum.'
+          r['limits']='Exact unmodified header to SDRF strings only. No inferred prefix/suffix mapping, no patient or sample identifiers exported, no pairing or quantitative effect claim. Source size and digest pinned to prior bytes, not publisher checksum. Bounded retry only for short/partial transport or transient errors; full-size hash mismatch is fail-closed. No new digest accepted.'
           pathlib.Path('hcc-basel-phospho-key-audit.json').write_text(json.dumps(r,indent=2))
           print(json.dumps(r,indent=2))
           if r['technical_status']!='TECHNICAL_PASS_EXACT_KEY_AUDIT':raise SystemExit(1)
