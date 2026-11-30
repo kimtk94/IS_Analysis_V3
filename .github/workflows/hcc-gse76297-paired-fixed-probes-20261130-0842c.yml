@@ -27,7 +27,7 @@ jobs:
           try:
               from scipy import stats
               base='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE76nnn/GSE76297/matrix/'
-              b=get(base+'GSE76297_series_matrix.txt.gz','full_matrix',180000000)
+              b=get(base+'GSE76297_series_matrix.txt.gz','full_matrix',180000000,'e448ab8003e707e75f90b0922374f500c95e1b900d5ad6e70e6ecbd9d9ad9045')
               # Bound decompression; retain exact metadata hash from prior qualification.
               with gzip.GzipFile(fileobj=io.BytesIO(b)) as gz:raw=gz.read(350000001)
               if len(raw)>350000000:raise ValueError('matrix expansion cap')
@@ -60,21 +60,42 @@ jobs:
               t='Liver Tumor Tissue';n='Liver Non-Tumor Tissue'
               ix=[(v[t][0],v[n][0]) for v in pairs.values() if set(v)=={t,n} and len(v[t])==len(v[n])==1]
               if len(ix)!=149 or len(pairs)!=155:raise ValueError('prior paired denominator')
-              r['pair_count']=len(ix);r['disease_state_counts']=dict(C.Counter(x for a in attrs for x in a['disease state']))
+              r['all_disease_pair_count']=len(ix);r['disease_state_counts']=dict(C.Counter(x for a in attrs for x in a['disease state']))
+              hcc='Hepatocellular carcinoma (HCC)'
+              if any(len(a['disease state'])!=1 for a in attrs):raise ValueError('explicit disease status required')
+              r['pair_disease_crossings']=dict(C.Counter(' | '.join(sorted(next(iter(attrs[k]['disease state'])) for k in (i,j))) for i,j in ix))
+              ix=[(i,j) for i,j in ix if attrs[i]['disease state']=={hcc} and attrs[j]['disease state']=={hcc}]
+              r['pair_count']=len(ix)
+              if not ix:raise ValueError('no disease-concordant HCC pairs')
               r['processing_fields']=sorted(set(x for z in m if z[0]=='!Sample_data_processing' for x in z[1:]))[:8]
-              ann=get('https://ftp.ncbi.nlm.nih.gov/geo/platforms/'+platform[:-3]+'nnn/'+platform+'/annot/'+platform+'.annot.gz','platform_annotation',40000000)
-              with gzip.GzipFile(fileobj=io.BytesIO(ann)) as g:a=g.read(180000001)
-              if len(a)>180000000:raise ValueError('annotation expansion')
-              it=csv.reader((l for l in a.decode('utf-8-sig').splitlines() if l and not l.startswith(('#','!','^'))),delimiter='\t');h=next(it)
-              sym=[i for i,x in enumerate(h) if re.sub('[^a-z0-9]','',x.lower()) in {'genesymbol','symbol'}]
-              if not sym:raise ValueError('explicit annotation gene symbol missing')
+              # Official platform SOFT: explicit annotation schema; do not infer gene IDs from transcript IDs.
+              u='https://ftp.ncbi.nlm.nih.gov/geo/platforms/'+platform[:-3]+'nnn/'+platform+'/soft/'+platform+'_family.soft.gz'
+              ann=get(u,'platform_soft',90000000)
+              with gzip.GzipFile(fileobj=io.BytesIO(ann)) as g:a=g.read(300000001)
+              if len(a)>300000000:raise ValueError('annotation expansion')
+              ls=a.decode('utf-8-sig').splitlines()
+              q=next(i for i,l in enumerate(ls) if l.startswith('!platform_table_begin'))
+              e=next(i for i,l in enumerate(ls) if l.startswith('!platform_table_end'))
+              it=csv.reader(ls[q+1:e],delimiter='\t');h=next(it)
+              r['platform_columns']=h
+              norm=lambda x:re.sub('[^a-z0-9]','',x.lower())
+              sym=[i for i,x in enumerate(h) if norm(x) in {'genesymbol','symbol'}]
+              ga=[i for i,x in enumerate(h) if norm(x)=='geneassignment']
+              desc=[l for l in ls[:q] if l.lower().startswith('#gene_assignment')]
+              r['gene_assignment_description']=desc[:2]
+              use_assignment=not sym and len(ga)==1 and any(re.search(r'gene symbol|symbol',l,re.I) for l in desc)
+              if not sym and not use_assignment:raise ValueError('official explicit symbol annotation missing')
               targets={'SQLE':set(),'ACACA':set()};seen=set();amb=0
               for v in it:
                   if len(v)!=len(h):continue
                   if v[0] in seen:raise ValueError('duplicate probe annotation')
                   seen.add(v[0]);sy={x.strip() for i in sym for x in re.split(r'\s*///\s*|;|,',v[i]) if x.strip() not in ('','---','NA')}
+                  if use_assignment:
+                      for assignment in re.split(r'\s*///\s*',v[ga[0]]):
+                          parts=re.split(r'\s*//\s*',assignment)
+                          if len(parts)>=2 and parts[1].strip() not in ('','---','NA'):sy.add(parts[1].strip())
                   if sy&set(targets) and len(sy)!=1:amb+=1;continue
-                  for g in sy&set(targets):targets[g].add(v[0])
+                  for gene in sy&set(targets):targets[gene].add(v[0])
               r['probe_mapping']={k:sorted(v) for k,v in targets.items()};r['ambiguous_target_probes']=amb
               if not all(targets.values()):raise ValueError('both fixed genes need exact probes')
               lookup={p:g for g,pp in targets.items() for p in pp};table=csv.reader((x.decode().rstrip('\r\n') for x in lines[st+1:end]),delimiter='\t');head=next(table)
@@ -96,7 +117,7 @@ jobs:
               for i,z in enumerate(sorted(res,key=lambda x:x['exact_sign_p'])):
                   prev=max(prev,min(1.,(len(res)-i)*z['exact_sign_p']));z['holm_p']=prev
               r['paired_results']=res;r['technical_status']='TECHNICAL_PASS_FIXED_PAIRED_PROBE_ANALYSIS'
-              r['limits']='Fixed SQLE and ACACA, all unique official probes, exact paired sign tests Holm over all probes, author expression units (not presumed log2). No cohort independence, histology or proteome validation; exploratory.'
+              r['limits']='HCC-only disease-concordant pairs; CCA excluded. Fixed SQLE and ACACA, all unique official probes, sign tests Holm across probes, author RMA scale. No independent cohort or proteome certification; exploratory.'
           except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:180])
           (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
           if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
