@@ -1,4 +1,4 @@
-name: HCC Basel global DIA exact run header audit
+name: HCC Basel global DIA author specimen crosswalk audit
 on:
   pull_request:
     branches: [main]
@@ -14,13 +14,13 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install openpyxl==3.1.5
-      - name: Verify pinned workbook and exact deposited run header keys
+      - name: Audit author Supplementary Data 1 against exact deposited run keys
         run: |
           python -u - <<'PY'
           import collections,csv,hashlib,html.parser,io,json,math,os,pathlib,re,urllib.parse,urllib.request,zipfile
           import openpyxl
           root='https://ftp.pride.ebi.ac.uk/pride/data/archive/2022/03/PXD025705/'
-          r={'task_id':'BASEL-GLOBAL-03','accession':'PXD025705','prior_run':46440663778,'prior_artifact':15387769791,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD_QUANTITATIVE_SPECIMEN_LINKAGE','files':[]}
+          r={'task_id':'BASEL-GLOBAL-04','accession':'PXD025705','prior_run':46441203268,'prior_artifact':15388369141,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD_QUANTITATIVE_SPECIMEN_LINKAGE','files':[]}
           def sha(x):return hashlib.sha256(x).hexdigest()
           def require(ok,msg):
               if not ok:raise ValueError(msg)
@@ -53,74 +53,81 @@ jobs:
                   raw=f.read(cap+1)
                   require(0<len(raw)<=cap and (length is None or len(raw)==int(length)),'response size contract')
               return raw
-          def audit(rows,raw_names):
-              rows=iter(rows)
-              h=next(rows)
-              require(len(h)==198,'fixed header width')
-              names=[v for v in h if isinstance(v,str) and v!='']
-              counts=collections.Counter(names)
-              exact=set(raw_names)
-              stem_groups=collections.defaultdict(list)
-              for n in raw_names:stem_groups[pathlib.Path(n).stem].append(n)
-              # No case conversion, stripping, prefix extraction or inferred sample roles.
-              matches=[(i,v) for i,v in enumerate(h) if isinstance(v,str) and v in exact]
-              stems=[(i,v) for i,v in enumerate(h) if isinstance(v,str) and v in stem_groups and v not in exact]
-              exact_unique=[i for i,v in matches if counts[v]==1]
-              stem_unique=[i for i,v in stems if counts[v]==1 and len(stem_groups[v])==1]
-              all_idx=set(exact_unique)|set(stem_unique)
-              def finite(v):return type(v) in (int,float) and math.isfinite(v)
-              fixed={g:[] for g in ('SQLE','ACACA')}
-              keys={'SQLE':{'SQLE','Q14534','ENSG00000104549'},'ACACA':{'ACACA','Q13085','ENSG00000278540'}}
-              n=0;nonempty=0;coverage=collections.Counter();other_numeric=0
-              for row in rows:
-                  n+=1
-                  require(n<=7517 and len(row)==198,'fixed row contract')
-                  nonempty+=any(v is not None and v!='' for v in row)
-                  for i in all_idx:
-                      if finite(row[i]):coverage[i]+=1
-                  for g,k in keys.items():
-                      if any(isinstance(v,str) and v in k for v in row):
-                          fixed[g].append({'exact_basename_finite':sum(finite(row[i]) for i in exact_unique),'exact_stem_finite':sum(finite(row[i]) for i in stem_unique),'exact_basename_nonpositive':sum(finite(row[i]) and row[i]<=0 for i in exact_unique),'exact_stem_nonpositive':sum(finite(row[i]) and row[i]<=0 for i in stem_unique),'other_finite':sum(finite(v) for i,v in enumerate(row) if i not in all_idx)})
-              require(n==7517 and nonempty==7517,'fixed row denominator')
-              return {'header_columns':len(h),'nonempty_string_headers':len(names),'duplicate_string_header_keys':sum(v>1 for v in counts.values()),'exact_raw_basename_columns':len(matches),'exact_unique_raw_basename_columns':len(exact_unique),'exact_raw_stem_columns_diagnostic':len(stems),'exact_unique_stem_columns_diagnostic':len(stem_unique),'raw_inventory_count':len(raw_names),'unmatched_or_other_columns':len(h)-len(all_idx),'numeric_coverage_ge80pct_exact_basename_columns':sum(coverage[i]>=.8*n for i in exact_unique),'numeric_coverage_ge80pct_stem_columns_diagnostic':sum(coverage[i]>=.8*n for i in stem_unique),'fixed_gene_rows':fixed,'row_count_excluding_header':n}
-          def simple_keys(header,raw_names):
-              return (sum(v in raw_names for v in header),sum(v in {pathlib.Path(n).stem for n in raw_names} for v in header))
-          assert simple_keys(['x.raw','x','X'],{'x.raw'})==(1,1)
-          assert simple_keys([' x.raw','X.raw'],{'x.raw'})==(0,0)
-          assert pathlib.Path('a.b.raw').stem=='a.b'
-          r['synthetic_checks']=3
-          stage='inventory'
-          try:
-              listing=get(root,3000000);names=inventory(listing)
-              raw_names={n for n in names if pathlib.Path(n).suffix.lower()=='.raw'}
-              require(len(raw_names)==197,'fixed raw inventory denominator drift')
-              target=[n for n in names if sha(n.encode())=='90037b78e9f48ed122c41d0c1ba8c1592ef3fc4cedb8796c3aa25cae81760099']
-              require(len(target)==1,'pinned workbook filename missing or ambiguous')
-              r['listing']={'sha256':sha(listing),'bytes':len(listing),'raw_count':len(raw_names)}
-              stage='workbook'
-              raw=get(root+urllib.parse.quote(target[0],safe=''),30000000)
-              require(len(raw)==10970163 and sha(raw)=='624692718126d3b33a2d154211a7584365abc8851a779826ae3b6c0e93589654','pinned workbook drift')
-              r['workbook']={'bytes':len(raw),'sha256':sha(raw)}
+          import xml.etree.ElementTree as ET
+          cloud='https://pmc-oa-opendata.s3.amazonaws.com/'
+          version='PMC9068765.1'
+          target='41467_2022_29960_MOESM4_ESM.xlsx'
+          def media(url,cap):
+              u=urllib.parse.urlsplit(url)
+              require(u.scheme=='https' and u.netloc=='pmc-oa-opendata.s3.amazonaws.com' and u.path.startswith('/'+version+'/'),'public source contract')
+              return get(url,cap)
+          def inspect(raw,raw_names):
               with zipfile.ZipFile(io.BytesIO(raw)) as z:
                   require(len(z.infolist())<=2000 and len(set(z.namelist()))==len(z.namelist()) and sum(i.file_size for i in z.infolist())<=150000000,'OOXML cap')
               w=openpyxl.load_workbook(io.BytesIO(raw),read_only=True,data_only=True,keep_links=False)
-              require(len(w.worksheets)==1,'fixed sheet count')
-              s=w.worksheets[0]
-              require(s.max_row==7518 and s.max_column==198,'fixed matrix dimensions')
-              r['header_audit']=audit(s.iter_rows(values_only=True),raw_names)
+              require(0<len(w.worksheets)<=50,'sheet count')
+              stems={pathlib.Path(n).stem for n in raw_names}
+              out=[]
+              patterns={'patient':r'patient|subject|donor|case[ _-]?id','specimen':r'sample|specimen|biopsy|aliquot','tissue':r'tissue|condition|disease|tumou?r|normal','run':r'raw[ _-]?file|data[ _-]?file|run[ _-]?name|assay','replicate':r'replicate|injection','pool':r'pool|reference','protein':r'protein|proteom|swath'}
+              for s in w:
+                  require(s.max_row and s.max_column and s.max_row*s.max_column<=5000000,'worksheet size cap')
+                  rc=collections.Counter();sc=collections.Counter();roles=collections.Counter();hit_rows=0
+                  for i,row in enumerate(s.iter_rows(values_only=True)):
+                      rs=set();ss=set()
+                      for v in row:
+                          if not isinstance(v,str):continue
+                          if v in raw_names:rs.add(v)
+                          if v in stems:ss.add(v)
+                          if i<12:
+                              for k,p in patterns.items():
+                                  if re.search(p,v,re.I):roles[k]+=1
+                      rc.update(rs);sc.update(ss);hit_rows+=bool(rs or ss)
+                  out.append({'ordinal':len(out)+1,'rows':s.max_row,'columns':s.max_column,'header_term_counts':dict(roles),'raw_basename_unique_keys':len(rc),'raw_stem_unique_keys':len(sc),'raw_basename_keys_once':sum(v==1 for v in rc.values()),'raw_stem_keys_once':sum(v==1 for v in sc.values()),'rows_with_exact_run_keys':hit_rows})
               w.close()
-              r['technical_status']='TECHNICAL_PASS_PINNED_HEADER_AUDIT'
+              return out
+          assert pathlib.Path('a.b.raw').stem=='a.b'
+          wb=openpyxl.Workbook();wb.active.append(['patient id','raw file','replicate']);wb.active.append(['synthetic','x.raw',1]);buf=io.BytesIO();wb.save(buf)
+          fixture=inspect(buf.getvalue(),{'x.raw'})
+          assert fixture[0]['raw_basename_unique_keys']==1 and fixture[0]['raw_stem_unique_keys']==0
+          assert fixture[0]['header_term_counts']['patient']==1
+          r['synthetic_checks']=3
+          stage='inventory'
+          try:
+              listing=get(root,3000000)
+              require(sha(listing)=='4a176456f95e1622630f8efc84c4b378f1be1e5745888789ddff50464d2d5d4d','prior listing drift')
+              raw_names={n for n in inventory(listing) if pathlib.Path(n).suffix.lower()=='.raw'}
+              require(len(raw_names)==197,'raw denominator')
+              r['raw_inventory_count']=len(raw_names)
+              stage='article_metadata'
+              meta_raw=media(cloud+version+'/'+version+'.json',2000000)
+              require(sha(meta_raw)=='fdf5019d521fc998aff8f9f79ab4f9228768d2f2837e3ad64a8107c91fced716','metadata digest')
+              meta=json.loads(meta_raw)
+              require(str(meta.get('pmcid'))=='PMC9068765' and str(meta.get('doi')).lower()=='10.1038/s41467-022-29960-8','article identity')
+              require(str(meta.get('is_pmc_openaccess')).lower() in ('yes','true','1') and str(meta.get('license_code','')).upper().startswith('CC'),'public license')
+              stage='article'
+              xml=media(meta['xml_url'],8000000)
+              require(sha(xml)=='fb926a98950ac2b3c1d8735e27a601526e42869056740d08ad39b5eea1a2b70f','article digest')
+              tree=ET.fromstring(xml)
+              require(any(pathlib.PurePosixPath(e.get('{http://www.w3.org/1999/xlink}href','')).name==target for e in tree.iter()),'article supplement link')
+              stage='workbook'
+              links=[u for u in meta.get('media_urls',[]) if pathlib.PurePosixPath(urllib.parse.unquote(urllib.parse.urlsplit(u).path)).name==target]
+              require(len(links)==1,'unique media locator')
+              raw=media(links[0],30000000)
+              r['workbook']={'basename':target,'bytes':len(raw),'sha256':sha(raw),'observed_md5':hashlib.md5(raw).hexdigest()}
+              stage='schema'
+              r['sheet_profiles']=inspect(raw,raw_names)
+              r['technical_status']='TECHNICAL_PASS_AUTHOR_SUPPLEMENT_RUN_KEY_AUDIT'
           except Exception as exc:
               r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',failed_stage=stage,error_type=type(exc).__name__,http_status=getattr(exc,'code',None))
-          r['limits']='Exact raw basename equality and separate stem diagnostic are run-level evidence only, not specimen or patient identity. No inferred tissue or replicate role, no raw data or labels exported. Finite values are numeric cells, not certified abundance or scale. No effects or independent replication claim.'
-          pathlib.Path('basel-global-header-audit.json').write_text(json.dumps(r,indent=2))
+          r['limits']='Exact whole-cell basename/stem equality only, no patient IDs, clinical values or raw names exported. No inferred filename grouping, tissue, technical replicate, normalization or independent effect. Supplement file observed hashes are not publisher checksum verification. Existing quantitative workbook already validated; no redundant download.'
+          pathlib.Path('basel-global-specimen-audit.json').write_text(json.dumps(r,indent=2))
           print(json.dumps(r,indent=2))
-          if r['technical_status']!='TECHNICAL_PASS_PINNED_HEADER_AUDIT':raise SystemExit(1)
+          if r['technical_status']!='TECHNICAL_PASS_AUTHOR_SUPPLEMENT_RUN_KEY_AUDIT':raise SystemExit(1)
           PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: hcc-basel-global-header-audit
-          path: basel-global-header-audit.json
+          name: hcc-basel-global-specimen-audit
+          path: basel-global-specimen-audit.json
           if-no-files-found: error
           retention-days: 30
