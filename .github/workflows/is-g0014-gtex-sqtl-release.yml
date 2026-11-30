@@ -1,0 +1,104 @@
+name: IS G0014 GTEx splicing release audit
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-g0014-gtex-sqtl-release.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-g0014-gtex-sqtl-release-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Audit exact anchor against significant splicing QTL releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import hashlib,io,json,math,re,subprocess,zipfile,csv
+          from pathlib import Path
+          from urllib.request import Request,urlopen
+          from urllib.parse import urlencode,urlsplit
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          raw=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/15353758295/zip'],timeout=40)
+          assert sha(raw)=='8f48e34648b1e4076ad2d87b7c9a40e83ef3921554c684fba3c6dce086fdc6a5'
+          with zipfile.ZipFile(io.BytesIO(raw)) as z: prior=json.loads(z.read('audit.json'))
+          assert prior['status']=='PUBLIC_SIGNIFICANT_RELEASE_INVENTORY_VERIFIED' and (prior['family'],prior['evaluable'])==(192,158)
+          assert prior['formal_coloc']==0 and prior['rows']==[]
+          genes={x['gene_id']:x['historical_gene_label'] for x in prior['fixed_gene_inventory']}
+          assert len(genes)==9
+          target='chr10_35833363_C_T_b38'
+          out={'status':'HOLD_SOURCE','scientific_validation':False,'family':192,'evaluable':158,'formal_coloc':0,'prior_artifact':15353758295,'queries':[],'rows':[]}
+          def fetch(params):
+              url='https://gtexportal.org/api/v2/association/singleTissueSqtl?'+urlencode(params,doseq=True)
+              with urlopen(Request(url,headers={'Accept':'application/json','Accept-Encoding':'identity','User-Agent':'IS-public-GTEx-sQTL-audit/1.0'}),timeout=25) as f:
+                  assert f.status==200 and urlsplit(f.geturl()).scheme=='https' and urlsplit(f.geturl()).hostname=='gtexportal.org'
+                  b=f.read(2000001)
+              assert 0<len(b)<=2000000
+              d=json.loads(b);rr=d['data'];pg=d['paging_info']
+              assert isinstance(rr,list) and len(rr)<=250 and isinstance(pg,dict)
+              total=int(pg['totalNumberOfItems']);assert total>=len(rr)
+              return rr,total,{'url':url,'sha256':sha(b),'bytes':len(b),'count':len(rr),'total':total}
+          def parse(x,release,variant=None):
+              assert x['datasetId']==release
+              if variant:assert x['variantId']==variant
+              assert x['tissueSiteDetailId'] and x['phenotypeId'] and re.fullmatch(r'ENSG[0-9]+(?:\.[0-9]+)?',x['gencodeId'])
+              p=float(x['pValue']);nes=float(x['nes'])
+              assert math.isfinite(nes) and math.isfinite(p) and 0<=p<=1
+              gid=x['gencodeId'].split('.')[0]
+              return {'release':release,'variant_id':x['variantId'],'gencode_id':x['gencodeId'],'gene_id':gid,'gene_label':genes.get(gid,x.get('geneSymbol')),'fixed_gene':gid in genes,'tissue':x['tissueSiteDetailId'],'phenotype_id':x['phenotypeId'],'source_p':p,'source_nes':nes}
+          for release in ('gtex_v8','gtex_v10'):
+              q={'release':release,'role':'positive_control','status':'HOLD_SOURCE','attempts':[]}
+              # Fixed documented gtexr example genes; only the first page is required for positive control.
+              for gid in ('ENSG00000065613.9','ENSG00000203782.5'):
+                  try:
+                      rr,n,meta=fetch({'gencodeId':gid,'datasetId':release,'page':0,'itemsPerPage':250})
+                      q['attempts'].append(meta)
+                      parsed=[parse(x,release) for x in rr]
+                      assert all(x['gencode_id']==gid for x in parsed)
+                      if parsed:
+                          q.update(status='POSITIVE_CONTROL_VERIFIED',total=n,control_gene=gid,first_record=parsed[0])
+                          break
+                  except Exception as e:q['attempts'].append({'gene':gid,'error_type':type(e).__name__,'error':str(e)[:200]})
+              out['queries'].append(q)
+              a={'release':release,'role':'anchor','variant_id':target,'status':'HOLD_SOURCE','pages':[]}
+              try:
+                  rows=[]
+                  for page in range(5):
+                      rr,n,meta=fetch({'variantId':target,'datasetId':release,'page':page,'itemsPerPage':250})
+                      a['pages'].append(meta)
+                      assert n<=1250 and n==a['pages'][0]['total']
+                      rows.extend(parse(x,release,target) for x in rr)
+                      if len(rows)==n:break
+                      assert len(rr)>0 and len(rows)<n
+                  assert len(rows)==n and len({(x['gencode_id'],x['tissue'],x['phenotype_id']) for x in rows})==n
+                  a.update(status='SIGNIFICANT_SQTL_INVENTORY_READ',total=n,fixed_gene_rows=sum(x['fixed_gene'] for x in rows))
+                  if q['status']=='POSITIVE_CONTROL_VERIFIED':
+                      a['status']='SIGNIFICANT_SQTL_INVENTORY_VERIFIED'
+                      out['rows'].extend(rows)
+              except Exception as e:a.update(error_type=type(e).__name__,error=str(e)[:200])
+              out['queries'].append(a)
+          out['qualified_releases']=[q['release'] for q in out['queries'] if q['status']=='SIGNIFICANT_SQTL_INVENTORY_VERIFIED']
+          if len(out['qualified_releases'])==2:out['status']='PUBLIC_SIGNIFICANT_SQTL_RELEASE_INVENTORY_VERIFIED'
+          elif out['qualified_releases']:out['status']='PARTIAL_RELEASE_INVENTORY'
+          out['fixed_gene_inventory']=[]
+          for release in ('gtex_v8','gtex_v10'):
+              for gid,name in genes.items():
+                  n=sum(x['gene_id']==gid and x['release']==release for x in out['rows'])
+                  ok=release in out['qualified_releases']
+                  out['fixed_gene_inventory'].append({'release':release,'gene_id':gid,'historical_gene_label':name,'status':('RECORD_PRESENT' if n else 'NO_SIGNIFICANT_RECORD_RETURNED') if ok else 'UNKNOWN_SOURCE','count':n if ok else None})
+          assert len(out['fixed_gene_inventory'])==18
+          out['limits']=['Significant sQTL API only; absent rows do not imply null splicing effects, nominal coverage or a tested phenotype.','Splicing phenotype IDs remain distinct from gene expression. Multiple intron events per gene/tissue permitted. GTEx releases may overlap and are not independent ancestry cohorts.','No new statistical tests, new gene selection, colocalization, causal claim or independent replication.']
+          p=Path('evidence');p.mkdir()
+          (p/'audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          with (p/'fixed_gene_inventory.tsv').open('w',newline='') as f:
+              w=csv.DictWriter(f,fieldnames=list(out['fixed_gene_inventory'][0]),delimiter='\t');w.writeheader();w.writerows(out['fixed_gene_inventory'])
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-g0014-gtex-sqtl-release
+          path: evidence/
+          if-no-files-found: error
