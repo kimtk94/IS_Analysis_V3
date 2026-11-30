@@ -20,7 +20,7 @@ jobs:
           import csv,gzip,io,hashlib,json,re,urllib.request,urllib.parse,urllib.error,html.parser
           from collections import Counter
           from pathlib import Path
-          report={'task':'HCC-JIANG-SDRF-03','failed_run':46469148185,'verified_run':46468175341,'status':'HOLD','stage':'fixtures','prior_run':46467635881,'limits':'Community-curated SDRF, not verified PRIDE original, and pinned GEO metadata only. Aggregate evidence, no identifiers, clinical values, raw spectra, inferred joins or patient-level claims.'}
+          report={'task':'HCC-JIANG-SDRF-04','failed_run':46469656685,'verified_run':46468175341,'status':'HOLD','stage':'fixtures','prior_run':46467635881,'limits':'Community-curated SDRF, not verified PRIDE original, and pinned GEO metadata only. Aggregate evidence, no identifiers, clinical values, raw spectra, inferred joins or patient-level claims.'}
           sources={'PXD006512':'https://ftp.pride.ebi.ac.uk/pride/data/archive/2019/05/PXD006512/','PXD008373':'https://ftp.pride.ebi.ac.uk/pride/data/archive/2019/03/PXD008373/'}
           def require(ok,reason):
               if not ok:raise ValueError(reason)
@@ -86,9 +86,13 @@ jobs:
               return out
           def profile(b,names,geo):
               rows=csv.reader(io.StringIO(b.decode('utf-8-sig')),delimiter='\t')
-              h=next(rows);require(2<=len(h)<=300 and len(set(h))==len(h),'sdrf_header')
+              h=next(rows)
+              keys=[norm(v) for v in h];freq=Counter(keys)
+              diag={'columns':len(h),'exact_duplicate_excess':len(h)-len(set(h)),'normalized_duplicate_excess':len(h)-len(freq),'blank_headers':sum(not v.strip() for v in h)}
+              if report['stage']=='sdrf_profile':report['header_diagnostics']=diag
+              require(2<=len(h)<=300,'sdrf_header_width')
+              require(all(v.strip() and k for v,k in zip(h,keys)),'sdrf_blank_header')
               raw={n for n in names if n.lower().endswith('.raw')}
-              keys=[norm(v) for v in h]
               recognized={'sourcename','assayname','commentdatafile','commenttechnicalreplicate','characteristicsbiologicalreplicate','characteristicspatientid','characteristicssubjectid','characteristicsindividualid','characteristicsdonorid','characteristicsdisease','characteristicsorganismpart','characteristicssamplename','characteristicsspecimenid','characteristicssampleid','characteristicsbiologicalsex','factorvaluedisease','commentlabel'}
               patient={'characteristicspatientid','characteristicssubjectid','characteristicsindividualid','characteristicsdonorid'}
               candidate={'sourcename','assayname','characteristicssamplename','characteristicsspecimenid','characteristicssampleid'}|patient
@@ -105,11 +109,12 @@ jobs:
               cols=[]
               for i,k in enumerate(keys):
                   if k not in recognized:continue
-                  c={'role':k,'nonempty_rows':nonempty[i],'distinct_values':len(vals[i])}
-                  if k in candidate:c['exact_geo_overlap']={x:len(vals[i]&y) for x,y in geo.items()}
+                  c={'role':k,'column_ordinal':i+1,'role_multiplicity':freq[k],'nonempty_rows':nonempty[i],'distinct_values':len(vals[i])}
+                  if k in candidate:
+                      c['exact_geo_overlap']={x:len(vals[i]&y) for x,y in geo.items()} if freq[k]==1 else None
                   if k=='commentdatafile':c.update({'exact_raw_rows':rawhits[i],'exact_unique_raw':len(vals[i]&raw)})
                   cols.append(c)
-              return {'rows':count,'columns':len(h),'recognized_roles':cols,'explicit_patient_columns':sum(k in patient for k in keys),'unrecognized_columns':sum(k not in recognized for k in keys)}
+              return {'rows':count,'columns':len(h),'header_diagnostics':diag,'recognized_roles':cols,'explicit_patient_columns':sum(k in patient for k in keys),'ambiguous_candidate_columns':sum(k in candidate and freq[k]>1 for k in keys),'unrecognized_columns':sum(k not in recognized for k in keys)}
           def api_files(doc):
               require(isinstance(doc,dict),'api_schema')
               embedded=doc.get('_embedded',{})
@@ -139,14 +144,19 @@ jobs:
               try:file_record({'fileName':'../a.raw'})
               except ValueError as e:assert str(e)=='api_name'
               else:raise AssertionError('path accepted')
-              report['synthetic_checks']=6
+              q=profile(b'source name\tsource name\tcomment[label]\tcomment[label]\nGSM1\tother\ta\tb\n',set(),g)
+              assert q['header_diagnostics']['exact_duplicate_excess']==2 and q['ambiguous_candidate_columns']==2 and all(c['exact_geo_overlap'] is None for c in q['recognized_roles'] if c['role']=='sourcename')
+              try:profile(b'source name\t\nGSM1\tx\n',set(),g)
+              except ValueError as e:assert str(e)=='sdrf_blank_header'
+              else:raise AssertionError('blank header accepted')
+              report['synthetic_checks']=8
               report['stage']='community_sdrf_blob'
               u='https://raw.githubusercontent.com/bigbio/sdrf-annotated-datasets/main/datasets/PXD006512/PXD006512.sdrf.tsv'
               data,meta=fetch(u,2000000);report['community_sdrf_source']=meta
               require(len(data)==1287898,'community_size_drift')
               digest=hashlib.sha1(('blob '+str(len(data))+'\0').encode()+data).hexdigest()
               report['community_git_blob_sha1']=digest
-              require(digest=='c4ea4cd9b4321ec90710c65ebb91ba8c19a1e273','community_blob_drift')
+              require(digest=='c4ea4cd9b4321ec90710c65ebb91ba8c19a1e273' and meta['sha256']=='398079b00ad5272db258c539d63ec1ba120f9e8c5725825cb579a1e5fe48320c','community_blob_drift')
               report['stage']='pinned_geo_metadata'
               b,meta=fetch('https://ftp.ncbi.nlm.nih.gov/geo/series/GSE124nnn/GSE124535/matrix/GSE124535_series_matrix.txt.gz',1000000)
               report['geo_source']=meta;geo=geo_keys(b)
@@ -161,7 +171,7 @@ jobs:
           except Exception as e:
               report['error_type']=type(e).__name__
               if isinstance(e,urllib.error.HTTPError):report['http_status']=e.code
-              report['reason']=str(e) if str(e) in {'host','size','geo_drift','geo_contract','directory_drift','directory_contract','sdrf_candidate_contract','sdrf_header','sdrf_width','sdrf_empty','row_cap','api_schema','api_page','api_record','api_name','api_duplicate','api_count','api_location','community_size_drift','community_blob_drift'} else 'unclassified'
+              report['reason']=str(e) if str(e) in {'host','size','geo_drift','geo_contract','directory_drift','directory_contract','sdrf_candidate_contract','sdrf_header','sdrf_header_width','sdrf_blank_header','sdrf_width','sdrf_empty','row_cap','api_schema','api_page','api_record','api_name','api_duplicate','api_count','api_location','community_size_drift','community_blob_drift'} else 'unclassified'
           finally:
               Path('hcc-jiang-pride-manifest.json').write_text(json.dumps(report,indent=2,sort_keys=True))
               print(json.dumps(report,indent=2,sort_keys=True))
