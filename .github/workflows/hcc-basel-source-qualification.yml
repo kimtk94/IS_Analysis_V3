@@ -18,7 +18,7 @@ jobs:
           python -u - <<'PY'
           import collections, hashlib, io, json, os, pathlib, re, urllib.request, xml.etree.ElementTree as ET, zipfile
           URL='https://pmc-oa-opendata.s3.amazonaws.com/'
-          report={'task_id':'HCC-BASEL-04','run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],
+          report={'task_id':'HCC-BASEL-05','run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],
                   'scientific_status':'HOLD_QUANTITATIVE_SOURCE_AND_SPECIMEN_IDENTITY','source':URL}
           def req(ok,reason):
               if not ok: raise ValueError(reason)
@@ -98,6 +98,62 @@ jobs:
                           for g in rowhits: hits[g]+=1
                       sheets.append({'ordinal':len(sheets)+1,'rows_observed':len(rows),'fixed_exact_hit_rows':hits,'allowlisted_header_hints':sorted(header_hints)})
                   return {'sheet_count':len(sheets),'figure1f_sheet_name_candidates':figure1f_sheet_names,'sheets':sheets}
+          def figure1f_audit(raw):
+              import math, posixpath
+              ns={'m':'http://schemas.openxmlformats.org/spreadsheetml/2006/main'}
+              relns='{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id'
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  req(len(z.infolist())<=2000 and sum(x.file_size for x in z.infolist())<=500_000_000,'xlsx resource cap')
+                  wb=ET.fromstring(z.read('xl/workbook.xml'))
+                  matches=[s for s in wb.findall('m:sheets/m:sheet',ns) if s.get('name')=='Fig1f']
+                  req(len(matches)==1,'figure sheet identity unresolved')
+                  rid=matches[0].get(relns)
+                  rels=ET.fromstring(z.read('xl/_rels/workbook.xml.rels'))
+                  rr=[x for x in rels if x.get('Id')==rid and x.get('Type','').endswith('/worksheet') and x.get('TargetMode','Internal')=='Internal']
+                  req(len(rr)==1,'worksheet relationship unresolved')
+                  target=rr[0].get('Target','')
+                  target=target.lstrip('/') if target.startswith('/') else posixpath.normpath(posixpath.join('xl',target))
+                  req(re.fullmatch(r'xl/worksheets/sheet\d+\.xml',target) is not None,'worksheet relationship unresolved')
+                  shared=[]
+                  if 'xl/sharedStrings.xml' in z.namelist():
+                      root=ET.fromstring(z.read('xl/sharedStrings.xml'))
+                      shared=[''.join(s.itertext()) for s in root.findall('m:si',ns)]
+                  def value(cell):
+                      v=cell.findtext('m:v',default='',namespaces=ns)
+                      if cell.get('t')=='s' and v.isdigit(): return shared[int(v)].strip()
+                      if cell.get('t')=='inlineStr':
+                          p=cell.find('m:is',ns);return ''.join(p.itertext()).strip() if p is not None else ''
+                      return v.strip()
+                  data=[]
+                  for row in ET.fromstring(z.read(target)).findall('.//m:sheetData/m:row',ns):
+                      vals={}
+                      for cell in row.findall('m:c',ns):
+                          ref=cell.get('r','')
+                          m=re.fullmatch(r'([A-Z]+)\d+',ref)
+                          if m: vals[m.group(1)]=value(cell)
+                      data.append((int(row.get('r','0')),vals))
+                  aliases={'SQLE':{'SQLE','ENSG00000104549','Q14534'},'ACACA':{'ACACA','ENSG00000278540','Q13085'}}
+                  # Exact gene labels only. Keep column roles distinct from actual values.
+                  safe_header=re.compile(r'(?i)^(?=.{1,90}$)(?=.*(?:gene|protein|transcript|rna|uniprot|ensembl|symbol|stat|fold|logfc|log2fc|pval|p.value|fdr|adj|direction|quadrant|contrast|sign|limma|tumor|normal|coef|effect|feature|accession))[\w .()/_+\-:%,]+$')
+                  header_candidates=[]
+                  for n,vals in data[:12]:
+                      h={col:v for col,v in vals.items() if safe_header.fullmatch(v) and not re.fullmatch(r'(?i)(?:ENSG\d+|[OPQ]\d[A-Z0-9]{3}\d)',v)}
+                      if h: header_candidates.append({'row':n,'labels':h})
+                  hits={}
+                  for g,keys in aliases.items():
+                      found=[]
+                      for n,vals in data:
+                          matched=[col for col,v in vals.items() if v in keys or any(re.fullmatch(re.escape(k)+r'\.\d+',v) for k in keys if k.startswith('ENSG'))]
+                          if matched:
+                              # Expose only fixed gene hit locations and count of finite numeric fields.
+                              count=0
+                              for v in vals.values():
+                                  try: count+=int(math.isfinite(float(v)))
+                                  except ValueError: pass
+                              found.append({'row':n,'id_columns':matched,'finite_numeric_fields':count})
+                      hits[g]={'row_count':len(found),'matches':found[:20]}
+                  return {'worksheet':'Fig1f','relationship_target':target,'rows_observed':len(data),'header_candidates':header_candidates,'fixed_gene_matches':hits,
+                          'interpretation':'Schema diagnostic only. Numeric effects not extracted until gene column and named statistic contrast are verified.'}
           phase='version_listing'
           try:
               base='https://pmc-oa-opendata.s3.amazonaws.com/'
@@ -140,19 +196,24 @@ jobs:
               phase='workbook_download'
               workbook=fetch_pinned(urls[0],80_000_000)
               phase='workbook_inventory'
+              req(hashlib.sha256(workbook).hexdigest()=='16376438aa16a09a13db417a4ae1f4cc16b87ec2c47630aeae651004501be420','prior workbook digest mismatch')
+              req(report['sha256']=='fb926a98950ac2b3c1d8735e27a601526e42869056740d08ad39b5eea1a2b70f','prior cloud XML digest mismatch')
+              req(metasha=='fdf5019d521fc998aff8f9f79ab4f9228768d2f2837e3ad64a8107c91fced716','prior metadata digest mismatch')
               report['target_workbook']={'filename':target,'bytes':len(workbook),'sha256':hashlib.sha256(workbook).hexdigest(),**inventory_xlsx(workbook)}
-              report['technical_status']='TECHNICAL_PASS_PUBLIC_SOURCE_DATA_WORKBOOK_INVENTORY'
-              report['limits']='Source-linked public Figure Source Data workbook inventory, exact fixed gene token counts only; no effect extraction or inferred schema, controlled EGA access, patient linkage or independence certification. No sample identifiers exported.'
+              phase='figure1f_schema'
+              report['figure1f_schema']=figure1f_audit(workbook)
+              report['technical_status']='TECHNICAL_PASS_FIG1F_RELATIONSHIP_SCHEMA'
+              report['limits']='Checksum-pinned exact Fig1f OOXML relationship and bounded header/marker row diagnostics; no effect extraction or inferred statistic meaning, controlled EGA access, patient linkage or independence certification. No sample identifiers exported.'
           except Exception as e:
               report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,failure_phase=phase)
-              if isinstance(e,ValueError) and str(e) in ('article byte cap','article identity mismatch','missing article metadata','prior article digest mismatch','source data identity unresolved','download byte cap','archive member cap','target missing ambiguous or oversized','xlsx resource cap','article versions unresolved','version identity unresolved','open access license unresolved','unexpected source URL','source MD5 unresolved','source MD5 mismatch','metadata media target unresolved'): report['reason']=str(e)
+              if isinstance(e,ValueError) and str(e) in ('article byte cap','article identity mismatch','missing article metadata','prior article digest mismatch','source data identity unresolved','download byte cap','archive member cap','target missing ambiguous or oversized','xlsx resource cap','article versions unresolved','version identity unresolved','open access license unresolved','unexpected source URL','source MD5 unresolved','source MD5 mismatch','metadata media target unresolved','prior workbook digest mismatch','prior cloud XML digest mismatch','prior metadata digest mismatch','figure sheet identity unresolved','worksheet relationship unresolved'): report['reason']=str(e)
           pathlib.Path('hcc-basel-source.json').write_text(json.dumps(report,indent=2,sort_keys=True))
           print(json.dumps(report,indent=2,sort_keys=True))
-          if report['technical_status']!='TECHNICAL_PASS_PUBLIC_SOURCE_DATA_WORKBOOK_INVENTORY': raise SystemExit(1)
+          if report['technical_status']!='TECHNICAL_PASS_FIG1F_RELATIONSHIP_SCHEMA': raise SystemExit(1)
           PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: hcc-basel-cloud-source-data-inventory
+          name: hcc-basel-fig1f-schema
           path: hcc-basel-source.json
           retention-days: 30
