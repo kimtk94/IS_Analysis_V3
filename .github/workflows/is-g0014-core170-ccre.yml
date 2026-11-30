@@ -59,32 +59,36 @@ jobs:
           out={'status':'HOLD_INVENTORY','scientific_validation':False,'family':192,'evaluable':158,'regional_family':1094,'expected_tracks':170,'expected_cells':850,'prior_artifacts':[15354762223,15355315859],'verified_cells':0,'reports':[]}
           inventory=[];rows=[]
           try:
-              url='https://genome.ucsc.edu/cgi-bin/hgTrackUi?db=hg38&g=coreCcres'
-              b=get(url,'genome.ucsc.edu',16000000);html=b.decode('utf-8',errors='replace')
-              ids=set(re.findall(pattern,html))
-              parser=Rows();parser.feed(html)
-              # Reconstruct labels from consecutive official four assay rows, rather than retaining donor identifiers.
-              assay_re=r'\(([2-5])\)\s*(DNase|H3K4me3|H3K27ac|CTCF),\s*(ENCFF[0-9]{3}[A-Z]{3})'
-              group=[]
-              for line in parser.rows:
-                  m=re.search(assay_re,line)
-                  if not m:continue
-                  i=int(m[1])
-                  if i==2:group=[]
-                  group.append((i,m[2],m[3],line))
-                  if i!=5:continue
-                  if [x[0] for x in group]!=[2,3,4,5]:continue
-                  track='_'.join(x[2] for x in group)
-                  first=group[0][3]
-                  # Organ and kind precede public donor accession, which is not persisted.
-                  prefix=re.search(r'\bDNase\s+(.+?)\s+(Tissue|Primary cell|In vitro differentiated cells|Cell line)\s+ENCDO[0-9A-Z]+\s+(.+?)\s*:\s*\(2\)',first,re.I)
-                  if not prefix:continue
-                  organ,kind,label=prefix.groups()
-                  # Remove donor demographics from label, retain treatment/context before comma if present.
-                  label=label.split(',')[0].strip()
+              url='https://api.genome.ucsc.edu/list/tracks?genome=hg38'
+              b=get(url,'api.genome.ucsc.edu',40000000);d=json.loads(b)
+              def locate(node,key):
+                  hits=[]
+                  if isinstance(node,dict):
+                      for k,val in node.items():
+                          if k==key and isinstance(val,dict):hits.append(val)
+                          elif isinstance(val,(dict,list)):hits.extend(locate(val,key))
+                  elif isinstance(node,list):
+                      for val in node:hits.extend(locate(val,key))
+                  return hits
+              core=locate(d,'coreCcres')
+              assert len(core)==1, 'coreCcres hierarchy missing or ambiguous'
+              def leaves(node):
+                  for key,val in node.items():
+                      if not isinstance(val,dict):continue
+                      if re.fullmatch(pattern,key):
+                          yield key,val
+                      else:yield from leaves(val)
+              candidates=list(leaves(core[0]));ids={x[0] for x in candidates}
+              for track,meta in candidates:
+                  label=str(meta.get('longLabel') or meta.get('shortLabel') or '')
+                  # Do not export donor IDs, age or sex. Use only general pre-demographic label.
+                  label=re.split(r',\s*(?:female|male|adult|child|newborn|fetal)\b|\s*:\s*\(1\)',label,flags=re.I)[0]
+                  label=re.sub(r'ENCDO[0-9A-Z]+','',label).strip()
+                  organ=str(meta.get('organ') or meta.get('organTissue') or 'UNKNOWN')
+                  kind=str(meta.get('biosampleType') or 'UNKNOWN')
                   inventory.append({'track':track,'organ':organ,'kind':kind,'label':label})
-              assert len(ids)==170 and len(inventory)==170 and {x['track'] for x in inventory}==ids and len({x['track'] for x in inventory})==170 and set(prev)<=ids
-              out['inventory']={'url':url,'sha256':sha(b),'bytes':len(b),'track_count':len(inventory)}
+              assert len(ids)==170 and len(inventory)==170 and set(prev)<=ids, 'expected 170 distinct core cCRE tracks'
+              out['inventory']={'url':url,'sha256':sha(b),'bytes':len(b),'track_count':len(inventory),'metadata_keys':sorted(candidates[0][1])}
           except Exception as e:
               out['inventory_error']={'type':type(e).__name__,'message':str(e)[:160],'parsed_tracks':len(inventory),'unique_track_tokens':len(locals().get('ids',[]))}
               inventory=[]
