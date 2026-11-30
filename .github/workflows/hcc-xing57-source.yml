@@ -31,9 +31,18 @@ jobs:
               return {'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
           def inspect(b, pmc, doi):
               root=ET.fromstring(b)
-              ids={e.get('pub-id-type'): (e.text or '').strip() for e in root.findall('./front/article-meta/article-id')}
-              if ids.get('doi','').lower()!=doi or ids.get('pmc','').removeprefix('PMC')!=pmc.removeprefix('PMC'):
-                  raise ValueError('article_identity')
+              ids={}
+              for e in root.findall('./front/article-meta/article-id'):
+                  ids.setdefault(e.get('pub-id-type',''),set()).add(''.join(e.itertext()).strip())
+              if {v.lower() for v in ids.get('doi',set())}!={doi}:
+                  raise ValueError('doi_missing_or_mismatch')
+              pmcvals=ids.get('pmc',set()) | ids.get('pmcid',set())
+              if not pmcvals:
+                  raise ValueError('pmcid_missing')
+              if {v.upper().removeprefix('PMC') for v in pmcvals}!={pmc.removeprefix('PMC')}:
+                  raise ValueError('pmcid_mismatch')
+              if root.find('./body') is None:
+                  raise ValueError('article_body_missing')
               ps=[' '.join(' '.join(p.itertext()).split()) for p in root.findall('./body//p')]
               return {'accession_presence':{x:any(x in p for p in ps) for x in ['PXD046519','HRA000464','HRA000045','10053446']},'nested_57_statement':any(re.search(r'57\s+from\s+58',p,re.I) and re.search(r'58\s+from\s+132',p,re.I) for p in ps),'additional_94_statement':any(re.search(r'additional\s+94\s+patients',p,re.I) for p in ps),'supplement_count':len(root.findall('.//supplementary-material'))}
           fake=b'<article><front><article-meta><article-id pub-id-type="pmc">10783603</article-id><article-id pub-id-type="doi">10.1016/j.xcrm.2023.101315</article-id></article-meta></front><body><p>58 from 132 and 57 from 58 PXD046519</p></body></article>'
@@ -44,17 +53,32 @@ jobs:
               pass
           else:
               raise AssertionError('wrong article accepted')
-          report['synthetic_checks']=2
+          assert inspect(fake.replace(b'pub-id-type="pmc"',b'pub-id-type="pmcid"'),'PMC10783603','10.1016/j.xcrm.2023.101315')['nested_57_statement']
+          for bad,reason in [(fake.replace(b'pub-id-type="pmc"',b'pub-id-type="other"'),'pmcid_missing'),(fake.replace(b'10.1016/j.xcrm.2023.101315',b'10.1016/j.xcrm.2023.999999'),'doi_missing_or_mismatch'),(fake.replace(b'</article-meta>',b'<article-id pub-id-type="pmcid">PMC99999999</article-id></article-meta>'),'pmcid_mismatch')]:
+              try:
+                  inspect(bad,'PMC10783603','10.1016/j.xcrm.2023.101315')
+              except ValueError as e:
+                  assert str(e)==reason
+              else:
+                  raise AssertionError('invalid identity accepted')
+          report['synthetic_checks']=6
           failures=0
           for key,pmc,doi in [('xing','PMC10783603','10.1016/j.xcrm.2023.101315'),('wee1','PMC12684918','10.1016/j.jare.2025.02.016')]:
+              stage='fetch'
+              observed={}
               try:
                   b=get('https://www.ebi.ac.uk/europepmc/webservices/rest/'+pmc+'/fullTextXML',4_000_000)
-                  report['sources'][key]={**digest(b),**inspect(b,pmc,doi)}
+                  observed=digest(b)
+                  stage='identity_and_schema'
+                  report['sources'][key]={**observed,**inspect(b,pmc,doi)}
               except Exception as e:
                   failures+=1
-                  report['sources'][key]={'status':'FAILED','error_type':type(e).__name__}
+                  allowed={'doi_missing_or_mismatch','pmcid_missing','pmcid_mismatch','article_body_missing','byte_cap','non_https_redirect'}
+                  report['sources'][key]={**observed,'status':'FAILED','stage':stage,'error_type':type(e).__name__,'reason':str(e) if str(e) in allowed else 'unclassified'}
           try:
               b=get('https://zenodo.org/api/records/10053446',4_000_000)
+              if digest(b)['sha256']!='4fc87055932e6744314e6d86d5d88ca0259a0a9800bb52bb800147c551fa2c4d':
+                  raise ValueError('zenodo_metadata_drift')
               d=json.loads(b)
               if str(d.get('id'))!='10053446' or d.get('doi',d.get('metadata',{}).get('doi'))!='10.5281/zenodo.10053446':
                   raise ValueError('record_identity')
