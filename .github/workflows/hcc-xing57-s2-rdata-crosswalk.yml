@@ -22,7 +22,7 @@ jobs:
         shell: bash
         run: |
           python -u - <<'PY'
-          import hashlib,io,json,re,stat,urllib.request,urllib.parse,zipfile,xml.etree.ElementTree as ET,gzip,tempfile,math
+          import hashlib,io,json,re,stat,urllib.request,urllib.parse,zipfile,xml.etree.ElementTree as ET,gzip,tempfile,math,time,urllib.error,http.client
           from pathlib import Path,PurePosixPath
           from collections import Counter
           import openpyxl,numpy as np,rdata
@@ -36,13 +36,36 @@ jobs:
                   check_url(newurl)
                   return super().redirect_request(req,fp,code,msg,headers,newurl)
           opener=urllib.request.build_opener(Redirect())
+          def retry_delay(code,attempt,retry_after=None):
+              if code not in (408,429,500,502,503,504) or attempt>=3:
+                  return None
+              if retry_after is not None:
+                  if not re.fullmatch(r'[0-9]{1,6}',retry_after):
+                      return None
+                  delay=int(retry_after)
+                  return delay if delay<=60 else None
+              return (5,15)[attempt-1]
           def fetch(u,cap):
               check_url(u)
-              with opener.open(urllib.request.Request(u,headers={'User-Agent':'HCC-public-supplement-audit/1.0','Accept-Encoding':'identity'}),timeout=120) as r:
-                  b=r.read(cap+1)
-              if not b or len(b)>cap:
-                  raise ValueError('source_size_cap')
-              return b
+              label=report['stage']
+              for attempt in range(1,4):
+                  try:
+                      with opener.open(urllib.request.Request(u,headers={'User-Agent':'HCC-public-supplement-audit/1.0','Accept-Encoding':'identity'},),timeout=120) as r:
+                          b=r.read(cap+1)
+                      if not b or len(b)>cap:
+                          raise ValueError('source_size_cap')
+                      report.setdefault('transfer_log',[]).append({'stage':label,'attempt':attempt,'bytes':len(b),'status':'success'})
+                      return b
+                  except urllib.error.HTTPError as e:
+                      delay=retry_delay(e.code,attempt,e.headers.get('Retry-After') if e.headers else None)
+                      report.setdefault('transfer_log',[]).append({'stage':label,'attempt':attempt,'http_status':e.code,'retry_delay_seconds':delay})
+                      e.close()
+                      if delay is None: raise
+                  except (urllib.error.URLError,TimeoutError,ConnectionResetError,http.client.IncompleteRead) as e:
+                      delay=(5,15)[attempt-1] if attempt<3 else None
+                      report.setdefault('transfer_log',[]).append({'stage':label,'attempt':attempt,'transport_error':type(e).__name__,'retry_delay_seconds':delay})
+                      if delay is None: raise
+                  time.sleep(delay)
           def safe_members(z,cap):
               seen=set()
               total=0
@@ -133,7 +156,7 @@ jobs:
                   out.append(v.value if v is not None and v.info.type==T.CHAR and isinstance(v.value,bytes) else None)
               return out
           
-          report={'status':'HOLD','stage':'fixtures','prior_runs':[46455999370,46454327841,46458234659],'limits':'Exact source-bound labels only. No patient identifiers, row labels, clinical or individual measurements exported. No inferred tissue/patient crosswalk or RNA access.'}
+          report={'status':'HOLD','stage':'fixtures','prior_runs':[46455999370,46454327841,46458234659,46459145731],'limits':'Exact source-bound labels only. No patient identifiers, row labels, clinical or individual measurements exported. No inferred tissue/patient crosswalk or RNA access.'}
           def require(ok,reason):
               if not ok: raise ValueError(reason)
           def key(v):
@@ -181,24 +204,32 @@ jobs:
               assert compare([1,np.nan],[1,np.nan])['both_nan']==1
               assert compare([1,np.inf],[1,np.inf])['infinite_cells']==1
               assert compare([1,2],[1,2.0000000001])['exact_finite_matches']==1
-              report['synthetic_checks']=9
-              report['stage']='publisher'
+              assert retry_delay(503,1)==5 and retry_delay(503,2)==15 and retry_delay(503,3) is None
+              assert retry_delay(404,1) is None and retry_delay(403,1) is None
+              assert retry_delay(429,1,'30')==30 and retry_delay(429,1,'120') is None
+              assert retry_delay(503,1,'Tue, 01 Dec 2026 00:00:00 GMT') is None
+              report['synthetic_checks']=13
+              report['stage']='publisher_article_xml'
               base='https://www.ebi.ac.uk/europepmc/webservices/rest/PMC10783603/'
               xml=fetch(base+'fullTextXML',4_000_000)
               require(digest(xml)=='785b1fe7c2a2eef8345637833a42c2102e3b744bb2c14d87411e317561fb9aaa','article_drift')
               targets=locate(xml)
+              report['stage']='publisher_supplement_bundle'
               raw=fetch(base+'supplementaryFiles',180_000_000)
+              report['stage']='publisher_workbook_identity'
               s1=workbook_bytes(raw,targets,2,'38e409ee57eae5621176bfd6a5538c1ff94751725f550f5472997b4cca08826b')
               s2=workbook_bytes(raw,targets,3,'7da732a933eba7a84936b8033d37564fd27125e29d059f9d7e306cf456965e17')
               del raw
               report['s1_sha256']=digest(s1);report['s2_sha256']=digest(s2)
               report['s1_explicit_role_headers']=s1_roles(s1)
               report['stage']='author_archive'
+              report['stage']='zenodo_metadata'
               metadata=fetch('https://zenodo.org/api/records/10053446',4_000_000)
               require(digest(metadata)=='4fc87055932e6744314e6d86d5d88ca0259a0a9800bb52bb800147c551fa2c4d','zenodo_metadata_drift')
               d=json.loads(metadata);require(str(d['id'])=='10053446' and len(d['files'])==1,'record_contract')
               f=d['files'][0];require(f['size']==190115758 and re.fullmatch(r'md5:[a-fA-F0-9]{32}',f['checksum']),'archive_contract')
               url=f['links']['self'];require(urllib.parse.urlsplit(url).hostname=='zenodo.org','archive_host')
+              report['stage']='zenodo_archive_transfer'
               raw=fetch(url,190115758)
               require(len(raw)==190115758 and hashlib.md5(raw).hexdigest()==f['checksum'][4:].lower() and digest(raw)=='05f1e1851f35c3c620a52a06b733764803aeb4097fe7b818d42922f1409c422d','archive_integrity')
               report['archive_sha256']=digest(raw)
