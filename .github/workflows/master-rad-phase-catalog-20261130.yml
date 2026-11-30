@@ -1,0 +1,97 @@
+name: MASTER radiomics official catalog phase label coverage
+on:
+  pull_request:
+    paths: ['.github/workflows/master-rad-phase-catalog-20261130.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  metadata:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install openpyxl==3.1.5
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import os,json,hashlib,io,zipfile,urllib.request,urllib.parse,re,collections,subprocess
+          from pathlib import Path
+          import openpyxl
+          p=Path('evidence');p.mkdir()
+          r={'task_id':'RAD-PHASE-03','run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def require(x,msg):
+              if not x:raise ValueError(msg)
+          def get(url,key,cap=10000000):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'MASTER-research/1.0'}),timeout=60) as f:b=f.read(cap+1)
+              require(0<len(b)<=cap,'source cap')
+              r['sources'][key]={'url':url,'sha256':sha(b),'bytes':len(b)}
+              return b
+          def prior(aid,pin,member):
+              dest=Path(str(aid)+'.zip')
+              subprocess.run(['curl','-fLsS','--max-time','90','--max-filesize','4000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/'+str(aid)+'/zip','-o',str(dest)],check=True)
+              b=dest.read_bytes();require(sha(b)==pin,'artifact digest')
+              r['sources'][str(aid)]={'artifact_id':aid,'sha256':sha(b)}
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  hits=[x for x in z.infolist() if Path(x.filename).name==member and x.file_size<4000000]
+                  require(len(hits)==1,'member');return json.loads(z.read(hits[0]))
+          try:
+              lin=prior(15353481573,'006eaf334323d07e992c2f88a2232ce02356c5d2ee8aad839549d437605badae','result.json')
+              require(lin['task_id']=='RAD-MASK-42' and lin['summary']['verified_cases']==17,'lineage contract')
+              tex=prior(15353639054,'3dfda57bb359cca2430eb1b1901d25485fa72b58feb96b29f05f51ca6c071b2e','geometry.json')
+              require(tex['task_id']=='RAD-MASK-44' and tex['technical_status']=='TECHNICAL_PASS_FIXED_NORMALIZED_TEXTURE_RELIABILITY','texture contract')
+              b=get('https://zenodo.org/records/8179129/files/LiverHccSeg_MetaData.xlsx?download=1','workbook',1000000)
+              require(sha(b)==lin['common_source_sha256']['segmentation_metadata'],'metadata checksum')
+              w=openpyxl.load_workbook(io.BytesIO(b),read_only=True,data_only=True)
+              ids={str(x[0]).strip() for x in w.worksheets[0].iter_rows(values_only=True) if x and re.fullmatch(r'TCGA-[A-Z0-9]{2}-[A-Z0-9]{4}',str(x[0]).strip())}
+              require(len(ids)==17,'fixed 17 cohort')
+              u='https://services.cancerimagingarchive.net/nbia-api/services/v1/getSeries?'+urllib.parse.urlencode({'Collection':'TCGA-LIHC','Modality':'MR'})
+              b=get(u,'official_series');j=json.loads(b)
+              require(isinstance(j,list) and len(j)>0,'series schema')
+              by=collections.defaultdict(list);seen={}
+              for x in j:
+                  pid=x.get('PatientID',x.get('PatientId'));uid=x.get('SeriesInstanceUID');study=x.get('StudyInstanceUID')
+                  if pid not in ids:continue
+                  require(uid and study and x.get('Modality')=='MR','series identity')
+                  identity=(pid,study)
+                  if uid in seen:
+                      require(seen[uid]==identity,'series identity conflict');continue
+                  seen[uid]=identity;by[pid].append(x)
+              require(set(by)==ids,'all fixed cases represented')
+              r['catalog_source_digest_matches_prior']=sha(b)==lin['common_source_sha256']['tcia_mr_series']
+              label_keys=('SeriesDescription','ProtocolName')
+              patterns={'arterial':r'\b(?:arterial|arterialphase)\b','portal_venous':r'\bportal[ _-]*venous\b','delayed':r'\bdelayed\b','precontrast':r'\b(?:pre[ _-]*contrast|unenhanced|noncontrast)\b'}
+              hist=collections.Counter();coverage=collections.Counter();ambiguous=0;phase_counts=collections.defaultdict(list)
+              for pid,rows in by.items():
+                  per=collections.Counter()
+                  for x in rows:
+                      labels=[str(x[k]).lower() for k in label_keys if x.get(k)]
+                      hist['series_total']+=1;hist['series_with_explicit_label_field']+=int(bool(labels))
+                      hit=[k for k,pat in patterns.items() if any(re.search(pat,v) for v in labels)]
+                      ambiguous+=int(len(hit)>1)
+                      for k in hit:per[k]+=1
+                  for k in patterns:
+                      phase_counts[k].append(per[k]);coverage[k]+=int(per[k]>0)
+              r['catalog_series_counts']=dict(hist);r['phase_case_coverage']=dict(coverage)
+              r['candidate_count_histograms']={k:dict(collections.Counter(v)) for k,v in phase_counts.items()}
+              r['multiple_phase_label_series']=ambiguous
+              r['prior_dicom_explicit_arterial_candidate_cases']=sum(x['explicit_arterial_candidate_groups']>0 for x in lin['cases'])
+              r['normalized_texture_icc_range']=[min(x['icc_a1'] for x in tex['features'].values()),max(x['icc_a1'] for x in tex['features'].values())]
+              r['technical_status']='TECHNICAL_PASS_FIXED_CATALOG_PHASE_COVERAGE'
+              r['gate']='HOLD_EXACT_MATCHED_SERIES_PHASE_AND_TIMING'
+              r['limits']='Official catalog labels for fixed cases only, not matched DICOM series UID or contrast timing. No order inference, no patient IDs or UID export, no model or predictive claim.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',reason=str(e)[:150])
+          (p/'result.json').write_text(json.dumps(r,indent=2));print(json.dumps(r,indent=2))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-rad-phase-catalog
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
