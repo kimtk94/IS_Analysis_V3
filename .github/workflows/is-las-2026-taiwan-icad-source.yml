@@ -1,0 +1,98 @@
+name: IS LAS 2026 Taiwan and ICAD source qualification
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-las-2026-taiwan-icad-source.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-las-2026-taiwan-icad-source-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Verify fixed two literature records and public target evidence
+        run: |
+          python3 - <<'PY'
+          import json,hashlib,re,time,xml.etree.ElementTree as ET
+          from urllib.request import Request,urlopen
+          from urllib.parse import urlencode,urlsplit
+          from urllib.error import HTTPError
+          from pathlib import Path
+          out={'status':'HOLD_SOURCE','scientific_validation':False,'family':192,'evaluable':158,'direct_replication':'HOLD','records':[],'sources':{}}
+          Path('evidence').mkdir()
+          def get(url,label,cap=5_000_000):
+              host=urlsplit(url).hostname
+              assert host=='www.ebi.ac.uk' and urlsplit(url).scheme=='https'
+              time.sleep(1)
+              with urlopen(Request(url,headers={'User-Agent':'IS-public-source-audit/1.0','Accept-Encoding':'identity'}),timeout=30) as f:
+                  assert f.status==200 and urlsplit(f.geturl()).hostname==host
+                  b=f.read(cap+1)
+              assert 0<len(b)<=cap
+              out['sources'][label]={'url':url,'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              Path('evidence',label+('.xml' if label.endswith('xml') else '.json')).write_bytes(b)
+              return b
+          base='https://www.ebi.ac.uk/europepmc/webservices/rest/'
+          targets=['rs2767060','rs2767061','rs7203740','rs2129981','rs994544']
+          fixed=[('TAIWAN_EARLY_IS','42224635','10.1212/WNL.0000000000218126',None),('ICAD_REVIEW','42857996','10.1161/JAHA.125.048672','PMC13769626')]
+          def norm(s):return ' '.join(s.split())
+          def txt(el):return norm(' '.join(el.itertext())) if el is not None else ''
+          def hit(s,t):return bool(re.search(r'(?<![A-Za-z0-9])'+re.escape(t)+r'(?![A-Za-z0-9])',s,re.I))
+          for key,pmid,doi,pmc in fixed:
+              rec={'key':key,'pmid':pmid,'expected_doi':doi,'status':'HOLD','direct_LAS_replication':'NOT_ESTABLISHED','exact_target_summary_statistics':'NOT_ESTABLISHED','nonoverlap':'NOT_ESTABLISHED'}
+              out['records'].append(rec)
+              try:
+                  q=urlencode({'query':'EXT_ID:'+pmid+' AND SRC:MED','format':'json','resultType':'core','pageSize':5})
+                  m=json.loads(get(base+'search?'+q,key+'-metadata'))
+                  rows=[r for r in m['resultList']['result'] if str(r.get('id'))==pmid and r.get('source')=='MED']
+                  assert len(rows)==1
+                  v=rows[0];rec['returned_doi']=v.get('doi');rec['title']=v.get('title');rec['date']=v.get('firstPublicationDate');rec['pmcid']=v.get('pmcid')
+                  assert v.get('doi','').lower()==doi.lower()
+                  abstract=norm(v.get('abstractText',''))
+                  rec['abstract_target_mentions']={t:hit(abstract,t) for t in targets}
+                  rec['abstract_indicators']={t:hit(abstract,t) for t in (['TOAST','TPMI','5,546','143,017','21,544','267,198','rs541118668'] if key=='TAIWAN_EARLY_IS' else ['14','15 535','3638','35','26','rs112735431'])}
+                  rec['open_access']=v.get('isOpenAccess')
+                  rec['metadata_links']=[{'url':x.get('url'),'availability':x.get('availability'),'documentStyle':x.get('documentStyle')} for x in v.get('fullTextUrlList',{}).get('fullTextUrl',[]) if x.get('url')]
+                  rec['status']='EXACT_METADATA_VERIFIED'
+                  if pmc:
+                      assert v.get('pmcid')==pmc
+                      root=ET.fromstring(get(base+pmc+'/fullTextXML',key+'-xml',8_000_000))
+                      article=root if root.tag=='article' else root.find('.//article')
+                      assert article is not None
+                      ids={x.attrib.get('pub-id-type'):txt(x) for x in article.findall('./front/article-meta/article-id')}
+                      rec['xml_ids']=ids
+                      assert ids.get('doi','').lower()==doi.lower()
+                      body=txt(article.find('body'))
+                      rec['body_target_mentions']={t:hit(body,t) for t in targets}
+                      rec['reported_reference_ids']=[]
+                      refs={x.attrib.get('id'):x for x in article.findall('.//ref-list/ref')}
+                      # Inventory only the included study refs explicitly cited in the selection paragraph.
+                      for p in article.findall('.//body//p'):
+                          t=txt(p)
+                          if '17 studies' in t and '14 studies' in t:
+                              rec['selection_paragraph_located']=True
+                              rec['selection_xrefs']=[x.attrib.get('rid') for x in p.findall('.//xref') if x.attrib.get('ref-type')=='bibr']
+                      # Keep structured metadata of all bibliography entries; no article prose.
+                      rec['bibliography']=[]
+                      for rid,x in refs.items():
+                          rec['bibliography'].append({'ref_id':rid,'label':txt(x.find('label')),'title':txt(x.find('.//article-title')),'year':txt(x.find('.//year')),'doi':next((txt(y) for y in x.findall('.//pub-id') if y.attrib.get('pub-id-type')=='doi'),None),'pmid':next((txt(y) for y in x.findall('.//pub-id') if y.attrib.get('pub-id-type')=='pmid'),None)})
+                      rec['supplement_labels']=[txt(x.find('label')) for x in article.findall('.//supplementary-material')]
+                      rec['status']='EXACT_XML_INVENTORY_VERIFIED'
+              except HTTPError as e:
+                  rec['http_status']=e.code
+                  if e.code in (401,403,429):
+                      rec['status']='HOLD_ACCESS_LIMIT';break
+              except Exception as e:rec['reason']=type(e).__name__+': '+str(e)[:180]
+          if len(out['records'])==2 and all(x['status'] in ('EXACT_METADATA_VERIFIED','EXACT_XML_INVENTORY_VERIFIED') for x in out['records']):
+              out['status']='FIXED_TWO_SOURCE_INVENTORY_COMPLETE'
+          out['limits']=['Two exact literature sources, not new discovery or direct clinical LAS replication. Taiwan early-onset AIS and imaging-defined ICAD are different phenotypes. Metadata or full-text target absence is not absence from underlying summary statistics. No requests, controlled data, publisher access bypass, cohort overlap certification or new association tests.']
+          Path('evidence/audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps({**out,'records':[{k:v for k,v in x.items() if k!='bibliography'} for x in out['records']]},indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: is-las-2026-taiwan-icad-source
+          path: evidence/
+          if-no-files-found: error
