@@ -1,0 +1,217 @@
+name: MASTER corrective oral and official Pan-UKB manifest
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/master-source-correction-20261130-0928g.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  oral:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pypdf==5.9.0
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,math,statistics
+          import xml.etree.ElementTree as ET
+          from pypdf import PdfReader
+          out=pathlib.Path('evidence');out.mkdir(exist_ok=True)
+          report={'task_id':'ORAL-EXT-35','source_run':46289574980,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'sources':{},'tables':[],'scientific_status':'HOLD_RAW_COUNT_PSEUDOBULK_AND_INDEPENDENCE'}
+          root='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE188nnn/GSE188737/'
+          def get(url,key,cap=10000000,expected=None):
+              import time,urllib.error
+              report.setdefault('http_attempts',[])
+              for attempt in range(3):
+                  try:
+                      with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0'}),timeout=45) as f: raw=f.read(cap+1)
+                      report['http_attempts'].append({'source':key,'attempt':attempt+1,'status':'received','bytes':len(raw)})
+                      if not raw:
+                          if attempt==2:raise ValueError('empty official response after bounded retry')
+                          time.sleep(5*(attempt+1))
+                          continue
+                      break
+                  except urllib.error.HTTPError as exc:
+                      report['http_attempts'].append({'source':key,'attempt':attempt+1,'code':exc.code})
+                      if exc.code not in (429,500,502,503,504) or attempt==2:raise
+                      retry=exc.headers.get('Retry-After')
+                      if retry and (not retry.isdigit() or int(retry)>60):raise
+                      time.sleep(max(5*(attempt+1),int(retry or 0)))
+                  except (TimeoutError,urllib.error.URLError) as exc:
+                      report['http_attempts'].append({'source':key,'attempt':attempt+1,'type':type(exc).__name__})
+                      if attempt==2:raise
+                      time.sleep(5*(attempt+1))
+              if len(raw)>cap: raise ValueError('source cap')
+              digest=hashlib.sha256(raw).hexdigest()
+              report['sources'][key]={'url':url,'bytes':len(raw),'sha256':digest}
+              if expected and expected!=digest: raise ValueError('source drift')
+              return raw
+          def norm(x):return re.sub(r'[^a-z0-9]','',str(x or '').lower())
+          # Anatomically ambiguous tongue and palate labels remain unclassified.
+          oral={'oralcavity','oraltongue','floorofmouth','buccalmucosa','gingiva','hardpalate','alveolarridge','retromolartrigone','oralcavityscc'}
+          nonoral={'oropharynx','hypopharynx','larynx','baseoftongue','tonguebase','tonsil','softpalate','nasopharynx'}
+          idheads={'patientid','patient','patientidentifier','patientno','patientnumber','caseid','sampleid','subjectid'}
+          siteheads={'tumorsite','tumoursite','subsite','anatomicalsubsite','anatomicalsite','primarysite','primarytumorsite','primarytumoursite','site','siteofprimarytumor','siteofprimarytumour','tumorlocation','tumourlocation','location'}
+          assert norm('Oral cavity') in oral and norm('Tongue') not in oral
+          try:
+              raw=get(root+'suppl/GSE188737_metacells.csv.gz','author_metadata',expected='7e71b6c22d4321df50049e3a89069dd2cdafc3c80d32f74100bce81332d939d6')
+              with gzip.GzipFile(fileobj=io.BytesIO(raw)) as f: decoded=f.read(150000001)
+              if len(decoded)>150000000:raise ValueError('decompression cap')
+              rows=csv.DictReader(io.StringIO(decoded.decode('utf-8-sig')))
+              counts=C.defaultdict(C.Counter)
+              total=0
+              for row in rows:
+                  d=row['patientID'];s=row['P_Mid']
+                  if not re.fullmatch(r'HN[0-9]+',d):raise ValueError('donor key')
+                  s={'P':'Pri','M':'Met','Pri':'Pri','Met':'Met','Primary':'Pri','Metastatic':'Met'}.get(s)
+                  if s is None:raise ValueError('site key')
+                  lab=[k for k in row if norm(k) in {'celltype','celltypeclassification','celltypes','celltypemajor','majorcelltype','cellannotation','annotation'}]
+                  if len(lab)!=1 or not row[lab[0]]:raise ValueError('cell label')
+                  counts[d,s][row[lab[0]]]+=1;total+=1
+              paired={d for d,s in counts if (d,'Pri') in counts and (d,'Met') in counts}
+              if total!=53459 or len(paired)!=7 or len(counts)!=14:raise ValueError('prior paired denominator drift')
+              found=C.defaultdict(set)
+              # Independent secondary curation: exact published ID only, never derive HN IDs from numeric index.
+              try:
+                  xml=get('https://www.ebi.ac.uk/europepmc/webservices/rest/PMC12427710/fullTextXML','secondary_table',20000000,expected='245846d41f22ad4731e1a09146e024951657b298352dfd53bb611b2ea4af68c8')
+              except Exception:
+                  raise
+              doc=ET.fromstring(xml)
+              all_tables=list(doc.iter('table-wrap'))
+              def label(t):return ''.join(t.find('label').itertext()).strip() if t.find('label') is not None else ''
+              def cap(t):return ' '.join(t.find('caption').itertext()) if t.find('caption') is not None else ''
+              report['table_inventory']=[{'label':label(t),'accession_in_caption':'GSE188737' in cap(t).replace(' ',''),'row_count':sum(1 for _ in t.iter('tr'))} for t in all_tables]
+              tables=[t for t in all_tables if 'GSE188737' in cap(t).replace(' ','')]
+              if len(tables)!=1 or norm(label(tables[0]))!='table5':raise ValueError('accession-qualified table identity drift')
+              t=tables[0]
+              caption=cap(t)
+              if 'GSE188737' not in caption.replace(' ',''):raise ValueError('wrong clinical table')
+              table=[[ ''.join(c.itertext()).strip() for c in row if c.tag in ('td','th')] for row in t.iter('tr')]
+              entry={'source':'secondary_accession_table5','rows':len(table),'matched_donors':0,'recognized_header':False,'header_tokens':[[norm(v)[:100] for v in row] for row in table[:1]]}
+              for i,row in enumerate(table[:4]):
+                  h=[norm(v) for v in row];di=[j for j,x in enumerate(h) if x in idheads];si=[j for j,x in enumerate(h) if x in siteheads or x in ('anatomicalsubsiteofthetumor','tumoranatomicalsubsite')]
+                  if len(di)!=1 or len(si)!=1:continue
+                  entry['recognized_header']=True
+                  for rr in table[i+1:]:
+                      if len(rr)!=len(row):continue
+                      d=rr[di[0]]
+                      if d not in paired:continue
+                      value=norm(rr[si[0]])
+                      found[d].add('ORAL' if value in oral else 'NONORAL' if value in nonoral else 'AMBIGUOUS')
+                  break
+              entry['matched_donors']=len(found);report['tables'].append(entry)
+              qualified={d for d in paired if found.get(d,set())=={'ORAL'}}
+              report['cohort']={'paired_donors':len(paired),'oral_exact':len(qualified),'nonoral_exact':sum(found.get(d,set())=={'NONORAL'} for d in paired),'ambiguous_or_missing':sum(found.get(d,set()) not in ({'ORAL'},{'NONORAL'}) for d in paired),'oral_cells':sum(sum(counts[d,s].values()) for d in qualified for s in ('Pri','Met'))}
+              labels=sorted({k for c in counts.values() for k in c})
+              report['oral_celltype_pair_coverage']={k:sum(min(counts[d,'Pri'][k],counts[d,'Met'][k])>=50 for d in qualified) for k in labels}
+              report['secondary_coverage_status']='PARTIAL_EXACT_DONOR_MATCH' if len(found)<len(paired) else 'ALL_DONORS_MATCHED'
+              if len(found)!=6 or len(qualified)!=6 or report['cohort']['oral_cells']!=47013:raise ValueError('fixed cohort drift')
+              import itertools
+              results={}
+              # Complete label universe, no outcome-based selection; previously inspected T/TAM retained.
+              for label in labels:
+                  delta=[counts[d,'Met'][label]/sum(counts[d,'Met'].values())-counts[d,'Pri'][label]/sum(counts[d,'Pri'].values()) for d in sorted(qualified)]
+                  pos=sum(x>0 for x in delta);neg=sum(x<0 for x in delta);n=pos+neg
+                  p=min(1.,2*sum(math.comb(n,k) for k in range(min(pos,neg)+1))/2**n) if n else 1.
+                  loo=[statistics.mean(delta[:i]+delta[i+1:]) for i in range(len(delta))]
+                  obs=abs(sum(delta));null=[abs(sum(s*d for s,d in zip(sign,delta))) for sign in itertools.product((-1,1),repeat=len(delta))]
+                  perm=sum(x>=obs-1e-12 for x in null)/len(null)
+                  results[label]={'pairs':len(delta),'pairs_with_at_least_50_each':report['oral_celltype_pair_coverage'][label],'mean_fraction_difference':statistics.mean(delta),'median_fraction_difference':statistics.median(delta),'positive':pos,'negative':neg,'ties':len(delta)-n,'exact_sign_p':p,'exact_sign_flip_mean_p':perm,'leave_one_out_mean_range':[min(loo),max(loo)]}
+              prev=0.
+              for i,k in enumerate(sorted(results,key=lambda k:results[k]['exact_sign_p'])):
+                  prev=max(prev,min(1.,(len(results)-i)*results[k]['exact_sign_p']));results[k]['holm_p']=prev
+              report['exploratory_composition_all_labels']=results
+              prev=0.
+              for i,k in enumerate(sorted(results,key=lambda k:results[k]['exact_sign_flip_mean_p'])):
+                  prev=max(prev,min(1.,(len(results)-i)*results[k]['exact_sign_flip_mean_p']));results[k]['sign_flip_holm_p']=prev
+              report['sign_flip_family_size']=len(results)
+              report['sign_flip_assignments_per_label']=64
+              report['any_adjusted_significant']=any(v['sign_flip_holm_p']<.05 for v in results.values())
+              report['family_size']=len(results)
+              report['prior_run']=46330147542
+              report['primary_source_status']='HOLD_ORIGINAL_PDF_30MB_CAP'
+              report['technical_status']='TECHNICAL_PASS_FIXED_PAIRED_SIGN_FLIP_SENSITIVITY'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__)
+              if isinstance(e,ValueError):report['reason']=str(e)[:160]
+              if hasattr(e,'code'):report['http_status']=e.code
+          report['limits']='Exact two-sided sign-flip mean test for six conditional oral donors and 13 labels, Holm full family; exchangeability/symmetry assumption, exploratory, no independent cohort or expression validation.'
+          (out/'subsite.json').write_text(json.dumps(report,indent=2,sort_keys=True))
+          print(json.dumps(report,indent=2,sort_keys=True))
+          if report['technical_status']!='TECHNICAL_PASS_FIXED_PAIRED_SIGN_FLIP_SENSITIVITY':raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-0928g-corrected-oral
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
+  skin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,urllib.error,xml.etree.ElementTree as ET,subprocess,zipfile,math
+          out=pathlib.Path('evidence');out.mkdir()
+          def get(url,label,cap=8000000):
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0'}),timeout=60) as f:b=f.read(cap+1)
+              except urllib.error.HTTPError as exc:
+                  r['sources'][label]={'http_status':exc.code}
+                  raise
+              r['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              if not b or len(b)>cap:raise ValueError(label+' source cap or empty')
+              return b
+          def search(q,label):
+              return json.loads(get('https://www.ebi.ac.uk/europepmc/webservices/rest/search?'+urllib.parse.urlencode({'query':q,'format':'json','resultType':'core','pageSize':25}),label))
+          def artifact(aid,sha,label,cap=4000000):
+              p=pathlib.Path(label+'.zip')
+              subprocess.run(['curl','-fLsS','--max-time','90','--max-filesize',str(cap),'-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/'+str(aid)+'/zip','-o',str(p)],check=True)
+              b=p.read_bytes();h=hashlib.sha256(b).hexdigest();r['sources'][label]={'id':aid,'sha256':h,'bytes':len(b)}
+              if h!=sha or len(b)>cap:raise ValueError('artifact contract')
+              return zipfile.ZipFile(io.BytesIO(b))
+          r={'task_id':'SKIN-QTL-36','prior_run':46330147542,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          try:
+              import html
+              doc=get('https://pan.ukbb.broadinstitute.org/downloads','official_downloads',4000000).decode(errors='replace')
+              urls=sorted(set(html.unescape(v) for v in re.findall(r'https://[^"\s<>]+',doc) if 'manifest' in v.casefold() and re.search(r'\.tsv(?:\.bgz|\.gz)?(?:\?|$)',v,re.I)))
+              r['official_manifest_links']=urls[:30]
+              candidates=[u for u in urls if 'phenotype_manifest' in u and urllib.parse.urlsplit(u).hostname in ('pan-ukb-us-east-1.s3.amazonaws.com','storage.googleapis.com','pan-ukb-us-east-1.s3.us-east-1.amazonaws.com')]
+              if len(candidates)!=1:raise ValueError('unique official linked phenotype manifest unavailable')
+              raw=get(candidates[0],'official_manifest',25000000)
+              if raw.startswith(b'\x1f\x8b'):
+                  with gzip.GzipFile(fileobj=io.BytesIO(raw)) as f:raw=f.read(60000001)
+                  if len(raw)>60000000:raise ValueError('manifest expanded cap')
+              rows=csv.DictReader(io.StringIO(raw.decode('utf-8-sig')),delimiter='\t')
+              r['manifest_fields']=rows.fieldnames
+              matches=[v for v in rows if v.get('phenocode')=='1757']
+              r['matching_phenocode_rows']=len(matches)
+              r['records']=[{k:w for k,w in v.items() if k and re.search(r'phenocode|trait_type|description|pheno_sex|coding|modifier|n_cases|n_controls|filename|url|path',k,re.I)} for v in matches[:10]]
+              if not matches:raise ValueError('exact phenotype code missing')
+              r['technical_status']='TECHNICAL_PASS_PANUKB_OFFICIAL_PHENOCODE_MANIFEST'
+              r['limits']='Official linked manifest only; no regional allele coverage or MR.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:180])
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-0928g-corrected-skin
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
+
