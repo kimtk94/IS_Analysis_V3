@@ -1,0 +1,114 @@
+name: IS G0014 PFC QTL regional overlap
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/is-g0014-pfc-qtl-regional-overlap.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install numpy==2.2.6
+      - name: Retrieve hash-pinned regional LD and published QTL inventories
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api repos/kimtk94/IS_Analysis_V3/actions/artifacts/15319398363/zip > ld.zip || exit 1
+          gh api repos/kimtk94/IS_Analysis_V3/actions/artifacts/14998202102/zip > gwas.zip || exit 1
+          gh api repos/kimtk94/IS_Analysis_V3/actions/artifacts/15345176025/zip > EAS.zip || exit 1
+          gh api repos/kimtk94/IS_Analysis_V3/actions/artifacts/15344458724/zip > EUR.zip || exit 1
+      - name: Match published QTL pairs to frozen regional GWAS and reference alleles
+        run: |
+          python - <<'PY'
+          import collections,csv,gzip,hashlib,io,json,math,re,time,zipfile
+          from pathlib import Path
+          from urllib.request import Request,urlopen
+          from urllib.parse import urlsplit
+          import numpy as np
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          pins={'ld':'32e50f457f14c8bf8f799c06938d31c56bc0ce2f0378a9d0a41b91452e1d10af','gwas':'6553d594e883a5edc57a8533ff8e6b37432b3df8d6227e7838d22afd90874226','EAS':'a8328538f79d3ee4d2bef25d5b9606fe4a2581c969e9a235ab428bd8638ba891','EUR':'e8218734ac1f63afb3fa074e15e05ba09e1fa66a0b501f1f3dc64ee000b9a556'}
+          def unzip(k):
+              p=Path(k+'.zip');need(p.stat().st_size<20000000 and sha(p.read_bytes())==pins[k],k+' artifact digest')
+              z=zipfile.ZipFile(p);need(sum(x.file_size for x in z.infolist())<30000000,'Artifact expansion bound')
+              return z
+          with unzip('ld') as z:
+              orderraw=z.read('variant-order.tsv');matraw=z.read('signed-dosage-ld.npz');a=json.loads(z.read('signed-ld-audit.json'))
+          need(a['status']=='REFERENCE_SIGNED_LD_MATRIX_QC_PASS' and sha(orderraw)==a['order_sha256'] and sha(matraw)==a['matrix_file_sha256'],'LD identity')
+          order=list(csv.DictReader(io.StringIO(orderraw.decode()),delimiter='\t'));ids=[r['rsid'] for r in order];need(len(ids)==len(set(ids))==1094,'Fixed LD order')
+          ix={r:i for i,r in enumerate(ids)};anchor=ix['rs2767060']
+          with unzip('gwas') as z:g=json.loads(z.read('las-region.json'))
+          need(g['status']=='DESCRIPTIVE_POST_READOUT_LAS_REGION' and g['region']=='10:35333363-36333363','GWAS identity')
+          gw={r['rsid']:r for r in g['rows']};need(len(gw)==1099,'Fixed GWAS order')
+          for r in order:
+              v=gw[r['rsid']];need(int(r['GRCh38_pos'])==int(v['pos']) and r['effect_allele']==v['effect_allele'] and r['other_allele']==v['other_allele'],'GWAS alignment')
+          matrices=np.load(io.BytesIO(matraw),allow_pickle=False)
+          for pop in ('EAS','EUR'):
+              R=matrices[pop];need(R.shape==(1094,1094) and np.isfinite(R).all() and np.max(np.abs(R-R.T))<1e-12,'LD matrix')
+          reports=[];matched=[];gene_set=None
+          for pop in ('EAS','EUR'):
+              with unzip(pop) as z:p=json.loads(z.read('audit.json'))
+              need(p['status']=='PUBLIC_AGGREGATE_TOKEN_INVENTORY_VERIFIED' and p['git_blob_verified'] and p['population']==pop,'Source inventory')
+              genes=p['fixed_qtl_genes'];need(len(genes)==9 and (gene_set is None or gene_set==genes),'Frozen genes');gene_set=genes
+              q={'population':pop,'status':'HOLD','counts':{k:collections.Counter() for k in genes},'mismatch_examples':[]}
+              try:
+                  url=p['source_url'];need(urlsplit(url).scheme=='https' and urlsplit(url).hostname=='raw.githubusercontent.com','Endpoint')
+                  size=p['expected_bytes'];need(size<=83000000,'Compressed cap')
+                  name=pop+'.gz';h=hashlib.sha256();n=0
+                  with urlopen(Request(url,headers={'Accept-Encoding':'identity','User-Agent':'IS-PFC-overlap/1.0'}),timeout=45) as r,Path(name).open('wb') as f:
+                      need(r.status==200 and urlsplit(r.geturl()).hostname=='raw.githubusercontent.com','Transfer')
+                      for b in iter(lambda:r.read(1048576),b''):
+                          n+=len(b);need(n<=size,'Compressed bound');h.update(b);f.write(b)
+                  need(n==size and h.hexdigest()==p['source_sha256'],'Exact prior source identity')
+                  seen=set();local=[];nrows=0;expanded=0
+                  with gzip.open(name,'rb') as f:
+                      hdr=f.readline().decode().strip().split();need(hdr==p['first_record'],'Header drift')
+                      for line in f:
+                          nrows+=1;expanded+=len(line);need(nrows<=p['rows']-1 and expanded<=p['expanded_bytes'] and len(line)<=65536,'Expansion bound')
+                          a=line.decode().strip().split();need(len(a)==len(hdr),'Row schema')
+                          gene=a[1].split('.')[0]
+                          if gene not in genes:continue
+                          c=q['counts'][gene];c['published_rows']+=1
+                          rs=a[-1];key=(gene,a[8]);need(key not in seen,'Duplicate QTL pair');seen.add(key)
+                          if rs not in ix:
+                              c['not_in_fixed_reference_order']+=1;continue
+                          j=ix[rs];v=order[j]
+                          # Publisher mapping script encodes VCF ID as chr_pos_REF_ALT; require both exact rsID and allele-position key.
+                          m=re.fullmatch(r'(?:chr)?10_([0-9]+)_([ACGT])_([ACGT])',a[8])
+                          if not m or int(m[1])!=int(v['GRCh37_pos']) or (m[2],m[3])!=(v['ref37'],v['alt37']) or a[9].removeprefix('chr')!='10' or a[10]!=v['GRCh37_pos']:
+                              c['coordinate_or_allele_hold']+=1
+                              if len(q['mismatch_examples'])<10:q['mismatch_examples'].append({'gene':gene,'rsid':rs,'var_id':a[8],'var_chr':a[9],'var_from':a[10],'expected_ref37':v['ref37'],'expected_alt37':v['alt37'],'expected_pos37':v['GRCh37_pos']})
+                              continue
+                          pval=float(a[12]);need(math.isfinite(pval) and 0<=pval<=1,'Nominal p field')
+                          r2e=float(matrices['EAS'][anchor,j]**2);r2u=float(matrices['EUR'][anchor,j]**2)
+                          c['matched_exact']+=1
+                          if (r2e if pop=='EAS' else r2u)>=.8:c['same_ancestry_r2_ge_0_8']+=1
+                          local.append({'population':pop,'gene_id':gene,'gene':genes[gene],'rsid':rs,'var_id':a[8],'pos37':v['GRCh37_pos'],'pos38':v['GRCh38_pos'],'published_nominal_p':pval,'EAS_LAS_source_p':gw[rs]['EAS_p'],'EUR_LAS_source_p':gw[rs]['EUR_p'],'EAS_reference_r2_anchor':r2e,'EUR_reference_r2_anchor':r2u})
+                  need(nrows==p['rows']-1 and all(q['counts'][k]['published_rows']==p['gene_pair_row_counts'][k] for k in genes),'Prior count parity')
+                  q.update(status='FILTERED_PAIR_OVERLAP_VERIFIED',source_sha256=h.hexdigest(),rows=nrows,matched_rows=len(local))
+                  matched.extend(local)
+              except (OSError,ValueError,KeyError,TypeError,UnicodeError,EOFError) as e:q['reason']=str(e)[:250]
+              reports.append(q);time.sleep(2)
+          fields=['population','gene_id','gene','rsid','var_id','pos37','pos38','published_nominal_p','EAS_LAS_source_p','EUR_LAS_source_p','EAS_reference_r2_anchor','EUR_reference_r2_anchor']
+          with Path('filtered_qtl_overlap.tsv').open('w',newline='') as f:
+              w=csv.DictWriter(f,fieldnames=fields,delimiter='\t');w.writeheader();w.writerows(matched)
+          out={'status':'FILTERED_QTL_OVERLAP_DIAGNOSTIC','scientific_validation':False,'formal_coloc':0,'family':192,'fixed_reference_order':1094,'reports':reports,'output_sha256':sha(Path('filtered_qtl_overlap.tsv').read_bytes()),'limits':['Significant-pair publication selection only; cannot infer null QTL, enrichment, cross-ancestry effect differences, full cis coverage or colocalization.','Exact GRCh37 VCF key and rsID alignment required; slope not interpreted. r2 threshold 0.8 is descriptive external reference LD, not causal evidence.','Same discovery GWAS, no new statistical test or family change.']}
+          Path('audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: is-g0014-pfc-qtl-regional-overlap
+          path: |
+            audit.json
+            filtered_qtl_overlap.tsv
+          if-no-files-found: error
