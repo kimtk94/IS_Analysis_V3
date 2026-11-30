@@ -1,4 +1,4 @@
-name: HCC Xing57 publisher supplement schema
+name: HCC Xing57 publisher supplement physical cell schema
 on:
   pull_request:
     paths:
@@ -92,16 +92,41 @@ jobs:
                               n_count+=1;n.add(stem)
                           break
               return {'t_label_count':t_count,'n_label_count':n_count,'distinct_shared_stems':len(t&n),'lexical_only':True}
+          def physical_bounds(z, path):
+              from openpyxl.utils.cell import coordinate_from_string,column_index_from_string
+              ns='{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'
+              count=0; populated=0; lastrow=0; lastcol=0
+              with z.open(path) as stream:
+                  for event,el in ET.iterparse(stream,events=('end',)):
+                      if el.tag==ns+'c':
+                          count+=1
+                          if count>8_000_000:
+                              raise ValueError('physical_cell_cap')
+                          content=any(ch.tag in (ns+'v',ns+'is',ns+'f') for ch in el)
+                          if content:
+                              col,row=coordinate_from_string(el.attrib['r'])
+                              col=column_index_from_string(col)
+                              populated+=1;lastrow=max(lastrow,row);lastcol=max(lastcol,col)
+                          el.clear()
+                      elif el.tag==ns+'row':
+                          el.clear()
+              if lastrow>200000 or lastcol>12000 or lastrow*lastcol>8_000_000:
+                  raise ValueError('populated_rectangle_cap')
+              return {'physical_cells':count,'content_cells':populated,'last_content_row':lastrow,'last_content_column':lastcol}
           def inspect_workbook(raw):
               with zipfile.ZipFile(io.BytesIO(raw)) as z:
                   safe_members(z,450_000_000)
               w=openpyxl.load_workbook(io.BytesIO(raw),read_only=True,data_only=False,keep_links=False)
               result=[]
               for i,ws in enumerate(w.worksheets):
-                  if i>=40 or (ws.max_row or 0)>200000 or (ws.max_column or 0)>2000:
+                  if i>=40:
                       raise ValueError('worksheet_cap')
+                  declared=[ws.max_row,ws.max_column]
+                  with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                      bounds=physical_bounds(z,ws._worksheet_path)
+                  ws.reset_dimensions()
                   counts=Counter(); hits=Counter(); candidate_rows=[]; total=0; rowcount=0; width=0
-                  for j,row in enumerate(ws.iter_rows(values_only=True),1):
+                  for j,row in enumerate(ws.iter_rows(min_row=1,min_col=1,max_row=bounds['last_content_row'],max_col=bounds['last_content_column'],values_only=True) if bounds['content_cells'] else [],1):
                       total+=len(row)
                       if total>8_000_000:
                           raise ValueError('cell_cap')
@@ -126,7 +151,7 @@ jobs:
                           h=header_summary(active)
                           if recognized or h['t_label_count'] or h['n_label_count']:
                               candidate_rows.append({'row':j,'recognized_roles':recognized,**h})
-                  result.append({'sheet_ordinal':i+1,'sheet_name_sha256':digest(ws.title.encode()),'nonempty_rows':rowcount,'iterated_width':width,'cell_types':dict(counts),'fixed_public_marker_hits':dict(hits),'candidate_headers':candidate_rows})
+                  result.append({'sheet_ordinal':i+1,'declared_dimensions':declared,'physical_bounds':bounds,'sheet_name_sha256':digest(ws.title.encode()),'nonempty_rows':rowcount,'iterated_width':width,'cell_types':dict(counts),'fixed_public_marker_hits':dict(hits),'candidate_headers':candidate_rows})
               w.close()
               return result
           try:
@@ -139,7 +164,11 @@ jobs:
               check=inspect_workbook(b.getvalue())[0]
               assert check['nonempty_rows']==2 and check['fixed_public_marker_hits']=={'Q14534':1}
               assert check['candidate_headers'][0]['recognized_roles']==['proteinid']
-              report['synthetic_checks']=4
+              fake.active.cell(row=1000,column=3000).number_format='0.00'
+              b=io.BytesIO();fake.save(b)
+              check=inspect_workbook(b.getvalue())[0]
+              assert check['declared_dimensions']==[1000,3000] and check['physical_bounds']['last_content_column']==3 and check['physical_bounds']['last_content_row']==2
+              report['synthetic_checks']=5
               report['stage']='article'
               base='https://www.ebi.ac.uk/europepmc/webservices/rest/PMC10783603/'
               xml=fetch(base+'fullTextXML',4_000_000)
@@ -151,6 +180,8 @@ jobs:
               raw=fetch(base+'supplementaryFiles',180_000_000)
               report['bundle_bytes']=len(raw)
               report['bundle_sha256']=digest(raw)
+              if report['bundle_sha256']!='4926611430ffdede77e61d6f846ae41d15925f05b2e4f407da32bb67386d7bb1':
+                  raise ValueError('bundle_drift')
               report['stage']='workbook_schema'
               report['workbooks']={}
               with zipfile.ZipFile(io.BytesIO(raw)) as z:
@@ -163,12 +194,16 @@ jobs:
                       if m.file_size>(2_000_000 if i==2 else 30_000_000):
                           raise ValueError('workbook_size_cap')
                       b=z.read(m)
-                      report['workbooks']['S'+str(i-1)]={'bytes':len(b),'sha256':digest(b),'sheets':inspect_workbook(b)}
+                      entry={'bytes':len(b),'sha256':digest(b)}
+                      report['workbooks']['S'+str(i-1)]=entry
+                      if i==2 and entry['sha256']!='38e409ee57eae5621176bfd6a5538c1ff94751725f550f5472997b4cca08826b':
+                          raise ValueError('s1_drift')
+                      entry['sheets']=inspect_workbook(b)
               report['stage']='complete'
               report['technical_schema']='PASS'
           except Exception as e:
               report['error_type']=type(e).__name__
-              allowed={'unexpected_host','source_size_cap','unsafe_member','zip_cap','article_identity','supplement_link_ambiguity','worksheet_cap','cell_cap','article_drift','bundle_member_ambiguity','workbook_size_cap'}
+              allowed={'unexpected_host','source_size_cap','unsafe_member','zip_cap','article_identity','supplement_link_ambiguity','worksheet_cap','cell_cap','article_drift','bundle_member_ambiguity','workbook_size_cap','physical_cell_cap','populated_rectangle_cap','bundle_drift','s1_drift'}
               report['reason']=str(e) if str(e) in allowed else 'unclassified'
           finally:
               Path('hcc-xing57-publisher-supplement.json').write_text(json.dumps(report,indent=2,sort_keys=True))
