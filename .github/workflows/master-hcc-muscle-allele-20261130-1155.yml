@@ -1,0 +1,193 @@
+name: MASTER HCC join lineage and muscle allele-specific LD 1155
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/master-hcc-muscle-allele-20261130-1155.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  hcc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import csv,collections,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':'HCC-GCT-JOIN-19','run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'prior_run':46343482116,'original_record_run':46290259267,'scientific_status':'HOLD_OFFICIAL_ALIQUOT_MAPPING_AND_PAIRED_ANALYSIS','tables':[],'notes':[]}
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def get(url,cap):
+              if urllib.parse.urlsplit(url).hostname not in ('zenodo.org','www.zenodo.org'):raise ValueError('source host')
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept-Encoding':'identity','User-Agent':'HCC-mapping-lineage/1.0'}),timeout=90) as f:
+                  if urllib.parse.urlsplit(f.geturl()).hostname not in ('zenodo.org','www.zenodo.org'):raise ValueError('redirect host')
+                  b=f.read(cap+1)
+              if len(b)>cap:raise ValueError('transfer cap')
+              return b
+          def norm(s):return re.sub('[^a-z0-9]','',s.lower())
+          try:
+              import ast
+              meta=get('https://zenodo.org/api/records/22897452',2_000_000)
+              prior_record_sha='ff98145f6e7e3a8c0046658dc25184fdd61c38cc21d4156fe7d7db3f17059691'
+              doc=json.loads(meta)
+              report['record_lineage']={'prior_sha256':prior_record_sha,'observed_sha256':sha(meta),'exact_metadata_match':sha(meta)==prior_record_sha,'bytes':len(meta),'policy':'Record JSON drift is preserved; independent static code audit is allowed only for identical pinned archive and member bytes.'}
+              if str(doc.get('id'))!='22897452':raise ValueError('record identity')
+              title=doc.get('metadata',{}).get('title','')
+              if 'hepatocellular carcinoma' not in title.lower():raise ValueError('record title')
+              report['record_lineage']['identity_verified']=True
+              files=[f for f in json.loads(meta)['files'] if f['key']=='Code_package.zip']
+              if len(files)!=1 or files[0]['checksum']!='md5:4a19a33a9491c2dddf439d7d0a006d5c':raise ValueError('code archive')
+              raw=get(files[0]['links']['self'],2000000)
+              if hashlib.md5(raw).hexdigest()!='4a19a33a9491c2dddf439d7d0a006d5c' or sha(raw)!='3a014f11e889c5be18c20dd90a6d57992e7d31cf4a46d31a460c6273de75d70c':raise ValueError('code hash')
+              report['archive_sha256']=sha(raw)
+              targets={'03_download_HBV_HCC_PDC.py':'09e1b9b684a69e2322d37ec3f48ac7ae96b49e811fa13bebcbc74274119398e7','04_audit_and_extract_pd_l1_ecology_datasets.py':'9760c17810d89d562ce8a908ee4ccde01c2788474ef735b8e29438d343adceb0','78_pdc000199_gene_level_revision.py':'2f833781bb4957a16bc67a81a224aecc5bd8158a1eff1fbee33ad03e4ed46e1c'}
+              report['code_operations']=[]
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  for name,pin in targets.items():
+                      mm=[m for m in z.infolist() if pathlib.PurePosixPath(m.filename).name==name and m.file_size<2000000]
+                      if len(mm)!=1:raise ValueError('code member')
+                      b=z.read(mm[0])
+                      if sha(b)!=pin:raise ValueError('member digest')
+                      tree=ast.parse(b.decode('utf-8-sig'))
+                      official={'aliquot_id','aliquot_submitter_id','aliquot_run_metadata_id','sample_id','sample_submitter_id','case_id','case_submitter_id','sample_type','plex_dataset_name','experiment_number','pdc_study_id','study_id','study_submitter_id','study_run_metadata_id'}
+                      # Restrict output to exact schema tokens or hashes, never arbitrary code literals.
+                      def field(v):
+                          if not isinstance(v,str):return {'kind':'nonstring'}
+                          if v in official:return {'kind':'official_exact','field':v}
+                          return {'kind':'other','sha256':sha(v.encode()),'length':len(v)}
+                      def literal(n):
+                          try:return ast.literal_eval(n)
+                          except (ValueError,TypeError):return None
+                      assignments=collections.defaultdict(list)
+                      for node in ast.walk(tree):
+                          if isinstance(node,ast.Assign):
+                              for t in node.targets:
+                                  if isinstance(t,ast.Name):assignments[t.id].append(node.value)
+                      def resolve(n):
+                          if isinstance(n,ast.Name):
+                              vals=assignments.get(n.id,[])
+                              if len(vals)!=1:return {'kind':'unresolved_variable'}
+                              n=vals[0]
+                          v=literal(n)
+                          if isinstance(v,str):return {'kind':'literal','fields':[field(v)]}
+                          if isinstance(v,(list,tuple)):return {'kind':'literal_sequence','fields':[field(y) for y in v]}
+                          if isinstance(v,bool):return {'kind':'boolean','value':v}
+                          return {'kind':'dynamic_expression','node':type(n).__name__}
+                      joins=[]
+                      for node in ast.walk(tree):
+                          if not isinstance(node,ast.Call) or not isinstance(node.func,ast.Attribute) or node.func.attr not in ('merge','join','map','set_index','reindex','zip'):continue
+                          keys={kw.arg:resolve(kw.value) for kw in node.keywords if kw.arg in ('on','left_on','right_on','left_index','right_index','validate')}
+                          if node.func.attr in ('set_index','reindex','map') and node.args:keys['first_positional']=resolve(node.args[0])
+                          joins.append({'line':node.lineno,'operation':node.func.attr,'keys':keys,'implicit_key':not bool(keys)})
+                      report['code_operations'].append({'file':name,'sha256':pin,'join_calls':joins,'exact_official_fields':sorted({f['field'] for j in joins for k in j['keys'].values() for f in k.get('fields',[]) if f['kind']=='official_exact'})})
+              report['official_schema_basis']='PDC studyExperimentalDesign and paginatedCasesSamplesAliquots fields from previously reviewed PR #378; no new PDC network request or inferred field equivalence'
+              report['total_merge_or_join_calls']=sum(j['operation'] in ('merge','join') for f in report['code_operations'] for j in f['join_calls'])
+              report['official_key_explicit_calls']=sum(any(f['kind']=='official_exact' for v in j['keys'].values() for f in v.get('fields',[])) for row in report['code_operations'] for j in row['join_calls'] if j['operation'] in ('merge','join'))
+              report['technical_status']='TECHNICAL_PASS_FIXED_AUTHOR_JOIN_KEY_LINEAGE'
+          except Exception as e:report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:160])
+          report['limits']='Static AST join key qualification only; uniquely assigned literal resolution is diagnostic, not runtime dataflow proof. Author code is never executed. No inferred mapping, no proof of runtime lineage or official patient identity; no patient identifiers exported.'
+          (out/'lineage.json').write_text(json.dumps(report,indent=2))
+          print(json.dumps(report,indent=2))
+          if not report['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-1155-hcc
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
+  muscle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pysam==0.23.3
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import csv,hashlib,io,json,math,os,pathlib,subprocess,urllib.request,urllib.parse,zipfile,pysam,collections
+          out=pathlib.Path('evidence');out.mkdir()
+          r={'task_id':'MUS-RT-EXPR-51','prior_run':46342860861,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{},'results':{}}
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def get(url,cap,range_header=None):
+              headers={'Accept-Encoding':'identity','User-Agent':'master-allele-reference/1.0'}
+              if range_header:headers['Range']=range_header
+              with urllib.request.urlopen(urllib.request.Request(url,headers=headers),timeout=45) as f:
+                  if urllib.parse.urlsplit(f.geturl()).hostname!='ftp.1000genomes.ebi.ac.uk':raise ValueError('redirect host')
+                  if range_header and (f.status!=206 or not f.headers.get('Content-Range','').startswith('bytes 0-0/')):raise ValueError('range not honored')
+                  b=f.read(cap+1)
+              if not b or len(b)>cap:raise ValueError('transfer cap')
+              return b
+          def ld(pairs):
+              n=len(pairs)
+              if not n:return None
+              a=sum(x for x,y in pairs)/n;b=sum(y for x,y in pairs)/n
+              d=sum(x*y for x,y in pairs)/n-a*b
+              den=a*(1-a)*b*(1-b)
+              if den<=0:return {'haplotypes':n,'alt_af':[a,b],'r2':None,'signed_r':None}
+              return {'haplotypes':n,'alt_af':[a,b],'r2':d*d/den,'signed_r':d/math.sqrt(den)}
+          assert abs(ld([(0,0),(1,1)])['r2']-1)<1e-12 and ld([(0,1),(1,0)])['signed_r']==-1
+          try:
+              p=pathlib.Path('prior.zip')
+              subprocess.run(['curl','-fLsS','--max-time','60','--max-filesize','100000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/15342652422/zip','-o',str(p)],check=True)
+              b=p.read_bytes()
+              if sha(b)!='8c7986b78af303cec2bdf7ff96f39884e3bd6cbd1c567bfc7aaf00ff88f550bb':raise ValueError('prior artifact hash')
+              r['sources']['prior']={'sha256':sha(b)}
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  m=[x for x in z.infolist() if pathlib.PurePosixPath(x.filename).name=='result.json' and x.file_size<100000]
+                  if len(m)!=1:raise ValueError('prior member')
+                  d=json.loads(z.read(m[0]))
+              fixed=[(108576561,'T','C'),(108656282,'T','G')]
+              if d['task_id']!='MUS-RT-EXPR-50' or [(v['source_position'],*v['source_alleles']) for v in d['variants']]!=fixed or not all(v['dbsnp_exact_forward_substitution'] for v in d['variants']):raise ValueError('prior allele evidence')
+              base='https://ftp.1000genomes.ebi.ac.uk/vol1/ftp/'
+              url=base+'data_collections/1000G_2504_high_coverage/working/20220422_3202_phased_SNV_INDEL_SV/1kGP_high_coverage_Illumina.chr2.filtered.SNV_INDEL_SV_phased_panel.vcf.gz'
+              panelurl=base+'release/20130502/integrated_call_samples_v3.20130502.ALL.panel'
+              pb=get(panelurl,1000000);idx=get(url+'.tbi',2000000);probe=get(url,1,'bytes=0-0')
+              r['sources'].update(panel={'url':panelurl,'sha256':sha(pb),'bytes':len(pb)},index={'url':url+'.tbi','sha256':sha(idx),'bytes':len(idx)},vcf={'url':url,'range_supported':True,'full_file_checksum_verified':False})
+              pathlib.Path('reference.tbi').write_bytes(idx)
+              rows=list(csv.DictReader(io.StringIO(pb.decode()),delimiter='\t'))
+              samples={x['sample']:x['super_pop'] for x in rows}
+              if len(rows)!=2504 or len(samples)!=2504:raise ValueError('panel cardinality')
+              with pysam.VariantFile(url,index_filename='reference.tbi') as v:
+                  header=str(v.header);r['sources']['vcf']['header_sha256']=sha(header.encode())
+                  if 'chr2' not in v.header.contigs or v.header.contigs['chr2'].length!=242193529:raise ValueError('GRCh38 contig length')
+                  if not set(samples).issubset(v.header.samples):raise ValueError('phase3 samples missing')
+                  records=[]
+                  for pos,ref,alt in fixed:
+                      matches=[rec for rec in v.fetch('chr2',pos-1,pos) if rec.pos==pos and rec.ref==ref and alt in (rec.alts or ()) and list(rec.alts).count(alt)==1 and 'PASS' in rec.filter]
+                      if len(matches)!=1:raise ValueError('unique PASS allele record '+str(pos))
+                      rec=matches[0];ai=rec.alts.index(alt)+1
+                      records.append((rec,ai))
+                  r['sources']['vcf']['selected_records_sha256']=sha(''.join(str(rec) for rec,ai in records).encode())
+                  for pop,expected in [('EUR',503),('EAS',504)]:
+                      ids=[s for s,p in samples.items() if p==pop]
+                      if len(ids)!=expected:raise ValueError('ancestry panel denominator')
+                      pairs=[];excluded=collections.Counter()
+                      for s in ids:
+                          g=[rec.samples[s] for rec,ai in records]
+                          gt=[x.get('GT') for x in g]
+                          if any(t is None or len(t)!=2 or any(y is None for y in t) for t in gt):excluded['missing']+=1;continue
+                          if not all(x.phased for x in g):excluded['unphased']+=1;continue
+                          if any(any(y not in (0,ai) for y in t) for t,(rec,ai) in zip(gt,records)):excluded['other_alt']+=1;continue
+                          pairs.extend([(int(gt[0][k]==records[0][1]),int(gt[1][k]==records[1][1])) for k in (0,1)])
+                      r['results'][pop]={'panel_n':len(ids),'complete_diploid_n':len(pairs)//2,'excluded':dict(excluded),'ld':ld(pairs)}
+              r['technical_status']='TECHNICAL_PASS_ALLELE_SPECIFIC_REFERENCE_LD' if all(x['ld'] and x['ld']['r2'] is not None for x in r['results'].values()) and len(r['results'])==2 else 'HOLD_LD_INCOMPLETE'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:160] if isinstance(e,ValueError) else 'see error type and source stage')
+          r['limits']='NYGC GRCh38 30x phased release restricted to original Phase3 panel; only two indexed positions, no full chromosome download intended, no full file digest, no other ALT or missing genotype recoding, aggregate haplotype LD only; no exercise phenotype colocalization.'
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-1155-muscle
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
