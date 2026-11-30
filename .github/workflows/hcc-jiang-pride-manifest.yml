@@ -1,0 +1,106 @@
+name: HCC Jiang official proteomics manifest qualification
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/hcc-jiang-pride-manifest.yml'
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Verify public source manifests only
+        shell: bash
+        run: |
+          python -u - <<'PY'
+          import hashlib,json,re,urllib.request,urllib.parse,urllib.error,html.parser
+          from collections import Counter
+          from pathlib import Path
+          report={'task':'HCC-JIANG-PROTEIN-MANIFEST-01','status':'HOLD','stage':'fixtures','prior_run':46467635881,'limits':'Public directory inventory only. No RAW files, clinical attributes, sample IDs, inferred joins or patient-level claims.'}
+          sources={'PXD006512':'https://ftp.pride.ebi.ac.uk/pride/data/archive/2019/05/PXD006512/','PXD008373':'https://ftp.pride.ebi.ac.uk/pride/data/archive/2019/03/PXD008373/'}
+          def require(ok,reason):
+              if not ok:raise ValueError(reason)
+          def check(u):
+              p=urllib.parse.urlsplit(u)
+              require(p.scheme=='https' and p.hostname=='ftp.pride.ebi.ac.uk' and p.path.startswith('/pride/data/archive/') and not p.username and not p.password,'host')
+          class Redirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,req,fp,code,msg,headers,newurl):
+                  check(newurl)
+                  return super().redirect_request(req,fp,code,msg,headers,newurl)
+          opener=urllib.request.build_opener(Redirect())
+          class Links(html.parser.HTMLParser):
+              def __init__(self):
+                  super().__init__();self.href=[]
+              def handle_starttag(self,t,attrs):
+                  if t=='a':
+                      self.href.extend(v for k,v in attrs if k=='href' and v)
+          def inventory(text,url):
+              p=Links();p.feed(text);base=urllib.parse.urlsplit(url).path
+              names=set()
+              for h in p.href:
+                  if h in ('../','./') or h.startswith(('#','?')):continue
+                  u=urllib.parse.urlsplit(urllib.parse.urljoin(url,h))
+                  if u.scheme!='https' or u.hostname!='ftp.pride.ebi.ac.uk' or u.query or u.fragment:continue
+                  name=urllib.parse.unquote(u.path.removeprefix(base))
+                  if not u.path.startswith(base) or not name or '/' in name or '\\' in name or name in ('.','..'):continue
+                  names.add(name)
+              counts=Counter(); roles=Counter()
+              for n in names:
+                  k=n.lower()
+                  ext=k.rsplit('.',1)[-1] if '.' in k else ''
+                  counts[ext if ext in {'raw','txt','tsv','csv','xlsx','xls','zip','gz','xml','pdf','mzid','mzml','mgf','dat','fasta'} else 'other']+=1
+                  if k.endswith('.raw'):continue
+                  if re.search(r'(^|[._-])sdrf([._-]|$)',k):roles['sdrf_name']+=1
+                  if re.search(r'(^|[._-])idf([._-]|$)',k):roles['idf_name']+=1
+                  if re.search(r'manifest|sample|specimen|patient|clinical|metadata|mapping|annotation',k):roles['metadata_name_candidate']+=1
+                  if re.search(r'protein|peptide|phospho|quant|intensity|expression',k):roles['quant_name_candidate']+=1
+                  if k.endswith(('.txt','.tsv','.csv','.xlsx','.xls')):roles['table_extension']+=1
+              require(len(names)>0,'empty_inventory')
+              return {'unique_files':len(names),'extension_counts':dict(counts),'lexical_role_counts':dict(roles)}
+          def fetch(url,cap):
+              check(url)
+              with opener.open(urllib.request.Request(url,headers={'User-Agent':'HCC-public-manifest-audit/1.0','Accept-Encoding':'identity'}),timeout=60) as r:
+                  n=r.headers.get('Content-Length');n=int(n) if n and n.isdecimal() else None
+                  require(n is None or 0<n<=cap,'size')
+                  b=r.read(cap+1)
+                  require(0<len(b)<=cap and (n is None or len(b)==n),'size')
+                  return b,{'http':r.status,'bytes':len(b),'declared_bytes':n,'sha256':hashlib.sha256(b).hexdigest()}
+          try:
+              u=sources['PXD006512']
+              assert inventory('<a href="../">x</a><a href="a.raw">x</a><a href="a.raw">y</a><a href="x.sdrf.tsv">z</a>',u)=={'unique_files':2,'extension_counts':{'raw':1,'tsv':1},'lexical_role_counts':{'sdrf_name':1,'table_extension':1}}
+              assert inventory('<a href="https://other.invalid/a.raw">x</a><a href="a%2Fb.raw">z</a><a href="table.csv">x</a>',u)['unique_files']==1
+              try:inventory('<a href="../">x</a>',u)
+              except ValueError as e:assert str(e)=='empty_inventory'
+              else:raise AssertionError('empty accepted')
+              report['synthetic_checks']=3
+              report['stage']='manifest_inventory';report['sources']={}
+              for k,url in sources.items():
+                  obs={'status':'HOLD'};report['sources'][k]=obs
+                  try:
+                      b,meta=fetch(url,8000000);obs.update(meta)
+                      obs.update(inventory(b.decode('utf-8',errors='strict'),url))
+                      obs['status']='PASS_DIRECTORY_ONLY'
+                  except Exception as e:
+                      obs['error_type']=type(e).__name__
+                      if isinstance(e,urllib.error.HTTPError):obs['http_status']=e.code
+                      obs['reason']=str(e) if str(e) in {'host','size','empty_inventory'} else 'unclassified'
+              if all(x['status']=='PASS_DIRECTORY_ONLY' for x in report['sources'].values()):
+                  report['stage']='complete';report['technical_status']='PASS_PUBLIC_INVENTORY_ONLY'
+          except Exception as e:
+              report['error_type']=type(e).__name__
+          finally:
+              Path('hcc-jiang-pride-manifest.json').write_text(json.dumps(report,indent=2,sort_keys=True))
+              print(json.dumps(report,indent=2,sort_keys=True))
+          if report['stage']!='complete':raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hcc-jiang-pride-manifest
+          path: hcc-jiang-pride-manifest.json
+          if-no-files-found: error
+          retention-days: 30
