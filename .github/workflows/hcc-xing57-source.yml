@@ -1,4 +1,4 @@
-name: HCC Xing57 R workspace structural audit
+name: HCC Xing57 dataframe schema and failure diagnostics
 on:
   pull_request:
     paths:
@@ -22,7 +22,7 @@ jobs:
           import hashlib, io, json, re, stat, gzip, bz2, lzma, urllib.request, urllib.parse, zipfile, subprocess, sys, tempfile
           from pathlib import Path, PurePosixPath
           from collections import Counter
-          report={'status':'HOLD','stage':'fixtures','prior_evidence':{'xing_run':46451082127,'xing_artifact':15394022553,'xing_xml_sha256':'785b1fe7c2a2eef8345637833a42c2102e3b744bb2c14d87411e317561fb9aaa','wee1_run':46450673800,'wee1_artifact':15393073824},'limits':'Pinned public author archive data-only Python parser, aggregate top-level object dimensions and types; no R runtime, conversion callbacks, ALTREP expansion, author code execution, raw object names, sample identifiers, matrix values or crosswalk certification.'}
+          report={'status':'HOLD','stage':'fixtures','prior_evidence':{'xing_run':46451082127,'xing_artifact':15394022553,'xing_xml_sha256':'785b1fe7c2a2eef8345637833a42c2102e3b744bb2c14d87411e317561fb9aaa','wee1_run':46450673800,'wee1_artifact':15393073824},'limits':'Pinned public author archive data-only Python parser, aggregate top-level object dimensions and types, data.frame schema and fixed public gene token counts; no R runtime, conversion callbacks, ALTREP expansion, author code execution, raw object names, sample identifiers, matrix values or crosswalk certification.'}
           def check_url(u):
               p=urllib.parse.urlsplit(u)
               if p.scheme!='https' or p.hostname!='zenodo.org' or p.username or p.password:
@@ -120,7 +120,8 @@ jobs:
                           out['code'].append(base)
               return out
           CHILD = r"""
-          import sys, json, hashlib, re, resource, warnings
+          import sys, json, hashlib, re, resource, warnings, traceback
+          from collections import Counter
           resource.setrlimit(resource.RLIMIT_AS,(4*1024**3,4*1024**3))
           resource.setrlimit(resource.RLIMIT_CPU,(90,90))
           warnings.filterwarnings('ignore')
@@ -151,6 +152,31 @@ jobs:
                   a,b=x.value
                   yield symbol(x.tag),deref(a)
                   x=b
+          def string_values(x):
+              x=deref(x)
+              if x is None or x.info.type!=T.STR:
+                  return None
+              out=[]
+              for q in x.value:
+                  v=deref(q)
+                  out.append(v.value if v is not None and v.info.type==T.CHAR and isinstance(v.value,bytes) else None)
+              return out
+          def dataframe_schema(x,attrs):
+              columns=[deref(q) for q in x.value]
+              counts=Counter(q.info.type.name if q is not None else 'none' for q in columns)
+              lengths=[len(q.value) for q in columns if q is not None and q.info.type in (T.STR,T.INT,T.REAL,T.LGL,T.VEC)]
+              rows=lengths[0] if lengths and len(lengths)==len(columns) and len(set(lengths))==1 else None
+              names=string_values(attrs.get(b'names'))
+              rn=string_values(attrs.get(b'row.names'))
+              public={b'SQLE',b'ACACA',b'ENSG00000104549',b'ENSG00000278540',b'Q14534',b'Q13085'}
+              allowed={b'gene',b'geneid',b'genesymbol',b'protein',b'proteinid',b'uniprot',b'patientid',b'sampleid',b'specimenid',b'tissue',b'condition',b'rnaid',b'proteomicsid'}
+              roles=[re.sub(rb'[^a-z0-9]',b'',v.lower()) if v else b'' for v in (names or [])]
+              hits=Counter()
+              for q in columns:
+                  v=string_values(q)
+                  if v is not None:
+                      hits.update(y.decode('ascii') for y in v if y in public)
+              return {'rows_from_equal_column_lengths':rows,'columns':len(columns),'column_type_counts':dict(counts),'rowname_count':len(rn) if rn is not None else None,'rowname_unique_nonmissing':len(set(y for y in rn if y is not None)) if rn is not None else None,'columnname_count':len(names) if names is not None else None,'columnname_unique_nonmissing':len(set(y for y in names if y is not None)) if names is not None else None,'exact_public_gene_rowname_counts':{k.decode('ascii'):rn.count(k) for k in sorted(public)} if rn is not None else None,'exact_public_gene_string_cell_counts':dict(hits),'recognized_header_roles':sorted({v.decode('ascii') for v in roles if v in allowed})}
           def summarize(x):
               if x is None:
                   return {'type':'none'}
@@ -169,9 +195,13 @@ jobs:
                   out['known_classes']=sorted({v.value.decode('ascii') for q in cl.value if (v:=deref(q)) is not None and v.info.type==T.CHAR and v.value in known})
               out['dimnames_present']=b'dimnames' in attrs
               out['names_present']=b'names' in attrs
+              if 'data.frame' in out.get('known_classes',[]) and x.info.type==T.VEC:
+                  out['dataframe_schema']=dataframe_schema(x,attrs)
               return out
+          stage='parser'
           try:
               data=rdata.parser.parse_file(sys.argv[1],expand_altrep=False)
+              stage='top_level_object_summary'
               objects=[]
               for name,x in pairs(data.object):
                   hints=[k for k,p in {'rna':rb'rna|transcript|fpkm|tpm','protein':rb'protein|proteom','phospho':rb'phospho','mapping':rb'crosswalk|sample|patient|clinical|metadata','matrix':rb'matrix|expression|abundance|count'}.items() if re.search(p,name,re.I)]
@@ -182,7 +212,10 @@ jobs:
                       raise ValueError('object_cap')
               print(json.dumps({'status':'PASS','objects':objects,'serialization_version':data.versions.format}))
           except Exception as e:
-              print(json.dumps({'status':'HOLD','error_type':type(e).__name__}))
+              frames=traceback.extract_tb(e.__traceback__)
+              safe_frames=[{'function':f.name if re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*',f.name) else 'other','line':f.lineno,'component':'rdata' if '/rdata/' in f.filename else 'audit'} for f in frames[-6:]]
+              allowed={'reference_depth','unexpected_pairlist','object_cap'}
+              print(json.dumps({'status':'HOLD','error_type':type(e).__name__,'stage':stage,'reason':str(e) if str(e) in allowed else 'unclassified','stack_summary':safe_frames}))
               sys.exit(1)
           """
           def inspect_workspaces(z):
@@ -255,7 +288,15 @@ jobs:
                   assert test.returncode==0
                   test_result=json.loads(test.stdout)
                   assert test_result['objects'][0]['dim']==[2,3] and 'rna' in test_result['objects'][0]['name_hints']
-              report['synthetic_checks']=7
+              import pandas as pd
+              with tempfile.TemporaryDirectory() as td:
+                  p=Path(td)/'fixture_df.rda'
+                  rdata.write_rda(p,{'protein_matrix':pd.DataFrame({'sample_A':[1.,2.],'sample_B':[3.,4.]},index=['SQLE','ACACA'])})
+                  test=subprocess.run([sys.executable,'-c',CHILD,str(p)],capture_output=True,text=True,timeout=30)
+                  assert test.returncode==0
+                  schema=json.loads(test.stdout)['objects'][0]['dataframe_schema']
+                  assert schema['rows_from_equal_column_lengths']==2 and schema['columns']==2 and schema['exact_public_gene_rowname_counts']['SQLE']==1
+              report['synthetic_checks']=8
               report['stage']='metadata'
               with request('https://zenodo.org/api/records/10053446') as r:
                   raw=r.read(4_000_001)
