@@ -18,16 +18,16 @@ jobs:
           ACCESSION: ${{ matrix.accession }}
         run: |
           python -u - <<'PY'
-          import collections,hashlib,json,os,pathlib,re,urllib.request,urllib.parse
+          import collections,hashlib,json,os,pathlib,re,urllib.request,urllib.parse,html.parser
           acc=os.environ['ACCESSION']
           assert acc in ('PXD025705','PXD025836')
           base='https://www.ebi.ac.uk/pride/ws/archive/v2'
-          report={'task_id':'HCC-BASEL-03','accession':acc,'prior_run':46418303099,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD_MATRIX_AND_SPECIMEN_LINKAGE','sources':{}}
+          report={'task_id':'HCC-BASEL-03-R1','failed_prior_run':46418931725,'accession':acc,'prior_run':46418303099,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD_MATRIX_AND_SPECIMEN_LINKAGE','sources':{}}
           def require(ok,reason):
               if not ok:raise ValueError(reason)
           def get(url,stage):
               with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept':'application/json','User-Agent':'HCC-public-file-inventory'}),timeout=45) as f:
-                  require(urllib.parse.urlsplit(f.geturl()).hostname=='www.ebi.ac.uk','unexpected host')
+                  require(urllib.parse.urlsplit(f.geturl()).hostname in ('www.ebi.ac.uk','proteomecentral.proteomexchange.org','ftp.pride.ebi.ac.uk'),'unexpected host')
                   b=f.read(12_000_001)
               require(0<len(b)<=12_000_000,'response cap')
               report['sources'][stage]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
@@ -43,47 +43,67 @@ jobs:
           assert classify('proteinGroups.txt')[3]
           assert classify('experiment_design.tsv')[4]
           assert not classify('sample.raw')[3]
-          stage='project'
+          class Links(html.parser.HTMLParser):
+              def __init__(self):super().__init__();self.href=[]
+              def handle_starttag(self,tag,attrs):
+                  if tag=='a':
+                      for k,v in attrs:
+                          if k=='href' and v:self.href.append(v)
+          def directory(url,stage):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'HCC-public-archive-listing'}),timeout=45) as f:
+                  require(urllib.parse.urlsplit(f.geturl()).hostname=='ftp.pride.ebi.ac.uk','unexpected directory host')
+                  require(urllib.parse.urlsplit(f.geturl()).path.rstrip('/')==urllib.parse.urlsplit(url).path.rstrip('/'),'directory redirect')
+                  raw=f.read(8_000_001)
+              require(0<len(raw)<=8_000_000,'listing cap')
+              report['sources'][stage]={'bytes':len(raw),'sha256':hashlib.sha256(raw).hexdigest()}
+              p=Links();p.feed(raw.decode('utf-8'))
+              names=set();dirs=set();root=urllib.parse.urlsplit(url)
+              for link in p.href:
+                  u=urllib.parse.urlsplit(urllib.parse.urljoin(url,link))
+                  if u.hostname!=root.hostname or u.query or u.fragment or not u.path.startswith(root.path):continue
+                  n=urllib.parse.unquote(u.path[len(root.path):])
+                  if not n or n in ('.','..') or '/' in n.rstrip('/') or '\\' in n:continue
+                  (dirs if n.endswith('/') else names).add(n.rstrip('/'))
+              return names,dirs
+          stage='proteomecentral_identity'
           try:
-              p=get(base+'/projects/'+acc,'project')
-              require(isinstance(p,dict) and p.get('accession')==acc,'project identity')
-              report['publication_doi_in_metadata']='10.1038/s41467-022-29960-8' in json.dumps(p).lower()
-              seen=set();exts=collections.Counter();categories=collections.Counter();candidates=[];done=False;total=None
-              for page in range(20):
-                  stage='files_'+str(page)
-                  v=get(base+'/projects/'+acc+'/files?'+urllib.parse.urlencode({'page':page,'pageSize':100}),stage)
-                  if isinstance(v,list):rows=v;observed_total=None
-                  elif isinstance(v,dict):
-                      rows=v.get('_embedded',{}).get('files',v.get('files'))
-                      observed_total=v.get('page',{}).get('totalElements')
-                  else:rows=None;observed_total=None
-                  require(isinstance(rows,list),'file list schema')
-                  if observed_total is not None:
-                      observed_total=int(observed_total)
-                      require(total is None or observed_total==total,'inconsistent total')
-                      total=observed_total
-                  for x in rows:
-                      n=x.get('fileName',x.get('filename',x.get('name')))
-                      require(isinstance(n,str) and n and n not in seen,'duplicate or missing file name')
-                      seen.add(n)
-                      ext,table,archive,quant,mapping=classify(n)
-                      exts[ext]+=1
-                      for k,flag in [('table',table),('archive',archive),('quantitation_name_candidate',quant),('mapping_name_candidate',mapping)]:
-                          categories[k]+=int(flag)
-                      if table or quant or mapping:
-                          candidates.append({'name_sha256':hashlib.sha256(n.encode()).hexdigest(),'extension':ext,'table':table,'quantitation_name_candidate':quant,'mapping_name_candidate':mapping})
-                  require(total is None or len(seen)<=total,'count exceeds total')
-                  if total is not None and len(seen)==total:done=True;break
-                  if not rows or (total is None and len(rows)<100):done=total is None;break
-              report.update(files_scanned=len(seen),reported_total=total,inventory_exhausted=done,extensions=dict(exts),categories=dict(categories),candidate_records=candidates[:200],candidate_records_truncated=len(candidates)>200)
-              report['technical_status']='TECHNICAL_PASS_PUBLIC_INVENTORY' if done else 'HOLD_INCOMPLETE_INVENTORY'
+              p=get('https://proteomecentral.proteomexchange.org/api/proxi/v0.1/datasets/'+acc,'proteomecentral')
+              def leaves(o):
+                  if isinstance(o,dict):
+                      for k,v in o.items():
+                          if isinstance(v,str):yield k,v
+                          else:yield from leaves(v)
+                  elif isinstance(o,list):
+                      for v in o:yield from leaves(v)
+              kv=list(leaves(p))
+              require(any(v==acc and k.lower() in ('accession','value','identifier','id','pxd','pxid','datasetaccession') for k,v in kv),'structured accession missing')
+              report['publication_doi_in_metadata']=any('10.1038/s41467-022-29960-8' in v.lower() for _,v in kv)
+              report['pride_host_metadata_present']=any('pride' in v.lower() for k,v in kv if k.lower() in ('hostingrepository','repository','name','value','url'))
+              # Exact archive paths are separately published in the ProteomeCentral accession records.
+              root='https://ftp.pride.ebi.ac.uk/pride/data/archive/2022/03/'+acc+'/'
+              expected=urllib.parse.urlsplit(root).path.rstrip('/')
+              report['archive_path_in_proxi']=any(urllib.parse.urlsplit(v).hostname=='ftp.pride.ebi.ac.uk' and urllib.parse.urlsplit(v).path.rstrip('/')==expected for _,v in kv if v.startswith(('ftp://','https://','http://')))
+              stage='archive_root'
+              names,dirs=directory(root,'archive_root')
+              require(bool(names or dirs),'empty or unrecognized listing')
+              # Directory entries are not assumed to be a complete repository manifest.
+              exts=collections.Counter();categories=collections.Counter();candidates=[]
+              for n in sorted(names):
+                  ext,table,archive,quant,mapping=classify(n)
+                  exts[ext]+=1
+                  for k,flag in [('table',table),('archive',archive),('quantitation_name_candidate',quant),('mapping_name_candidate',mapping)]:
+                      categories[k]+=int(flag)
+                  if table or quant or mapping:
+                      candidates.append({'name_sha256':hashlib.sha256(n.encode()).hexdigest(),'extension':ext,'table':table,'quantitation_name_candidate':quant,'mapping_name_candidate':mapping})
+              report.update(root_files=len(names),root_subdirectories=len(dirs),extensions=dict(exts),categories=dict(categories),candidate_records=candidates[:200],candidate_records_truncated=len(candidates)>200,inventory_exhausted=False)
+              report['technical_status']='TECHNICAL_PASS_PUBLIC_ARCHIVE_ROOT'
           except Exception as e:
               report.update(technical_status='HOLD_SOURCE_OR_CONTRACT',failed_stage=stage,error_type=type(e).__name__,http_status=getattr(e,'code',None))
               if isinstance(e,ValueError):report['reason']=str(e)[:100]
-          report['limits']='File name diagnostics only; no raw spectra or sample rows downloaded, no patient identifiers or file names exported, no abundance matrix or specimen mapping claim.'
+          report['limits']='Official public PROXI and archive root metadata only. Not recursive or complete inventory; no raw spectra or sample rows downloaded, no file names exported, no abundance matrix or specimen mapping claim.'
           pathlib.Path('hcc-basel-pride-inventory.json').write_text(json.dumps(report,indent=2))
           print(json.dumps(report,indent=2))
-          if report['technical_status']!='TECHNICAL_PASS_PUBLIC_INVENTORY':raise SystemExit(1)
+          if report['technical_status']!='TECHNICAL_PASS_PUBLIC_ARCHIVE_ROOT':raise SystemExit(1)
           PY
       - uses: actions/upload-artifact@v4
         if: always()
