@@ -14,10 +14,13 @@ jobs:
         shell: bash
         run: |
           python - <<'PY'
-          import urllib.request, urllib.parse, json, hashlib, re, os, pathlib
+          import urllib.request, urllib.parse, urllib.error, json, hashlib, re, os, pathlib, subprocess, tempfile
           root = 'https://api.github.com/repos/bzhanglab/CoPheeMap'
           raw = 'https://raw.githubusercontent.com/bzhanglab/CoPheeMap/'
-          report = {'task_id':'HCC-COPHEEMAP-06','run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD_PATIENT_SPECIMEN_IDENTITY','sources':[]}
+          report = {'task_id':'HCC-COPHEEMAP-06-R1','prior_run':46416311856,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD_PATIENT_SPECIMEN_IDENTITY','sources':[]}
+          stage = 'initial'
+          def git(args, cwd=None):
+              return subprocess.run(['git']+args, cwd=cwd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90, env={**os.environ,'GIT_TERMINAL_PROMPT':'0','GIT_LFS_SKIP_SMUDGE':'1'}).stdout
           def get(url, cap):
               req = urllib.request.Request(url, headers={'User-Agent':'HCC-public-code-provenance-audit','Accept':'application/vnd.github+json'})
               with urllib.request.urlopen(req, timeout=30) as f:
@@ -49,32 +52,73 @@ jobs:
           assert flags('HCC sample_id merge(x) RNA-seq proteomics')['join_operations']==1
           assert flags('HCC no table')['mapping_terms']==0
           try:
-              meta=get(root+'/commits/main',2000000)
-              revision=json.loads(meta)['sha']
-              if not re.fullmatch('[0-9a-f]{40}',revision): raise ValueError('invalid revision')
+              stage = 'git_ls_remote'
+              remote='https://github.com/bzhanglab/CoPheeMap.git'
+              refbytes=git(['ls-remote','--symref',remote,'HEAD'])
+              rows=refbytes.decode().splitlines()
+              matches=[line.split()[0] for line in rows if line.endswith('\tHEAD') and not line.startswith('ref:')]
+              if len(matches)!=1 or not re.fullmatch('[0-9a-f]{40}',matches[0]): raise ValueError('invalid HEAD')
+              revision=matches[0]
               report['author_revision']=revision
-              report['author_commit_response_sha256']=sha(meta)
-              tree=get(root+'/git/trees/'+revision+'?recursive=1',8000000)
-              tr=json.loads(tree)
-              if tr.get('truncated') is not False: raise ValueError('tree truncated')
-              report['tree_sha256']=sha(tree)
+              report['git_head_response_sha256']=sha(refbytes)
+              stage = 'api_tree'
+              try:
+                  tree=get(root+'/git/trees/'+revision+'?recursive=1',8000000)
+                  tr=json.loads(tree)
+                  if tr.get('truncated') is not False: raise ValueError('tree truncated')
+                  report['tree_sha256']=sha(tree)
+                  report['tree_method']='public_api'
+              except (urllib.error.HTTPError, urllib.error.URLError, ValueError, TimeoutError) as e:
+                  report['api_tree_error']={'type':type(e).__name__,'http_status':getattr(e,'code',None)}
+                  stage='git_filtered_tree'
+                  with tempfile.TemporaryDirectory() as d:
+                      git(['init','--bare','-q'],d)
+                      git(['remote','add','origin',remote],d)
+                      git(['config','remote.origin.promisor','true'],d)
+                      git(['config','remote.origin.partialclonefilter','blob:none'],d)
+                      git(['-c','protocol.version=2','fetch','--depth=1','--filter=blob:none','--no-tags','origin',revision],d)
+                      if git(['rev-parse','FETCH_HEAD'],d).decode().strip()!=revision: raise ValueError('revision mismatch')
+                      tree=git(['ls-tree','-r','-z',revision],d)
+                      if len(tree)>8000000: raise ValueError('tree byte cap')
+                      entries=[]
+                      for line in tree.split(b'\0'):
+                          if not line: continue
+                          meta,p=line.split(b'\t',1)
+                          mode,kind,oid=meta.decode().split()
+                          if kind=='blob' and mode in ('100644','100755'):
+                              entries.append({'type':'blob','path':p.decode('utf-8'),'sha':oid})
+                      tr={'tree':entries}
+                      report['tree_sha256']=sha(tree)
+                      report['tree_method']='git_filtered_no_checkout'
+              stage='select_files'
               files=[x for x in tr['tree'] if x.get('type')=='blob' and code(x['path'])]
-              eligible=[x for x in files if 0<x.get('size',0)<=1500000]
+              eligible=[x for x in files if 'size' not in x or 0<x['size']<=1500000]
               selected=sorted(eligible,key=lambda x:priority(x['path']))[:24]
               report.update(code_files=len(files),eligible_files=len(eligible),selected_files=len(selected),excluded_size=len(files)-len(eligible),unscanned_eligible=len(eligible)-len(selected))
+              report['oversize_or_empty_skipped']=0
+              stage='raw_file_read'
               for x in selected:
                   p=x['path']
-                  b=get(raw+revision+'/'+urllib.parse.quote(p,safe='/'),1500000)
-                  if len(b)!=x['size']: raise ValueError('size mismatch')
+                  try:
+                      b=get(raw+revision+'/'+urllib.parse.quote(p,safe='/'),1500000)
+                  except ValueError as e:
+                      if str(e)!='byte cap': raise
+                      report['oversize_or_empty_skipped']+=1
+                      continue
+                  if not b:
+                      report['oversize_or_empty_skipped']+=1
+                      continue
+                  if 'size' in x and len(b)!=x['size']: raise ValueError('size mismatch')
                   gitsha=hashlib.sha1(b'blob '+str(len(b)).encode()+b'\0'+b).hexdigest()
                   if gitsha!=x['sha']: raise ValueError('git blob hash mismatch')
                   f=flags(source_text(b,p))
                   report['sources'].append({'path_sha256':sha(p.encode()),'file_sha256':sha(b),'bytes':len(b),'suffix':pathlib.PurePosixPath(p).suffix.lower(),'flags':f})
               report['hcc_context_files']=sum(x['flags']['hcc_context']>0 for x in report['sources'])
               report['candidate_mapping_code_files']=sum(all(x['flags'][k]>0 for k in ('hcc_context','mapping_terms','sample_id_terms','join_operations')) for x in report['sources'])
+              if not report['sources']: raise ValueError('no inspected code')
               report['technical_status']='TECHNICAL_PASS_BOUNDED_STATIC_CODE_AUDIT'
           except Exception as e:
-              report.update(technical_status='HOLD_SOURCE_OR_CODE_CONTRACT',error_type=type(e).__name__)
+              report.update(technical_status='HOLD_SOURCE_OR_CODE_CONTRACT',error_type=type(e).__name__,http_status=getattr(e,'code',None),failed_stage=stage,process_returncode=getattr(e,'returncode',None))
           report['limits']='Public author code static lexical diagnostics only; no execution, no raw sample IDs, no crosswalk certification, no inferred joins. Candidate absence in bounded subset is not repository-wide absence.'
           pathlib.Path('hcc-author-code-audit.json').write_text(json.dumps(report,indent=2))
           print(json.dumps(report,indent=2))
