@@ -1,0 +1,92 @@
+name: HCC Yang39 iProX public file metadata audit
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/hcc-yang39-iprox.yml'
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Audit official iProX PROXI metadata only
+        run: |
+          python -u - <<'PY'
+          import json,hashlib,re,urllib.request,urllib.parse,urllib.error
+          from collections import Counter
+          from pathlib import Path,PurePosixPath
+          report={'task':'HCC-YANG39-IPROX-01','prior_run':46471448517,'status':'HOLD','stage':'fixtures','limits':'Public PROXI metadata only, not exhaustive manifest or verified matrix. No sample labels, raw files, clinical values, patient joins or effect estimates.'}
+          url='https://www.iprox.cn/proxi/datasets/PXD050969'
+          def require(ok,reason):
+              if not ok:raise ValueError(reason)
+          def check(u):
+              p=urllib.parse.urlsplit(u)
+              require(p.scheme=='https' and p.hostname=='www.iprox.cn' and p.path=='/proxi/datasets/PXD050969' and not p.username and not p.password and not p.query and not p.fragment,'host')
+          class Redirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,req,fp,code,msg,headers,newurl):
+                  check(newurl)
+                  return super().redirect_request(req,fp,code,msg,headers,newurl)
+          def leaves(obj):
+              if isinstance(obj,dict):
+                  for k,v in obj.items():
+                      if isinstance(v,str):yield k,v
+                      else:yield from leaves(v)
+              elif isinstance(obj,list):
+                  for v in obj:yield from leaves(v)
+          exts={'.raw','.mzml','.wiff','.d','.xlsx','.xls','.tsv','.csv','.txt','.zip','.gz','.mgf','.pdf','.xml','.pep','.msf'}
+          def audit(q):
+              require(isinstance(q,dict),'schema')
+              kv=list(leaves(q))
+              require(any(v=='PXD050969' and k.lower() in {'accession','value','identifier','id','pxd','pxid','datasetaccession'} for k,v in kv),'identity')
+              names=set();links=set()
+              for k,v in kv:
+                  if k.lower() not in {'name','filename','file_name','filepath','fileurl','url','value','location','downloadlink','downloadurl','download_url'}:continue
+                  p=urllib.parse.urlsplit(v)
+                  name=PurePosixPath(urllib.parse.unquote(p.path)).name
+                  ext=PurePosixPath(name).suffix.lower()
+                  if ext not in exts:continue
+                  names.add(name)
+                  if p.scheme in {'https','http','ftp'} and p.hostname:links.add(name)
+              tables={n for n in names if PurePosixPath(n).suffix.lower() in {'.xlsx','.xls','.tsv','.csv','.txt'}}
+              quant={n for n in tables if re.search(r'quant|protein|proteom|report|matrix|abundance|intensity|ibaq|lfq',n,re.I)}
+              mapping={n for n in tables if re.search(r'patient|sample|specimen|clinical|mapping|sdrf|metadata',n,re.I)}
+              archives={n for n in names if PurePosixPath(n).suffix.lower() in {'.zip','.gz'}}
+              return {'doi_present':any('10.1002/ctm2.1727' in v.lower() for _,v in kv),'unique_file_like_names':len(names),'names_with_uri':len(links),'extension_counts':dict(Counter(PurePosixPath(n).suffix.lower() for n in names)),'direct_table_candidates':len(tables),'quant_name_candidates':len(quant),'mapping_name_candidates':len(mapping),'archive_candidates':len(archives)}
+          try:
+              t=audit({'accession':'PXD050969','files':[{'name':'protein.tsv'},{'url':'https://example.org/protein.tsv'},{'name':'raw.zip'}]})
+              assert t['unique_file_like_names']==2 and t['quant_name_candidates']==1 and t['names_with_uri']==1
+              assert audit({'accession':'PXD050969','files':[{'name':'sample.csv'}]})['mapping_name_candidates']==1
+              try:audit({'accession':'PXD000000'})
+              except ValueError as e:assert str(e)=='identity'
+              else:raise AssertionError('wrong project accepted')
+              report['synthetic_checks']=3
+              report['stage']='iprox_metadata'
+              check(url)
+              with urllib.request.build_opener(Redirect()).open(urllib.request.Request(url,headers={'User-Agent':'HCC-public-metadata-audit/1.0','Accept':'application/json','Accept-Encoding':'identity'}),timeout=90) as f:
+                  n=f.headers.get('Content-Length');n=int(n) if n and n.isdecimal() else None
+                  require(n is None or 0<n<=12000000,'size')
+                  b=f.read(12000001)
+                  report['source']={'http':f.status,'bytes':len(b),'declared_bytes':n,'sha256':hashlib.sha256(b).hexdigest()}
+                  require(0<len(b)<=12000000 and (n is None or n==len(b)),'size')
+              report['inventory']=audit(json.loads(b))
+              report['stage']='complete';report['technical_status']='PASS_IPROX_METADATA_ONLY'
+          except Exception as e:
+              report['error_type']=type(e).__name__
+              if isinstance(e,urllib.error.HTTPError):report['http_status']=e.code
+              report['reason']=str(e) if str(e) in {'host','size','schema','identity'} else 'unclassified'
+          finally:
+              Path('hcc-yang39-iprox.json').write_text(json.dumps(report,indent=2,sort_keys=True))
+              print(json.dumps(report,indent=2,sort_keys=True))
+          if report['stage']!='complete':raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hcc-yang39-iprox
+          path: hcc-yang39-iprox.json
+          if-no-files-found: error
+          retention-days: 30
