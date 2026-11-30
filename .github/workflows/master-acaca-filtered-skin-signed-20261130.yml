@@ -18,7 +18,7 @@ jobs:
           import os,io,zipfile,hashlib,json,urllib.request,re,collections
           from pathlib import Path
           import openpyxl
-          r={'task_id':'HCC-NOVELTY-16','prior_run':46375666529,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD'}
+          r={'task_id':'HCC-NOVELTY-16-R1','prior_run':46376267086,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD'}
           p=Path('evidence');p.mkdir()
           try:
               url='https://pmc-oa-opendata.s3.amazonaws.com/PMC13705115.1/ijms-27-08977-s001.zip'
@@ -31,7 +31,7 @@ jobs:
               r['workbook_sha256']=hashlib.sha256(b).hexdigest()
               if r['workbook_sha256']!='9b36d450e24cf758b723ae20ce5082e504999442ac21df925702e831588aaf43':raise ValueError('workbook digest')
               w=openpyxl.load_workbook(io.BytesIO(b),read_only=True,data_only=True)
-              r['sheets']=[]
+              r['sheets']=[]; pair_tables={}
               pep='SSMSGLHLVK'
               for s in w:
                   if not re.fullmatch(r'Table S[1-6]',s.title):continue
@@ -41,11 +41,18 @@ jobs:
                   for i,row in enumerate(first):
                       if any(isinstance(v,str) and re.search(r'sequence|peptide|accession|locali[sz]ation|probability',v,re.I) for v in row):candidates.append((i+1,row))
                   entry={'sheet':s.title,'candidate_header_rows':[x[0] for x in candidates]};r['sheets'].append(entry)
-                  if len(candidates)!=1:continue
-                  index,header=candidates[0]
-                  if index==1:rows=__import__('itertools').chain([first[1]],rows)
+                  if not any(x[0]==2 for x in candidates):continue
+                  index,header=2,first[1]
+                  if s.title in ('Table S2','Table S4'):
+                      pairs=collections.defaultdict(dict)
+                      for v in header:
+                          if isinstance(v,str) and (m:=re.fullmatch(r'Pair(\d+)_(CTRL|HCC)_(.+)_log2',v)):
+                              if m[2] in pairs[int(m[1])]:raise ValueError('duplicate pair arm')
+                              pairs[int(m[1])][m[2]]=m[3]
+                      pair_tables[s.title]=dict(pairs)
+                      entry['explicit_pair_counts']={'pair_ids':len(pairs),'complete_pairs':sum(set(x)=={'CTRL','HCC'} for x in pairs.values())}
                   fields={i:str(v) for i,v in enumerate(header) if isinstance(v,str) and re.search(r'locali[sz]ation|probability|phosphoRS|ptmRS|Ascore|modification|position|sequence|accession|adjusted|q.value|FDR|fold change|log2',v,re.I)}
-                  entry['candidate_fields']=list(fields.values())
+                  entry['candidate_fields']=[v for v in fields.values() if not re.match(r'Pair\d+_',v)]
                   entry['site_probability_fields']=[v for v in fields.values() if re.search(r'locali[sz]ation.*probab|phosphoRS|ptmRS|Ascore|site.*probab',v,re.I)]
                   entry['exact_peptide_rows']=0;entry['exact_peptide_accession_rows']=0;entry['site_probability_values']=[]
                   for row in rows:
@@ -58,6 +65,7 @@ jobs:
                               entry['site_probability_values'].append({'field':k,'value':str(row[i])[:100]})
               s3=[s for s in r['sheets'] if s['sheet']=='Table S3']
               if len(s3)!=1 or s3[0].get('exact_peptide_accession_rows')!=1:raise ValueError('S3 exact target contract')
+              r['explicit_pair_comparison']={'S2_pairs':len(pair_tables.get('Table S2',{})),'S4_pairs':len(pair_tables.get('Table S4',{})),'exact_complete_cross_table_pair_agreement':bool(pair_tables.get('Table S2')) and pair_tables.get('Table S2')==pair_tables.get('Table S4') and all(set(x)=={'CTRL','HCC'} for x in pair_tables['Table S2'].values())}
               r['technical_status']='TECHNICAL_PASS_FIXED_PEPTIDE_TABLE_TRACE'
               r['gate']='HOLD_ROW_LEVEL_LOCALIZATION_AND_TISSUE_PAIRING'
               r['limits']='Exact unmodified sequence and accession only; absence from another sheet does not establish filtering reason; no row probability inferred from paper threshold or PSM q-value.'
@@ -72,6 +80,7 @@ jobs:
           path: evidence/
           retention-days: 30
   skin:
+    if: ${{ false }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
