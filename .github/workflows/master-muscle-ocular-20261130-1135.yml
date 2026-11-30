@@ -1,0 +1,261 @@
+name: MASTER muscle reference LD and ocular retrieval correction 1135
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/master-muscle-ocular-20261130-1135.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  muscle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,urllib.error,xml.etree.ElementTree as ET,subprocess,zipfile,math,collections as C,time
+          out=pathlib.Path('evidence');out.mkdir()
+          def get(url,label,cap=8000000,headers=None):
+              h={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}
+              h.update(headers or {})
+              try:
+              with artifact(15340644146,'ba37b7fd28dc6cd2997ca8df3297cbf2e37ff71bd8b74bf97a6ff15b829d7010','lead_links') as z:d=json.loads(member(z,'result.json'))
+              if d['task_id']!='MUS-RT-EXPR-47' or len(d['lead_links'])!=2 or any(x['exact_matches']!=1 for x in d['lead_links']):raise ValueError('lead linkage')
+              fixed=['chr2_108576561_T_C','chr2_108656282_T_G']
+              if {x['variant'] for x in d['lead_links']}!=set(fixed):raise ValueError('frozen lead set')
+              root='https://rest.ensembl.org'
+              def ens(path,params,label):
+                  return json.loads(get(root+path+'?'+urllib.parse.urlencode({'content-type':'application/json',**params}),label,4000000,{'Accept':'application/json'}))
+              r['variants']=[]
+              for name in fixed:
+                  chrom,pos,ref,alt=name.split('_');chrom=chrom[3:];pos=int(pos)
+                  v=ens('/overlap/region/human/'+chrom+':'+str(pos)+'-'+str(pos),{'feature':'variation'},'overlap_'+str(pos))
+                  candidates=sorted({x['id'] for x in v if re.fullmatch(r'rs[0-9]+',x.get('id','')) and x.get('start')==pos and x.get('end')==pos})
+                  if len(candidates)>20:raise ValueError('candidate cap')
+                  hits=[]
+                  for rs in candidates:
+                      x=ens('/variation/human/'+rs,{},'variation_'+rs)
+                      for m in x.get('mappings',[]):
+                          if m.get('assembly_name')=='GRCh38' and str(m.get('seq_region_name'))==chrom and m.get('start')==pos and m.get('end')==pos and m.get('strand')==1 and sorted(m.get('allele_string','').split('/'))==sorted([ref,alt]):hits.append(rs)
+                  hits=sorted(set(hits))
+                  r['variants'].append({'source_variant':name,'assembly':'GRCh38','exact_forward_allele_rsids':hits,'status':'EXACT' if len(hits)==1 else 'HOLD_VARIANT'})
+              r['ld']=[]
+              if all(x['status']=='EXACT' for x in r['variants']):
+                  rs1,rs2=[x['exact_forward_allele_rsids'][0] for x in r['variants']]
+                  if rs1==rs2:raise ValueError('nonunique variant')
+                  for ancestry in ('EUR','EAS'):
+                      pop='1000GENOMES:phase_3:'+ancestry
+                      try:
+                          rows=ens('/ld/human/pairwise/'+rs1+'/'+rs2,{'population_name':pop},'ld_'+ancestry)
+                          exact=[x for x in rows if x.get('population_name')==pop and {x.get('variation1'),x.get('variation2')}=={rs1,rs2}]
+                          if len(exact)!=1:r['ld'].append({'ancestry':ancestry,'status':'HOLD_NO_UNIQUE_LD','rows':len(rows)});continue
+                          v=float(exact[0]['r2']);dp=float(exact[0]['d_prime'])
+                          if not(math.isfinite(v) and 0<=v<=1 and math.isfinite(dp) and -1<=dp<=1):raise ValueError('LD range')
+                          r['ld'].append({'ancestry':ancestry,'status':'EXACT_REFERENCE_LD','r2':v,'d_prime':dp})
+                      except Exception as exc:r['ld'].append({'ancestry':ancestry,'status':'HOLD_SOURCE','error_type':type(exc).__name__,'http_status':getattr(exc,'code',None)})
+              r['technical_status']='TECHNICAL_PASS_FIXED_LIMS1_LEAD_REFERENCE_LD' if len(r['ld'])==2 and all(x['status']=='EXACT_REFERENCE_LD' for x in r['ld']) else 'HOLD_REFERENCE_LD_INCOMPLETE'
+              r['limits']='Fixed two distinct splice-trait leads, exact GRCh38 forward allele sets, public EUR/EAS reference LD only. No signed LD, no training phenotype colocalization, no causal or independent signal claim. Missing LD is not zero.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:180] if not isinstance(e,subprocess.CalledProcessError) else 'artifact command failed; see curl status')
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-1135-muscle
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
+
+  ocular:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 8a4beaca82c043586691bb45a11973f9be16fc21
+          path: original
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 6941039ae9d9de79793048d433536f7c7437d744
+          path: frozen
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 32bdfc54c2b6418cee6acd65e6d39fac878864ca
+          path: prior
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Retrieve pinned panel and expression inputs with source-specific failure evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import os,pathlib,json,subprocess,hashlib
+          out=pathlib.Path('evidence');out.mkdir(exist_ok=True)
+          root=pathlib.Path(os.environ['RUNNER_TEMP'])
+          sources=[
+              ('panel','https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/14912728421/zip',root/'panel.zip',4000000,None),
+              ('matrix','https://ftp.ncbi.nlm.nih.gov/geo/series/GSE37nnn/GSE37474/matrix/GSE37474_series_matrix.txt.gz',root/'matrix.gz',20000000,'d348cb1add4a01ec1b17d82da75f4b2081de4d7c3ad2433a42261fdd9543c849'),
+              ('annotation','https://ftp.ncbi.nlm.nih.gov/geo/platforms/GPLnnn/GPL570/annot/GPL570.annot.gz',root/'annot.gz',20000000,'d7cd44352127b1e34f3a720ebea86093ef255a38f1612a85a2962b71bde8f394')]
+          r={'task_id':'OCU-DESIGN-46','prior_run':46341682169,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{},'technical_status':'HOLD_INPUT'}
+          ok=True
+          for label,url,dest,cap,pin in sources:
+              args=['curl','-fLsS','--connect-timeout','15','--max-time','80','--max-filesize',str(cap),'-w','%{http_code}','-o',str(dest)]
+              if label=='panel':args+=['-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'-H','Accept: application/vnd.github+json']
+              args+=[url]
+              p=subprocess.run(args,capture_output=True,text=True)
+              r['sources'][label]={'http_status':p.stdout[-3:],'exit_code':p.returncode}
+              if p.returncode!=0:
+                  r['failed_source']=label;ok=False;break
+              raw=dest.read_bytes();h=hashlib.sha256(raw).hexdigest()
+              r['sources'][label].update(bytes=len(raw),sha256=h)
+              if not raw or len(raw)>cap or (pin and h!=pin):
+                  r['failed_source']=label;r['reason']='input hash or size contract';ok=False;break
+          if ok:r['technical_status']='TECHNICAL_PASS_INPUT_RETRIEVAL'
+          r['limits']='Same authorized sources and original frozen panel parser. No alternate credentials, no retry on access denial, no bypass. Panel internal pin still checked in analysis.'
+          (out/'retrieval.json').write_text(json.dumps(r,indent=2));print(json.dumps(r,indent=2))
+          if not ok:raise SystemExit(1)
+          PY
+      - name: Calculate matched-donor ECM versus complement contrast
+        run: |
+          export PYTHONPATH="$PWD/original/scripts:$PWD/frozen/scripts:$PWD/prior/scripts"
+          cat > "$RUNNER_TEMP/paired_contrast.py" <<'PY'
+          #!/usr/bin/env python3
+          """GSE37474 fixed-panel paired rank score. No outcome-based exclusions."""
+          import argparse, collections, csv, json, math, re, statistics
+          from pathlib import Path
+          from ocular_exvivo_source_gate import anno, metadata, require, sha
+          from ocular_frozen_241_external import read_panel,PIN
+          from publication_ocular_ckd_sources import read_table,percentile
+          MATRIX="d348cb1add4a01ec1b17d82da75f4b2081de4d7c3ad2433a42261fdd9543c849"
+          ANNOT="d7cd44352127b1e34f3a720ebea86093ef255a38f1612a85a2962b71bde8f394"
+          
+          def title_pair(title):
+              # Exact original title grammar independently read from the pinned GEO matrix
+              # in Actions run 45535645739; no outcome data accessed in that readback.
+              m=re.fullmatch(r"(Control|Dex treatment), donor ([1-5])",title.strip())
+              require(m is not None,"Unrecognized donor/arm title")
+              arm,n=m.groups()
+              return int(n),"control" if arm=="Control" else "dex"
+          
+          def pair_design(meta,ids):
+              require(metadata(meta,"!Series_geo_accession")==[["GSE37474"]],"Wrong series")
+              require(metadata(meta,"!Sample_geo_accession")==[ids] and metadata(meta,"!Sample_platform_id")==[["GPL570"]*10],"Wrong sample/platform order")
+              titles=metadata(meta,"!Sample_title")
+              require(len(titles)==1 and len(titles[0])==10,"Missing titles")
+              chars={}
+              for row in metadata(meta,"!Sample_characteristics_ch1"):
+                  require(len(row)==10,"Characteristics width")
+                  parts=[v.split(":",1) for v in row]
+                  require(all(len(x)==2 for x in parts),"Missing key/value characteristics")
+                  keys={x[0].strip().lower() for x in parts}
+                  require(len(keys)==1,"Mixed characteristic fields")
+                  k=next(iter(keys));require(k not in chars,"Duplicate characteristic")
+                  chars[k]=[x[1].strip().lower() for x in parts]
+              require({"treatment","age","sex"}<=set(chars),"Missing characteristics")
+              pairs=collections.defaultdict(dict)
+              for i,title in enumerate(titles[0]):
+                  d,a=title_pair(title)
+                  require(a not in pairs[d],"Repeated donor arm")
+                  tr=chars["treatment"][i]
+                  expected="none" if a=="control" else "100 nm dexamethasone"
+                  require(tr==expected,"Treatment field does not corroborate title")
+                  pairs[d][a]=i
+              require(set(pairs)==set(range(1,6)) and all(set(v)=={"control","dex"} for v in pairs.values()),"Expected five exact title-defined donor pairs")
+              require(all(ids[v["control"]]==f"GSM{920734+2*(k-1)}" and ids[v["dex"]]==f"GSM{920735+2*(k-1)}" for k,v in pairs.items()),"Source GSM and donor/arm mapping drift")
+              for v in pairs.values():
+                  for k in ("age","sex"):
+                      require(chars[k][v["control"]]==chars[k][v["dex"]] and chars[k][v["control"]] not in {"","na","n/a","unknown"},"Donor demographics inconsistent or missing")
+              return [pairs[k] for k in sorted(pairs)]
+          
+          def sign_p(values):
+              pos=sum(v>0 for v in values);neg=sum(v<0 for v in values);n=pos+neg
+              return min(1.,2*sum(math.comb(n,k) for k in range(min(pos,neg)+1))/2**n) if n else 1.
+          def holm(p):
+              out={};running=0.
+              for i,(k,v) in enumerate(sorted(p.items(),key=lambda x:x[1])):
+                  running=max(running,min(1.,(len(p)-i)*v));out[k]=running
+              return out
+          def score(root):
+              require(sha(root/"matrix.gz")==MATRIX and sha(root/"annot.gz")==ANNOT,"Previously verified inputs changed")
+              panel=read_panel(root/"panel.zip")
+              eligible,mapping,n=anno(root/"annot.gz",panel)
+              meta,table=read_table(root/"matrix.gz","!series_matrix_table_begin","!series_matrix_table_end")
+              h=next(table);ids=h[1:]
+              require(h[0]=="ID_REF" and len(ids)==10 and set(ids)=={f"GSM{i}" for i in range(920734,920744)},"Exact GEO sample set")
+              pairs=pair_design(meta,ids)
+              values=[];seen=set();gene_probes=collections.defaultdict(list)
+              for row in table:
+                  require(len(row)==len(h) and row[0] not in seen,"Duplicate/malformed row")
+                  probe=row[0];seen.add(probe)
+                  if probe not in eligible:continue
+                  vals=[float(v) for v in row[1:]]
+                  require(all(math.isfinite(v) for v in vals),"Unexpected nonfinite source value")
+                  if probe in mapping:gene_probes[mapping[probe]].append(len(values))
+                  values.append(vals)
+              require(n==len(seen)==54675 and len(values)==len(eligible)==27920,"Blinded QC counts changed")
+              ranks=[]
+              for col in zip(*values):
+                  v=percentile(col)
+                  ranks.append({g:statistics.median(v[j] for j in ix) for g,ix in gene_probes.items()})
+              out={"status":"PAIRED_TISSUE_DESCRIPTIVE","study":"GSE37474","pairing_verified_by_public_titles_treatment_age_sex":True,"pairs":5,"panel_sha256":PIN,"matrix_sha256":MATRIX,"annotation_sha256":ANNOT,"rank_universe":len(values),"panels":{},"limitations":["Mixed TM/corneoscleral tissue, not purified TM or IOP prediction. Prior literature has reanalyzed this dataset; independence from original panel selection and donor cohorts not fully certified.","Five donor pairs are the analysis units. Rank shift estimates are not log2FC; gene counts are descriptive, not independent tests. No pooled donor or gene inference.","Fixed 75% overall, 70% directional coverage gates; no retuning. Two-sided exact sign tests with Holm over two panels; no pooling with other studies to force significance."]}
+              paired_scores={}
+              for name,genes,expected in [("all241",list(panel),199),("ECM16",[g for g,v in panel.items() if v["ecm_member"]],14),("nonECM225",[g for g,v in panel.items() if not v["ecm_member"]],185)]:
+                  mapped=[g for g in genes if g in gene_probes]
+                  require(len(mapped)==expected and len(mapped)>=math.ceil(.75*len(genes)),"Coverage changed")
+                  for s in (-1,1):
+                      require(sum((panel[g]["acute_log2fc"]>0)==(s==1) for g in mapped)>=math.ceil(.7*sum((panel[g]["acute_log2fc"]>0)==(s==1) for g in genes)),"Sign coverage")
+                  effects=[];vectors=[]
+                  for v in pairs:
+                      d=[(ranks[v["dex"]][g]-ranks[v["control"]][g])*(1 if panel[g]["acute_log2fc"]>0 else -1) for g in mapped]
+                      effects.append(statistics.mean(d));vectors.append(d)
+                  paired_scores[name]=effects
+                  loo=[statistics.mean(effects[:i]+effects[i+1:]) for i in range(5)]
+                  out["panels"][name]={"frozen":len(genes),"mapped":len(mapped),"positive_pairs":sum(v>0 for v in effects),"negative_pairs":sum(v<0 for v in effects),"ties":sum(v==0 for v in effects),"median_signed_percentile_shift":statistics.median(effects),"mean_signed_percentile_shift":statistics.mean(effects),"pair_score_distribution_sorted":sorted(effects),"leave_one_pair_out_mean_range":[min(loo),max(loo)],"positive_equal_pair_mean_genes":sum(statistics.mean(v)>0 for v in zip(*vectors)),"all_five_positive_genes":sum(all(x>0 for x in v) for v in zip(*vectors)),"two_sided_exact_sign_p":sign_p(effects)}
+              # All panels use the identical verified donor ordering; no joining independently sorted outputs.
+              require(len(paired_scores)==3,"Missing panels")
+              for a,b,c in zip(paired_scores["all241"],paired_scores["ECM16"],paired_scores["nonECM225"]):
+                  require(math.isclose(a,(14*b+185*c)/199,rel_tol=0,abs_tol=1e-12),"Nested panel weighted mean mismatch")
+              dif=[a-b for a,b in zip(paired_scores["ECM16"],paired_scores["nonECM225"])]
+              loo=[statistics.mean(dif[:i]+dif[i+1:]) for i in range(5)]
+              out["task_id"]="OCU-DESIGN-46"
+              out["technical_status"]="TECHNICAL_PASS_FIXED_EXVIVO_PAIRED_ECM_COMPLEMENT"
+              out["scientific_status"]="HOLD"
+              out["contrast"]={"n_pairs":5,"mapped_ecm":14,"mapped_complement":185,"mean_difference":statistics.mean(dif),"median_difference":statistics.median(dif),"positive":sum(x>0 for x in dif),"negative":sum(x<0 for x in dif),"ties":sum(x==0 for x in dif),"two_sided_exact_sign_p_descriptive":sign_p(dif),"leave_one_pair_out_mean_range":[min(loo),max(loo)]}
+              # Retain only aggregate panel means, not individual sorted donor scores or repeated prior significance tests.
+              out["panels"]={k:{z:v[z] for z in ("frozen","mapped","mean_signed_percentile_shift","median_signed_percentile_shift")} for k,v in out["panels"].items()}
+              out["limitations"].append("Post-readout same-cohort contrast of nested fixed gene sets, five paired donors only; no independent cohort, enrichment or new confirmatory P claim.")
+              return out
+          def main():
+              p=argparse.ArgumentParser();p.add_argument("--root",type=Path);p.add_argument("--out",type=Path);p.add_argument("--selftest",action="store_true");a=p.parse_args()
+              if a.selftest:
+                  assert title_pair("Control, donor 1")== (1,"control")
+                  assert title_pair("Dex treatment, donor 2")== (2,"dex")
+                  assert sign_p([1]*5)==.0625
+                  assert holm({"a":.0625,"b":.0625})=={"a":.125,"b":.125}
+                  assert percentile([4,4,1,9])==[.5,.5,.125,.875]
+                  print("Focused pairing/score/statistic checks passed; no biological result.");return
+              try:x=score(a.root)
+              except (OSError,ValueError,KeyError,TypeError,StopIteration,EOFError) as e:x={"status":"HOLD_SOURCE_OR_PAIRING","reason":str(e)[:160]}
+              a.out.parent.mkdir(parents=True,exist_ok=True);a.out.write_text(json.dumps(x,indent=2,allow_nan=False)+"\n");print(json.dumps(x,indent=2,allow_nan=False))
+              if x.get("technical_status")!="TECHNICAL_PASS_FIXED_EXVIVO_PAIRED_ECM_COMPLEMENT":raise SystemExit(1)
+          if __name__=="__main__":main()
+          PY
+          python "$RUNNER_TEMP/paired_contrast.py" --selftest &&
+          python "$RUNNER_TEMP/paired_contrast.py" --root "$RUNNER_TEMP" --out evidence/result.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-1135-ocular
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
