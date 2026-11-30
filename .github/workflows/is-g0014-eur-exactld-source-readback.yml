@@ -1,0 +1,110 @@
+name: IS G0014 EUR exact LD source readback
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-g0014-eur-exactld-source-readback.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-g0014-eur-exactld-source-readback-20261130'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 81c9a0760c185f8c6f357a70e7c199f172df1015
+          path: indexed_helpers
+          persist-credentials: false
+      - name: Install pinned parser dependency
+        run: python -m pip install PyYAML==6.0.2
+      - name: Requery exact EUR LAS rows for all two discordant pairs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import csv,hashlib,io,json,math,subprocess,sys,time,zipfile
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          sys.path.insert(0,str(Path('indexed_helpers/scripts/is').resolve()))
+          import fixed_subtype_indexed as b
+          pins={'pairs':(15347164702,'ea9eb753d40442959619bc963504399adb11717adeddf84160517b27a694260e'),'region':(14998202102,'6553d594e883a5edc57a8533ff8e6b37432b3df8d6227e7838d22afd90874226'),'source':(14987743346,'41fc1002cf10b3ac7ab94c7af945822b73dbdd4072b04e549a28eba156f09690')}
+          def sha(x):return hashlib.sha256(x).hexdigest()
+          def load(k):
+              aid,d=pins[k]
+              raw=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/'+str(aid)+'/zip'],timeout=90)
+              assert len(raw)<20_000_000 and sha(raw)==d
+              z=zipfile.ZipFile(io.BytesIO(raw));assert sum(i.file_size for i in z.infolist())<30_000_000
+              return z
+          def obj(z,n):return json.loads(z.read(n))
+          zs={k:load(k) for k in pins}
+          summ=obj(zs['pairs'],'exactld-summary.json')
+          assert summ['status']=='EXACT_REFERENCE_LD_Z_GAP_DECOMPOSITION_ONLY' and summ['union_pairs']==3675 and summ['fixed_regional_family']==1094
+          pairs=list(csv.DictReader(io.StringIO(zs['pairs'].read('exactld-pairs.tsv').decode()),delimiter='\t'))
+          assert len(pairs)==3675 and len({(x['rsid1'],x['rsid2']) for x in pairs})==3675
+          selected=[x for x in pairs if x['EUR_exact']=='True' and abs(float(x['EUR_signed_z_gap']))>=1]
+          assert len(selected)==2 and all(x['class']=='SHARED_SAME_SIGN' for x in selected)
+          g=obj(zs['region'],'las-region.json');src={x['rsid']:x for x in g['rows']}
+          assert len(src)==len(g['rows'])==1099 and g['status']=='DESCRIPTIVE_POST_READOUT_LAS_REGION'
+          d=obj(zs['source'],'contrasts.json');assert (d['family'],d['matched_cells'],d['matched_contrasts'])==(192,170,158)
+          s=d['studies']['EUR_LAS'];url=s['source'];assert s['accession']=='GCST90104542' and url.startswith(b.BASE+s['accession']+'/harmonised/') and url.endswith('.h.tsv.gz') and urlsplit(url).hostname=='ftp.ebi.ac.uk'
+          targets=sorted({x[k] for x in selected for k in ('rsid1','rsid2')})
+          ids=['rs2767060']+[x for x in targets if x!='rs2767060']
+          out={'status':'HOLD_SOURCE_READBACK','scientific_validation':False,'family':192,'evaluable':158,'fixed_regional_family':1094,'sources':pins,'selected_pairs':selected,'unique_target_count':len(targets),'source_url':url,'rows':[],'fine_mapping':'HOLD'}
+          try:
+              meta,_=b.get(url+'-meta.yaml',200000);assert sha(meta)==s['metadata_sha256']
+              time.sleep(3)
+              idx,_=b.get(url+'.tbi',8000000);assert sha(idx)==s['index_sha256'];tbi=b.parse_index(idx)
+              time.sleep(3)
+              first,cr=b.get(url,65536,(0,65535));assert sha(first)==s['header_range_sha256']
+              total=int(cr.rsplit('/',1)[1]);assert total==s['source_total_bytes']
+              hdr=b.parse_bgzf_range(first,0,0)['data_lines'].readline().lstrip('#').rstrip('\r\n').split('\t')
+              f=b.source_fields(hdr,tbi);assert f==s['fields']
+              out.update(metadata_sha256=sha(meta),index_sha256=sha(idx),header_sha256=sha(first),header=hdr)
+              cache={}; transferred=0
+              for rs in ids:
+                  v=src[rs];pos=int(v['pos']);ea=v['effect_allele'];oa=v['other_allele']
+                  rec={'rsid':rs,'role':'CONTROL' if rs=='rs2767060' else 'TARGET','pos_grch38':pos,'effect_allele':ea,'other_allele':oa,'status':'HOLD'}
+                  try:
+                      span=b.indexed_span(tbi,'10',max(1,pos-1000),pos+1000,total);assert span is not None
+                      lo,hi,x,y=span
+                      if (lo,hi) not in cache:
+                          assert transferred+hi-lo+1<=24_000_000
+                          time.sleep(4);raw,cr=b.get(url,hi-lo+1,(lo,hi));cache[lo,hi]=raw;transferred+=len(raw)
+                      raw=cache[lo,hi];stream=b.parse_bgzf_range(raw,x,y)['data_lines']
+                      exact=[]
+                      for row in csv.reader(stream,delimiter='\t'):
+                          if len(row)!=len(hdr):continue
+                          q=dict(zip(hdr,row))
+                          if q[f['chr']].removeprefix('chr')=='10' and q[f['pos']]==str(pos) and q[f['rsid']].strip().lower()==rs and {q[f['ea']].upper(),q[f['oa']].upper()}=={ea,oa}:exact.append(q)
+                      assert len(exact)==1,('Exact row count',len(exact))
+                      q=exact[0];sgn=1 if q[f['ea']].upper()==ea else -1
+                      val={'beta':sgn*float(q[f['beta']]),'se':float(q[f['se']]),'p':float(q[f['p']]),'eaf':float(q[f['eaf']]) if sgn==1 else 1-float(q[f['eaf']])}
+                      assert all(math.isfinite(z) for z in val.values()) and val['se']>0
+                      assert all(math.isclose(val[k],v['EUR_'+k],rel_tol=1e-10,abs_tol=1e-12) for k in val)
+                      rec.update(status='EXACT_SOURCE_ROW_PARITY',raw_fields={k:q[f[k]] for k in ('rsid','pos','ea','oa','beta','se','p','eaf','code')},oriented=val,range=[lo,hi],range_sha256=sha(raw),wald_p_approx=math.erfc(abs(val['beta']/val['se'])/math.sqrt(2)))
+                  except (OSError,ValueError,AssertionError,KeyError,TypeError,IndexError) as ex:rec['reason']=str(ex)[:250]
+                  out['rows'].append(rec)
+              out['transfer_bytes']=transferred
+              out['control_pass']=out['rows'][0]['status']=='EXACT_SOURCE_ROW_PARITY'
+              verified={r['rsid']:r['oriented'] for r in out['rows'] if r['status']=='EXACT_SOURCE_ROW_PARITY'}
+              out['pair_readback']=[]
+              for p in selected:
+                  a,c=p['rsid1'],p['rsid2']
+                  if a not in verified or c not in verified:continue
+                  u,v=verified[a],verified[c];sign=1 if float(p['EUR_r'])>0 else -1
+                  gap=u['beta']/u['se']-sign*v['beta']/v['se']
+                  assert math.isclose(gap,float(p['EUR_signed_z_gap']),rel_tol=1e-10,abs_tol=1e-10)
+                  out['pair_readback'].append({'rsid1':a,'rsid2':c,'signed_z_gap':gap,'reference_r':float(p['EUR_r']),'effect_component':float(p['EUR_effect_component']),'se_component':float(p['EUR_se_component'])})
+              if out['control_pass'] and len(out['pair_readback'])==2:out['status']='EXACT_HARMONISED_SOURCE_READBACK_VERIFIED'
+          except (OSError,ValueError,AssertionError,KeyError,TypeError,IndexError) as ex:out['reason']=str(ex)[:250]
+          out['limits']=['Same public harmonised EUR LAS release, not independent cohort or full original depositor file.','Two pairs selected after diagnostic threshold; no new tests or variant exclusion.','Bounded indexed readback confirms source transcription only; per-variant N, INFO and GWAS-matched LD remain unknown.']
+          Path('readback.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: is-g0014-eur-exactld-source-readback
+          path: readback.json
+          if-no-files-found: error
