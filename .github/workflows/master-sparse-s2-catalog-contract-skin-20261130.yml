@@ -1,0 +1,211 @@
+name: MASTER sparse workbook identifier inventory, GWAS API contract and skin allele note
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/master-sparse-s2-catalog-contract-skin-20261130.yml']
+permissions:
+  contents: read
+jobs:
+  hcc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install openpyxl==3.1.5
+      - run: |
+          python -u - <<'PY'
+          import collections,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET
+          out=pathlib.Path('evidence');out.mkdir()
+          def get(url,label,cap,hosts):
+              r['sources'][label]={'url':url}
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept-Encoding':'identity','User-Agent':'master-public-evidence/1.0'}),timeout=75) as f:
+                  if urllib.parse.urlsplit(f.geturl()).hostname not in hosts:raise ValueError('redirect host')
+                  b=f.read(cap+1)
+              if not b or len(b)>cap:raise ValueError('size cap '+label)
+              r['sources'][label].update(bytes=len(b),sha256=hashlib.sha256(b).hexdigest())
+              return b
+          def tx(node):return ' '.join(' '.join(node.itertext()).split())
+          def xml(raw):
+              root=ET.fromstring(raw)
+              for node in root.iter():node.tag=node.tag.rsplit('}',1)[-1]
+              return root
+          def keyhash(v):return hashlib.sha256(v.encode()).hexdigest()
+          r={'task_id':'HCC-GCT-JOIN-24','prior_run':46354101380,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          import zipfile,openpyxl
+          try:
+              b=get('https://www.ebi.ac.uk/europepmc/webservices/rest/PMC13641348/fullTextXML','article',1000000,('www.ebi.ac.uk',))
+              if hashlib.sha256(b).hexdigest()!='71918d9006c7b0368402bb59baeabc81d6c4c6fa3f1374b049140d506c8d0685':raise ValueError('article digest')
+              root=xml(b);matches=set()
+              for e in root.findall('.//supplementary-material'):
+                  label=e.find('label')
+                  if label is None or tx(label)!='S2 File':continue
+                  for m in e.findall('.//media'):
+                      href=m.get('{http://www.w3.org/1999/xlink}href','')
+                      if re.fullmatch(r'[A-Za-z0-9_.-]+\.xlsx',href):matches.add(href)
+              if len(matches)!=1:raise ValueError('unique exact S2 XLSX member')
+              name=next(iter(matches))
+              # Europe PMC's documented supplementaryFiles service returns the source article's public files.
+              url='https://www.ebi.ac.uk/europepmc/webservices/rest/PMC13641348/supplementaryFiles'
+              zraw=get(url,'supplementary_archive',40000000,('www.ebi.ac.uk',))
+              with zipfile.ZipFile(io.BytesIO(zraw)) as z:
+                  members=[m for m in z.infolist() if pathlib.PurePosixPath(m.filename).name==name and not m.is_dir()]
+                  if len(members)!=1 or members[0].file_size>20000000:raise ValueError('fixed supplement member')
+                  workbook=z.read(members[0])
+              r['sources']['s2_workbook']={'member':name,'bytes':len(workbook),'sha256':hashlib.sha256(workbook).hexdigest()}
+              if hashlib.sha256(workbook).hexdigest()!='9698f14ba007fa2943a566bd4c15117b16147d700c4c78cf4787c1b153553b6a':raise ValueError('prior workbook digest')
+              with zipfile.ZipFile(io.BytesIO(workbook)) as zz:
+                  if sum(m.file_size for m in zz.infolist())>120000000:raise ValueError('xlsx expanded cap')
+              # Inspect only physically stored cells, not the formatted worksheet extent.
+              # Resolve shared strings; never export cell content or identifiers.
+              with zipfile.ZipFile(io.BytesIO(workbook)) as zz:
+                  shared=[]
+                  if 'xl/sharedStrings.xml' in zz.namelist():
+                      shared=[tx(x) for x in xml(zz.read('xl/sharedStrings.xml')).findall('si')]
+                  sheets=[x for x in zz.namelist() if re.fullmatch(r'xl/worksheets/sheet[0-9]+\.xml',x)]
+                  if len(sheets)!=6:raise ValueError('prior sheet count drift')
+                  r['sheets']=[]
+                  for member in sorted(sheets):
+                      root=xml(zz.read(member));cells=root.findall('./sheetData/row/c')
+                      if len(cells)>100000:raise ValueError('actual cell cap')
+                      counts=collections.Counter();distinct=collections.defaultdict(set);nonempty=0
+                      for cell in cells:
+                          v=cell.find('v');value=tx(v) if v is not None else ''
+                          if cell.get('t')=='s':
+                              if not value.isdigit() or int(value)>=len(shared):raise ValueError('shared string index')
+                              value=shared[int(value)]
+                          elif cell.get('t')=='inlineStr':
+                              node=cell.find('is');value=tx(node) if node is not None else ''
+                          if not value:continue
+                          nonempty+=1
+                          patterns={'uuid':r'[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}','tcga_case':r'TCGA-[A-Z0-9]{2}-[A-Z0-9]{4}','tcga_aliquot':r'TCGA-[A-Z0-9]{2}-[A-Z0-9]{4}-[0-9]{2}[A-Z]-[0-9]{2}[A-Z]-[A-Z0-9]{4}-[0-9]{2}','channel':r'(?:126|127[NnCc]?|128[NnCc]?|129[NnCc]?|130[NnCc]?|131[NnCc]?|132[NnCc]?|133[NnCc]?|134[NnCc]?|135[NnCc]?)'}
+                          for k,p in patterns.items():
+                              if re.fullmatch(p,value.strip()):
+                                  counts[k]+=1;distinct[k].add(keyhash(value.strip()))
+                      r['sheets'].append({'member':member,'stored_cells':len(cells),'nonempty_cells':nonempty,'candidate_counts':dict(counts),'distinct_counts':{k:len(v) for k,v in distinct.items()}})
+              r['gate']='HOLD_NO_OFFICIAL_ALIQUOT_BIJECTION_CERTIFIED'
+              r['technical_status']='TECHNICAL_PASS_SPARSE_FULL_IDENTIFIER_INVENTORY'
+              r['limits']='Exact syntax candidates only, including numeric TMT channel false positives; no case or aliquot linkage certified. No identifiers or cell contents exported.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,http_status=getattr(e,'code',None),reason=str(e)[:160] if isinstance(e,ValueError) else 'source failure')
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-hcc-sparse-identifier-inventory
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
+
+  muscle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET
+          out=pathlib.Path('evidence');out.mkdir()
+          def get(url,label,cap,hosts):
+              r['sources'][label]={'url':url}
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept-Encoding':'identity','User-Agent':'master-public-evidence/1.0'}),timeout=75) as f:
+                  if urllib.parse.urlsplit(f.geturl()).hostname not in hosts:raise ValueError('redirect host')
+                  b=f.read(cap+1)
+              if not b or len(b)>cap:raise ValueError('size cap '+label)
+              r['sources'][label].update(bytes=len(b),sha256=hashlib.sha256(b).hexdigest())
+              return b
+          def tx(node):return ' '.join(' '.join(node.itertext()).split())
+          def xml(raw):
+              root=ET.fromstring(raw)
+              for node in root.iter():node.tag=node.tag.rsplit('}',1)[-1]
+              return root
+          def keyhash(v):return hashlib.sha256(v.encode()).hexdigest()
+          r={'task_id':'MUS-RT-EXPR-61-R2','prior_run':46354101380,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          try:
+              url='https://www.ebi.ac.uk/gwas/rest/api/v2/studies?pubmed_id=38881426&page=0&size=100'
+              d=json.loads(get(url,'catalog',3000000,('www.ebi.ac.uk',)))
+              def structure(v,depth=0):
+                  if depth>3:return type(v).__name__
+                  if isinstance(v,dict):
+                      if len(v)>60:raise ValueError('schema key cap')
+                      return {str(k):structure(x,depth+1) for k,x in v.items()}
+                  if isinstance(v,list):return {'type':'list','length':len(v),'first':structure(v[0],depth+1) if v else None}
+                  return type(v).__name__
+              r['response_structure']=structure(d)
+              if not isinstance(d,dict):raise ValueError('non-object response')
+              r['response_scalar_pagination']={k:v for k,v in d.items() if k in ('totalElements','totalPages','number','size','total_elements','total_pages','page','count') and isinstance(v,(int,bool))}
+              page=d.get('page')
+              if isinstance(page,dict):r['page_scalar_fields']={k:v for k,v in page.items() if isinstance(v,(int,bool))}
+              r['gate']='HOLD_ORIGINAL_REGIONAL_EFFECTS_NOT_CERTIFIED'
+              r['technical_status']='TECHNICAL_PASS_RESPONSE_CONTRACT_DIAGNOSTIC'
+              r['limits']='Response structure and pagination scalar fields only; no zero-study inference, no regional effects, no substitute trait.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,http_status=getattr(e,'code',None),reason=str(e)[:160] if isinstance(e,ValueError) else 'source failure')
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-muscle-v2-contract-diagnostic
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
+
+
+  skin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET
+          out=pathlib.Path('evidence');out.mkdir()
+          def get(url,label,cap,hosts):
+              r['sources'][label]={'url':url}
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept-Encoding':'identity','User-Agent':'master-public-evidence/1.0'}),timeout=75) as f:
+                  if urllib.parse.urlsplit(f.geturl()).hostname not in hosts:raise ValueError('redirect host')
+                  b=f.read(cap+1)
+              if not b or len(b)>cap:raise ValueError('size cap '+label)
+              r['sources'][label].update(bytes=len(b),sha256=hashlib.sha256(b).hexdigest())
+              return b
+          def tx(node):return ' '.join(' '.join(node.itertext()).split())
+          def xml(raw):
+              root=ET.fromstring(raw)
+              for node in root.iter():node.tag=node.tag.rsplit('}',1)[-1]
+              return root
+          def keyhash(v):return hashlib.sha256(v.encode()).hexdigest()
+          r={'task_id':'SKIN-QTL-58','prior_run':46353518023,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          try:
+              b=get('https://www.ebi.ac.uk/europepmc/webservices/rest/PMC5997657/fullTextXML','article',1000000,('www.ebi.ac.uk',))
+              if hashlib.sha256(b).hexdigest()!='4693e2393336f5de58e4efe94a75fb2ab98539cf3ca48cb2ff5795e1fd57abf7':raise ValueError('article digest')
+              root=xml(b);tab=[x for x in root.findall('.//table-wrap') if x.get('id')=='Tab1']
+              if len(tab)!=1:raise ValueError('fixed table')
+              notes=tab[0].findall('.//table-wrap-foot')
+              pinned=[x for x in notes if keyhash(tx(x))=='066f33f2fab4251494c0cddabd8353d4be4986980fc6d5cd250b84e9f52d90e8']
+              if len(pinned)!=1:raise ValueError('prior note identity')
+              note=tx(pinned[0])
+              r['note_sha256']=keyhash(note)
+              r['allele_direction_clauses']=[q.strip()[:350] for q in re.split(r'(?<=[.;])\s+',note) if re.search(r'effect allele|risk allele|minor allele|major allele|first allele|second allele|reference allele|odds ratio',q,re.I)][:12]
+              r['article_title']=tx(root.find('.//article-title'))
+              r['trait_context']=[{'sha256':keyhash(tx(x)),'text':tx(x)[:350]} for x in root.findall('.//abstract/p') if re.search(r'pigment|wrinkle|skin|spot|sagging',tx(x),re.I)][:5]
+              r['gate']='HOLD_ANCESTRY_MATCHED_EXPOSURE_AND_EXPLICIT_ALLELE_DIRECTION'
+              r['technical_status']='TECHNICAL_PASS_PINNED_ALLELE_NOTE_CONTEXT'
+              r['limits']='Exact source clause only; no automatic signed effect assignment or MR.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,http_status=getattr(e,'code',None),reason=str(e)[:160] if isinstance(e,ValueError) else 'source failure')
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-skin-allele-note-context
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
