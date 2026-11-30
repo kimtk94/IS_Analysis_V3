@@ -14,12 +14,12 @@ jobs:
         shell: bash
         run: |
           python - <<'PY'
-          import ast,json,hashlib,urllib.request,urllib.parse,urllib.error,pathlib,re,os
+          import ast,json,hashlib,urllib.request,urllib.parse,urllib.error,pathlib,re,os,subprocess,tempfile
           revision='572fdedd19e0df3e2cd9e84980eaf6403da29366'
           path_pin='482df4e73ad35b7f88913f65d7f45cbba0aea11483c0d0a66f45b2c0849f1bcf'
           file_pin='7f17f2e16d1fc747e8f413be20e28908c7dea27513f92a0ac60ed2a5342ae1a7'
           prior_tree_pin='3aede0d5d1fead24b7f7290f754b4182b8b4b878dae36ad151917cb7bbd0eec1'
-          r={'task_id':'HCC-COPHEEMAP-07','prior_run':46416890419,'prior_artifact':15376892001,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'author_revision':revision,'scientific_status':'HOLD_PATIENT_SPECIMEN_IDENTITY','joins':[]}
+          r={'task_id':'HCC-COPHEEMAP-07-R1','failed_prior_run':46417360078,'failed_prior_artifact':15377876089,'prior_run':46416890419,'prior_artifact':15376892001,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'author_revision':revision,'scientific_status':'HOLD_PATIENT_SPECIMEN_IDENTITY','joins':[]}
           def sha(b):return hashlib.sha256(b).hexdigest()
           def get(url,cap):
               with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'HCC-fixed-public-notebook-audit'}),timeout=35) as f:
@@ -60,20 +60,38 @@ jobs:
           assert inspect("a.merge(b,on='gene_id')")[0][1]['explicit_feature_key_lexical_candidate']
           assert not inspect("a.merge(b,left_index=True,right_index=True)")[0][1]['explicit_patient_key_lexical_candidate']
           assert inspect("pd.concat([a,b],axis=1)")[0][1]['axis']==1
-          stage='tree'
+          def git(args,cwd):
+              return subprocess.run(['git']+args,cwd=cwd,check=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=90,env={**os.environ,'GIT_TERMINAL_PROMPT':'0','GIT_LFS_SKIP_SMUDGE':'1'}).stdout
+          stage='git_public_fetch'
           try:
-              tree=get('https://api.github.com/repos/bzhanglab/CoPheeMap/git/trees/'+revision+'?recursive=1',8000000)
-              tr=json.loads(tree)
-              if tr.get('truncated') is not False:raise ValueError('truncated tree')
-              r['tree_sha256']=sha(tree)
-              r['tree_byte_match_prior']=sha(tree)==prior_tree_pin
-              matches=[x for x in tr['tree'] if x.get('type')=='blob' and sha(x['path'].encode())==path_pin]
-              if len(matches)!=1:raise ValueError('notebook path pin')
-              x=matches[0]
-              stage='notebook'
-              data=get('https://raw.githubusercontent.com/bzhanglab/CoPheeMap/'+revision+'/'+urllib.parse.quote(x['path'],safe='/'),1500000)
-              if sha(data)!=file_pin or len(data)!=x['size']:raise ValueError('notebook bytes')
-              if hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()!=x['sha']:raise ValueError('blob identity')
+              remote='https://github.com/bzhanglab/CoPheeMap.git'
+              with tempfile.TemporaryDirectory() as d:
+                  git(['init','--bare','-q'],d)
+                  git(['remote','add','origin',remote],d)
+                  git(['config','remote.origin.promisor','true'],d)
+                  git(['config','remote.origin.partialclonefilter','blob:none'],d)
+                  git(['-c','protocol.version=2','fetch','--depth=1','--filter=blob:none','--no-tags','origin',revision],d)
+                  if git(['rev-parse','FETCH_HEAD'],d).decode().strip()!=revision:raise ValueError('revision mismatch')
+                  stage='git_tree'
+                  tree=git(['ls-tree','-r','-z',revision],d)
+                  if len(tree)>8000000:raise ValueError('tree cap')
+                  r['git_tree_sha256']=sha(tree)
+                  r['git_tree_oid']=git(['rev-parse',revision+'^{tree}'],d).decode().strip()
+                  r['prior_api_tree_sha256']=prior_tree_pin
+                  r['tree_method']='public_git_filtered_no_checkout'
+                  matches=[]
+                  for line in tree.split(b'\0'):
+                      if not line:continue
+                      meta,p=line.split(b'\t',1)
+                      mode,kind,oid=meta.decode().split()
+                      if kind=='blob' and mode in ('100644','100755') and sha(p)==path_pin:
+                          matches.append((p.decode('utf-8'),oid))
+                  if len(matches)!=1:raise ValueError('notebook path pin')
+                  path,oid=matches[0]
+                  stage='notebook'
+                  data=get('https://raw.githubusercontent.com/bzhanglab/CoPheeMap/'+revision+'/'+urllib.parse.quote(path,safe='/'),1500000)
+                  if sha(data)!=file_pin:raise ValueError('notebook bytes')
+                  if hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()!=oid:raise ValueError('blob identity')
               r['notebook_sha256']=sha(data)
               nb=json.loads(data)
               r['code_cells']=0;r['parsed_cells']=0;r['unparsed_cells']=0
@@ -95,7 +113,7 @@ jobs:
               r['explicit_feature_key_candidates']=sum(x['explicit_feature_key_lexical_candidate'] for x in r['joins'])
               r['technical_status']='TECHNICAL_PASS_FIXED_NOTEBOOK_AST' if r['code_cells'] and r['unparsed_cells']==0 else 'HOLD_INCOMPLETE_AST_COVERAGE'
           except Exception as e:
-              r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',failed_stage=stage,error_type=type(e).__name__,http_status=getattr(e,'code',None))
+              r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',failed_stage=stage,error_type=type(e).__name__,http_status=getattr(e,'code',None),process_returncode=getattr(e,'returncode',None))
           r['limits']='AST lexical semantics only, no author code execution, no raw labels or inferred joins. Index semantics require authoritative source data mapping. Other file formats and implicit transforms not excluded. Scientific HOLD retained.'
           pathlib.Path('hcc-fixed-notebook-joins.json').write_text(json.dumps(r,indent=2))
           print(json.dumps(r,indent=2))
