@@ -1,0 +1,197 @@
+name: MASTER linkage followup 1008
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/master-linkage-followup-20261130-1008.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  oral:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install openpyxl==3.1.5
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,urllib.error,xml.etree.ElementTree as ET,subprocess,zipfile,math,collections as C,time
+          out=pathlib.Path('evidence');out.mkdir()
+          def get(url,label,cap=8000000,headers=None):
+              h={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}
+              h.update(headers or {})
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(url,headers=h),timeout=60) as f:b=f.read(cap+1)
+              except urllib.error.HTTPError as exc:
+                  r['sources'][label]={'http_status':exc.code}
+                  raise
+              r['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest(),'md5':hashlib.md5(b).hexdigest()}
+              if not b or len(b)>cap:raise ValueError(label+' source cap or empty')
+              return b
+          def search(q,label):
+              return json.loads(get('https://www.ebi.ac.uk/europepmc/webservices/rest/search?'+urllib.parse.urlencode({'query':q,'format':'json','resultType':'core','pageSize':25}),label))
+          def geo(acc):
+              q=urllib.parse.urlencode({'db':'gds','term':acc+'[ACCN]','retmode':'json','retmax':10})
+              d=json.loads(get('https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?'+q,'esearch_'+acc))
+              ids=d['esearchresult']['idlist']
+              if not ids:return []
+              time.sleep(.5)
+              q=urllib.parse.urlencode({'db':'gds','id':','.join(ids),'retmode':'json'})
+              v=json.loads(get('https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi?'+q,'esummary_'+acc))['result']
+              return [v[i] for i in ids if v[i].get('accession')==acc]
+          def article(pmc,label):
+              return ET.fromstring(get('https://www.ebi.ac.uk/europepmc/webservices/rest/'+pmc+'/fullTextXML',label,20000000))
+          def artifact(aid,sha,label):
+              p=pathlib.Path(label+'.zip')
+              subprocess.run(['curl','-fLsS','--max-time','90','--max-filesize','4000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/'+str(aid)+'/zip','-o',str(p)],check=True)
+              b=p.read_bytes();h=hashlib.sha256(b).hexdigest();r['sources'][label]={'id':aid,'sha256':h,'bytes':len(b)}
+              if h!=sha or len(b)>4000000:raise ValueError('artifact contract')
+              return zipfile.ZipFile(io.BytesIO(b))
+          def member(z,n):
+              ms=[m for m in z.infolist() if pathlib.PurePosixPath(m.filename).name==n and m.file_size<4000000]
+              if len(ms)!=1:raise ValueError('unique member')
+              return z.read(ms[0])
+          r={'task_id':'ORAL-EXT-40','prior_run':46332927624,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          try:
+              from openpyxl import load_workbook
+              def book(raw,label):
+                  if not raw.startswith(b'PK'):raise ValueError('not XLSX '+label)
+                  with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                      if sum(x.file_size for x in z.infolist())>100000000 or len(z.infolist())>1000:raise ValueError('workbook expansion cap')
+                  return load_workbook(io.BytesIO(raw),read_only=True,data_only=True)
+              def supplement(pmc,expected):
+                  b=get('https://www.ebi.ac.uk/europepmc/webservices/rest/'+pmc+'/supplementaryFiles','supplement_archive',30000000)
+                  with zipfile.ZipFile(io.BytesIO(b)) as z:
+                      if sum(m.file_size for m in z.infolist())>150000000:raise ValueError('archive expansion cap')
+                      out={}
+                      for n in expected:
+                          ms=[m for m in z.infolist() if pathlib.PurePosixPath(m.filename).name==n and m.file_size<20000000]
+                          if len(ms)!=1:raise ValueError('exact supplement '+n)
+                          out[n]=z.read(ms[0]);r['sources'][n]={'bytes':len(out[n]),'sha256':hashlib.sha256(out[n]).hexdigest()}
+                  return out
+              def norm(v):return re.sub(r'[^a-z0-9]','',str(v or '').lower())
+              a=geo('GSE289930')
+              if len(a)!=1:raise ValueError('exact GEO')
+              s=a[0].get('samples') or []
+              keys=[]
+              for x in s:
+                  m=re.fullmatch(r'(QM\d+)-Tumor-RNAseq',x.get('title',''))
+                  if not m:raise ValueError('exact sample title')
+                  keys.append(m[1])
+              if len(keys)!=33 or len(set(keys))!=33:raise ValueError('sample contract')
+              raw=supplement('PMC11879901',['CTM2-15-e70261-s001.xlsx'])['CTM2-15-e70261-s001.xlsx']
+              if hashlib.sha256(raw).hexdigest()!='2987b7e3c496aca43e38671d0d597866c914ccb6da12765d9a86efa9cbd520e6':raise ValueError('prior workbook digest mismatch')
+              w=book(raw,'clinical'); tables={}; r['geo_key_count']=len(keys)
+              for label in ('Clinical Information','Sample Platforms'):
+                  sh=w[label]
+                  if not sh.max_row or not sh.max_column or sh.max_row>10000 or sh.max_column>100:raise ValueError('sheet bounds')
+                  tables[label]=list(sh.iter_rows(values_only=True))
+              def cell(v):return str(v).strip() if v is not None else ''
+              profiles={}; keysets={}
+              for label,rows in tables.items():
+                  profiles[label]=[]
+                  for j in range(len(rows[0])):
+                      vals=[cell(rr[j]) for rr in rows if len(rr)>j and cell(rr[j])]
+                      hits=set(vals)&set(keys)
+                      if not hits:continue
+                      cc=C.Counter(v for v in vals if v in hits)
+                      profiles[label].append({'column':j+1,'exact_geo_keys':len(hits),'unique_geo_keys':sum(v==1 for v in cc.values()),'repeated_geo_keys':sum(v>1 for v in cc.values())})
+                      keysets[(label,j+1)]=hits
+              r['exact_column_profiles']=profiles
+              r['cross_sheet_overlap']=[{'clinical_column':i,'platform_column':j,'shared_geo_keys':len(x&y)} for (l,i),x in keysets.items() if l=='Clinical Information' for (m,j),y in keysets.items() if m=='Sample Platforms']
+              r['linkage_status']='HOLD_NODE_LABEL_SEMANTICS_AND_ONE_TO_ONE_MAPPING'
+              r['technical_status']='TECHNICAL_PASS_EXACT_GEO_COLUMN_AND_CROSS_SHEET_OVERLAP'
+              r['limits']='Aggregate exact-key coverage only; not inferred row order, not a clinical linkage assertion, no patient-level export. Explicit node label semantics and unique sample mapping required before external expression analysis.'
+              w.close()
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:180] if not isinstance(e,subprocess.CalledProcessError) else 'artifact command failed; see curl status')
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-1008-oral
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
+  hcc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install openpyxl==3.1.5
+      - run: |
+          python -u - <<'PY'
+          import os,io,json,hashlib,zipfile,urllib.request,urllib.error,pathlib,collections as C,re
+          from openpyxl import load_workbook
+          out=pathlib.Path('evidence');out.mkdir()
+          r={'task_id':'HCC-EXT-35','prior_run':46332927624,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','files':[],'overlap':[]}
+          prefix='https://pmc.ncbi.nlm.nih.gov/articles/instance/5524207/bin/NIHMS878337-supplement-'
+          labels={'patientid','patientidentifier','patientnumber','caseid','caseidentifier','casenumber','subjectid','subjectidentifier'}
+          def norm(v):return re.sub(r'[^a-z0-9]','',str(v or '').lower())
+          sets={}
+          for i in range(2,12):
+              url=prefix+str(i)+'.xlsx'
+              rec={'file':str(i),'url':url,'candidate_columns':[]}
+              r['files'].append(rec)
+              try:
+                  req=urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'})
+                  with urllib.request.urlopen(req,timeout=25) as f:
+                      rec['http_status']=f.status
+                      rec['content_type']=f.headers.get('Content-Type','')
+                      raw=f.read(8000001)
+                  rec['bytes']=len(raw);rec['sha256']=hashlib.sha256(raw).hexdigest()
+                  if len(raw)>8000000 or not raw.startswith(b'PK'):
+                      rec['status']='HOLD_NOT_BOUNDED_XLSX';continue
+                  with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                      if len(z.infolist())>2000 or sum(m.file_size for m in z.infolist())>100000000:raise ValueError('archive bounds')
+                  wb=load_workbook(io.BytesIO(raw),read_only=True,data_only=True)
+                  try:
+                      for s in wb:
+                          if not s.max_row or not s.max_column or s.max_row>100000 or s.max_column>250:continue
+                          rows=s.iter_rows(values_only=True)
+                          header=[]
+                          for _ in range(12):
+                              rr=next(rows,None)
+                              if rr is None:break
+                              header.append(rr)
+                          hits=[(k,j,norm(v)) for k,rr in enumerate(header) for j,v in enumerate(rr) if norm(v) in labels]
+                          if not hits:continue
+                          if len(hits)>20:raise ValueError('too many candidate columns')
+                          counters={(k,j,l):C.Counter() for k,j,l in hits}
+                          def collect(row,n):
+                              for (k,j,l),cc in counters.items():
+                                  if n>k and j<len(row) and row[j] is not None and str(row[j]).strip():cc[str(row[j]).strip()]+=1
+                          for k,rr in enumerate(header):collect(rr,k)
+                          for k,rr in enumerate(rows,start=len(header)):collect(rr,k)
+                          for (k,j,l),cc in counters.items():
+                              key=(i,s.title,k+1,j+1,l)
+                              rec['candidate_columns'].append({'sheet':s.title,'header_row':k+1,'column':j+1,'header':l,'unique_keys':len(cc),'duplicate_keys':sum(v>1 for v in cc.values())})
+                              if cc:sets[key]=set(cc)
+                      rec['status']='READ_XLSX'
+                  finally:wb.close()
+              except urllib.error.HTTPError as e:rec.update(status='HOLD_HTTP',http_status=e.code)
+              except Exception as e:rec.update(status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__)
+          for k,x in sets.items():
+              for l,y in sets.items():
+                  if k>=l or k[0]==l[0] or k[-1]!=l[-1]:continue
+                  r['overlap'].append({'left':list(k),'right':list(l),'shared_exact_keys':len(x&y),'left_unique':len(x),'right_unique':len(y)})
+          r['read_workbooks']=sum(f.get('status')=='READ_XLSX' for f in r['files'])
+          r['technical_status']='TECHNICAL_PASS_PUBLIC_WORKBOOK_KEY_AUDIT' if r['read_workbooks'] else 'HOLD_NO_READABLE_PUBLIC_WORKBOOK'
+          r['limits']='Public exact linked files only; no bypass, no raw identifiers exported, no inference that matching labels prove cohort linkage or PDC mapping. No clinical model.'
+          (out/'result.json').write_text(json.dumps(r,indent=2));print(json.dumps(r,indent=2))
+          if not r['read_workbooks']:raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-1008-hcc
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
