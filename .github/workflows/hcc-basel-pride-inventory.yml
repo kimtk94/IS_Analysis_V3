@@ -21,7 +21,7 @@ jobs:
             '50f0d78a0d17b9e2e5a897803a96ca32ea3695687f59b87fff519f503025b56f':'.xlsx',
             'befd9fbdd0d34bea81d836518399199b158ad285ed1d56078b53638191838e41':'.tsv',
             'b01eeed0ec6fc4f4799e44c7b4084e649d6eee4f1aca52ac935553ff82108398':'.txt'}
-          r={'task_id':'HCC-BASEL-S80-02','verified_prior_run':46444944477,'verified_prior_artifact':15391841709,'prior_run':46419694830,'prior_artifact':15377299456,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'accession':'PXD025836','scientific_status':'HOLD_SPECIMEN_LINKAGE_AND_QUANTITATIVE_ELIGIBILITY','files':[]}
+          r={'task_id':'HCC-BASEL-S80-02-R1','verified_prior_run':46444944477,'verified_prior_artifact':15391841709,'prior_run':46419694830,'prior_artifact':15377299456,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'accession':'PXD025836','scientific_status':'HOLD_SPECIMEN_LINKAGE_AND_QUANTITATIVE_ELIGIBILITY','files':[]}
           def sha(b):return hashlib.sha256(b).hexdigest()
           def require(ok,msg):
               if not ok:raise ValueError(msg)
@@ -117,8 +117,8 @@ jobs:
           def field_role(v):
               if not isinstance(v,str):return 'unknown'
               n=re.sub(r'[^a-z0-9]','',v.lower())
-              if n in {'peptide','sequence'}:return 'peptide'
-              if n in {'gene','genesymbol','genenames'}:return 'gene'
+              if n in {'peptide','sequence','peptidesequence'}:return 'peptide'
+              if n in {'gene','genesymbol','genenames','genename'}:return 'gene'
               if n in {'protein','proteins','proteinid','proteinaccession','accession','uniprot','uniprotid','majorityproteinids','proteinname'}:return 'protein'
               if 'modif' in n or 'phospho' in n:return 'modification_candidate'
               if 'localization' in n or 'siteprob' in n:return 'localization_candidate'
@@ -137,9 +137,23 @@ jobs:
               if re.fullmatch(r'[A-Z]+',v):return 'uppercase_sequence_or_symbol'
               return 'other_text'
           def inspect_fields(h,rows):
-              require(len(h)==4 and field_role(h[0])=='peptide' and field_role(h[3])=='gene','fixed feature columns')
-              target=[row for row in rows if row[0]==peptide and row[3]=='ACACA']
-              require(len(target)==2,'fixed candidate row count drift')
+              require(len(h)>=4 and field_role(h[0])=='peptide' and field_role(h[3])=='gene','fixed feature columns')
+              aliases={'ACACA','Q13085','ENSG00000278540'}
+              peptide_columns=[i for i,v in enumerate(h) if isinstance(v,str) and re.sub(r'[^a-z0-9]','',v.lower()) in {'peptide','sequence','modifiedsequence','peptidesequence','modifiedpeptide'}]
+              target=[]
+              exact_gene_locations=collections.Counter()
+              total_exact_gene=0
+              total_rows=0
+              for row in rows:
+                  total_rows+=1
+                  matches=[i for i,v in enumerate(row) if isinstance(v,str) and v in aliases]
+                  if not matches:continue
+                  total_exact_gene+=1
+                  if not any(row[i]==peptide for i in peptide_columns):continue
+                  target.append(row[:4])
+                  for i in matches:exact_gene_locations['feature_field_'+str(i+1) if i<4 else 'outside_first_four']+=1
+              r['candidate_replay']={'data_rows':total_rows,'exact_gene_rows':total_exact_gene,'exact_peptide_gene_rows':len(target),'exact_gene_locations':dict(exact_gene_locations),'strict_A_and_D_ACACA_rows':sum(row[0]==peptide and row[3]=='ACACA' for row in target)}
+              require(len(target)==2 and total_exact_gene==2,'fixed candidate row count drift')
               result=[]
               for i in (1,2):
                   values=[row[i] for row in target]
@@ -152,7 +166,7 @@ jobs:
               w=openpyxl.load_workbook(io.BytesIO(b),read_only=True,data_only=True,keep_links=False)
               s=w.worksheets[0]
               require(s.max_row and s.max_column and s.max_row*s.max_column<=10000000,'sheet cap')
-              rows=s.iter_rows(min_col=1,max_col=4,values_only=True)
+              rows=s.iter_rows(values_only=True)
               result=inspect_fields(next(rows),rows);w.close();return result
           assert field_role('Modified sequence')=='modification_candidate'
           assert field_role('Localization probability')=='localization_candidate'
@@ -162,7 +176,13 @@ jobs:
           assert classify('phospho (STY)')=='phosphorylation_text'
           t=inspect_fields(('Peptide','Protein','Position','Gene'),[(peptide,'Q13085',80,'ACACA'),(peptide,'Q13085',77,'ACACA')])
           assert t['feature_metadata'][0]['explicit_Q13085_if_protein_role']==2 and not t['identical_first_four_cells']
-          r['feature_fixture_checks']=7
+          assert field_role('Gene name')=='gene'
+          t2=inspect_fields(('Peptide','Protein','Position','Gene name','Extra'),[(peptide,'Q13085',80,'other',None),(peptide,'other',77,'other','ENSG00000278540')])
+          assert r['candidate_replay']['strict_A_and_D_ACACA_rows']==0 and t2['candidate_rows']==2
+          r.pop('candidate_replay',None)
+          r['feature_fixture_checks']=9
+          r['failed_prior_run']=46445506891
+          r['failed_prior_artifact']=15391422779
           stage='listing'
           try:
               raw=get(root,8_000_000)
@@ -178,7 +198,8 @@ jobs:
               r['technical_status']='TECHNICAL_PASS_FIXED_FEATURE_METADATA_AUDIT'
           except Exception as e:
               r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',failed_stage=stage,error_type=type(e).__name__,http_status=getattr(e,'code',None))
-          r['limits']='Smallest of three pinned workbooks only. Fixed first four feature fields, B/C role and categorical evidence for two previously detected rows. Unknown header retained; no raw cell strings or sample columns exported. Candidate modification/position labels are not calibrated localization proof; no quantitative effect or occupancy.'
+              if isinstance(e,ValueError):r['reason']=str(e) if str(e) in ('fixed feature columns','fixed candidate row count drift','sheet cap','xlsx cap','listing bytes','fixed XLSX set','file bytes drift') else 'other_contract_failure'
+          r['limits']='Smallest of three pinned workbooks only. Replay S80-01 exact whole-cell ACACA/Q13085/ENSG predicate and exact peptide in declared peptide roles; report aggregate match locations and restrict feature inspection to first four fields. No inferred new identities. Unknown header retained; no raw cell strings or sample columns exported. Candidate modification/position labels are not calibrated localization proof; no quantitative effect or occupancy.'
           pathlib.Path('hcc-basel-s80-feature-audit.json').write_text(json.dumps(r,indent=2))
           print(json.dumps(r,indent=2))
           if r['technical_status']!='TECHNICAL_PASS_FIXED_FEATURE_METADATA_AUDIT':raise SystemExit(1)
