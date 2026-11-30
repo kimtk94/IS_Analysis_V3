@@ -20,7 +20,7 @@ jobs:
           import collections, csv, hashlib, io, itertools, json, math, os, pathlib, re, tarfile, tempfile, urllib.request
           URL = 'https://zenodo.org/records/14553766/files/copheemap_hcc.tar.gz?download=1'
           MD5 = '6b67ac84db568b9fc6b77950d7f06a70'
-          report = {'task_id':'HCC-COPHEEMAP-03','run_id':os.environ['GITHUB_RUN_ID'],
+          report = {'task_id':'HCC-COPHEEMAP-04','run_id':os.environ['GITHUB_RUN_ID'],
                     'commit':os.environ['GITHUB_SHA'],'source':URL,'source_pmid':'31585088',
                     'publication_doi':'10.1038/s41467-025-57993-2',
                     'scientific_status':'HOLD_PATIENT_SPECIMEN_IDENTITY_AND_INDEPENDENCE'}
@@ -64,6 +64,11 @@ jobs:
               req(len(h)>=2 and len(h)<=10000,'matrix header width')
               cols=h[1:]
               coverage=collections.Counter(); fixed={x:[] for x in ('SQLE','ACACA')}
+              aliases={'SQLE':{'symbol':'SQLE','entrez':'6713','ensembl':'ENSG00000104549','uniprot':'Q14534'},
+                       'ACACA':{'symbol':'ACACA','entrez':'31','ensembl':'ENSG00000278540','uniprot':'Q13085'}}
+              alias_hits={g:collections.defaultdict(list) for g in aliases}
+              row_grammar=collections.Counter()
+              eligible={50:set(),70:set(),80:set(),100:set()}
               keys=set(); rows=0; duplicates=0; blank_keys=0; bad_width=0; missing=0; numeric=0; nonnumeric=0; nonfinite=0
               for row in reader:
                   rows+=1
@@ -89,6 +94,22 @@ jobs:
                   coverage['complete']+=int(row_finite==len(cols))
                   coverage['all_missing_or_nonfinite']+=int(row_finite==0)
                   if key in fixed: fixed[key].append(row_finite)
+                  for pct in eligible:
+                      if row_finite*100>=len(cols)*pct: eligible[pct].add(key)
+                  for g,ids in aliases.items():
+                      for ns,identifier in ids.items():
+                          if key==identifier:
+                              alias_hits[g][ns+'_exact'].append(row_finite)
+                          elif ns=='ensembl' and re.fullmatch(re.escape(identifier)+r'\.\d+',key):
+                              alias_hits[g][ns+'_versioned'].append(row_finite)
+                          elif ns in ('symbol','uniprot','ensembl') and identifier in re.split(r'[^A-Za-z0-9]+',key):
+                              alias_hits[g][ns+'_token_only'].append(row_finite)
+                  if re.fullmatch(r'\d+',key): row_grammar['numeric']+=1
+                  elif re.fullmatch(r'ENSG\d+(?:\.\d+)?',key): row_grammar['ensembl_gene']+=1
+                  elif re.fullmatch(r'(?:NP_|XP_)\d+(?:\.\d+)?',key): row_grammar['refseq_protein']+=1
+                  elif re.fullmatch(r'(?:[OPQ][0-9][A-Z0-9]{3}[0-9]|[A-NR-Z][0-9](?:[A-Z][A-Z0-9]{2}[0-9]){1,2})',key): row_grammar['uniprot_shaped']+=1
+                  elif re.fullmatch(r'[A-Za-z0-9]+',key): row_grammar['other_alphanumeric']+=1
+                  else: row_grammar['compound_or_other']+=1
               info={'header_width':len(h),'column_count_excluding_first':len(cols),'unique_column_count':len(set(cols)),
                     'blank_columns':sum(not x for x in cols),'rows_observed':rows,'duplicate_first_field':duplicates,
                     'blank_first_field':blank_keys,'width_mismatch_rows':bad_width,'numeric_cells':numeric,
@@ -108,11 +129,13 @@ jobs:
               info['row_finite_coverage_counts']=dict(coverage)
               info['fixed_exact_gene_rows']={g:{'row_count':len(v),'finite_counts':v} for g,v in fixed.items()}
               info['member_sha256']=digest.hexdigest()
-              return info,set(cols),keys
+              info['row_key_grammar']=dict(row_grammar)
+              info['fixed_alias_diagnostic']={g:{ns:{'row_count':len(v),'finite_counts_min':min(v),'finite_counts_max':max(v)} for ns,v in hits.items()} for g,hits in alias_hits.items()}
+              return info,set(cols),keys,eligible
           # Offline fixtures only: not biological evidence.
-          a,ak,ar=txt_matrix(io.BytesIO(b'gene\tS1\tS2\nG1\t1\tNA\nG2\t2\t3\n'))
+          a,ak,ar,ae=txt_matrix(io.BytesIO(b'gene\tS1\tS2\nG1\t1\tNA\nG2\t2\t3\n'))
           req(a['rectangular_numeric_candidate'] and a['rows_observed']==2 and a['missing_cells']==1 and ak=={'S1','S2'},'fixture valid')
-          a,_,_=txt_matrix(io.BytesIO(b'gene\tS1\tS1\nG1\t1\t2\nG1\t3\n'))
+          a,_,_,_=txt_matrix(io.BytesIO(b'gene\tS1\tS1\nG1\t1\t2\nG1\t3\n'))
           req(not a['rectangular_numeric_candidate'] and a['width_mismatch_rows']==1,'fixture duplicate width')
           packed=io.BytesIO()
           raw=b'gene\tS1\tS2\nG1\t1\tNA\nG2\t2\t3\n'
@@ -122,7 +145,7 @@ jobs:
           packed.seek(0)
           with tarfile.open(fileobj=packed,mode='r|gz') as t:
               with t.extractfile(next(iter(t))) as s:
-                  a,ak,ar=txt_matrix(s)
+                  a,ak,ar,ae=txt_matrix(s)
               req(a['rectangular_numeric_candidate'] and a['member_sha256']==hashlib.sha256(raw).hexdigest() and ak=={'S1','S2'},'fixture tar stream')
           report['synthetic_checks_passed']=3
           phase='download'
@@ -152,7 +175,7 @@ jobs:
                           if ext=='.txt':
                               phase='txt_member_'+str(len(txt)+1)
                               with tar.extractfile(m) as s:
-                                  info,ck,rk=txt_matrix(s)
+                                  info,ck,rk,elig=txt_matrix(s)
                               ordinal=len(txt)+1
                               pins=['614fc910d9c5f0f42344224ac2838818030c20c7e73874110301ba7b3120116a',
                                     '1f43cc5a2d68c5677f65875641786b0ea9cfa4ecb673e6e56c5453c388489bc2',
@@ -164,7 +187,7 @@ jobs:
                               tokens=set(re.split(r'[^a-z0-9]+',pathlib.PurePosixPath(m.name).stem.lower()))
                               roles=sorted(tokens & {'tumor','tumour','normal','adjacent','nontumor','nontumour','nat','t','n'})
                               txt.append(dict(ordinal=ordinal,modality_filename_hint=k,member_bytes=m.size,filename_tissue_tokens=roles,**info))
-                              txtkeys.append((ordinal,k,ck,rk,info['rectangular_numeric_candidate']))
+                              txtkeys.append((ordinal,k,ck,rk,info['rectangular_numeric_candidate'],elig))
                           if ext=='.gct':
                               with tar.extractfile(m) as s:
                                   result=gct_header(s)
@@ -187,19 +210,21 @@ jobs:
                   report['txt_matrix_diagnostics']=txt
                   report['txt_exact_axis_overlap']=[{'left':a[0],'right':b[0],'column_overlap':len(a[2]&b[2]),'first_field_overlap':len(a[3]&b[3]),'both_numeric_candidates':a[4] and b[4]} for a,b in itertools.combinations(txtkeys,2)]
                   req(len(txt)==6 and collections.Counter(x['modality_filename_hint'] for x in txt)=={'rna':2,'proteome':2,'phosphoproteome':2},'prior inventory mismatch')
-                  report['technical_status']='TECHNICAL_PASS_PINNED_MATRIX_COVERAGE_AND_ID_DIAGNOSTICS'
-                  report['limits']='Checksum-pinned row finite coverage, filename tissue hints, coarse column grammar and fixed exact gene rows. No identifier normalization or inferred mapping. Orientation, units, tissue identity and patient/specimen identity are not certified. No independent cohort or statistical claim. No identifiers or raw data exported.'
+                  report['same_modality_common_coverage']=[{'left':a[0],'right':b[0],'modality':a[1],'exact_feature_intersection_by_threshold':{str(p):len(a[5][p]&b[5][p]) for p in (50,70,80,100)}} for a,b in itertools.combinations(txtkeys,2) if a[1]==b[1]]
+                  report['annotation_sources']=['https://www.ncbi.nlm.nih.gov/datasets/gene/6713/','https://www.ncbi.nlm.nih.gov/datasets/gene/31/']
+                  report['technical_status']='TECHNICAL_PASS_FIXED_ALIAS_AND_COMMON_COVERAGE_AUDIT'
+                  report['limits']='Checksum-pinned common exact feature coverage and fixed NCBI-listed aliases; token-only hits are diagnostic, not accepted gene or phosphosite mappings. No identifier normalization or inferred mapping. Orientation, units, tissue identity and patient/specimen identity are not certified. No independent cohort or statistical claim. No identifiers or raw data exported.'
           except Exception as e:
               report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,failure_phase=phase)
               if isinstance(e,ValueError) and str(e) in ('compressed size cap','publisher MD5 mismatch','member count cap','unexpected nonregular member','uncompressed size cap','header cap','gct12 dimensions','gct13 dimensions','blank column','prior archive SHA256 mismatch','matrix header width','matrix row cap','prior inventory mismatch','matrix line cap','member digest mismatch'):
                   report['reason']=str(e)
           pathlib.Path('hcc-copheemap-audit.json').write_text(json.dumps(report,indent=2,sort_keys=True))
           print(json.dumps(report,indent=2,sort_keys=True))
-          if report['technical_status']!='TECHNICAL_PASS_PINNED_MATRIX_COVERAGE_AND_ID_DIAGNOSTICS': raise SystemExit(1)
+          if report['technical_status']!='TECHNICAL_PASS_FIXED_ALIAS_AND_COMMON_COVERAGE_AUDIT': raise SystemExit(1)
           PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: hcc-copheemap-coverage-id-audit
+          name: hcc-copheemap-fixed-alias-coverage-audit
           path: hcc-copheemap-audit.json
           retention-days: 30
