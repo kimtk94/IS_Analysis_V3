@@ -1,0 +1,126 @@
+name: HCC Jiang public FPKM matrix qualification
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/hcc-jiang-rna-matrix.yml'
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Verify RNA matrix and exact GEO metadata overlap
+        shell: bash
+        run: |
+          python -u - <<'PY'
+          import csv,gzip,hashlib,io,json,math,re,urllib.request,urllib.parse,urllib.error
+          from collections import Counter
+          from pathlib import Path
+          report={'task':'HCC-JIANG-RNA-01','prior_run':45600817403,'prior_artifact':15015287266,'status':'HOLD','stage':'fixtures','limits':'Public FPKM matrix and exact GEO metadata keys only. No inferred patient pairing, count-model DE, raw sample values or identifiers exported.'}
+          base='https://ftp.ncbi.nlm.nih.gov/geo/'
+          def require(ok,reason):
+              if not ok:raise ValueError(reason)
+          def check(u):
+              p=urllib.parse.urlsplit(u)
+              require(p.scheme=='https' and p.hostname=='ftp.ncbi.nlm.nih.gov' and p.path.startswith('/geo/') and not p.username and not p.password,'unexpected_host')
+          class Redirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,req,fp,code,msg,headers,newurl):
+                  check(newurl)
+                  return super().redirect_request(req,fp,code,msg,headers,newurl)
+          opener=urllib.request.build_opener(Redirect())
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def fetch(u,cap):
+              check(u)
+              with opener.open(urllib.request.Request(u,headers={'User-Agent':'HCC-public-data-audit/1.0','Accept-Encoding':'identity'}),timeout=120) as r:
+                  size=r.headers.get('Content-Length')
+                  n=int(size) if size and re.fullmatch(r'[0-9]{1,15}',size) else None
+                  obs={'stage':report['stage'],'status':r.status,'declared_bytes':n}
+                  report.setdefault('transfers',[]).append(obs)
+                  require(n is None or 0<n<=cap,'declared_size_cap')
+                  b=r.read(cap+1)
+                  obs.update({'observed_bytes':len(b),'sha256':sha(b)})
+              require(0<len(b)<=cap and (n is None or len(b)==n),'body_size_or_length')
+              return b
+          def expand(b,cap):
+              with gzip.GzipFile(fileobj=io.BytesIO(b)) as f:
+                  d=f.read(cap+1)
+              require(len(d)<=cap,'expanded_size_cap')
+              return d.decode('utf-8-sig',errors='strict')
+          def role(v):return re.sub(r'[^a-z0-9]','',v.lower())
+          def metadata(t):
+              rows=list(csv.reader(io.StringIO(t),delimiter='\t'))
+              fields={}
+              for row in rows:
+                  if row and row[0] in ('!Sample_geo_accession','!Sample_title','!Sample_source_name_ch1'):
+                      require(row[0] not in fields,'duplicate_geo_field')
+                      fields[row[0]]=row[1:]
+              return fields
+          def profile(t,fields):
+              rows=csv.reader(io.StringIO(t),delimiter='\t')
+              h=next(rows)
+              require(2<=len(h)<=100 and len(set(h[1:]))==len(h)-1,'matrix_header')
+              # First column is a row-key candidate, not automatically a gene symbol.
+              out={'header_fields':len(h),'first_header_role':role(h[0]) if role(h[0]) in {'gene','geneid','genesymbol','symbol','ensembl','ensemblgeneid','id','genename'} else 'unclassified','candidate_value_columns':len(h)-1}
+              out['geo_exact_overlap']={k:{'unique_metadata_keys':len(set(v)),'exact_overlap':len(set(h[1:])&set(v))} for k,v in fields.items()}
+              seen=set();duplicates=0;blank=0;badwidth=0;numeric=Counter();nrows=0;fixed={}
+              targets={'SQLE':'SQLE','ACACA':'ACACA','ENSG00000104549':'SQLE','ENSG00000278540':'ACACA','6713':'SQLE','31':'ACACA'}
+              for row in rows:
+                  if not row or all(v=='' for v in row):continue
+                  nrows+=1
+                  require(nrows<=200000,'row_cap')
+                  if len(row)!=len(h):badwidth+=1;continue
+                  k=row[0]
+                  if not k:blank+=1
+                  if k in seen:duplicates+=1
+                  seen.add(k)
+                  c=Counter()
+                  for v in row[1:]:
+                      if v in ('','NA','NaN','nan'):c['missing']+=1;continue
+                      try:a=float(v)
+                      except ValueError:c['nonnumeric']+=1;continue
+                      if not math.isfinite(a):c['nonfinite']+=1
+                      elif a<0:c['negative']+=1
+                      elif a==0:c['zero']+=1
+                      else:c['positive']+=1
+                  numeric.update(c)
+                  if k in targets:fixed[k]={'gene':targets[k],'value_classes':dict(c),'candidate_columns':len(h)-1}
+              out.update({'rows':nrows,'duplicate_row_keys':duplicates,'blank_row_keys':blank,'width_mismatch_rows':badwidth,'value_classes':dict(numeric),'fixed_exact_row_candidates':fixed})
+              return out
+          try:
+              assert profile('gene\tGSM1\tGSM2\nSQLE\t1.2\tNA\n',{'!Sample_geo_accession':['GSM1','GSM3']})['geo_exact_overlap']['!Sample_geo_accession']['exact_overlap']==1
+              assert profile('gene\ta\nACACA\t-1\n',{})['value_classes']['negative']==1
+              assert profile('gene\ta\nb\t0\nb\t2\n',{})['duplicate_row_keys']==1
+              assert metadata('!Sample_geo_accession\tGSM1\tGSM2\n')['!Sample_geo_accession']==['GSM1','GSM2']
+              report['synthetic_checks']=4
+              report['stage']='geo_metadata'
+              meta=fetch(base+'series/GSE124nnn/GSE124535/matrix/GSE124535_series_matrix.txt.gz',1000000)
+              require(sha(meta)=='b38f3760685f18c97dfe7571c33837ea5fe2661db822ca97c941d4878bb0352b','metadata_drift')
+              fields=metadata(expand(meta,5000000))
+              require(len(fields.get('!Sample_geo_accession',[]))==70 and len(set(fields['!Sample_geo_accession']))==70,'geo_sample_contract')
+              report['stage']='fpkm_matrix'
+              raw=fetch(base+'series/GSE124nnn/GSE124535/suppl/GSE124535_HCC.RNA-seq.35.samples.fpkm.txt.gz',80000000)
+              report['matrix_sha256']=sha(raw)
+              report['stage']='matrix_profile'
+              report['matrix_profile']=profile(expand(raw,250000000),fields)
+              report['stage']='complete';report['technical_status']='PASS_PROFILE_ONLY'
+          except Exception as e:
+              report['error_type']=type(e).__name__
+              if isinstance(e,urllib.error.HTTPError):report['http_status']=e.code
+              allowed={'unexpected_host','declared_size_cap','body_size_or_length','expanded_size_cap','duplicate_geo_field','matrix_header','row_cap','metadata_drift','geo_sample_contract'}
+              report['reason']=str(e) if str(e) in allowed else 'unclassified'
+          finally:
+              Path('hcc-jiang-rna-matrix.json').write_text(json.dumps(report,indent=2,sort_keys=True))
+              print(json.dumps(report,indent=2,sort_keys=True))
+          if report['stage']!='complete':raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hcc-jiang-rna-matrix
+          path: hcc-jiang-rna-matrix.json
+          if-no-files-found: error
+          retention-days: 30
