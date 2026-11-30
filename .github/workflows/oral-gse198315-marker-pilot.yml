@@ -1,0 +1,131 @@
+name: Oral GSE198315 first pair independent marker pilot
+on:
+  push:
+    branches: [research/oral-gse198315-cell-labels-20261130]
+    paths: ['.github/workflows/oral-gse198315-marker-pilot.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pilot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy==2.2.6
+      - name: Full source verification and target-excluded marker pilot
+        run: |
+          python -u - <<'PY'
+          import collections,csv,gzip,hashlib,io,json,math,pathlib,re,urllib.request,warnings
+          import numpy as np
+          out=pathlib.Path("evidence");out.mkdir(exist_ok=True)
+          r={"accession":"GSE198315","technical_status":"HOLD","scientific_status":"HOLD_SINGLE_PATIENT_AND_UNVALIDATED_ANNOTATION","samples":{}}
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          def get_small(url,pin,cap):
+              with urllib.request.urlopen(url,timeout=60) as f:b=f.read(cap+1)
+              need(len(b)<=cap and hashlib.sha256(b).hexdigest()==pin,"small source digest")
+              return gzip.decompress(b).decode("utf-8-sig")
+          markers={"T_cell":["CD3D","CD3E","TRAC"],"Macrophage_like":["LST1","TYROBP","CD68"],"Epithelial_like":["EPCAM","KRT19","KRT8"],"B_cell":["MS4A1","CD79A","CD79B"],"NK_like":["NKG7","GNLY","KLRD1"],"Fibroblast_like":["COL1A1","DCN","LUM"],"Endothelial_like":["PECAM1","VWF","CLDN5"]}
+          targets=["CXCR4","SPP1"]
+          panel=set(sum(markers.values(),[]))
+          need(not panel.intersection(targets),"target leakage")
+          r["markers"]=markers
+          r["rule"]="Independent exploratory broad marker assignment; >=200 detected genes, corrected sum >=500, mitochondrial fraction <0.10; mean log1p(10000*corrected_value/sum) highest score with >=2 detected markers, score >=1 and margin >=0.5 over second score; otherwise unclassified. No malignant identity or validated cell-type label."
+          base="https://ftp.ncbi.nlm.nih.gov/geo/series/GSE198nnn/GSE198315/"
+          try:
+              mat=get_small(base+"matrix/GSE198315_series_matrix.txt.gz","0c1fc954d1abc4d942a2e1facb8dc0c32f8bfbc5268db377d0b51e6ce1086339",4_000_000)
+              lines=[next(csv.reader([x],delimiter="\t")) for x in mat.splitlines() if x.startswith("!Sample_")]
+              ids=next(x[1:] for x in lines if x[0]=="!Sample_geo_accession")
+              titles=next(x[1:] for x in lines if x[0]=="!Sample_title")
+              need(len(ids)==len(titles)==36 and len(set(ids))==36,"sample contract")
+              bars=get_small(base+"suppl/GSE198315_barcodes.tsv.gz","1ee3b0f85f983524b1b4d49fe04032f212029ecde0038ec96ffd4dfc441cdf44",4_000_000).splitlines()
+              need(len(bars)==len(set(bars))==268131,"global barcode contract")
+              feats=[x.split("\t") for x in get_small(base+"suppl/GSE198315_features.tsv.gz","45a4916fa87ab8dbc06499836f1b1a19f141c3e8877542018dde32706354801c",4_000_000).splitlines() if x.strip()]
+              need(len(feats)==33694 and all(len(x)==3 for x in feats),"global features")
+              for g in targets:need(sum(g in x for x in feats)==1,"fixed feature "+g)
+              for gsm,title,site,ncell,expected_size,pin in [
+                ("GSM5944923","P01-TC","primary",8894,246350977,"d6c4856a942b390c8c7a1e89e761e11be256cafccdae31acfa7b92c5690119b8"),
+                ("GSM5944924","P01-mLN","node",4894,109959389,"19b0c251ac2c44d014ad2f6135ee3bc665ba7561c47eab2b6018eb2f90b4c0e7")]:
+                  i=ids.index(gsm)
+                  chars=[x[i+1] for x in lines if x[0]=="!Sample_characteristics_ch1"]
+                  need(titles[i]==title and "patient id: P01" in chars and ("tissue: "+("Tumor core of OSCC" if site=="primary" else "Lymph node metastasis of OSCC")) in chars,"fixed paired identity")
+                  rep={};r["samples"][site]=rep
+                  url=f"https://ftp.ncbi.nlm.nih.gov/geo/samples/GSM5944nnn/{gsm}/suppl/{gsm}_{title}_UMI_count_matrix.txt.gz"
+                  dest=pathlib.Path(site+".gz");h=hashlib.sha256();size=0
+                  with urllib.request.urlopen(urllib.request.Request(url,headers={"Accept-Encoding":"identity"}),timeout=90) as f,dest.open("wb") as w:
+                      need(f.status==200,"full download status")
+                      while True:
+                          chunk=f.read(1024*1024)
+                          if not chunk:break
+                          size+=len(chunk);need(size<=expected_size,"compressed size cap")
+                          h.update(chunk);w.write(chunk)
+                  need(size==expected_size,"exact source bytes")
+                  with dest.open("rb") as f:need(hashlib.sha256(f.read(8388608)).hexdigest()==pin,"prior prefix digest")
+                  rep.update(bytes=size,sha256=h.hexdigest(),verified_prior_prefix=True)
+                  totals=np.zeros(ncell);detected=np.zeros(ncell,dtype=np.int32);mt=np.zeros(ncell)
+                  vectors={};seen=collections.Counter();expanded=0;fractional=0;n=0
+                  with gzip.open(dest,"rb") as f:
+                      header=f.readline(2_000_001);expanded+=len(header)
+                      need(len(header)<=2_000_000 and header.endswith(b"\n"),"header cap")
+                      cells=next(csv.reader([header.decode().rstrip("\r\n")],delimiter="\t"))
+                      need(cells[0]=="Gene_Symbol" and len(cells)==ncell+1,"header width")
+                      keys={x for x in bars if x.startswith(title+"_")}
+                      need(len(keys)==ncell and set(cells[1:])==keys,"full namespace bijection")
+                      rep["barcode_matches"]=ncell
+                      for raw in f:
+                          expanded+=len(raw);need(expanded<=3_000_000_000 and len(raw)<=2_000_000,"decompression limits")
+                          if not raw.strip():continue
+                          n+=1;need(n<=100000,"gene row cap")
+                          g,sep,v=raw.rstrip(b"\r\n").partition(b"\t")
+                          need(sep and g,"gene field")
+                          gene=g.decode().strip('"');seen[gene]+=1
+                          # Ensure all fields parse, including the last one. No rounding or coerced missing values.
+                          need(v.count(b"\t")==ncell-1,"row width")
+                          with warnings.catch_warnings():
+                              warnings.simplefilter("error")
+                              x=np.fromstring(v.decode("ascii"),sep="\t",dtype=np.float64)
+                          need(x.size==ncell and np.all(np.isfinite(x)) and np.all(x>=0),"finite nonnegative numeric row")
+                          totals+=x;detected+=x>0;fractional+=int(np.count_nonzero(x!=np.floor(x)))
+                          if gene.upper().startswith("MT-"):mt+=x
+                          if gene in panel or gene in targets:
+                              if gene not in vectors:vectors[gene]=x.copy()
+                  rep.update(gene_rows=n,expanded_bytes=expanded,full_gzip_crc_read=True,duplicate_symbol_rows=sum(v-1 for v in seen.values()),fractional_fields=fractional,marker_rows={g:seen[g] for g in sorted(panel|set(targets))},mitochondrial_gene_rows=sum(v for g,v in seen.items() if g.upper().startswith("MT-")))
+                  need(n>10000 and all(seen[g]==1 for g in targets),"target identity and full row inventory")
+                  need(all(seen[g]==1 for g in panel),"all frozen markers uniquely present")
+                  need(rep["mitochondrial_gene_rows"]>0,"mitochondrial QC source")
+                  safe=np.maximum(totals,1)
+                  qc=(detected>=200)&(totals>=500)&(mt/safe<0.1)
+                  names=list(markers)
+                  log={g:np.log1p(vectors[g]/safe*10000) for g in vectors}
+                  scores=np.vstack([np.mean([log[g] for g in markers[k]],axis=0) for k in names])
+                  supports=np.vstack([np.sum([vectors[g]>0 for g in markers[k]],axis=0) for k in names])
+                  rank=np.argsort(scores,axis=0);top=rank[-1];cols=np.arange(ncell)
+                  margin=scores[top,cols]-scores[rank[-2],cols]
+                  qualified=qc&(supports[top,cols]>=2)&(scores[top,cols]>=1)&(margin>=0.5)
+                  rep["qc_pass_cells"]=int(qc.sum());rep["classified_cells"]=int(qualified.sum());rep["unclassified_qc_cells"]=int((qc&~qualified).sum())
+                  rep["groups"]={}
+                  for label,mask in [(name,qualified&(top==k)) for k,name in enumerate(names)]+[("unclassified",qc&~qualified),("all_qc",qc)]:
+                      count=int(mask.sum());rec={"cells":count,"fraction_of_qc":count/int(qc.sum()) if qc.any() else None}
+                      for gene in targets:
+                          rec[gene]={"detected_cells":int(np.count_nonzero(vectors[gene][mask]>0)),"mean_log1p_cp10k":float(log[gene][mask].mean()) if count else None,"median_log1p_cp10k":float(np.median(log[gene][mask])) if count else None}
+                      rep["groups"][label]=rec
+                  need(sum(x["cells"] for k,x in rep["groups"].items() if k!="all_qc")==rep["qc_pass_cells"],"QC partition")
+                  dest.unlink()
+                  print(site,"full source and aggregate marker pilot complete",flush=True)
+              r["technical_status"]="TECHNICAL_PASS_FIRST_PAIR_EXPLORATORY_MARKER_PILOT"
+              r["limits"]="Full compressed SHA256 observed, not publisher checksum; prior prefix and exact bytes bound. Gzip CRC read to EOF. Corrected fractional values preserved. Independent broad marker heuristics are unvalidated and do not distinguish malignant from nonmalignant epithelial cells. One patient only; no p-values, raw-count models, clinical or replication inference. No per-cell records exported."
+          except Exception as e:r["error"]=str(e);raise
+          finally:
+              (out/"summary.json").write_text(json.dumps(r,indent=2,allow_nan=False)+"\n")
+              print(json.dumps(r,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-gse198315-marker-pilot
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
