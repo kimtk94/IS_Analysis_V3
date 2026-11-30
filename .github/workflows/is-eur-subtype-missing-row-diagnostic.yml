@@ -1,0 +1,121 @@
+name: IS EUR subtype exact missing row diagnostic
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/is-eur-subtype-missing-row-diagnostic.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        study: [EUR_LAS, EUR_CES, EUR_SVS]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 81c9a0760c185f8c6f357a70e7c199f172df1015
+          path: indexed_helpers
+          persist-credentials: false
+      - name: Retrieve frozen source artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api repos/kimtk94/IS_Analysis_V3/actions/artifacts/14987743346/zip > source.zip
+      - name: Diagnose six fixed missing rows per subtype and one deterministic positive control
+        env:
+          STUDY: ${{ matrix.study }}
+        run: |
+          python -m pip install 'PyYAML==6.0.2' || exit 1
+          python - <<'PY'
+          import csv, hashlib, json, os, sys, time, zipfile
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          sys.path.insert(0, str(Path('indexed_helpers/scripts/is').resolve()))
+          import fixed_subtype_indexed as b
+          def require(ok, message):
+              if not ok: raise ValueError(message)
+          def digest(raw): return hashlib.sha256(raw).hexdigest()
+          assert digest(Path('source.zip').read_bytes()) == '41fc1002cf10b3ac7ab94c7af945822b73dbdd4072b04e549a28eba156f09690'
+          with zipfile.ZipFile('source.zip') as z:
+              m=[i for i in z.infolist() if Path(i.filename).name=='contrasts.json']
+              assert len(m)==1 and m[0].file_size<20_000_000
+              d=json.loads(z.read(m[0]))
+          assert (d['family'],d['matched_cells'],d['matched_contrasts'])==(192,170,158)
+          study=os.environ['STUDY']
+          assert study in ('EUR_LAS','EUR_CES','EUR_SVS')
+          s=d['studies'][study]; markers=d['manifest']['rows']
+          assert s['accession']==b.STUDIES[study]
+          missing=sorted(k for k,v in s['rows'].items() if v['status']=='HOLD_VARIANT')
+          assert len(missing)==6 and all(s['rows'][k]['reason']=='No unique exact allele-pair row' for k in missing)
+          control=sorted(k for k,v in s['rows'].items() if v['status']=='MATCHED_HARMONISED_ROW')[0]
+          url=s['source']
+          assert url.startswith(b.BASE+s['accession']+'/harmonised/') and url.endswith('.h.tsv.gz') and urlsplit(url).hostname=='ftp.ebi.ac.uk'
+          out={'status':'HOLD_SOURCE','scientific_validation':False,'source_artifact':14987743346,'source':url,'study':study,'fixed_family':192,'frozen_matched':158,'control':control,'results':[]}
+          try:
+              meta,_=b.get(url+'-meta.yaml',200000);require(digest(meta)==s['metadata_sha256'],'Metadata hash drift')
+              time.sleep(3)
+              idx,_=b.get(url+'.tbi',8000000);require(digest(idx)==s['index_sha256'],'Index hash drift')
+              tbi=b.parse_index(idx)
+              time.sleep(3)
+              first,cr=b.get(url,65536,(0,65535));require(digest(first)==s['header_range_sha256'],'Header hash drift')
+              total=int(cr.rsplit('/',1)[1]);require(total==s['source_total_bytes'],'Source size drift')
+              hdr=b.parse_bgzf_range(first,0,0)['data_lines'].readline().lstrip('#').rstrip('\r\n').split('\t')
+              f=b.source_fields(hdr,tbi);require(f==s['fields'],'Field contract drift')
+              out.update(status='BOUNDED_ROW_DIAGNOSTIC',metadata_sha256=digest(meta),index_sha256=digest(idx),header_range_sha256=digest(first))
+              for k in [control]+missing:
+                  r=markers[k]; ch,pos,rs=r['chr'],r['pos'],r['rsid']
+                  rec={'region_id':k,'rsid':rs,'chr':ch,'pos':pos,'ref':r['ref'],'alt':r['alt'],'role':'CONTROL' if k==control else 'MISSING','status':'HOLD'}
+                  try:
+                      span=b.indexed_span(tbi,ch,max(1,pos-1000),pos+1000,total)
+                      require(span is not None,'No indexed window')
+                      a,c,x,y=span
+                      time.sleep(4)
+                      raw,cr=b.get(url,c-a+1,(a,c))
+                      rec.update(range=cr,range_sha256=digest(raw),bytes=len(raw))
+                      stream=b.parse_bgzf_range(raw,x,y)['data_lines']
+                      exact=[]; nearby=[]; n=0; before=0; after=0
+                      for row in csv.reader(stream,delimiter='\t'):
+                          if len(row)!=len(hdr):continue
+                          z=dict(zip(hdr,row))
+                          if z[f['chr']].removeprefix('chr')!=ch:continue
+                          try: p=int(z[f['pos']])
+                          except ValueError:continue
+                          if abs(p-pos)>1000:continue
+                          n+=1
+                          before+=p<pos; after+=p>pos
+                          if p==pos:exact.append(z)
+                          if z[f['rsid']].strip().lower()==rs:nearby.append(z)
+                      pair=[z for z in exact if {z[f['ea']].upper(),z[f['oa']].upper()}=={r['ref'],r['alt']}]
+                      rec.update(window_rows=n,window_rows_before=before,window_rows_after=after,exact_coordinate_count=len(exact),exact_pair_count=len(pair),nearby_rsid_count=len(nearby),exact_rows=[{j:z[f[j]] for j in ('pos','rsid','ea','oa','code','beta','se','p','eaf')} for z in exact[:30]],nearby_rsid_positions=[z[f['pos']] for z in nearby[:30]])
+                      if len(pair)==1:
+                          try:
+                              val=b.orient(pair[0],f,r,rs)
+                              rec.update(status='UNIQUE_ORIENTED_ROW',oriented=val)
+                              if k==control:
+                                  require(all(abs(val[j]-s['rows'][k][j])<=1e-12 for j in ('beta_alt','se','p','alt_eaf')),'Control value mismatch')
+                                  rec['control_parity']=True
+                          except (ValueError,KeyError,TypeError) as e:rec.update(status='HOLD_ORIENTATION_OR_CONTROL',reason=str(e)[:180])
+                      elif len(pair)>1:rec['status']='DUPLICATE_EXACT_PAIR'
+                      elif exact:rec['status']='COORDINATE_PRESENT_PAIR_MISMATCH'
+                      elif nearby:rec['status']='RSID_AT_OTHER_POSITION'
+                      elif n==0:rec['status']='EMPTY_OBSERVED_WINDOW_HOLD'
+                      elif before==0 or after==0:rec['status']='ONE_SIDED_OBSERVED_WINDOW_HOLD'
+                      else:rec['status']='NO_EXACT_ROW_IN_OBSERVED_WINDOW'
+                  except (OSError,ValueError,KeyError,TypeError,IndexError) as e:rec.update(status='HOLD_RANGE',reason=str(e)[:180])
+                  out['results'].append(rec)
+              out['positive_control_pass']=out['results'][0].get('control_parity',False)
+              if not out['positive_control_pass']:out['status']='HOLD_CONTROL'
+          except (OSError,ValueError,KeyError,TypeError,IndexError) as e:out['reason']=str(e)[:240]
+          out['limits']=['Same harmonised release, bounded window readback using pinned existing parser; not independent replication or whole-file checksum.','No exact row in observed window is not biological absence. No recovery accepted without positive control and independent review. Frozen 192 tests unchanged.']
+          Path('audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: is-eur-subtype-missing-row-diagnostic-${{ matrix.study }}
+          path: audit.json
+          if-no-files-found: error
