@@ -1,0 +1,88 @@
+name: IS fixed192 effect bias and SE sensitivity
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-fixed192-bias-se-sensitivity.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-fixed192-bias-se-sensitivity-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Quantify deterministic robustness margins for the entire frozen family
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import csv,hashlib,io,json,math,subprocess,zipfile
+          from pathlib import Path
+          from statistics import NormalDist
+          from collections import Counter
+          aid=14987743346
+          digest='41fc1002cf10b3ac7ab94c7af945822b73dbdd4072b04e549a28eba156f09690'
+          b=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{aid}/zip'],timeout=40)
+          assert len(b)<20000000 and hashlib.sha256(b).hexdigest()==digest
+          with zipfile.ZipFile(io.BytesIO(b)) as z:
+              files=[x for x in z.infolist() if Path(x.filename).name=='contrasts.json']
+              assert len(files)==1 and files[0].file_size<20000000
+              d=json.loads(z.read(files[0]))
+          assert (d['family'],d['anchor_verified'],d['matched_cells'],d['matched_contrasts'])==(192,24,170,158)
+          markers=d['manifest']['rows']
+          pairs=[('EAS_'+t,'EUR_'+t) for t in ('AIS','CES','LAS','SVS')]+[(a+'_SVS',a+'_'+t) for a in ('EUR','EAS') for t in ('CES','LAS')]
+          keys={(r['region_id'],r['first'],r['second']) for r in d['contrasts']}
+          assert len(keys)==len(d['contrasts'])==192 and keys=={(m,a,b) for m in markers for a,b in pairs}
+          # Hypothetical adverse additive contrast bias and multiplicative SE inflation;
+          # not estimates of bias, not new hypothesis tests, no family-size reduction.
+          bias_levels=(0,.005,.01,.02,.05)
+          inflation_levels=(1,1.05,1.1,1.2)
+          crit=NormalDist().inv_cdf(1-.05/(2*192))
+          def adj(z):return min(1,192*math.erfc(abs(z)/math.sqrt(2)))
+          def eval_scenario(delta,se,bias,infl):
+              atten=max(0,abs(delta)-bias)
+              return adj(atten/(se*infl))
+          assert eval_scenario(.2,.04,0,1)<=eval_scenario(.2,.04,.01,1.1)
+          assert eval_scenario(.2,.04,.2,1)==1
+          rows=[];scenarios=[]
+          for r in d['contrasts']:
+              key={k:r[k] for k in ('region_id','rsid','first','second','status')}
+              valid=r['status']=='CONDITIONAL_REPORTED_BETA_CONTRAST'
+              row=dict(key,delta=None,se_max=None,baseline_bonferroni=None,bias_margin=None,max_se_inflation=None)
+              if valid:
+                  delta=float(r['delta']);lo,hi=map(float,r['ci95_max_variance'])
+                  se=(hi-lo)/(2*1.959964)
+                  assert math.isfinite(delta) and se>0 and abs((lo+hi)/2-delta)<1e-8
+                  p=adj(delta/se)
+                  assert abs(p-r['bonferroni_192_max'])<1e-6
+                  row.update(delta=delta,se_max=se,baseline_bonferroni=p,bias_margin=abs(delta)-crit*se,max_se_inflation=abs(delta)/(crit*se))
+              rows.append(row)
+              for bias in bias_levels:
+                  for infl in inflation_levels:
+                      p=eval_scenario(delta,se,bias,infl) if valid else None
+                      scenarios.append(dict(key,bias=bias,se_inflation=infl,adjusted_p=p,retains_threshold=None if p is None else p<.05))
+          assert len(rows)==192 and sum(x['delta'] is not None for x in rows)==158 and len(scenarios)==3840
+          assert sum(x['baseline_bonferroni'] is not None and x['baseline_bonferroni']<.05 for x in rows)==4
+          summary=[]
+          for bias in bias_levels:
+              for infl in inflation_levels:
+                  rr=[x for x in scenarios if x['bias']==bias and x['se_inflation']==infl]
+                  assert len(rr)==192 and sum(x['adjusted_p'] is None for x in rr)==34
+                  summary.append(dict(bias=bias,se_inflation=infl,retained=sum(x['retains_threshold'] is True for x in rr),unavailable=34))
+          focus=[r for r in rows if r['baseline_bonferroni'] is not None and r['baseline_bonferroni']<.05]
+          p1=[r for r in focus if (r['rsid'],r['first'],r['second'])==('rs7203740','EAS_SVS','EAS_CES')]
+          assert len(p1)==1
+          p=Path('evidence');p.mkdir()
+          for name,rr in [('margins.tsv',rows),('scenarios.tsv',scenarios),('summary.tsv',summary)]:
+              with (p/name).open('w',newline='') as f:
+                  w=csv.DictWriter(f,fieldnames=list(rr[0]),delimiter='\t');w.writeheader();w.writerows(rr)
+          out={'status':'CONDITIONAL_ROBUSTNESS_GRID_VERIFIED','scientific_validation':False,'family':192,'evaluable':158,'unavailable':34,'source_artifact':aid,'source_sha256':digest,'critical':crit,'scenarios':3840,'summary':summary,'four_baseline_hits':focus,'p1_scenarios':[r for r in scenarios if (r['rsid'],r['first'],r['second'])==('rs7203740','EAS_SVS','EAS_CES')],'limits':['Maximum covariance variance conditional on reported SEs; extra SE inflation and adverse additive bias are hypothetical, not observed errors.','Grid is descriptive sensitivity of the same fixed comparisons, not new association tests, an approved replication family, or a calibrated bias model.','Subtype contrast is not certified direct case-case log OR; no independent replication, inferred sample overlap or causal conclusion.']}
+          (p/'audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-fixed192-bias-se-sensitivity
+          path: evidence/
+          if-no-files-found: error
