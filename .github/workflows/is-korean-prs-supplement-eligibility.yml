@@ -1,0 +1,80 @@
+name: IS Korean PRS supplement eligibility
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-korean-prs-supplement-eligibility.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-korean-prs-supplement-eligibility-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install pypdf==5.4.0
+      - name: Verify prior timeout and audit exact public publisher supplements
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import hashlib,io,json,re,subprocess,zipfile
+          from pathlib import Path
+          from pypdf import PdfReader
+          from urllib.request import Request,urlopen
+          from urllib.parse import urlsplit
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          raw=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/15351199326/zip'],timeout=45)
+          assert sha(raw)=='45d067c78ba10d33b01c97e5c06555a007a3b45f582dd8ae032f8f53ed6bb564'
+          with zipfile.ZipFile(io.BytesIO(raw)) as z: prior=json.loads(z.read('eligibility.json'))
+          assert (prior['family'],prior['evaluable'])==(192,158)
+          prev=next(x for x in prior['candidates'] if x['candidate']=='KOREAN_PRS')
+          assert prev['status']=='HOLD_SOURCE'
+          out={'status':'HOLD_SOURCE','scientific_validation':False,'family':192,'evaluable':158,'doi':'10.1371/journal.pone.0265581','prior_artifact':15351199326,'direct_las_replication':'HOLD','overlap':'UNKNOWN','sources':{},'attempts':[]}
+          root=Path('evidence');root.mkdir()
+          def fetch(url,cap):
+              with urlopen(Request(url,headers={'User-Agent':'IS-public-aggregate-audit/1.0','Accept-Encoding':'identity'}),timeout=25) as f:
+                  host=urlsplit(f.geturl()).hostname
+                  assert f.status==200 and urlsplit(f.geturl()).scheme=='https'
+                  assert host=='journals.plos.org' or host=='plos.org' or host.endswith('.plos.org') or host.endswith('.r2.cloudflarestorage.com')
+                  data=f.read(cap+1)
+              assert 0<len(data)<=cap
+              return data
+          url='https://journals.plos.org/plosone/article?id=10.1371/journal.pone.0265581'
+          try:
+              data=fetch(url,4000000)
+              html=data.decode('utf-8',errors='replace')
+              assert 'Genome-wide polygenic risk impact on intracranial aneurysms and acute ischemic stroke' in html
+              out['sources']['article']={'url':url,'sha256':sha(data),'bytes':len(data),'shared_controls_296_token':bool(re.search(r'296.{0,40}shared controls',html,re.I|re.S)),'subtype_supplement_title':bool(re.search(r'Application of weighted polygenic risk scores according to subtypes',html,re.I))}
+          except Exception as e:out['attempts'].append({'source':'article','error_type':type(e).__name__})
+          for i in (1,2):
+              name=f'S{i}'
+              url=f'https://journals.plos.org/plosone/article/file?id=10.1371%2Fjournal.pone.0265581.s00{i}&type=supplementary'
+              try:
+                  data=fetch(url,3000000)
+                  assert data.startswith(b'%PDF-')
+                  out['sources'][name+'_pdf']={'url':url,'sha256':sha(data),'bytes':len(data)}
+                  pdf=PdfReader(io.BytesIO(data))
+                  assert 0<len(pdf.pages)<=30
+                  txt='\n'.join(page.extract_text(extraction_mode='layout') for page in pdf.pages)
+                  assert len(txt.strip())>50
+                  ids=sorted(set(re.findall(r'\brs\d+\b',txt,re.I)))
+                  target={rs:rs.lower() in {x.lower() for x in ids} for rs in ('rs2767060','rs7203740','rs2129981')}
+                  lines=txt.splitlines()
+                  subtype_lines=[x.strip()[:200] for x in lines if re.search(r'\b(LAA|SVO|CE|UD)\b|large artery atherosclerosis',x,re.I)][:30]
+                  out['sources'][name]={'url':url,'sha256':sha(data),'bytes':len(data),'text_sha256':sha(txt.encode()),'unique_rsid_count':len(ids),'target_mentions':target,'subtype_lines':subtype_lines,'column_tokens':{k:bool(re.search(v,txt,re.I)) for k,v in {'PRS':r'\b(?:w?PRS|polygenic risk)\b','AUROC':r'\b(?:AUROC|AUC)\b','OR':r'\bOR\b|odds ratio','SE':r'\bSE\b|standard error','EAF':r'\bEAF\b|effect allele frequency','BETA':r'\bbeta\b|β'}.items()}}
+              except Exception as e:out['attempts'].append({'source':name,'error_type':type(e).__name__})
+          out['status']='PUBLIC_SUPPLEMENT_INVENTORY_VERIFIED' if all(k in out['sources'] for k in ('article','S1','S2')) else 'PARTIAL_SOURCE_HOLD'
+          out['exact_target_las_statistics_verified']=False
+          out['limits']=['Public article and linked aggregate supplements only; no raw genotype or contact.','Keyword presence/absence does not certify complete GWAS availability. PRS weights or performance are not target LAS effects.','Cohort overlap with discovery is unknown; no new association test or replication.']
+          (root/'eligibility.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-korean-prs-supplement-eligibility
+          path: evidence/
+          if-no-files-found: error
