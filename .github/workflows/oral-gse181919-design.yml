@@ -1,0 +1,114 @@
+name: Oral GSE181919 exact site and cell metadata qualification
+on:
+  push:
+    branches: [research/oral-gse181919-design-20261130]
+    paths: ['.github/workflows/oral-gse181919-design.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Qualify GEO site and metadata without inferring donor identity
+        run: |
+          python -u - <<'PY'
+          import collections,csv,gzip,hashlib,io,json,pathlib,re,urllib.request
+          out=pathlib.Path("evidence");out.mkdir(exist_ok=True)
+          r={"accession":"GSE181919","pmid":"36828832","scientific_status":"HOLD_EXACT_DONOR_AND_CELLTYPE_EXPRESSION","technical_status":"HOLD","sources":{}}
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          def fetch(name,url,cap):
+              with urllib.request.urlopen(url,timeout=60) as f:raw=f.read(cap+1)
+              need(0<len(raw)<=cap and raw[:2]==b"\x1f\x8b","gzip source "+name)
+              with gzip.GzipFile(fileobj=io.BytesIO(raw)) as g:plain=g.read(30_000_001)
+              need(len(plain)<=30_000_000,"expanded cap")
+              r["sources"][name]={"url":url,"bytes":len(raw),"sha256":hashlib.sha256(raw).hexdigest()}
+              return plain.decode("utf-8-sig")
+          base="https://ftp.ncbi.nlm.nih.gov/geo/series/GSE181nnn/GSE181919/"
+          try:
+              soft=fetch("family_soft",base+"soft/GSE181919_family.soft.gz",4_000_000)
+              need("!Series_geo_accession = GSE181919" in soft,"series accession")
+              records={}
+              for block in re.split(r"(?m)^\^SAMPLE = ",soft)[1:]:
+                  gsm=block.splitlines()[0].strip()
+                  title=re.findall(r"(?m)^!Sample_title = (.*)$",block)
+                  need(len(title)==1 and gsm not in records,"sample identity")
+                  m=re.fullmatch(r"(Primary cancer|Metastatic tumors to lymph nodes|Non-tumoral surrounding normal tissues|Leukoplakia) (C|LN|N|LP)(\d+)",title[0].strip())
+                  need(m is not None,"sample title contract")
+                  chars=collections.defaultdict(list)
+                  for value in re.findall(r"(?m)^!Sample_characteristics_ch1 = (.*)$",block):
+                      k,sep,val=value.partition(":")
+                      if sep:chars[k.strip().lower()].append(val.strip())
+                  need(all(len(chars[k])==1 for k in ("subsite","disease stage","hpv status")),"explicit characteristics")
+                  records[gsm]={"label":m[2]+m[3],"code":m[3],"stage":m[2],"site":chars["subsite"][0].lower(),"hpv":chars["hpv status"][0]}
+              need(set(records)=={f"GSM{i}" for i in range(5514352,5514389)},"fixed GSM set")
+              need(collections.Counter(x["stage"] for x in records.values())=={"C":20,"LN":4,"N":9,"LP":4},"stage totals")
+              r["stage_site_hpv_counts"]=[{"stage":k[0],"site":k[1],"hpv":k[2],"n":n} for k,n in sorted(collections.Counter((x["stage"],x["site"],x["hpv"]) for x in records.values()).items())]
+              index={x["label"]:x for x in records.values()}
+              need(len(index)==37,"unique public labels")
+              pairs=[]
+              for x in records.values():
+                  if x["stage"]!="LN":continue
+                  p=index.get("C"+x["code"])
+                  need(p is not None,"missing title-linked primary")
+                  pairs.append((p,x))
+              r["title_linked_pairs"]=len(pairs)
+              r["oral_cavity_pair_candidates"]=sum(p["site"]==q["site"]=="oral cavity" and p["hpv"]==q["hpv"] for p,q in pairs)
+              r["pair_site_summary"]=[{"primary_site":p["site"],"node_site_label":q["site"],"hpv_agrees":p["hpv"]==q["hpv"],"n":n} for (p,q,n) in []]
+              r["pair_site_summary"]=[{"primary_site":k[0],"node_site_label":k[1],"hpv_agrees":k[2],"n":n} for k,n in sorted(collections.Counter((p["site"],q["site"],p["hpv"]==q["hpv"]) for p,q in pairs).items())]
+              meta=fetch("barcode_metadata",base+"suppl/GSE181919_Barcode_metadata.txt.gz",3_000_000)
+              rows=list(csv.reader(io.StringIO(meta),delimiter="\t"))
+              rows=[x for x in rows if any(y.strip() for y in x)]
+              need(len(rows)>1,"metadata empty")
+              need(r["sources"]["family_soft"]["sha256"]=="0aad3fcee7c7a512f1307861b02b1d60593ddef25e7ed7fa6f6488031b308700","pinned SOFT")
+              need(r["sources"]["barcode_metadata"]["sha256"]=="a505edb89f7561266890afac7d3c4819a4bbb1058e6299a2fc49bcee86811ead","pinned metadata")
+              need(rows[0]==["patient.id","sample.id","Gender","Age","tissue.type","subsite","hpv","cell.type"],"exact observed header")
+              need(len(rows)==54240 and all(len(x)==9 for x in rows[1:]),"observed row-name offset")
+              header=["cell_row_key"]+rows[0]
+              r["metadata_header"]=header
+              r["metadata_rows"]=len(rows)-1
+              need(len({x[0] for x in rows[1:]})==54239 and all(x[0] for x in rows[1:]),"unique cell key")
+              r["unique_cell_keys"]=54239
+              data=[dict(zip(header,x)) for x in rows[1:]]
+              need({x["sample.id"] for x in data}==set(index),"exact source sample labels")
+              need(len({x["patient.id"] for x in data})==23,"author patient count")
+              r["metadata_patient_ids"]=23
+              r["metadata_sample_ids"]=37
+              r["metadata_site_mismatch_rows"]=sum(x["subsite"].strip().lower()!=index[x["sample.id"]]["site"] for x in data)
+              # Compare source abbreviations only after exact sample.id join; retain raw mismatch.
+              site_map={"OC":"oral cavity","OP":"oropharynx","HP":"hypopharynx"}
+              stage_map={"CA":"C","LN":"LN","LP":"LP","NL":"N"}
+              need(set(x["subsite"] for x in data)==set(site_map),"site vocabulary")
+              need(set(x["tissue.type"] for x in data)==set(stage_map),"stage vocabulary")
+              r["normalized_site_mismatch_rows"]=sum(site_map[x["subsite"]]!=index[x["sample.id"]]["site"] for x in data)
+              r["normalized_stage_mismatch_rows"]=sum(stage_map[x["tissue.type"]]!=index[x["sample.id"]]["stage"] for x in data)
+              r["metadata_hpv_mismatch_rows"]=sum(x["hpv"].strip()!=index[x["sample.id"]]["hpv"] for x in data)
+              need(r["normalized_site_mismatch_rows"]==r["normalized_stage_mismatch_rows"]==r["metadata_hpv_mismatch_rows"]==0,"source label discordance")
+              r["metadata_site_values"]=sorted({x["subsite"] for x in data})
+              r["metadata_hpv_values"]=sorted({x["hpv"] for x in data})
+              r["metadata_tissue_values"]=sorted({x["tissue.type"] for x in data})
+              r["celltype_counts"]=dict(collections.Counter(x["cell.type"] for x in data))
+              donors=collections.defaultdict(set)
+              for x in data:donors[x["sample.id"]].add(x["patient.id"])
+              need(all(len(z)==1 for z in donors.values()),"one author patient per sample")
+              r["author_patient_matched_pairs"]=sum(donors["C"+x["code"]]==donors[x["label"]] for x in records.values() if x["stage"]=="LN")
+              r["oral_cavity_cells_by_stage_and_type"]=[{"stage":k[0],"cell_type":k[1],"n":n} for k,n in sorted(collections.Counter((index[x["sample.id"]]["stage"],x["cell.type"]) for x in data if index[x["sample.id"]]["site"]=="oral cavity").items())]
+              r["technical_status"]="TECHNICAL_PASS_CORRECTED_METADATA_AND_SITE_INVENTORY"
+              r["limits"]="Author patient keys are checked within this study; cross-study patient independence not certified. HNSCC not automatically OSCC. No expression matrix download, cell type inference, endpoint test or independent replication. Metadata counts and exact labels only."
+          except Exception as e:r["error"]=str(e);raise
+          finally:
+              (out/"summary.json").write_text(json.dumps(r,indent=2)+"\n")
+              print(json.dumps(r,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-gse181919-design
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
