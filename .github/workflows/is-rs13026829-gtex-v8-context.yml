@@ -1,0 +1,89 @@
+name: IS rs13026829 GTEx v8 molecular context
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-rs13026829-gtex-v8-context.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  context:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-rs13026829-gtex-v8-context-20261202'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Fixed release and exact allele public aggregate screen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/15502277422/zip" > source.zip
+          python - <<'PY'
+          import json,hashlib,zipfile,urllib.request,urllib.parse,math,concurrent.futures
+          from pathlib import Path
+          out=Path('results');out.mkdir()
+          source=Path('source.zip')
+          digest='9acb1025532482b269caa9ca614e9d7cabace9a52f1e05337b8c7c02886137cb'
+          assert hashlib.sha256(source.read_bytes()).hexdigest()==digest
+          with zipfile.ZipFile(source) as z:
+              assert z.testzip() is None
+              prev=json.loads(z.read('audit.json'))
+          a=[x for x in prev['targets'] if x['rsid']=='rs13026829']
+          assert len(a)==1
+          a=a[0]
+          assert a['identity']=='PASS' and (str(a['chrom']),a['pos'],a['ref'],a['alt'])==('2',2641325,'C','T')
+          assert any(t.get('gene_id')=='ENSG00000234929' for t in a['alt_consequences'])
+          gene='ENSG00000234929.1'
+          variant='chr2_2641325_C_T_b38'
+          tissues=['Artery_Aorta','Artery_Coronary','Artery_Tibial','Brain_Cortex','Brain_Frontal_Cortex_BA9','Heart_Atrial_Appendage','Heart_Left_Ventricle','Whole_Blood','Cells_EBV-transformed_lymphocytes','Spleen']
+          base='https://gtexportal.org/api/v2/'
+          common={'datasetId':'gtex_v8','gencodeId':gene,'page':0,'itemsPerPage':1000}
+          jobs=[('expression','expression/medianGeneExpression',common),('eqtl','association/singleTissueEqtl',dict(common,variantId=variant)),('sqtl','association/singleTissueSqtl',dict(common,variantId=variant)),('egene','association/egene',common)]
+          def query(job):
+              name,endpoint,params=job
+              rec={'status':'HOLD','url':base+endpoint+'?'+urllib.parse.urlencode(params)}
+              try:
+                  req=urllib.request.Request(rec['url'],headers={'Accept':'application/json','Accept-Encoding':'identity'})
+                  with urllib.request.urlopen(req,timeout=35) as f:
+                      rec.update(http=f.status,final_url=f.url)
+                      if f.status!=200 or urllib.parse.urlparse(f.url).hostname!='gtexportal.org':raise ValueError('source identity')
+                      raw=f.read(4000001)
+                  if len(raw)>4000000:raise ValueError('response bound')
+                  rec.update(bytes=len(raw),sha256=hashlib.sha256(raw).hexdigest())
+                  (out/(name+'.json')).write_bytes(raw)
+                  obj=json.loads(raw);rows=obj['data'];pg=obj.get('paging_info',obj.get('pagingInfo'))
+                  rec['paging']=pg
+                  if not isinstance(rows,list) or not isinstance(pg,dict):raise ValueError('schema')
+                  if int(pg['totalNumberOfItems'])!=len(rows) or int(pg['numberOfPages'])>1 or int(pg['page'])!=0:raise ValueError('page incomplete')
+                  if any(x.get('gencodeId')!=gene or x.get('datasetId')!='gtex_v8' or not x.get('tissueSiteDetailId') for x in rows):raise ValueError('gene/release/tissue identity')
+                  if name in ('eqtl','sqtl') and any(x.get('variantId')!=variant for x in rows):raise ValueError('variant identity')
+                  if name=='expression':
+                      if len({x['tissueSiteDetailId'] for x in rows})!=len(rows):raise ValueError('duplicate tissue')
+                      if any(not math.isfinite(float(x['median'])) or float(x['median'])<0 for x in rows):raise ValueError('expression value')
+                  if name in ('eqtl','sqtl'):
+                      for x in rows:
+                          if not math.isfinite(float(x['nes'])) or not 0<=float(x['pValue'])<=1:raise ValueError('QTL value')
+                  rec.update(status='COMPLETE_RETURNED_INVENTORY',count=len(rows))
+                  return name,rec,rows
+              except Exception as e:
+                  rec['reason']=str(e)[:250]
+                  return name,rec,None
+          with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+              results=list(ex.map(query,jobs))
+          audit=dict(scientific_status='HOLD',source_artifact=15502277422,source_sha256=digest,gene=gene,variant=variant,targets=tissues,sources={},rows={},limits='Complete returned API inventory is not full nominal QTL coverage, zero rows not null effect. No inferred SE, no genotype data, no tissue specificity or causal inference, no formal coloc, no ancestry or independent replication certification. GTEx v8 gene version only.')
+          for name,rec,rows in results:
+              audit['sources'][name]=rec
+              if rows is not None:audit['rows'][name]=rows
+          (out/'audit.json').write_text(json.dumps(audit,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(audit['sources'],indent=2))
+          for name,rows in audit['rows'].items():
+              if name=='expression':print(json.dumps({'expression':[(x['tissueSiteDetailId'],x['median']) for x in rows]},indent=2))
+              else:print(json.dumps({name:rows},indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-rs13026829-gtex-v8-context
+          path: results/
+          if-no-files-found: error
