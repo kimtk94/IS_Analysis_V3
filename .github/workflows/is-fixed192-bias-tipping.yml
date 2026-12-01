@@ -1,0 +1,63 @@
+name: IS fixed192 contrast bias tipping sensitivity
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-fixed192-bias-tipping.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  sensitivity:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-fixed192-bias-tipping-20261201'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Read archived components and calculate hypothetical bias margins
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p results
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/14987743346/zip" > source.zip
+          python - <<'PY'
+          import csv, hashlib, json, math, zipfile
+          from pathlib import Path
+          from statistics import NormalDist
+          source=Path('source.zip');out=Path('results')
+          expected='41fc1002cf10b3ac7ab94c7af945822b73dbdd4072b04e549a28eba156f09690'
+          assert hashlib.sha256(source.read_bytes()).hexdigest()==expected
+          with zipfile.ZipFile(source) as z:
+              assert z.testzip() is None
+              data=json.loads(z.read('contrasts.json'))
+          assert data['family']==192 and len(data['contrasts'])==192 and data['matched_contrasts']==158
+          q=NormalDist().inv_cdf(1-.05/(2*192))
+          levels=[0,.05,.1,.25,.5,1]
+          rows=[];counts={str(k):0 for k in levels}
+          for r in data['contrasts']:
+              row={k:r[k] for k in ('region_id','rsid','first','second','status')}
+              if r['status']=='CONDITIONAL_REPORTED_BETA_CONTRAST':
+                  u,v=(data['studies'][s]['rows'][r['region_id']] for s in (r['first'],r['second']))
+                  d=u['beta_alt']-v['beta_alt'];s=u['se']+v['se']
+                  assert s>0 and abs(d-r['delta'])<1e-12
+                  p=min(1,192*math.erfc(abs(d)/(math.sqrt(2)*s)))
+                  assert abs(p-r['bonferroni_192_max'])<1e-12
+                  margin=abs(d)-q*s
+                  row.update(delta=d,se_bound=s,adjusted_p=p,baseline_excludes_zero=margin>0,tipping_bias_beta=max(0,margin),tipping_bias_se_units=max(0,margin/s),tipping_bias_fraction_abs_delta=max(0,margin/abs(d)) if d else 0)
+                  for k in levels:
+                      survives=margin>k*s;row['robust_to_'+str(k)+'_se']=survives;counts[str(k)]+=int(survives)
+              rows.append(row)
+          assert sum('delta' in r for r in rows)==158 and list(counts.values())==[4,3,3,2,2,1]
+          fields=list(dict.fromkeys(k for r in rows for k in r))
+          with (out/'IS_fixed192_bias_sensitivity.tsv').open('w',newline='') as f:
+              w=csv.DictWriter(f,fieldnames=fields,delimiter='\t');w.writeheader();w.writerows(rows)
+          result=dict(status='DESCRIPTIVE_BIAS_SENSITIVITY_COMPLETE',scientific_status='HOLD',source_sha256=expected,family=192,evaluable=158,hold=34,critical_z=q,counts=counts,baseline_signals=[r for r in rows if r.get('baseline_excludes_zero')],limitations='Hypothetical bounded additive bias on the contrast, in units of maximal reported SE. No estimated bias, selection adjustment, new association, posterior, or independent replication; conditional on comparable estimands and original fixed family.')
+          (out/'IS_fixed192_bias_audit.json').write_text(json.dumps(result,indent=2)+'\n')
+          print(json.dumps(result,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-fixed192-bias-tipping
+          path: results/
+          if-no-files-found: error
