@@ -1,0 +1,95 @@
+name: IS original LAS exact coordinate scan
+on:
+  push:
+    branches: [research/is-manuscript-v13-evidence-20261202]
+    paths: ['.github/workflows/is-las-original-coordinate-scan.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        accession: [GCST90104547, GCST90104542]
+    steps:
+      - name: Pinned coordinate candidate extraction
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACC: ${{ matrix.accession }}
+        run: |
+          import csv, gzip, hashlib, io, json, math, os, pathlib, re, subprocess, urllib.request, zipfile
+          p=pathlib.Path("coordinate_scan");p.mkdir()
+          acc=os.environ["ACC"];expected={"GCST90104547":243980204,"GCST90104542":230156887}[acc]
+          root="https://ftp.ebi.ac.uk/pub/databases/gwas/summary_statistics/GCST90104001-GCST90105000/"+acc+"/"
+          name=acc+"_buildGRCh37.tsv.gz"
+          audit={"status":"HOLD","scientific_status":"HOLD","accession":acc,"scope":"Exact GRCh37 coordinate and literal unordered allele pairs only. No inferred strand, allele orientation, restored membership or formal H4."}
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          tmp=pathlib.Path("source.tsv.gz")
+          try:
+              b=subprocess.check_output(["gh","api","repos/kimtk94/IS_Analysis_V3/actions/artifacts/15546388332/zip"],timeout=45)
+              assert len(b)==3301 and sha(b)=="fdb061aa0c109528e002f3144a6684b00f40416d6b26aeed1ec8c76e31c11a04"
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  assert z.testzip() is None
+                  m=json.loads(z.read("manifest.json"));assert set(z.namelist())==set(m)|{"manifest.json"} and all(sha(z.read(k))==v for k,v in m.items())
+                  a=json.loads(z.read("audit.json"))
+              targets=[]
+              for x in a["rows"]:
+                  if x["status"]!="EXACT_SNV_CANDIDATE":continue
+                  k={(v["pos37"],v["ref"],v["alt"]) for v in x["candidate37"]};assert len(k)==1
+                  pos,ref,alt=k.pop()
+                  targets.append(dict(id=x["variant"],pos=pos,ref=ref,alt=alt,kind="missing"))
+              assert len(targets)==7
+              for rs,pos,ref,alt in [("rs60401382",124227624,"C","T"),("rs2672592",124230750,"G","T"),("rs2767060",36122291,"C","T"),("rs994544",36399664,"A","G")]:
+                  targets.append(dict(id=rs,pos=pos,ref=ref,alt=alt,kind="anchor"))
+              positions={x["pos"] for x in targets};assert len(positions)==11
+              with urllib.request.urlopen(root+"md5sum.txt",timeout=30) as r:sums=r.read(100001);assert len(sums)<=100000 and r.status==200
+              checks=[v[0].lower() for line in sums.decode().splitlines() if len(v:=line.strip().split(maxsplit=1))==2 and v[1].lstrip("*").removeprefix("./")==name and re.fullmatch(r"[0-9a-fA-F]{32}",v[0])]
+              assert len(checks)==1
+              h=hashlib.sha256();m=hashlib.md5();n=0
+              with urllib.request.urlopen(urllib.request.Request(root+name,headers={"Accept-Encoding":"identity"}),timeout=60) as r,tmp.open("wb") as f:
+                  assert r.status==200
+                  while True:
+                      b=r.read(1048576)
+                      if not b:break
+                      n+=len(b);assert n<=expected
+                      h.update(b);m.update(b);f.write(b)
+              assert n==expected and m.hexdigest()==checks[0]
+              if acc=="GCST90104547":assert h.hexdigest()=="e86d564fb23c1426c14b70a61c5bedba373dd362805a46e424ae061c3d1f4e03"
+              audit.update(bytes=n,sha256=h.hexdigest(),md5=m.hexdigest(),checksum_listing_sha256=sha(sums),source_integrity="PASS")
+              hits={i:[] for i in positions};total=0;chr10=0
+              with gzip.open(tmp,"rt",encoding="utf8",newline="") as f:
+                  rd=csv.DictReader(f,delimiter="\t")
+                  required={"chromosome","base_pair_location","effect_allele","other_allele","beta","standard_error","p_value","effect_allele_frequency"}
+                  assert required<=set(rd.fieldnames) and len(set(rd.fieldnames))==len(rd.fieldnames)
+                  audit["header"]=rd.fieldnames
+                  for x in rd:
+                      total+=1;assert total<=15000000 and None not in x and all(v is not None for v in x.values())
+                      if x["chromosome"].lower().removeprefix("chr")!="10":continue
+                      chr10+=1
+                      pos=int(x["base_pair_location"])
+                      if pos in hits:hits[pos].append(x)
+              out=[]
+              for t in targets:
+                  rr=hits[t["pos"]]
+                  exact=[x for x in rr if {x["effect_allele"].upper(),x["other_allele"].upper()}=={t["ref"],t["alt"]}]
+                  row=dict(t,position_rows=rr,exact_rows=exact,exact_count=len(exact),status="LITERAL_PAIR_UNIQUE" if len(exact)==1 else "HOLD")
+                  out.append(row)
+              audit.update(status="COORDINATE_SCAN_COMPLETE",source_rows=total,chr10_rows=chr10,targets=len(out),missing_exact_unique=sum(x["kind"]=="missing" and x["exact_count"]==1 for x in out),anchor_exact_unique=sum(x["kind"]=="anchor" and x["exact_count"]==1 for x in out))
+              (p/"candidates.json").write_text(json.dumps(out,indent=2))
+          except Exception as e:audit["error"]=type(e).__name__+": "+str(e)[:200]
+          finally:tmp.unlink(missing_ok=True)
+          (p/"audit.json").write_text(json.dumps(audit,indent=2))
+          (p/"manifest.json").write_text(json.dumps({f.name:sha(f.read_bytes()) for f in p.iterdir()}))
+          print(json.dumps(audit,indent=2))
+          if audit["status"]!="COORDINATE_SCAN_COMPLETE":raise SystemExit(1)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-las-coordinate-scan-${{ matrix.accession }}
+          path: coordinate_scan/
+          if-no-files-found: error
