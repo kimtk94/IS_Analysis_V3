@@ -1,0 +1,103 @@
+name: IS HTRA1 published credible set coverage
+on:
+  push:
+    branches: [research/is-manuscript-v13-evidence-20261202]
+    paths: ['.github/workflows/is-htra1-qtl-cs-coverage.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  coverage:
+    if: github.repository == 'kimtk94/IS_Analysis_V3' && github.ref == 'refs/heads/research/is-manuscript-v13-evidence-20261202'
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Exact publisher CS member coverage
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import csv,json,hashlib,io,zipfile,gzip,subprocess,urllib.request,collections,concurrent.futures,pathlib,math,re
+          p=pathlib.Path("cs_coverage");p.mkdir()
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def archive(i,h,n):
+              b=subprocess.check_output(["gh","api",f"repos/kimtk94/IS_Analysis_V3/actions/artifacts/{i}/zip"],timeout=45)
+              assert len(b)==n and sha(b)==h
+              z=zipfile.ZipFile(io.BytesIO(b));assert z.testzip() is None
+              m=json.loads(z.read("manifest.json"));assert set(z.namelist())==set(m)|{"manifest.json"} and all(sha(z.read(k))==v for k,v in m.items())
+              return z
+          with archive(15543715992,"36bbffbcf05f780a423dd1ff146e813af92fa8101f907665f1b26eb01455570c",116725) as z:
+              g=json.loads(z.read("audit.json"));assert g["common"]==858
+              studies={s:list(csv.DictReader(io.StringIO(z.read(s+".csv").decode()))) for s in ("EAS_LAS","EUR_LAS")}
+              common=list(csv.DictReader(io.StringIO(z.read("common.csv").decode())))
+          with archive(15542528793,"243e143948c83860fccb5638709ae5dc2d82857ab58cc59b1ee09665d8809ad8",5365743) as z:
+              order=list(csv.DictReader(io.StringIO(z.read("order.csv").decode())))
+          def index(rows):return {x["key"]:x for x in rows}
+          c,l=index(common),index(order);assert len(c)==858 and len(l)==855 and set(l)<=set(c)
+          eligible={s:index([x for x in rows if x["status"]=="ELIGIBLE_PAIR"]) for s,rows in studies.items()}
+          assert [len(x) for x in eligible.values()]==[1302,1145]
+          pins={"QTD000131":(3117194,"e5019c9732980b0f7b27e5541002bb6ebeabb97fa112ba1b0ec1471cf4d11f76",139608,50),"QTD000136":(1376164,"80805b821233c3a20186d054469f55f19e7e9581fb2fffa7acf1594db658fea8",72380,0),"QTD000141":(4103712,"69db6afa8bd2feac7235c0831dc21cd7b3d3f1b2761eae7ab5a4e3f7ab3e2c0a",169382,18),"QTD000336":(5137490,"8962233df8f3823a36695204b8a8f0ba4a23f63718322c6e09408a9321aeb7bb",246010,20),"QTD000301":(2371169,"2885153782c49ca6699ee514112844f7467034f7183d73e9a541e7e7a9370843",129121,8)}
+          genes={"ENSG00000166033":"HTRA1","ENSG00000107679":"PLEKHA1","ENSG00000254636":"ARMS2"}
+          start,end=122218108,122721234
+          def get(ds):
+              n,h,nrows,nhits=pins[ds]
+              url=f"https://ftp.ebi.ac.uk/pub/databases/spot/eQTL/susie/QTS000015/{ds}/{ds}.credible_sets.tsv.gz"
+              with urllib.request.urlopen(urllib.request.Request(url,headers={"Accept-Encoding":"identity"}),timeout=45) as r:
+                  assert r.status==200;b=r.read(8000001)
+              assert len(b)==n and sha(b)==h
+              with gzip.GzipFile(fileobj=io.BytesIO(b)) as f:raw=f.read(100000001)
+              assert len(raw)<=100000000
+              d=csv.DictReader(io.StringIO(raw.decode()),delimiter="\t");assert d.fieldnames=="molecular_trait_id gene_id cs_id variant rsid cs_size pip pvalue beta se z cs_min_r2 region".split()
+              hits=[];count=0
+              for x in d:
+                  count+=1
+                  if x["gene_id"].split(".")[0] not in genes:continue
+                  assert x["molecular_trait_id"].split(".")[0]==x["gene_id"].split(".")[0]
+                  hits.append(x)
+              assert count==nrows and len(hits)==nhits
+              return ds,hits,dict(source=url,sha256=h,bytes=n,source_rows=count,target_rows=nhits)
+          results={};source={};allrows=[];errors={}
+          with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+              futures={ex.submit(get,ds):ds for ds in pins}
+              for fut in concurrent.futures.as_completed(futures):
+                  ds=futures[fut]
+                  try:_,results[ds],source[ds]=fut.result()
+                  except Exception as e:errors[ds]=type(e).__name__+": "+str(e)[:200]
+          summary=[]
+          for ds,rows in sorted(results.items()):
+              groups=collections.defaultdict(list)
+              for x in rows:groups[x["cs_id"]].append(x)
+              for cs,rr in sorted(groups.items()):
+                  variants=collections.defaultdict(list)
+                  for x in rr:variants[x["variant"]].append(x)
+                  members=[]
+                  for v,vv in sorted(variants.items()):
+                      a=vv[0];parts=v.split("_");assert len(parts)==4 and parts[0]=="chr10"
+                      pos=int(parts[1]);ref,alt=parts[2:];ids=sorted({x["rsid"] for x in vv})
+                      assert all(math.isfinite(float(x["pip"])) and 0<=float(x["pip"])<=1 for x in vv)
+                      # Distinct variant aliases must not silently inflate CS size or PIP.
+                      pips=sorted({float(x["pip"]) for x in vv})
+                      keymatches=[f"{pos}:{rs}:{min(ref,alt)}:{max(ref,alt)}" for rs in ids]
+                      w=dict(dataset=ds,gene=genes[a["gene_id"].split(".")[0]],cs=cs,variant=v,pos=pos,rsids=";".join(ids),raw_rows=len(vv),pip_values=";".join(map(str,pips)),pip=pips[0] if len(pips)==1 else None,inside=start<=pos<=end,EAS_match=any(k in eligible["EAS_LAS"] for k in keymatches),EUR_match=any(k in eligible["EUR_LAS"] for k in keymatches),common_match=any(k in c for k in keymatches),LD_match=any(k in l for k in keymatches),anchor=any(rs in ("rs60401382","rs2672592") for rs in ids))
+                      members.append(w);allrows.append(w)
+                  top=max((w["pip"] for w in members if w["pip"] is not None),default=None)
+                  lead=[w for w in members if w["pip"]==top]
+                  windows=[dict(variant=w["variant"],start=w["pos"]-200000,end=w["pos"]+200000,contained=start<=w["pos"]-200000 and w["pos"]+200000<=end) for w in lead]
+                  summary.append(dict(dataset=ds,gene=members[0]["gene"],cs=cs,raw_rows=len(rr),unique_variants=len(members),declared_cs_sizes=sorted({int(x["cs_size"]) for x in rr}),pip_conflicts=sum(w["pip"] is None for w in members),pip_sum=sum(w["pip"] for w in members) if all(w["pip"] is not None for w in members) else None,inside=sum(w["inside"] for w in members),EAS=sum(w["EAS_match"] for w in members),EUR=sum(w["EUR_match"] for w in members),common=sum(w["common_match"] for w in members),LD=sum(w["LD_match"] for w in members),anchor_members=[w["variant"] for w in members if w["anchor"]],max_pip=top,lead_windows=windows,cs_min_r2=sorted({float(x["cs_min_r2"]) for x in rr}),declared_region=sorted({x["region"] for x in rr})))
+          if allrows:
+              with (p/"members.csv").open("w",newline="",encoding="utf8") as f:
+                  w=csv.DictWriter(f,fieldnames=list(allrows[0]));w.writeheader();w.writerows(allrows)
+          audit=dict(status="CS_COVERAGE_READBACK" if len(results)==5 else "HOLD",scientific_status="HOLD",sources=source,errors=errors,summary=summary,scope="Published QTL SuSiE CS only, not recomputed PIP or H4. Deduplicated by exact variant, retain alias/PIP disagreement, match exact coordinate/allele/rsID; absent from strict GWAS may reflect filtering. Tied max-PIP leads all retained. Window containment not proof of full SNP coverage or LD compatibility.")
+          (p/"audit.json").write_text(json.dumps(audit,indent=2,allow_nan=False))
+          (p/"manifest.json").write_text(json.dumps({f.name:sha(f.read_bytes()) for f in p.iterdir()}))
+          print(json.dumps(audit,indent=2))
+          if len(results)!=5:raise SystemExit(1)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-htra1-qtl-cs-coverage
+          path: cs_coverage/
+          if-no-files-found: error
