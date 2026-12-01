@@ -1,0 +1,128 @@
+name: IS ImmuNexUT candidate eQTL LAS tagging
+on:
+  push:
+    branches: [research/is-aida-sqtl-source-screen-20261202]
+    paths: ['.github/workflows/is-immunexut-candidate-las-ld-20261202.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy==2.2.6
+      - name: Read pinned conditional records and quantify reference tagging
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import collections,csv,hashlib,io,json,math,re,subprocess,zipfile
+          from pathlib import Path
+          import numpy as np
+          repo='kimtk94/IS_Analysis_V3';out=Path('results');out.mkdir()
+          pins={'conditional':(15518805060,'163778602a8fec3dd34022e948757a03273f4bdf2f8c3e7facda49a3b1e15df1'),
+                'eas':(15513906648,'a37b2801e17fd470730c5f3531a41247fb193878cf5cf6fdada68e229cb755a6'),
+                'phase3':(15462953783,'b1f3ed7d1442256cda432b3cef8a429f45befdc944db5424f19df7560725dd49'),
+                '30x':(15460741507,'07ff69b1de7fdd4737d72c4501f9870402b89c92f1b0ef7c8b0bb29184c098ef')}
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def get(label):
+              i,h=pins[label];b=subprocess.check_output(['gh','api',f'repos/{repo}/actions/artifacts/{i}/zip'],timeout=180)
+              assert len(b)<100_000_000 and sha(b)==h
+              z=zipfile.ZipFile(io.BytesIO(b));assert z.testzip() is None;return z
+          def rows(z,p):return list(csv.DictReader(io.StringIO(z.read(p).decode()),delimiter='\t'))
+          def key(p,a,b):return (int(p),*sorted((a,b)))
+          def variant(s):
+              ids=set(re.findall(r'(?<![A-Za-z0-9])rs\d+(?![A-Za-z0-9])',s))
+              alleles=set()
+              for x in s.split(';'):
+                  m=re.fullmatch(r'(?:chr)?10[:_](\d+)[:_]([ACGT]+)[:_]([ACGT]+)(?:_b38)?',x)
+                  if m:
+                      p,a,b=m.groups();alleles.add(key(p,a,b))
+              return ids,alleles
+          assert variant('10_36057840_T_TA;rs375055474')==({'rs375055474'},{(36057840,'T','TA')})
+          assert variant('rs34867152')==({'rs34867152'},set())
+          with get('conditional') as z:
+              a=json.loads(z.read('audit.json'));assert a['status']=='CONDITIONAL_FIXED_LAS_SCREEN' and len(a['grid'])==532 and not any(x['matched_rows'] for x in a['grid'])
+              r=rows(z,'selected.tsv');assert len(r)==25413
+          with get('eas') as z:
+              manifest=json.loads(z.read('manifest.json'));assert set(z.namelist())==set(manifest)|{'manifest.json'}
+              for n,m in manifest.items():
+                  b=z.read(n);assert len(b)==m['bytes'] and sha(b)==m['sha256']
+              v=rows(z,'variants.tsv');assert len(v)==3500
+              fits=[json.loads(z.read(rel+'-audit.json')) for rel in ('phase3','30x')]
+              assert all(f['computational_gate'] and f['n_cs']==1 for f in fits)
+              cs=fits[0]['credible_sets'][0]['indices'];assert cs==fits[1]['credible_sets'][0]['indices'] and len(cs)==18
+              gw={key(v[i-1]['pos38'],v[i-1]['ea'],v[i-1]['oa']):v[i-1]['rsid'] for i in cs}
+              assert len(gw)==18 and 'rs2767060' in gw.values()
+          groups=collections.defaultdict(list);seen=set()
+          for x in r:
+              gid=x['Gene_id'].split('.')[0];assert gid in ('ENSG00000108100','ENSG00000271335') and x['Variant_CHR'] in ('10','chr10')
+              p=int(x['Variant_position_start']);end=int(x['Variant_position_end']);assert p>0 and end>=p
+              ids,alleles=variant(x['Variant_ID'])
+              row=dict(cell=x['source_file'],gene=gid,source_symbol=x['Gene_name'],source_line=int(x['line']),pos=p,end=end,variant=x['Variant_ID'],rsids=sorted(ids),allele_keys=sorted(alleles),rank=int(x['Rank_of_association']),forward_p=float(x['Forward_nominal_P']),backward_p=float(x['Backward_P']))
+              assert 0<=row['forward_p']<=1 and 0<=row['backward_p']<=1
+              groups[(row['cell'],gid)].append(row)
+          assert collections.Counter(x['gene'] for g in groups.values() for x in g)=={'ENSG00000108100':4885,'ENSG00000271335':20528}
+          print(json.dumps({'group_count':len(groups),'gene_cell_counts':dict(collections.Counter(g for c,g in groups)),'rank_counts':dict(collections.Counter(x['rank'] for g in groups.values() for x in g))}))
+          summary=[];matches=[]
+          for rel in ('phase3','30x'):
+              with get(rel) as z:
+                  a=json.loads(z.read('regional-audit.json'));assert a['status']=='ANCESTRY_SPECIFIC_REFERENCE_LD_READBACK'
+                  for pop in ('EAS','EUR'):
+                      t=z.read(pop+'-variant-order.tsv');m=z.read(pop+'-reference-ld.npz');qc=a['matrix_qc'][pop]
+                      assert sha(t)==qc['order_sha256'] and sha(m)==qc['matrix_sha256']
+                      rr=rows(z,pop+'-variant-order.tsv');lookup={};bypos=collections.defaultdict(list)
+                      for j,x in enumerate(rr):
+                          k=key(x['pos38'],x['effect_allele'],x['other_allele']);assert k not in lookup
+                          lookup[k]=(j,x);bypos[k[0]].append(k)
+                      with np.load(io.BytesIO(m),allow_pickle=False) as f:R=f['R']
+                      assert R.shape==(len(rr),len(rr)) and np.isfinite(R).all()
+                      ci=[(lookup[k][0],rid) for k,rid in gw.items() if k in lookup and lookup[k][1]['rsid']==rid]
+                      assert ci
+                      for (cell,gene),records in sorted(groups.items()):
+                          counts=collections.Counter();found=[]
+                          for x in records:
+                              candidates=[]
+                              for k in bypos[x['pos']]:
+                                  j,y=lookup[k]
+                                  if y['rsid'] not in x['rsids']:continue
+                                  if x['allele_keys'] and k not in x['allele_keys']:continue
+                                  candidates.append((k,j,y))
+                              if len(candidates)!=1:
+                                  counts['HOLD_NO_UNIQUE_RSID_POSITION']+=1;continue
+                              k,j,y=candidates[0]
+                              status='ALLELE_PAIR_RSID_POSITION' if x['allele_keys'] else 'RSID_POSITION_ONLY'
+                              counts[status]+=1
+                              tag=[(float(R[j,i])**2,rid) for i,rid in ci]
+                              assert all(0<=a<=1+1e-9 for a,b in tag)
+                              mx,mrid=max(tag);anc=next((a for a,b in tag if b=='rs2767060'),None)
+                              row=dict(x,release=rel,ancestry=pop,reference_rsid=y['rsid'],match_status=status,max_cs_r2=mx,max_cs_rsid=mrid,anchor_r2=anc)
+                              matches.append(row);found.append(row)
+                          best=min(found,key=lambda x:x['backward_p']) if found else None
+                          peak=max(found,key=lambda x:x['max_cs_r2']) if found else None
+                          summary.append(dict(release=rel,ancestry=pop,cell=cell,gene=gene,total=len(records),counts=dict(counts),cs_reference_n=len(ci),matched=len(found),unique_matched_variants=len({x['reference_rsid'] for x in found}),all_rank_counts=dict(collections.Counter(x['rank'] for x in records)),matched_rank_counts=dict(collections.Counter(x['rank'] for x in found)),best_backward_p=best,peak_tag=peak,high_tag_rows=sum(x['max_cs_r2']>=.8 for x in found)))
+          assert len(summary)==4*len(groups)
+          report=dict(status='CONDITIONAL_REFERENCE_TAGGING',scientific_status='HOLD',formal_coloc='HOLD',pins=pins,groups=len(groups),source_rows=len(r),summary=summary,limits='Reference tagging of selected conditional records. RSID-position-only is not allele harmonization. Rank and raw P preserved; no assumption of independent signals or marginal association. Same participants across releases. No PP.H4, mediation or causal assignment.')
+          (out/'audit.json').write_text(json.dumps(report,indent=2,allow_nan=False))
+          with (out/'matches.jsonl').open('w') as f:
+              for x in matches:f.write(json.dumps(x,allow_nan=False)+'\n')
+          for rel in ('phase3','30x'):
+              for pop in ('EAS','EUR'):
+                  for gene in ('ENSG00000108100','ENSG00000271335'):
+                      a=[x for x in summary if x['release']==rel and x['ancestry']==pop and x['gene']==gene]
+                      f=[x['peak_tag'] for x in a if x['peak_tag']]
+                      print(json.dumps(dict(release=rel,ancestry=pop,gene=gene,groups=len(a),matched=sum(x['matched'] for x in a),high_tag_rows=sum(x['high_tag_rows'] for x in a),peak=max(f,key=lambda x:x['max_cs_r2']) if f else None)))
+          PY
+          rc=$?
+          if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-immunexut-candidate-las-ld
+          path: results/
+          if-no-files-found: warn
