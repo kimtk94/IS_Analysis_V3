@@ -1,0 +1,94 @@
+name: Oral Quah primary clinical supplement crosswalk
+on:
+  push:
+    branches: [research/oral-quah-primary-xlsx-20261201]
+    paths: ['.github/workflows/oral-quah-primary-xlsx.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install openpyxl==3.1.5
+      - name: Verify pinned sources and explicit donor designations
+        run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,pathlib,re,urllib.request,zipfile,xml.etree.ElementTree as ET
+          import openpyxl
+          o=pathlib.Path("evidence");o.mkdir()
+          r={"status":"HOLD","scientific_status":"HOLD_INDEPENDENCE_AND_PRIMARY_SUBSITE","sources":{}}
+          def need(x,msg):
+              if not x:raise ValueError(msg)
+          def get(label,url,cap,pin):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={"User-Agent":"academic-cohort-audit"}),timeout=45) as f:b=f.read(cap+1)
+              need(len(b)<=cap and hashlib.sha256(b).hexdigest()==pin,label+" source drift")
+              r["sources"][label]={"bytes":len(b),"sha256":pin}
+              return b
+          def norm(s):return re.sub(r"[^a-z0-9]","",str(s or "").lower())
+          def donor(v):
+              # Only an explicit designated HN-ID field may use digits alone.
+              s=str(v or "").strip()
+              if re.fullmatch(r"HN[ _-]?[0-9]+",s,re.I):return "HN"+re.search(r"[0-9]+",s).group()
+              if re.fullmatch(r"[0-9]+",s):return "HN"+s
+              return None
+          def site(v):
+              s=re.sub(r"\s+"," ",str(v or "").lower().strip())
+              if re.search(r"base of tongue|tongue base|oropharyn|tonsil|soft palate|hypopharyn|larynx",s):return "NONORAL"
+              if re.search(r"alveol|buccal mucosa|retromolar trigone|lateral tongue|oral tongue|floor of mouth|hard palate|gingiva|oral cavity",s):return "ORAL"
+              return "AMBIGUOUS"
+          try:
+              b=get("primary_xlsx","https://media.springernature.com/original/springer-static/esm/art%3A10.1038%2Fs41467-023-37379-y/MediaObjects/41467_2023_37379_MOESM5_ESM.xlsx",1000000,"4f713f17940e2863bc911eb582f4c1e730302e5b78ed77dee9ddd05551f4e6f7")
+              need(zipfile.ZipFile(io.BytesIO(b)).testzip() is None,"XLSX CRC")
+              wb=openpyxl.load_workbook(io.BytesIO(b),read_only=True,data_only=True)
+              need(len(wb.sheetnames)==1,"one clinical sheet")
+              rows=list(wb.active.values)
+              heads=[i for i,row in enumerate(rows) if "designationhnid" in map(norm,row) and "primarysite" in map(norm,row)]
+              need(len(heads)==1,"explicit HN-ID and site headers")
+              h=list(map(norm,rows[heads[0]]));idc=h.index("designationhnid");sc=h.index("primarysite");pc=h.index("hpvpcr");ic=h.index("p16ihc")
+              primary=C.defaultdict(list);formats=C.Counter()
+              clinical=[row for row in rows[heads[0]+1:] if row[idc] is not None]
+              need(len(clinical)==14,"primary clinical rows")
+              for row in clinical:
+                  k=donor(row[idc]);formats["recognized" if k else "unrecognized"]+=1
+                  if k:primary[k].append(row)
+              raw=get("GEO_metadata","https://ftp.ncbi.nlm.nih.gov/geo/series/GSE188nnn/GSE188737/suppl/GSE188737_metacells.csv.gz",2000000,"7e71b6c22d4321df50049e3a89069dd2cdafc3c80d32f74100bce81332d939d6")
+              with gzip.GzipFile(fileobj=io.BytesIO(raw)) as f:decoded=f.read(150000001)
+              need(len(decoded)<=150000000,"gzip cap")
+              counts=C.defaultdict(C.Counter)
+              total=0
+              for row in csv.DictReader(io.StringIO(decoded.decode("utf-8-sig"))):
+                  d=row["patientID"];need(re.fullmatch(r"HN[0-9]+",d) is not None,"GEO donor")
+                  s={"P":"Pri","M":"Met","Pri":"Pri","Met":"Met","Primary":"Pri","Metastatic":"Met"}.get(row["P_Mid"])
+                  need(s is not None,"GEO tissue")
+                  lab=[k for k in row if norm(k) in {"celltype","celltypeclassification","celltypes","celltypemajor","majorcelltype","cellannotation","annotation"}]
+                  need(len(lab)==1 and bool(row[lab[0]]),"label")
+                  counts[d,s][row[lab[0]]]+=1;total+=1
+              paired={d for d,s in counts if (d,"Pri") in counts and (d,"Met") in counts}
+              need(total==53459 and len(paired)==7 and len(counts)==14,"fixed GEO denominator")
+              xml=get("secondary_table","https://www.ebi.ac.uk/europepmc/webservices/rest/PMC12427710/fullTextXML",20000000,"245846d41f22ad4731e1a09146e024951657b298352dfd53bb611b2ea4af68c8")
+              tables=[t for t in ET.fromstring(xml).iter("table-wrap") if t.find("caption") is not None and "GSE188737" in "".join(t.find("caption").itertext()).replace(" ","")]
+              need(len(tables)==1,"secondary table")
+              rr=[["".join(c.itertext()).strip() for c in row if c.tag in ("td","th")] for row in tables[0].iter("tr")]
+              hh=list(map(norm,rr[0]));need("patientid" in hh and "subsite" in hh,"secondary headers")
+              sec={row[hh.index("patientid")] for row in rr[1:] if len(row)==len(hh) and norm(row[hh.index("subsite")]) in {"oralcavity","oraltongue","floorofmouth","buccalmucosa","gingiva","hardpalate","alveolarridge","retromolartrigone","oralcavityscc"} and row[hh.index("patientid")] in paired}
+              need(len(sec)==6,"secondary six drift")
+              exact={d:primary[d][0] for d in paired if len(primary[d])==1}
+              cls=C.Counter(site(row[sc]) for row in exact.values())
+              confirmed={d for d,row in exact.items() if site(row[sc])=="ORAL"}
+              r.update(clinical_rows=len(clinical),designation_formats=dict(formats),geo_paired=len(paired),unique_matches=len(exact),ambiguous_or_missing=len(paired)-len(exact),site_classes=dict(cls),secondary_six=len(sec),secondary_six_primary_oral=len(sec&confirmed),secondary_six_exact_matched=len(sec&exact.keys()),primary_oral_pairs=len(confirmed),primary_oral_T_eligible=sum(min(counts[d,"Pri"]["T cells"],counts[d,"Met"]["T cells"])>=50 for d in confirmed),primary_oral_TAM_eligible=sum(min(counts[d,"Pri"]["TAMs"],counts[d,"Met"]["TAMs"])>=50 for d in confirmed),matched_hpv_pcr_nonmissing=sum(row[pc] is not None for row in exact.values()),matched_p16_nonmissing=sum(row[ic] is not None for row in exact.values()),limits="No row-order or suffix inference; bare tongue ambiguous; primary oral subset may differ from secondary six; no independent donor or expression validation, no HPV inferred from p16.")
+              r["status"]="TECHNICAL_PASS_PRIMARY_CLINICAL_AUDIT"
+          finally:
+              (o/"primary_clinical_summary.json").write_text(json.dumps(r,indent=2)+"\n");print(json.dumps(r,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-quah-primary-clinical
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
