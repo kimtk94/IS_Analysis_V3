@@ -130,7 +130,19 @@ jobs:
               missing=[(35218125,("A","T"),"CREM_B_naive"),(35434176,("A","T"),"CCNY-AS1_CD4_Naive")]
               assert len(gw)==18 and len({x[0] for x in gw})==18
               # Resolve rsID independently before accepting a coordinate-only VCF ID.
-              verified={}
+              verified={}; prior_keys={}
+              # Use the previously verified 30x variant order as an additional identity witness.
+              raw=subprocess.check_output(["gh","api","repos/kimtk94/IS_Analysis_V3/actions/artifacts/15460741507/zip"],timeout=180)
+              assert len(raw)<100_000_000 and sha(raw)=="07ff69b1de7fdd4737d72c4501f9870402b89c92f1b0ef7c8b0bb29184c098ef"
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  assert z.testzip() is None
+                  a=json.loads(z.read("regional-audit.json"));assert a["status"]=="ANCESTRY_SPECIFIC_REFERENCE_LD_READBACK"
+                  for pop in ("EAS","EUR"):
+                      t=z.read(pop+"-variant-order.tsv");assert sha(t)==a["matrix_qc"][pop]["order_sha256"]
+                      for row in csv.DictReader(io.StringIO(t.decode()),delimiter="\t"):
+                          k=(int(row["pos38"]),tuple(sorted((row["effect_allele"],row["other_allele"]))))
+                          prior_keys.setdefault(k,set()).add(row["rsid"])
+              out["prior_identity_artifact"]=15460741507
               req=urllib.request.Request("https://rest.ensembl.org/variation/human",data=json.dumps({"ids":[x[2] for x in gw]}).encode(),headers={"Content-Type":"application/json","Accept":"application/json","User-Agent":"IS-aggregate-research/1.0"})
               with urllib.request.urlopen(req,timeout=45) as res:
                   raw=res.read(2_000_001)
@@ -140,9 +152,17 @@ jobs:
               out["rsid_mapping"]=[]
               for pos,alleles,rs in gw:
                   x=data.get(rs,{})
-                  m=[v for v in x.get("mappings",[]) if v.get("assembly_name")=="GRCh38" and v.get("seq_region_name")=="10" and v.get("start")==pos and v.get("end")==pos and v.get("strand")==1 and tuple(sorted(v.get("allele_string","").split("/")))==alleles]
-                  verified[rs]=len(m)==1 and x.get("name")==rs
-                  out["rsid_mapping"].append({"rsid":rs,"pos38":pos,"verified":verified[rs]})
+                  m=[v for v in x.get("mappings",[]) if v.get("assembly_name")=="GRCh38" and v.get("seq_region_name")=="10" and v.get("start")==pos and v.get("end")==pos and v.get("strand")==1]
+                  exact=[v for v in m if tuple(sorted(v.get("allele_string","").split("/")))==alleles]
+                  compatible=[v for v in m if set(alleles)<=set(v.get("allele_string","").split("/"))]
+                  prior_agrees=prior_keys.get((pos,alleles),set())=={rs}
+                  if len(exact)==1 and x.get("name")==rs:
+                      verified[rs]="EXACT_ENSEMBL_BIALLELIC"
+                  elif len(m)==1 and len(compatible)==1 and x.get("name")==rs and prior_agrees:
+                      verified[rs]="ENSEMBL_ALLELE_SUBSET_PLUS_PINNED_ORDER"
+                  else:
+                      verified[rs]=None
+                  out["rsid_mapping"].append({"rsid":rs,"pos38":pos,"verified":bool(verified[rs]),"method":verified[rs],"prior_order_agrees":prior_agrees,"ensembl_name":x.get("name"),"same_site_allele_strings":[v.get("allele_string") for v in m],"grch38_mappings":[{k:v.get(k) for k in ("seq_region_name","start","end","strand","allele_string")} for v in x.get("mappings",[]) if v.get("assembly_name")=="GRCh38"]})
               assert {x["instrument"] for x in ld["summary"] if not x["instrument_in_reference"]}=={"10:35218125:A:T","10:35434176:A:T"}
               base='https://ftp.1000genomes.ebi.ac.uk/vol1/ftp/'
               url=base+'data_collections/1000G_2504_high_coverage/working/20220422_3202_phased_SNV_INDEL_SV/1kGP_high_coverage_Illumina.chr10.filtered.SNV_INDEL_SV_phased_panel.vcf.gz'
@@ -178,7 +198,7 @@ jobs:
                       aliases=r[2].split(";")
                       if label.startswith("rs"):
                           if label in aliases:site["identity"]="EXACT_RSID"
-                          elif coord in aliases and verified.get(label,False):site["identity"]="COORDINATE_ID_PLUS_ENSEMBL_RSID"
+                          elif coord in aliases and verified.get(label):site["identity"]=verified[label]
                           else:
                               site["reason"]="HOLD_REFERENCE_ID";continue
                       elif coord in aliases:site["identity"]="EXACT_COORDINATE_ID"
@@ -217,6 +237,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: is-tenk10k-smr-missing-30x-identity-recovery
+          name: is-tenk10k-smr-missing-30x-identity-adjudication
           path: audit.json
           if-no-files-found: error
