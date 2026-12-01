@@ -1,0 +1,77 @@
+name: Oral GSE198315 public SRA run manifest gate
+on:
+  push:
+    branches: [research/oral-gse198315-sra-manifest-20261201]
+    paths: ['.github/workflows/oral-gse198315-sra-manifest.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  manifest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify official GEO sample and SRA run metadata without downloading reads
+        run: |
+          python - <<'PY'
+          import csv, gzip, hashlib, io, json, pathlib, re, urllib.parse, urllib.request, collections
+          out=pathlib.Path("evidence");out.mkdir()
+          r={"technical_status":"HOLD","scientific_status":"HOLD_RAW_COUNTS_AND_ANNOTATION","project":"PRJNA814536"}
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          def get(url,cap):
+              with urllib.request.urlopen(url,timeout=60) as f:
+                  need(f.status==200,"HTTP status")
+                  b=f.read(cap+1)
+              need(len(b)<=cap,"response cap")
+              return b
+          try:
+              b=get("https://ftp.ncbi.nlm.nih.gov/geo/series/GSE198nnn/GSE198315/matrix/GSE198315_series_matrix.txt.gz",4000000)
+              need(hashlib.sha256(b).hexdigest()=="0c1fc954d1abc4d942a2e1facb8dc0c32f8bfbc5268db377d0b51e6ce1086339","GEO digest")
+              lines=[next(csv.reader([s],delimiter="\t")) for s in gzip.decompress(b).decode("utf-8-sig").splitlines() if s.startswith("!Sample_")]
+              ids=next(x[1:] for x in lines if x[0]=="!Sample_geo_accession")
+              need(len(ids)==len(set(ids))==36,"GSM inventory")
+              selected={};pairs=collections.defaultdict(list)
+              for i,gsm in enumerate(ids):
+                  chars=[x[i+1] for x in lines if x[0]=="!Sample_characteristics_ch1"]
+                  donors=[x.removeprefix("patient id: ") for x in chars if x.startswith("patient id: ")]
+                  tissue=[x.removeprefix("tissue: ") for x in chars if x.startswith("tissue: ")]
+                  need(len(donors)==len(tissue)==1,"explicit patient and tissue")
+                  site={"Tumor core of OSCC":"primary","Lymph node metastasis of OSCC":"node"}.get(tissue[0])
+                  if site:
+                      selected[gsm]=site;pairs[donors[0]].append(site)
+              need(len(selected)==20 and len(pairs)==10 and all(sorted(x)==["node","primary"] for x in pairs.values()),"paired design")
+              # Official SRA RunInfo CSV endpoint; require exact GSM in LibraryName.
+              url="https://trace.ncbi.nlm.nih.gov/Traces/sra-db-be/runinfo?acc=PRJNA814536"
+              raw=get(url,4000000);r["runinfo_sha256"]=hashlib.sha256(raw).hexdigest()
+              rows=list(csv.DictReader(io.StringIO(raw.decode("utf-8-sig"))))
+              need(rows and {"Run","Experiment","LibraryName","LibraryLayout","size_MB","spots","bases"}<=set(rows[0]),"RunInfo schema")
+              need(all(re.fullmatch(r"SRR[0-9]+",x["Run"]) for x in rows) and len({x["Run"] for x in rows})==len(rows),"run identity")
+              by=collections.defaultdict(list)
+              for x in rows:by[x["LibraryName"]].append(x)
+              r.update(run_count=len(rows),exact_gsm_matches=sum(g in by for g in ids),target_exact_matches=sum(g in by for g in selected),target_single_run_matches=sum(len(by[g])==1 for g in selected))
+              need(set(by)==set(ids) and all(len(by[g])==1 for g in ids),"one explicit RunInfo library per GSM")
+              target=[by[g][0] for g in selected]
+              need(all(x["LibraryLayout"]=="PAIRED" and int(x["size_MB"])>0 and int(x["spots"])>0 and int(x["bases"])>0 for x in target),"paired run size contract")
+              r.update(paired_donors=10,target_samples=20,target_sra_size_mb=sum(int(x["size_MB"]) for x in target),target_spots=sum(int(x["spots"]) for x in target),target_bases=sum(int(x["bases"]) for x in target),technical_status="TECHNICAL_PASS_EXPLICIT_GSM_RUNINFO")
+              with (out/"target_runs.tsv").open("w") as f:
+                  w=csv.writer(f,delimiter="\t");w.writerow(["GSM","site","SRR","SRX","size_MB","spots","bases"])
+                  for g in sorted(selected):
+                      x=by[g][0];w.writerow([g,selected[g],x["Run"],x["Experiment"],x["size_MB"],x["spots"],x["bases"]])
+          except Exception as e:
+              r["error"]=str(e)[:200]
+              raise
+          finally:
+              r["limits"]="Official metadata only, no FASTQ download, read structure, alignment or integer-count recovery. SRA archive size is not FASTQ disk requirement. No participant-level expression or donor identifiers exported."
+              (out/"summary.json").write_text(json.dumps(r,indent=2)+"\n");print(json.dumps(r,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-gse198315-sra-manifest
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
