@@ -1,0 +1,136 @@
+name: IS rs480 supplementary aggregate replay
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-rs480-supplement-package.yml']
+permissions:
+  contents: read
+  actions: read
+  issues: read
+  pull-requests: read
+jobs:
+  package:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-rs480-supplement-package-20261202'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify source archives and replay aggregate calculations
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import csv,hashlib,io,json,math,subprocess,zipfile,re
+          from pathlib import Path
+          from collections import Counter
+          from xml.sax.saxutils import escape
+          out=Path('rs480_supplement');out.mkdir(exist_ok=True)
+          repo='kimtk94/IS_Analysis_V3'
+          def gh(p):return subprocess.check_output(['gh','api',f'repos/{repo}/{p}'],timeout=60)
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def pin(i,h):
+           b=gh(f'actions/artifacts/{i}/zip');assert sha(b)==h
+           z=zipfile.ZipFile(io.BytesIO(b));assert z.testzip() is None
+           return json.loads(z.read('audit.json'))
+          def table(name,rows):
+           assert rows
+           with (out/name).open('w',newline='',encoding='utf-8') as f:
+            w=csv.DictWriter(f,fieldnames=list(rows[0]),delimiter='\t');w.writeheader();w.writerows(rows)
+          def dump(name,obj):
+           (out/name).write_text(json.dumps(obj,indent=2,allow_nan=False)+'\n',encoding='utf-8')
+          pins={15502277422:'9acb1025532482b269caa9ca614e9d7cabace9a52f1e05337b8c7c02886137cb',15506821281:'a5945e8d3bc482958cd2a2742ec871fb75b23eeb707beada2636bc0d07076368'}
+          a,q=[pin(i,h) for i,h in pins.items()]
+          ids=[7315977379,7316108552,7316336156,7316433829,7316616334,7316677244]
+          comments={}
+          for i in ids:
+           c=json.loads(gh(f'issues/comments/{i}'));assert c['id']==i and c['issue_url'].endswith('/'+('1016' if i in ids[:4] else '1019'))
+           comments[i]=c['body']
+          dump('source_comment_snapshots.json',comments)
+          # GWAS table parsed from the previously recorded actual source readback, not fresh GWAS.
+          targets={'rs480':(126316243,'C','T'),'rs4731310':(126362015,'C','T'),'rs484':(126318167,'A','G'),'rs488':(126327186,'C','G'),'rs490':(126329303,'A','G'),'rs494':(126332624,'A','G')}
+          g={}
+          for line in comments[7316336156].splitlines():
+           m=re.fullmatch(r'(rs\d+) ([-.0-9e]+),([.0-9e-]+),([.0-9e-]+),([.0-9]+); ([-.0-9e]+),([.0-9e-]+),([.0-9e-]+),([.0-9]+)',line)
+           if m:
+            rs=m[1];assert rs in targets and rs not in g
+            g[rs]={s:tuple(map(float,m.groups()[1+j*4:5+j*4])) for j,s in enumerate(('EAS','EUR'))}
+          assert set(g)==set(targets)-{'rs488'}
+          anchor=next(x for x in a['targets'] if x['rsid']=='rs480')
+          for s in ('EAS','EUR'):
+           v=anchor['studies'][s+'_LAS'];assert all(math.isclose(x,v[k],rel_tol=1e-12,abs_tol=1e-15) for x,k in zip(g['rs480'][s],('beta_alt','se','p','alt_eaf')))
+          gw=[]
+          for rs,(pos,ref,alt) in targets.items():
+           for s,acc in [('EAS','GCST90104547'),('EUR','GCST90104542')]:
+            vals=g.get(rs,{}).get(s,(None,)*4);b,se,p,af=vals
+            gw.append(dict(rsid=rs,chr=7,pos_b38=pos,ref=ref,alt=alt,ancestry=s,study=acc,status='MATCHED' if b is not None else 'HOLD_PALINDROMIC',beta_alt=b,se=se,p=p,alt_eaf=af,ci_lo=b-1.959964*se if b is not None else None,ci_hi=b+1.959964*se if b is not None else None,provenance='comment_7316336156'))
+          table('S21A_gwas.tsv',gw)
+          # Full precision retained from prior remote result; verify rounded source comment.
+          ld={'rs4731310':(.6207692627471851,.3293715754973271),'rs484':(.8523871470708738,.9938889650275373),'rs488':(.8523871470708738,.9938889650275373),'rs490':(.8523871470708738,.9938889650275373),'rs494':(.8523871470708738,.9938889650275373)}
+          assert '.620769/.329372' in comments[7316108552] and '.852387/.993889' in comments[7316108552]
+          rows=[];between=[]
+          for rs,rr in ld.items():
+           ks=[]
+           for s,r in zip(('EAS','EUR'),rr):
+            b,se,p,af=g['rs480'][s]
+            if rs not in g:
+             rows.append(dict(rsid=rs,ancestry=s,signed_r=r,r2=r*r,status='HOLD_PALINDROMIC',k=None,pred_beta=None,residual=None,ci_lo=None,ci_hi=None));continue
+            cb,cs,cp,qf=g[rs][s]
+            joint=af*qf+r*math.sqrt(af*(1-af)*qf*(1-qf));assert max(0,af+qf-1)<=joint<=min(af,qf)
+            k=r*math.sqrt(qf*(1-qf)/(af*(1-af)));ks.append(k)
+            pred=k*cb;d=b-pred;w=1.959964*(se+abs(k)*cs)
+            rows.append(dict(rsid=rs,ancestry=s,signed_r=r,r2=r*r,status='CONDITIONAL',k=k,pred_beta=pred,residual=d,ci_lo=d-w,ci_hi=d+w))
+           if len(ks)==2:
+            t=ks[0]/ks[1];b,se,_,_=g['rs480']['EAS'];u,su,_,_=g['rs480']['EUR'];d=b-t*u;w=1.959964*(se+abs(t)*su)
+            between.append(dict(rsid=rs,status='CONDITIONAL',k_ratio=t,residual=d,ci_lo=d-w,ci_hi=d+w))
+           else:between.append(dict(rsid=rs,status='HOLD_PALINDROMIC',k_ratio=None,residual=None,ci_lo=None,ci_hi=None))
+          assert len(rows)==10 and len(between)==5 and sum(x['status']=='CONDITIONAL' for x in rows)==8
+          assert all(x['ci_lo']<=0<=x['ci_hi'] for x in rows if x['status']=='CONDITIONAL')
+          assert all(x['ci_hi']<0 for x in between if x['status']=='CONDITIONAL')
+          for x in between:
+           if x['status']=='CONDITIONAL':
+            assert f"{x['residual']:.6f}".replace('-0.','-.') in comments[7316336156]
+          table('S21B_tagging_within.tsv',rows);table('S21C_tagging_between.tsv',between)
+          qr=[]
+          for s in q['sources']:
+           for rs,c in s['cells'].items():
+            rr=c.get('rows',[]) or [{}]
+            for x in rr:
+             b=x.get('beta_alt');se=x.get('se')
+             qr.append(dict(dataset=s['dataset'],tissue=s['tissue'],method=s['method'],rsid=rs,status=c['status'],gene_id=x.get('gene_id'),trait=x.get('molecular_trait_id'),beta_alt=b,se=se,p=x.get('p'),maf=x.get('maf'),an=x.get('an'),ci_lo=b-1.959964*se if b is not None else None,ci_hi=b+1.959964*se if b is not None else None))
+          assert len(qr)==24 and Counter(x['status'] for x in qr)=={'RETURNED_NOMINAL_ROWS':3,'HOLD_NOT_RETURNED':12,'HOLD_SOURCE':5,'HOLD_PALINDROMIC':4}
+          table('S21D_arterial_qtl.tsv',qr)
+          # Render exact aggregate forest plot, no imputation or raw genotype export.
+          svg=['<svg xmlns="http://www.w3.org/2000/svg" width="850" height="410" viewBox="0 0 850 410">','<rect width="850" height="410" fill="white"/>','<g font-family="sans-serif" font-size="15" fill="#202020">','<text x="20" y="28" font-size="19">Exploratory rs480-region LAS effects (same release)</text>']
+          X=lambda v: 180+(v+.30)*1500
+          for v in [-.25,-.2,-.15,-.1,-.05,0,.05]:
+           x=X(v);svg.append(f'<path d="M{x} 55 V335" stroke="#bdbdbd" stroke-dasharray="3 4"/><text x="{x}" y="355" text-anchor="middle">{v:.2f}</text>')
+          for j,rs in enumerate(targets):
+           y=72+j*44;svg.append(f'<text x="20" y="{y+7}">{rs}</text>')
+           for x in [v for v in gw if v['rsid']==rs]:
+            if x['status']!='MATCHED':continue
+            yy=y+(0 if x['ancestry']=='EAS' else 14);col='#23689b' if x['ancestry']=='EAS' else '#b05c21'
+            svg.append(f'<line x1="{X(x["ci_lo"])}" y1="{yy}" x2="{X(x["ci_hi"])}" y2="{yy}" stroke="{col}" stroke-width="2"/><circle cx="{X(x["beta_alt"])}" cy="{yy}" r="4" fill="{col}"/>')
+           if rs=='rs488':svg.append(f'<text x="200" y="{y+7}">HOLD: palindromic</text>')
+          svg.extend(['<text x="180" y="378" fill="#23689b">EAS</text><text x="245" y="378" fill="#b05c21">EUR</text><text x="320" y="378">Reported beta, nominal 95% CI</text>','<text x="20" y="400" font-size="12">Exploratory, correlated markers; not independent replication or causal effects.</text></g></svg>'])
+          (out/'Figure_S21.svg').write_text('\n'.join(svg),encoding='utf-8')
+          import xml.etree.ElementTree as ET
+          ET.parse(out/'Figure_S21.svg')
+          (out/'README.md').write_text("""# rs480 supplementary evidence (internal)
+          Same GIGASTROKE release; retrospectively selected correlated SNPs. Tables S21A-D and Figure S21 are candidate supplement material, not an independent association family. LD is external pooled Phase 3 haplotype r, not source-cohort LD; k uses GWAS EAF under an HWE approximation. Conditional intervals fix k, do not account for LD/EAF uncertainty, and do not address selection or multiplicity. QTL run 46683448763 failed overall; 3 returned nominal rows, 12 not returned, 5 source HOLD, 4 palindromic HOLD. None of the 3 nominal rows has p<0.05; no pooling of GTEx tissues. GTEx significant inventory and regulatory overlap zero-return records are not molecular nulls. GRM8 proximity does not establish causality. Original manuscript v10 and fixed192/158 unchanged. This package replays aggregate arithmetic and verifies two source ZIPs; it does not re-extract the full regional LD or GWAS raw source, and raw API responses are not archived. Scientific HOLD: no independent replication, formal coloc, causal inference or external submission.
+          """,encoding='utf-8')
+          dump('audit.json',dict(scientific_status='HOLD',source_zip_pins=pins,source_comment_ids=ids,source_comment_body_sha256={i:sha(v.encode()) for i,v in comments.items()},gwas_cells=12,gwas_matched=10,ld_pairs=5,tagging_evaluable=8,between_evaluable=4,qtl_cells=24,qtl_nominal_rows=3,original_qtl_run='FAILURE',scope='aggregate replay; not original source re-extraction'))
+          manifest={p.name:sha(p.read_bytes()) for p in sorted(out.iterdir())}
+          dump('manifest.json',manifest)
+          with zipfile.ZipFile('rs480_supplement.zip','w',compression=zipfile.ZIP_DEFLATED) as z:
+           for p in sorted(out.iterdir()):z.write(p,p.name)
+          with zipfile.ZipFile('rs480_supplement.zip') as z:
+           assert z.testzip() is None and all(sha(z.read(n))==h for n,h in manifest.items())
+          print(json.dumps(dict(status='AGGREGATE_REPLAY_PASS',files=len(manifest)+1,zip_sha256=sha(Path('rs480_supplement.zip').read_bytes()),scientific_status='HOLD')))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-rs480-supplement-package
+          path: rs480_supplement.zip
+          if-no-files-found: error
