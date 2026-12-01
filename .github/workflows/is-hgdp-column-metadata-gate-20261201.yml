@@ -1,0 +1,81 @@
+name: IS HGDP unrelated column storage schema
+on:
+  push:
+    branches: [research/is-hgdp-topld-reference-20261201]
+    paths: [.github/workflows/is-hgdp-column-metadata-gate-20261201.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify pinned Hail metadata and enumerate column-only parts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import base64,gzip,hashlib,io,json,re,subprocess,urllib.request,urllib.parse,zipfile
+          from pathlib import Path
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def get(url,cap):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'IS-public-reference-audit/1.0','Accept-Encoding':'identity'}),timeout=30) as r:
+                  assert r.status==200 and urllib.parse.urlsplit(r.geturl()).scheme=='https'
+                  b=r.read(cap+1)
+              assert 0<len(b)<=cap
+              return b
+          def obj(o):
+              b=get('https://storage.googleapis.com/download/storage/v1/b/gcp-public-data--gnomad/o/'+urllib.parse.quote(o['name'],safe='')+'?alt=media&generation='+o['generation'],100000)
+              assert len(b)==int(o['size']) and base64.b64encode(hashlib.md5(b).digest()).decode()==o['md5Hash']
+              return b
+          def listing(prefix):
+              q=urllib.parse.urlencode({'prefix':prefix,'maxResults':100,'fields':'nextPageToken,items(name,size,generation,md5Hash)'})
+              b=get('https://storage.googleapis.com/storage/v1/b/gcp-public-data--gnomad/o?'+q,1000000)
+              d=json.loads(b);assert not d.get('nextPageToken')
+              a=d.get('items',[]);assert all(x['name'].startswith(prefix) for x in a)
+              return a,sha(b)
+          out={'scientific_status':'HOLD','status':'HOLD','limits':['Read only storage metadata and public object inventory, no column records or participant IDs','No genotype rows/entries, no unrelated membership or LD']}
+          stage='pin'
+          try:
+              b=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/15489309584/zip'],timeout=60)
+              assert len(b)==1057 and sha(b)=='a5aa5afb61a8ce149f4f6d384e35ddfee67568bc31ce33d02ac6bdc3f6e6a5d9'
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  assert z.testzip() is None
+                  d=json.loads(z.read('unrelated_mt_gate.json'))
+              root=d['public_mirror_root']
+              assert d['status']=='INVENTORY_READ' and d['root']['complete_page'] and d['cols']['complete_page']
+              out['root']=root
+              for label in ('root','cols'):
+                  stage=label+'_metadata'
+                  o=next(x for x in d[label]['objects'] if x['name'].endswith('/metadata.json.gz'))
+                  b=obj(o);j=json.loads(gzip.decompress(b))
+                  # retain only structural information, not table globals/row values.
+                  fields={k:v for k,v in j.items() if k in ('name','file_version','hail_version','references_rel_path','components')}
+                  # Component specifications are storage paths and counts, not sample rows.
+                  out[stage]={'sha256':sha(b),'bytes':len(b),'source_object':o,'metadata_keys':sorted(j),'spec':fields}
+              stage='column_parts'
+              objects,dh=listing(root+'cols/rows/')
+              assert len(objects)<=100 and sum(int(x['size']) for x in objects)<=32*1024*1024
+              assert all('/../' not in x['name'] for x in objects)
+              out['column_parts']={'objects':objects,'list_sha256':dh,'total_bytes':sum(int(x['size']) for x in objects)}
+              for label,prefix in [('globals',root+'globals/'),('references',root+'references/')]:
+                  stage=label+'_inventory'
+                  objects,dh=listing(prefix)
+                  assert len(objects)<=100 and sum(int(x['size']) for x in objects)<=8*1024*1024
+                  out[label+'_inventory']={'objects':objects,'list_sha256':dh,'total_bytes':sum(int(x['size']) for x in objects)}
+              stage='column_rvd_schema'
+              a=[x for x in out['column_parts']['objects'] if x['name'].endswith('/metadata.json.gz')]
+              assert len(a)==1
+              b=obj(a[0]);j=json.loads(gzip.decompress(b))
+              out['column_rvd_schema']={'sha256':sha(b),'metadata_keys':sorted(j),'name':j.get('name'),'codec_spec_keys':sorted(j.get('codecSpec',{})) if isinstance(j.get('codecSpec'),dict) else [],'part_file_count':len(j.get('partFiles',[]))}
+              out['status']='COLUMN_SCHEMA_INVENTORY_READ'
+          except Exception as e:out.update(status='HOLD',failure_stage=stage,error_type=type(e).__name__,error=str(e)[:120])
+          Path('column_schema_gate.json').write_text(json.dumps(out,indent=2)+'\n')
+          print(json.dumps(out,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-hgdp-column-schema-gate
+          path: column_schema_gate.json
+          if-no-files-found: error
