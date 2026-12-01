@@ -1,0 +1,132 @@
+name: Muscle fixed six GRCh38 outcome alignment
+on:
+  push:
+    branches: [research/muscle-fixed-six-gwas-alignment-20261201]
+    paths: ['.github/workflows/muscle-fixed-six-gwas-alignment.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  alignment:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Digest-pinned QTL and GWAS exact variant join
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import os, csv, gzip, json, hashlib, math, time, zipfile, urllib.request, subprocess, re
+          from pathlib import Path
+          from collections import Counter, defaultdict
+          out = {"technical_status":"HOLD","scientific_status":"HOLD_NO_CAUSAL_INFERENCE","prior_run":46380606897,"prior_outcome_run":46659088971}
+          targets = set("rs10212396 rs12519717 rs12055037 rs75968146 rs73966436 rs12625907".split())
+          def need(ok,msg):
+              if not ok: raise ValueError(msg)
+          def finite(x):
+              x=float(x)
+              need(math.isfinite(x),"nonfinite statistic")
+              return x
+          def orient(ref,alt,ea,oa):
+              if {ref,alt} in ({"A","T"},{"C","G"}): return None
+              if (ea,oa)==(alt,ref): return 1
+              if (ea,oa)==(ref,alt): return -1
+              return None
+          try:
+              need(orient("A","G","G","A")==1 and orient("A","G","A","G")==-1 and orient("A","T","T","A") is None and orient("A","G","C","T") is None,"orientation self test")
+              aid=15358760778
+              p=Path("prior.zip")
+              subprocess.run(["curl","-fLsS","--max-time","90","--max-filesize","4000000","-H","Authorization: Bearer "+os.environ["GH_TOKEN"],"https://api.github.com/repos/"+os.environ["GITHUB_REPOSITORY"]+"/actions/artifacts/"+str(aid)+"/zip","-o",str(p)],check=True)
+              need(hashlib.sha256(p.read_bytes()).hexdigest()=="b5d6dcc7e2e706ffd62e4e4c97f00cef11812bc34be5cf19633dc8325ce79d3e","QTL zip digest")
+              with zipfile.ZipFile(p) as z:
+                  members=[x for x in z.infolist() if Path(x.filename).name=="result.json" and x.file_size<4000000]
+                  need(len(members)==1,"QTL member identity")
+                  data=json.loads(z.read(members[0]))
+              allrows=data["all_rows"]
+              need(len(allrows)==121,"fixed valid row count")
+              qtl=[]
+              for x in allrows:
+                  need(x["rsid"] in targets,"unexpected QTL rsid")
+                  if x["tissue"]!="Muscle_Skeletal": continue
+                  m=re.fullmatch(r"chr([0-9]+|X|Y)_([0-9]+)_([ACGT]+)_([ACGT]+)",x["variant"])
+                  need(m is not None,"QTL variant contract")
+                  c,pos,ref,alt=m.groups()
+                  b,s,pv=map(finite,[x["beta_alt"],x["se"],x["p"]])
+                  need(s>0 and 0<=pv<=1 and ref!=alt,"QTL stats")
+                  qtl.append(dict(rsid=x["rsid"],gene_id=x["gene_id"],chr=c,pos=int(pos),ref=ref,alt=alt,beta_alt=b,se=s,p=pv,f_proxy=(b/s)**2))
+              need(qtl and len({(x["rsid"],x["gene_id"],x["chr"],x["pos"],x["ref"],x["alt"]) for x in qtl})==len(qtl),"skeletal QTL unique keys")
+              out["qtl_rows"]=len(qtl)
+              base="https://ftp.ebi.ac.uk/pub/databases/gwas/summary_statistics/GCST900001-GCST901000/GCST90007526/harmonised/"
+              filename="33510174-GCST90007526-EFO_0006941.h.tsv.gz"
+              def request(name):
+                  f=urllib.request.urlopen(urllib.request.Request(base+name,headers={"Accept-Encoding":"identity"}),timeout=90)
+                  need(f.status==200 and f.geturl().startswith(base),"official source")
+                  return f
+              with request(filename+"-meta.yaml") as f: meta=f.read(1000001)
+              need(len(meta)<=1000000,"metadata cap")
+              need(re.search(rb"(?m)^\s*genome_assembly:\s*GRCh38\s*$",meta) is not None,"GRCh38 metadata")
+              need(b"62d6ae7ced007aa20d16e44d169eea74" in meta,"provider MD5")
+              out["metadata_sha256"]=hashlib.sha256(meta).hexdigest()
+              sha=hashlib.sha256(); md5=hashlib.md5(); size=0; start=time.monotonic()
+              p=Path("outcome.gz")
+              with request(filename) as f,p.open("wb") as w:
+                  for block in iter(lambda:f.read(1048576),b""):
+                      size+=len(block); need(size<=316368717 and time.monotonic()-start<1200,"transfer bound")
+                      sha.update(block);md5.update(block);w.write(block)
+              need(size==316368717 and sha.hexdigest()=="e7f9d55f902eb221fe46c3b04a12613007a897a860f81a0cfff7b362d17cc" and md5.hexdigest()=="62d6ae7ced007aa20d16e44d169eea74","outcome identity")
+              out["outcome_sha256"]=sha.hexdigest()
+              hits=defaultdict(list); n=0
+              with gzip.open(p,"rt",encoding="utf-8-sig",newline="") as f:
+                  r=csv.DictReader(f,delimiter="\t")
+                  required=set("hm_rsid hm_chrom hm_pos hm_effect_allele hm_other_allele hm_beta hm_code beta standard_error p_value".split())
+                  need(required<=set(r.fieldnames) and len(set(r.fieldnames))==len(r.fieldnames),"exact harmonised columns")
+                  for row in r:
+                      n+=1
+                      need(n<=9449636,"row bound")
+                      rs=row["hm_rsid"]
+                      if rs in targets:
+                          need(len(hits[rs])<100,"target duplicate cap")
+                          hits[rs].append({k:row[k] for k in required})
+              need(n==9449636,"full row parity")
+              out["scanned_rows"]=n;out["target_hit_counts"]={rs:len(hits[rs]) for rs in sorted(targets)}
+              aligned=[]; reasons=Counter()
+              for x in qtl:
+                  matches=[]
+                  for y in hits[x["rsid"]]:
+                      if y["hm_chrom"]!=x["chr"] or y["hm_pos"]!=str(x["pos"]): continue
+                      direction=orient(x["ref"],x["alt"],y["hm_effect_allele"],y["hm_other_allele"])
+                      if direction is not None and len(x["ref"])==len(x["alt"])==1: matches.append((y,direction))
+                  if len(matches)!=1:
+                      reasons["no_exact_nonpalindromic_snv" if not matches else "ambiguous_duplicate"]+=1
+                      continue
+                  y,direction=matches[0]
+                  try:
+                      b,original,s,pv=map(finite,[y["hm_beta"],y["beta"],y["standard_error"],y["p_value"]])
+                      need(s>0 and 0<=pv<=1 and math.isclose(abs(b),abs(original),rel_tol=1e-7,abs_tol=1e-10),"effect magnitude contract")
+                      z=b/s
+                      need(math.isfinite(z),"outcome z finite")
+                  except (ValueError,TypeError):
+                      reasons["invalid_or_nonconcordant_effect"]+=1
+                      continue
+                  aligned.append({**x,"outcome_beta_alt":direction*b,"outcome_se":s,"outcome_p":pv,"hm_code":y["hm_code"],"orientation":direction})
+              need(len(aligned)+sum(reasons.values())==len(qtl),"join accounting")
+              out["aligned_rows"]=aligned;out["aligned_count"]=len(aligned);out["unmatched_reasons"]=dict(reasons)
+              out["technical_status"]="TECHNICAL_PASS_FIXED_ALIGNMENT_AUDIT"
+              out["limits"]="Fixed nominal QTL candidates, not selected causal instruments. No ancestry or exposure provenance certification, LD pruning, EAF harmonisation, MR or coloc; same rsID alone never sufficient. No phenotype substitution for resistance-training response. Full scan only to perform new fixed-coordinate join."
+          except Exception as e:
+              out["reason"]=str(e)[:180] if isinstance(e,ValueError) else type(e).__name__
+          Path("evidence").mkdir(exist_ok=True)
+          Path("evidence/result.json").write_text(json.dumps(out,indent=2,allow_nan=False))
+          print(json.dumps(out,indent=2,allow_nan=False))
+          if not out["technical_status"].startswith("TECHNICAL_PASS"): raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: muscle-fixed-six-gwas-alignment
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
