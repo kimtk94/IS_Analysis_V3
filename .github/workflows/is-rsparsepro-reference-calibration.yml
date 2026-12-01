@@ -1,0 +1,125 @@
+name: IS RSparsePro reference LD calibration
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-rsparsepro-reference-calibration.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  calibration:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-rsparsepro-reference-calibration-20261201'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3
+      - name: Reference-based synthetic calibration
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import subprocess,hashlib,zipfile,io,json,csv,math,logging,importlib.util
+          from pathlib import Path
+          import numpy as np
+          from scipy.stats import norm
+          out=Path('calibration');out.mkdir()
+          protocol=dict(status='IN_PROGRESS',scientific_status='HOLD',real_gwas_fit=False,seed=20261202,reps=200,K=3,p=60,scenarios=['null','one4','one8','two6'],design='30 nearest common eligible keys per anchor, disjoint, EAF in [.01,.99] both releases; no observed GWAS effect selection; paired two-direction release substitution',anchors=['rs2767060','rs994544'],null_upper=.10,convergence_lower=.90,strong_coverage_lower=.85)
+          (out/'protocol.json').write_text(json.dumps(protocol,indent=2))
+          (out/'audit.json').write_text(json.dumps(protocol,indent=2))
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def pin(aid,d,cap):
+              raw=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{aid}/zip'],timeout=180)
+              assert len(raw)<cap and sha(raw)==d
+              z=zipfile.ZipFile(io.BytesIO(raw));assert z.testzip() is None
+              return z
+          with pin(15464362175,'413ff6f5222e256f57961634b12d61ebe3a83766202106ba17b44b47c00394f4',2_000_000) as z:
+              a=json.loads(z.read('audit.json'));assert a['pilot_gate']=='HOLD'
+              raw=z.read('rsparsepro_ld.py');assert hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest()=='738d811af069b8864b4422ec6d9f2790334acf46'
+              assert sha(raw)==a['source_sha256']
+          src=out/'rsparsepro_ld.py';src.write_bytes(raw)
+          spec=importlib.util.spec_from_file_location('rsparsepro_ld',src);m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
+          logging.disable(logging.CRITICAL)
+          original=m.RSparsePro.train;trace=[]
+          def observe(self,*a,**kw):
+              ok=original(self,*a,**kw);trace.append((self.k,float(self.vare),bool(ok)));return ok
+          m.RSparsePro.train=observe
+          pins={'phase3':(15462953783,'b1f3ed7d1442256cda432b3cef8a429f45befdc944db5424f19df7560725dd49'),'30x':(15460741507,'07ff69b1de7fdd4737d72c4501f9870402b89c92f1b0ef7c8b0bb29184c098ef')}
+          archives={k:pin(*v,100_000_000) for k,v in pins.items()}
+          def key(r):return (int(r['pos38']),r['rsid'],r['effect_allele'],r['other_allele'])
+          def load(z,pop):
+              a=json.loads(z.read('regional-audit.json'));assert a['status']=='ANCESTRY_SPECIFIC_REFERENCE_LD_READBACK'
+              o=z.read(pop+'-variant-order.tsv');b=z.read(pop+'-reference-ld.npz');q=a['matrix_qc'][pop]
+              assert sha(o)==q['order_sha256'] and sha(b)==q['matrix_sha256']
+              rs=list(csv.DictReader(io.StringIO(o.decode()),delimiter='\t'));idx={key(r):i for i,r in enumerate(rs)}
+              with np.load(io.BytesIO(b),allow_pickle=False) as f:R=f['R']
+              assert len(idx)==len(rs)==len(R) and R.shape==(len(rs),len(rs)) and np.isfinite(R).all() and np.max(abs(R-R.T))<1e-10 and np.max(abs(R.diagonal()-1))<1e-10
+              return rs,idx,R
+          rows=[];design={};rng=np.random.default_rng(protocol['seed'])
+          for pop,ncommon in [('EAS',3500),('EUR',3560)]:
+              sets={r:load(z,pop) for r,z in archives.items()}
+              common=set(sets['phase3'][1])&set(sets['30x'][1]);assert len(common)==ncommon
+              eligible=[k for k in common if all(.01<=float(rs[ix[k]]['reference_eaf'])<=.99 for rs,ix,R in sets.values())]
+              groups=[];used=set()
+              for anchor in protocol['anchors']:
+                  matches=[k for k in eligible if k[1]==anchor];assert len(matches)==1
+                  a=matches[0];g=sorted((k for k in eligible if k not in used),key=lambda k:(abs(k[0]-a[0]),k))[:30]
+                  assert a in g and len(g)==30
+                  groups.append(g);used.update(g)
+              keys=groups[0]+groups[1];assert len(set(keys))==60
+              matrices={r:R[np.ix_([ix[k] for k in keys],[ix[k] for k in keys])] for r,(rs,ix,R) in sets.items()}
+              roots={};ranks={}
+              for release,R in matrices.items():
+                  e,U=np.linalg.eigh(R);assert e.min()>-1e-8
+                  roots[release]=U*np.sqrt(np.maximum(e,0));ranks[release]=int(sum(e>1e-8))
+              pairs=[(i,j) for i in range(30) for j in range(30,60) if all(abs(R[i,j])<=.2 for R in matrices.values())]
+              assert len(pairs)>0
+              design[pop]=dict(common=ncommon,eligible=len(eligible),selected=[list(k) for k in keys],candidate_pairs=len(pairs),ranks=ranks,max_abs_delta=float(np.max(abs(matrices['phase3']-matrices['30x']))),rms_delta=float(np.sqrt(np.mean((matrices['phase3']-matrices['30x'])**2))))
+              for truth in matrices:
+                  for scenario,amp,ncausal in [('null',0,0),('one4',4,1),('one8',8,1),('two6',6,2)]:
+                      for rep in range(protocol['reps']):
+                          causal=[] if not ncausal else ([int(rng.integers(60))] if ncausal==1 else list(pairs[int(rng.integers(len(pairs)))]))
+                          b=np.zeros(60)
+                          for i,c in enumerate(causal):b[c]=amp*(-1 if i else 1)
+                          z=matrices[truth]@b+roots[truth]@rng.standard_normal(60)
+                          for fit,R in matrices.items():
+                              trace.clear()
+                              try:
+                                  eff,eg,em,pip,zt=m.adaptive_train(z,R,3,100,1e-5,100000,.95,.7,.2,1.5,100.,1e-3)
+                                  cs=[list(map(int,v)) for v in eff.values()];union=set().union(*map(set,cs)) if cs else set()
+                                  valid=bool(trace) and np.isfinite(pip).all() and np.isfinite(zt).all() and ((pip>=0)&(pip<=1)).all()
+                                  row=dict(valid=bool(valid),converged=bool(valid and trace[-1][2]),fallback=bool(trace and trace[-1][0]==1),nsets=len(cs),covered=sum(c in union for c in causal),false_high_pip=int(sum(pip[i]>=.95 for i in range(60) if i not in causal)),high_pip=int(sum(pip>=.95)),sets=cs,trace=list(trace),error='')
+                              except Exception as e:
+                                  row=dict(valid=False,converged=False,fallback=False,nsets=0,covered=0,false_high_pip=0,high_pip=0,sets=[],trace=list(trace),error=type(e).__name__+': '+str(e))
+                              rows.append(dict(pop=pop,truth=truth,fit=fit,scenario=scenario,rep=rep,causal=causal,ncausal=ncausal,**row))
+          assert len(rows)==6400
+          def wilson(k,n):
+              q=k/n;z=norm.ppf(.975);den=1+z*z/n;c=(q+z*z/(2*n))/den;h=z*math.sqrt(q*(1-q)/n+z*z/(4*n*n))/den
+              return [max(0,c-h),min(1,c+h)]
+          summary=[]
+          for pop in design:
+              for truth in pins:
+                  for fit in pins:
+                      for s in protocol['scenarios']:
+                          a=[r for r in rows if (r['pop'],r['truth'],r['fit'],r['scenario'])==(pop,truth,fit,s)];n=len(a);assert n==200
+                          conv=sum(r['converged'] for r in a);cov=sum(r['converged'] and r['covered']==r['ncausal'] for r in a) if s!='null' else None
+                          null=sum(r['valid'] and r['nsets']>0 for r in a) if s=='null' else None
+                          summary.append(dict(pop=pop,truth=truth,fit=fit,scenario=s,n=n,valid=sum(r['valid'] for r in a),converged=conv,convergence_ci=wilson(conv,n),fallback=sum(r['fallback'] for r in a),covered=cov,coverage_ci=wilson(cov,n) if cov is not None else None,null_any_cs=null,null_ci=wilson(null,n) if null is not None else None,false_high_pip=sum(r['false_high_pip'] for r in a),high_pip=sum(r['high_pip'] for r in a)))
+          checks=dict(all_valid=all(r['valid'] for r in rows),null_upper=all(s['null_ci'][1]<=.10 for s in summary if s['scenario']=='null'),convergence_lower=all(s['convergence_ci'][0]>=.90 for s in summary),strong_coverage_lower=all(s['coverage_ci'][0]>=.85 for s in summary if s['scenario'] in ('one8','two6')))
+          audit=dict(protocol,status='REFERENCE_LD_SYNTHETIC_EXECUTED',checks=checks,gate='PASS' if all(checks.values()) else 'HOLD',nfits=len(rows),design=design,source_pins=pins,limitations=['Actual reference LD but wholly synthetic Z; no observed LAS effects used','60-key anchor-centered subset, not full common keys; may omit proxies and causal variants','Reference releases share people, not cohort-matched or independent','95% intervals per cell not simultaneous','Screening gate does not establish validity of real fitting'])
+          (out/'audit.json').write_text(json.dumps(audit,indent=2))
+          (out/'summary.json').write_text(json.dumps(summary,indent=2))
+          (out/'replicates.jsonl').write_text(''.join(json.dumps(r,allow_nan=False)+'\n' for r in rows))
+          print(json.dumps(dict(audit={k:v for k,v in audit.items() if k!='design'},design={k:{a:b for a,b in v.items() if a!='selected'} for k,v in design.items()},summary=summary)))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-rsparsepro-reference-calibration
+          path: calibration/
+          if-no-files-found: error
