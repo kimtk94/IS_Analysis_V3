@@ -1,0 +1,199 @@
+name: IS HTRA1 exact G-T reference LD
+on:
+  push:
+    branches: [research/is-manuscript-v13-evidence-20261202]
+    paths: ['.github/workflows/is-htra1-allele-resolved-ld.yml']
+permissions:
+  contents: read
+jobs:
+  reference:
+    if: github.repository == 'kimtk94/IS_Analysis_V3' && github.ref == 'refs/heads/research/is-manuscript-v13-evidence-20261202'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Bounded reference genotype extraction and independent LD arithmetic
+        run: |
+          python3 - <<'PY'
+          import csv,hashlib,io,json,math,re,subprocess,urllib.request,urllib.parse,gzip,struct,zlib
+          from pathlib import Path
+          from collections import Counter
+          base='https://ftp.1000genomes.ebi.ac.uk/vol1/ftp/release/20130502/'
+          filename='ALL.chr10.phase3_shapeit2_mvncall_integrated_v5a.20130502.genotypes.vcf.gz'
+          mirrors=[base,'https://1000genomes.s3.amazonaws.com/release/20130502/']
+          panel_url=base+'integrated_call_samples_v3.20130502.ALL.panel'
+          ids=('rs60401382','rs2672592')
+          pops=('CHB','CHS','JPT','CDX','KHV','CEU','GBR','FIN','IBS','TSI')
+          # Indexed range helpers copied from immutable reviewed rs7203740 workflow,
+          # blob ecf9e6c598a7fd76a57b6d45bba036544789d8ed.
+          def get(url,cap=1000000):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept':'application/json'}),timeout=25) as res:raw=res.read(cap+1)
+              if len(raw)>cap:raise ValueError('response exceeds cap')
+              return raw
+          def sha(raw):return hashlib.sha256(raw).hexdigest()
+          def http_range(url,lo,hi,total):
+              assert 0<=lo<=hi<total and hi-lo+1<=12_000_000
+              req=urllib.request.Request(url,headers={'Range':f'bytes={lo}-{hi}','Accept-Encoding':'identity'})
+              with urllib.request.urlopen(req,timeout=45) as res:
+                  assert res.status==206 and res.headers.get('Content-Range')==f'bytes {lo}-{hi}/{total}'
+                  raw=res.read(hi-lo+2)
+              assert len(raw)==hi-lo+1
+              return raw
+          def bgzf(raw):
+              # Decode only complete BGZF blocks; final partial block is not consumed.
+              pos=0;blocks={}
+              while pos+18<=len(raw):
+                  assert raw[pos:pos+4]==b'\x1f\x8b\x08\x04'
+                  xlen=struct.unpack_from('<H',raw,pos+10)[0]
+                  if pos+12+xlen>len(raw):break
+                  extra=raw[pos+12:pos+12+xlen];i=0;size=None
+                  while i+4<=len(extra):
+                      n=struct.unpack_from('<H',extra,i+2)[0]
+                      assert i+4+n<=len(extra)
+                      if extra[i:i+2]==b'BC':
+                          assert n==2
+                          size=struct.unpack_from('<H',extra,i+4)[0]+1
+                      i+=4+n
+                  assert size is not None and 26<=size<=65536
+                  if pos+size>len(raw):break
+                  blocks[pos]=zlib.decompress(raw[pos:pos+size],wbits=31)
+                  assert len(blocks[pos])<=65536
+                  pos+=size
+              return blocks
+          def index_parse(raw):
+              raw=gzip.decompress(raw);assert raw[:4]==b'TBI\x01'
+              f=io.BytesIO(raw[4:])
+              def take(fmt):
+                  b=f.read(struct.calcsize(fmt));assert len(b)==struct.calcsize(fmt)
+                  return struct.unpack(fmt,b)
+              nref,fmt,seq,beg,end,meta,skip,ln=take('<8i')
+              assert nref>0 and fmt==2 and (seq,beg,end,meta)==(1,2,0,35)
+              names=f.read(ln).rstrip(b'\0').decode().split('\0');assert len(names)==nref
+              result={}
+              for name in names:
+                  bins={}
+                  for _ in range(take('<i')[0]):
+                      bin_id,n=take('<Ii')
+                      chunks=[take('<QQ') for _ in range(n)]
+                      if bin_id<37450:bins[bin_id]=chunks
+                  lin=[take('<Q')[0] for _ in range(take('<i')[0])]
+                  result[name]=(bins,lin)
+              return result
+          def region_chunks(index,chrom,pos,last=None):
+              b=pos-1;e=(last or pos)-1
+              bins,lin=index[chrom]
+              ids=[0]
+              for offset,shift in ((1,26),(9,23),(73,20),(585,17),(4681,14)):
+                  ids.extend(range(offset+(b>>shift),offset+(e>>shift)+1))
+              minoff=lin[b>>14] if b>>14<len(lin) else 0
+              cs=sorted((max(lo,minoff),hi) for i in ids for lo,hi in bins.get(i,[]) if hi>max(lo,minoff))
+              merged=[]
+              for lo,hi in cs:
+                  if merged and lo<=merged[-1][1]:merged[-1]=(merged[-1][0],max(merged[-1][1],hi))
+                  else:merged.append((lo,hi))
+              return merged
+          def indexed_query(index,url,total,chrom,pos,last_pos):
+              result=set();transferred=0
+              for lo,hi in region_chunks(index,chrom,pos,last_pos):
+                  start=lo>>16;end=hi>>16
+                  last=min(total-1,end+65535)
+                  transferred+=last-start+1
+                  assert transferred<=32_000_000,'regional range cap'
+                  blocks=bgzf(http_range(url,start,last,total))
+                  assert 0 in blocks
+                  data=[]
+                  for off,block in sorted(blocks.items()):
+                      absolute=start+off
+                      if absolute>end:break
+                      l=(lo&65535) if absolute==start else 0
+                      h=(hi&65535) if absolute==end else len(block)
+                      assert 0<=l<=h<=len(block)
+                      data.append(block[l:h])
+                  assert end-start in blocks or (hi&65535)==0 and end==total,'missing end block'
+                  for row in b''.join(data).splitlines():
+                      cols=row.split(b'\t',2)
+                      if len(cols)==3 and cols[0]==chrom.encode() and pos<=int(cols[1])<=last_pos:result.add(row)
+              return b'\n'.join(sorted(result)),transferred
+          assert bgzf(b'')=={}
+          assert region_chunks({'2':({4681:[(1,5),(4,8)]},[0])},'2',1)==[(1,8)]
+          def ld(x,y):
+              assert len(x)==len(y) and len(x)>0
+              n=len(x);p=sum(x)/n;q=sum(y)/n
+              if not 0<p<1 or not 0<q<1:return {'status':'MONOMORPHIC','allele_frequency_first':p,'allele_frequency_second':q,'haplotypes':n}
+              d=sum(a*b for a,b in zip(x,y))/n-p*q
+              dmax=min(p*(1-q),(1-p)*q) if d>=0 else min(p*q,(1-p)*(1-q))
+              return {'status':'REFERENCE_ALLELE_LD','r2':min(1.,d*d/(p*(1-p)*q*(1-q))),'signed_d_prime':max(-1.,min(1.,d/dmax)),'allele_frequency_first':p,'allele_frequency_second':q,'haplotypes':n}
+          assert abs(ld([0,0,1,1],[0,0,1,1])['r2']-1)<1e-12
+          assert abs(ld([0,0,1,1],[0,1,0,1])['r2'])<1e-12
+          assert ld([0,0],[0,1])['status']=='MONOMORPHIC'
+          panelraw=get(panel_url)
+          assert sha(panelraw)=='b4023dc6ee2d62ee89c8d4d347db4d348e65518d66d346574cdae7a4bbd76858'
+          panel={r['sample']:r['pop'] for r in csv.DictReader(io.StringIO(panelraw.decode()),delimiter='\t')}
+          assert len(panel)==2504
+          probes=[]
+          for mirror in mirrors:
+              url=mirror+filename
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(url,headers={'Range':'bytes=0-65535','Accept-Encoding':'identity'}),timeout=20) as res:
+                      cr=res.headers.get('Content-Range','')
+                      assert res.status==206 and re.fullmatch(r'bytes 0-65535/\d+',cr)
+                      first=res.read(65537)
+                  assert len(first)==65536
+                  total=int(cr.rsplit('/',1)[1])
+                  idx=get(url+'.tbi',20000000)
+                  index=index_parse(idx);assert '10' in index
+                  hdr=b''.join(bgzf(first).values())
+                  heads=[l for l in hdr.splitlines() if l.startswith(b'#CHROM\t')]
+                  assert len(heads)==1 and b'\n' in hdr.split(b'#CHROM\t',1)[1]
+                  samples=heads[0].decode().split('\t')[9:]
+                  assert len(samples)==len(set(samples))==2504 and set(samples)==set(panel)
+                  probes.append({'url':url,'status':'HEADER_AND_INDEX_VERIFIED','header_sha256':sha(first),'index_sha256':sha(idx),'size':total})
+                  break
+              except Exception as e:
+                  probes.append({'url':url,'status':'HOLD','reason':str(e)[:300]})
+          else:
+              print(json.dumps(probes,indent=2));raise SystemExit(1)
+          indices={p:[i for i,s in enumerate(samples) if panel[s]==p] for p in pops}
+          indices['EAS_POOL']=[i for i,s in enumerate(samples) if panel[s] in pops[:5]]
+          indices['EUR_POOL']=[i for i,s in enumerate(samples) if panel[s] in pops[5:]]
+          assert len(indices['EAS_POOL'])==504 and len(indices['EUR_POOL'])==503
+          variants={};gt={};total_range=0
+          for rs in ids:
+              raw=get('https://grch37.rest.ensembl.org/variation/human/'+rs+'?content-type=application/json')
+              obj=json.loads(raw);assert obj['name']==rs
+              m=[x for x in obj['mappings'] if x.get('assembly_name')=='GRCh37' and str(x.get('seq_region_name'))=='10' and x['start']==x['end'] and x['strand']==1]
+              assert len(m)==1,(rs,m)
+              pos=m[0]['start'];assert 120000000<=pos<=126000000
+              region,transferred=indexed_query(index,url,total,'10',pos,pos);total_range+=transferred
+              assert total_range<=32_000_000
+              rows=[r.split(b'\t') for r in region.splitlines() if rs.encode() in r.split(b'\t',3)[2].split(b';')]
+              assert len(rows)==1,(rs,len(rows))
+              r=rows[0];ref=r[3].decode();alt=r[4].decode()
+              assert ref in 'ACGT' and alt in 'ACGT' and len(ref)==len(alt)==1 and ref!=alt and r[6]==b'PASS'
+              assert {ref,alt}<=set(m[0]['allele_string'].split('/'))
+              assert (ref,alt)==({'rs60401382':('C','T'),'rs2672592':('G','T')}[rs]),(rs,ref,alt)
+              assert len(r)==2504+9 and r[8].split(b':')[0]==b'GT'
+              calls=[]
+              for x in r[9:]:
+                  q=x.split(b':')[0];assert re.fullmatch(rb'[01]\|[01]',q)
+                  calls.append(tuple(map(int,q.split(b'|'))))
+              gt[rs]=calls;variants[rs]={'grch37_pos':pos,'ref':ref,'alt':alt,'mapping_sha256':sha(raw),'point_stream_sha256':sha(region)}
+          def pair(x,y):
+              result=ld(x,y);c=Counter(zip(x,y));a,b,d,e=[c[k] for k in ((0,0),(0,1),(1,0),(1,1))]
+              den=(a+b)*(d+e)*(a+d)*(b+e)
+              if den:assert abs(result['r2']-(a*e-b*d)**2/den)<1e-10
+              else:assert result['status']=='MONOMORPHIC'
+              return {**result,'haplotype_counts_00_01_10_11':[a,b,d,e]}
+          assert pair([0,0,1,1],[1,1,0,0])['r2']==1
+          results={}
+          for pop,ix in indices.items():
+              x=[a for i in ix for a in gt[ids[0]][i]]
+              results[pop]={rs:pair(x,[a for i in ix for a in gt[rs][i]]) for rs in ids[1:]}
+          out={'status':'FIXED_MARKER_REFERENCE_LD_ONLY','scientific_validation':False,'source_probes':probes,'panel_sha256':sha(panelraw),'variants':variants,'sample_counts':{p:len(ix) for p,ix in indices.items()},'range_bytes':total_range,'results':results,'limits':['Reference phase3 haplotype LD; not GWAS-matched LD or conditional regression. Pooled groups may reflect population structure; individual populations reported separately. ALT coding not necessarily published risk allele. No Korean-specific panel, exhaustive regional search, causal inference or novel locus claim.']}
+          Path('ld.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-htra1-exact-gt-reference-ld
+          path: ld.json
+          if-no-files-found: error
