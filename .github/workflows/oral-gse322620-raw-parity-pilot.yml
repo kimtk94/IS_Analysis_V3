@@ -1,0 +1,142 @@
+name: Oral GSE322620 source count parity pilot
+on:
+  push:
+    branches: [research/oral-gse322620-raw-parity-pilot-20261201]
+    paths: ['.github/workflows/oral-gse322620-raw-parity-pilot.yml']
+permissions:
+  contents: read
+jobs:
+  pilot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: '4.5.2'
+          use-public-rspm: true
+      - name: Install R readers
+        shell: Rscript {0}
+        run: install.packages(c("SeuratObject","jsonlite"),Ncpus=2)
+      - name: Retrieve pinned manifest and first original specimen
+        shell: python
+        run: |
+          import pathlib, urllib.request, urllib.parse, hashlib, csv, gzip, io, json
+          e=pathlib.Path("evidence"); e.mkdir(exist_ok=True)
+          r={"status":"HOLD_SOURCE","sources":{}}
+          def need(ok,msg):
+              if not ok: raise ValueError(msg)
+          def get(url,name,cap,digest,exact=None):
+              h=hashlib.sha256(); n=0
+              with urllib.request.urlopen(url,timeout=120) as f, open(name,"wb") as w:
+                  while True:
+                      b=f.read(1048576)
+                      if not b: break
+                      n+=len(b); need(n<=cap,"byte cap: "+name); h.update(b); w.write(b)
+              r["sources"][name]={"bytes":n,"sha256":h.hexdigest()}
+              need(h.hexdigest()==digest and (exact is None or n==exact),"source drift: "+name)
+          try:
+              base="https://huggingface.co/datasets/kmmuleelab/P2Mdb/resolve/41927566e6d32039ad1c68bc5e8eda7a8cd17e15/scRNA-seq/GSE322620/"
+              get(base+"samples.csv","samples.csv",3800,"0142b9f8ba1fddc90e59196946e494d085818e142d783dd9efeafc90820158a0",3800)
+              get("https://ftp.ncbi.nlm.nih.gov/geo/series/GSE322nnn/GSE322620/matrix/GSE322620_series_matrix.txt.gz","series.gz",3006,"afe1a32a22fd533c2d0cdf131497f69be462ada9caf09ee4c552b5d1a58b6482",3006)
+              rows=list(csv.reader(io.StringIO(gzip.decompress(pathlib.Path("series.gz").read_bytes()).decode()),delimiter="\t"))
+              def one(k):
+                  v=[x[1:] for x in rows if x and x[0]==k]; need(len(v)==1,k); return v[0]
+              ids=one("!Sample_geo_accession"); titles=one("!Sample_title")
+              need(len(ids)==len(titles)==10 and len(set(ids))==10 and len(set(titles))==10,"GEO sample contract")
+              i=ids.index("GSM9555766"); need(titles[i]=="PT1","frozen first primary specimen")
+              need(sum(t.startswith("PT") for t in titles)==5 and sum(t.startswith("MET") for t in titles)==5,"group contract")
+              files={}
+              for row in rows:
+                  if not row or not row[0].startswith("!Sample_supplementary_file"): continue
+                  need(len(row)==11,"supplement alignment")
+                  url=row[i+1].replace("ftp://","https://",1); u=urllib.parse.urlsplit(url)
+                  for kind,suffix in (("features","features.tsv.gz"),("barcodes","barcodes.tsv.gz"),("matrix","matrix.mtx.gz")):
+                      if u.scheme=="https" and u.hostname=="ftp.ncbi.nlm.nih.gov" and "/GSM9555766/" in u.path and u.path.endswith(suffix):
+                          need(kind not in files,"duplicate source"); files[kind]=url
+              need(set(files)=={"features","barcodes","matrix"},"explicit GEO triplet")
+              get(files["features"],"features.gz",3000000,"88e2713a5f5df51295f876c2c74d598ef193fdfd0f9a9a99f9e24ca530d51531")
+              get(files["barcodes"],"barcodes.gz",3000000,"6e6d5bc9819318f0cd26136e50d6c0f414a28aee966278db7b7913d9234f49bf")
+              get(files["matrix"],"matrix.gz",68944553,"da40cd299ff05c5a9b3612df4eac798e1d2316cec8b5bbd2be836bde42daa8e8",68944553)
+              get(base+"GSE322620.rds","GSE322620.rds",1095127240,"a8cefcb0aa66cee154ec8553bf476f1507c05527256f63ecfaaee3a634086614",1095127240)
+              r["status"]="TECHNICAL_PASS_PINNED_SOURCE"
+          finally:
+              (e/"source.json").write_text(json.dumps(r,indent=2)+"\n")
+      - name: Compare exact original cell and gene keys without inference
+        shell: Rscript {0}
+        run: |
+          library(SeuratObject)
+          library(Matrix)
+          library(jsonlite)
+          result <- list(technical_status="HOLD",scientific_status="HOLD_DONOR_ID_RAW_PARITY_AND_ENDPOINT_LEAKAGE",scope="fixed PT1 single-specimen pilot only")
+          need <- function(x,msg) if(!isTRUE(x)) stop(msg)
+          code <- tryCatch({
+            s <- read.csv("samples.csv",stringsAsFactors=FALSE,check.names=FALSE)
+            need(nrow(s)==10 && !anyDuplicated(s$sample_id) && sum(s$cells)==83137,"manifest contract")
+            keys <- intersect(c("sample_id","gsm_accession","geo_accession","sample_title","sample_name","gsm"),names(s))
+            hits <- unique(unlist(lapply(keys,function(k) which(s[[k]] %in% c("PT1","GSM9555766")))))
+            result$manifest_candidate_rows <- length(hits)
+            need(length(hits)==1 && s$sample_class[hits]=="Primary","no unambiguous exact specimen mapping")
+            x <- readRDS("GSE322620.rds"); md <- x@meta.data
+            need(nrow(md)==83137 && !anyDuplicated(rownames(md)) && all(c("sample_id","cell_type") %in% names(md)),"RDS metadata")
+            a <- x[["RNA"]]; layers <- Layers(a)
+            need(sum(layers=="counts")==1 && !any(grepl("^counts[.]",layers)),"count layer")
+            counts <- LayerData(a,layer="counts")
+            need(inherits(counts,"sparseMatrix") && identical(dim(counts),c(31366L,83137L)) && identical(colnames(counts),rownames(md)),"count dimensions/order")
+            ix <- which(as.character(md$sample_id)==as.character(s$sample_id[hits]))
+            need(length(ix)==s$cells[hits] && length(ix)>0,"sample count parity")
+            result$rds_specimen_cells <- length(ix)
+            f <- read.delim(gzfile("features.gz"),header=FALSE,stringsAsFactors=FALSE,quote="",comment.char="")
+            b <- readLines(gzfile("barcodes.gz"))
+            need(nrow(f)==36601 && ncol(f)==3 && all(f[[3]]=="Gene Expression") && !anyDuplicated(f[[1]]) && length(b)==9073 && !anyDuplicated(b),"GEO features and barcodes")
+            candidates <- list(rowname=rownames(md)[ix])
+            for(k in intersect(c("barcode","cell_barcode","original_barcode","raw_barcode"),names(md))) candidates[[k]] <- as.character(md[[k]][ix])
+            result$exact_barcode_coverage <- lapply(candidates,function(v) sum(!is.na(v)&v %in% b))
+            valid <- names(candidates)[vapply(candidates,function(v) !anyNA(v) && !anyDuplicated(v) && all(v %in% b),logical(1))]
+            need(length(valid)>0,"no complete explicit exact barcode mapping; no guessed prefix stripping")
+            ck <- candidates[[valid[1]]]
+            need(all(vapply(valid,function(k) identical(candidates[[k]],ck),logical(1))),"ambiguous exact barcode maps")
+            ci <- match(ck,b)
+            result$matched_cells <- length(ci); result$barcode_contract <- valid
+            rn <- rownames(counts)
+            need(!anyDuplicated(rn),"RDS gene uniqueness")
+            # Exact unique gene symbols only; no alias, suffix removal, or duplicate collapse.
+            sy <- f[[2]]; unique_sym <- !duplicated(sy)&!duplicated(sy,fromLast=TRUE)
+            gi <- which(rn %in% sy[unique_sym]); fi <- match(rn[gi],sy)
+            need(length(gi)>0 && all(unique_sym[fi]),"no exact unique symbol mapping")
+            result$matched_unique_symbols <- length(gi)
+            result$unmapped_rds_features <- nrow(counts)-length(gi)
+            ep <- c("CXCR4","SPP1")
+            need(all(ep %in% rn[gi]),"endpoint exact unique symbol mapping")
+            raw <- as(readMM(gzfile("matrix.gz")),"CsparseMatrix")
+            need(identical(dim(raw),c(36601L,9073L)) && length(raw@x)==21940684 && all(raw@x>=0 & raw@x==floor(raw@x)),"original matrix contract")
+            mismatches <- 0
+            for(start in seq.int(1,length(ix),by=128L)){
+                j <- start:min(start+127L,length(ix))
+                d <- drop0(counts[gi,ix[j],drop=FALSE]-raw[fi,ci[j],drop=FALSE])
+                mismatches <- mismatches+nnzero(d)
+            }
+            result$compared_entries <- as.double(length(gi))*length(ix)
+            result$mismatches <- mismatches
+            result$endpoint_mismatch_entries <- setNames(lapply(ep,function(g) nnzero(drop0(counts[match(g,rn),ix,drop=FALSE]-raw[match(g,sy),ci,drop=FALSE]))),ep)
+            result$third_party_tcell_count <- sum(as.character(md$cell_type[ix])=="T_cell")
+            need(mismatches==0,"original count mismatch on exact subset")
+            result$technical_status <- "TECHNICAL_PASS_EXACT_SHARED_SUBMATRIX_PT1"
+            0L
+          },error=function(e){
+            result$reason <<- conditionMessage(e)
+            1L
+          })
+          result$limits <- "Single specimen and exact unique symbol subset only; no claim for unmatched features, other specimens, HPV, donor linkage or endpoint-independent annotation. No expression effects or individual records exported."
+          write_json(result,"evidence/summary.json",pretty=TRUE,auto_unbox=TRUE)
+          print(toJSON(result,pretty=TRUE,auto_unbox=TRUE))
+          quit(status=code)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-gse322620-raw-parity-pilot
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
