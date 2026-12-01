@@ -1,0 +1,189 @@
+name: IS EUR robust RSS correction ablation
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-eur-rrss-ablation.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  fit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-eur-rrss-ablation-20261202'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      OPENBLAS_NUM_THREADS: '2'
+      OMP_NUM_THREADS: '2'
+    strategy:
+      fail-fast: false
+      matrix:
+        ancestry: [EUR]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: stephenslab/susieR
+          ref: 30aac059e81eeb3f79e04e5db44620b27fdc232d
+          path: upstream
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy==2.2.6
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: '4.4.3'
+          use-public-rspm: true
+      - uses: r-lib/actions/setup-r-dependencies@v2
+        with:
+          working-directory: upstream
+          extra-packages: any::jsonlite
+          dependencies: '"hard"'
+      - name: Install exact upstream revision
+        shell: bash {0}
+        run: |
+          test "$(git -C upstream rev-parse HEAD)" = 30aac059e81eeb3f79e04e5db44620b27fdc232d || exit 1
+          R CMD INSTALL upstream || exit 1
+      - name: Verify and align archived source data
+        env:
+          GH_TOKEN: ${{ github.token }}
+          POP: ${{ matrix.ancestry }}
+        run: |
+          python -u - <<'PY'
+          import csv,hashlib,io,json,os,subprocess,zipfile
+          from pathlib import Path
+          import numpy as np
+          pop=os.environ['POP']; repo='kimtk94/IS_Analysis_V3'
+          d=Path('inputs');d.mkdir();out=Path('results');out.mkdir()
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def archive(i,n,h):
+              raw=subprocess.check_output(['gh','api',f'repos/{repo}/actions/artifacts/{i}/zip'],timeout=180)
+              assert len(raw)==n and sha(raw)==h
+              z=zipfile.ZipFile(io.BytesIO(raw));assert z.testzip() is None
+              return z
+          with archive(15511386385,1969,'137ee106d5165fd1260746de7c2336c794b9e79aaa5256e04d87948840fef623') as z:
+              tab=list(csv.DictReader(io.StringIO(z.read('benchmark.tsv').decode()),delimiter='\t'))
+              assert len(tab)==12
+              for c,conv,fb,ncs in [('ld_mismatch','TRUE','FALSE','1'),('ld_mismatch_sketch','TRUE','FALSE','1'),('ser_fallback','FALSE','TRUE','5')]:
+                  a=[x for x in tab if x['case']==c and x['method']=='robust_no_n']
+                  assert len(a)==1 and a[0]['n_supplied']=='FALSE' and a[0]['converged']==conv and a[0]['fallback']==fb and a[0]['n_cs']==ncs and a[0]['lbf_finite']=='TRUE'
+          pins={'phase3':(15462953783,85794884,'b1f3ed7d1442256cda432b3cef8a429f45befdc944db5424f19df7560725dd49'),'30x':(15460741507,85623572,'07ff69b1de7fdd4737d72c4501f9870402b89c92f1b0ef7c8b0bb29184c098ef')}
+          data={}
+          for release,pin in pins.items():
+              with archive(*pin) as z:
+                  a=json.loads(z.read('regional-audit.json'));assert a['status']=='ANCESTRY_SPECIFIC_REFERENCE_LD_READBACK'
+                  t=z.read(pop+'-variant-order.tsv');m=z.read(pop+'-reference-ld.npz');qc=a['matrix_qc'][pop]
+                  assert sha(t)==qc['order_sha256'] and sha(m)==qc['matrix_sha256']
+                  rr=list(csv.DictReader(io.StringIO(t.decode()),delimiter='\t'))
+                  keys=[(int(x['pos38']),x['rsid'],x['effect_allele'],x['other_allele']) for x in rr]
+                  assert len(keys)==len(set(keys))
+                  zz=np.array([float(x['z']) for x in rr]);assert np.isfinite(zz).all()
+                  assert np.allclose(zz,[float(x['beta'])/float(x['se']) for x in rr],atol=1e-12,rtol=0)
+                  with np.load(io.BytesIO(m),allow_pickle=False) as f:R=f['R']
+                  assert R.shape==(len(keys),len(keys)) and np.isfinite(R).all() and np.max(np.abs(R-R.T))<1e-10 and np.max(np.abs(R.diagonal()-1))<1e-10
+                  data[release]=(keys,zz,R)
+          a,b=data.values();ai={k:i for i,k in enumerate(a[0])};bi={k:i for i,k in enumerate(b[0])}
+          keys=sorted(ai.keys()&bi.keys());n=len(keys);assert n=={'EAS':3500,'EUR':3560}[pop]
+          ia=[ai[k] for k in keys];ib=[bi[k] for k in keys];zz=a[1][ia];assert np.array_equal(zz,b[1][ib])
+          assert all(sum(k[1]==rs for k in keys)==1 for rs in ('rs2767060','rs994544'))
+          with (out/'variants.tsv').open('w') as f:
+              w=csv.writer(f,delimiter='\t',lineterminator='\n');w.writerow(['pos38','rsid','ea','oa','z'])
+              for k,v in zip(keys,zz):w.writerow([*k,format(v,'.17g')])
+          zz.astype('<f8').tofile(d/'z.bin')
+          meta={'ancestry':pop,'p':n,'B':{'EAS':504,'EUR':503}[pop],'pins':pins,'benchmark_artifact':15511386385,'gwas_n':None,'variant_order_sha256':sha((out/'variants.tsv').read_bytes()),'scientific_status':'HOLD','matrices':{}}
+          for rel,raw,ii in [('phase3',a,ia),('30x',b,ib)]:
+              R=np.asarray(raw[2][np.ix_(ii,ii)],dtype='<f8',order='C')
+              path=d/(rel+'.bin');R.tofile(path)
+              meta['matrices'][rel]={'sha256':sha(path.read_bytes()),'bytes':path.stat().st_size}
+          (out/'inputs.json').write_text(json.dumps(meta,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(meta),flush=True)
+          with archive(15513957188,810477,'bdf3fe75baaf77cf726638a54ca7e949def62edb1eb380cbaf3bbfb8ed90bdb9') as f:
+              manifest=json.loads(f.read('manifest.json'))
+              assert set(f.namelist())==set(manifest)|{'manifest.json'}
+              for name,m in manifest.items():
+                  b=f.read(name);assert len(b)==m['bytes'] and sha(b)==m['sha256']
+              old=json.loads(f.read('inputs.json'))
+              assert old==meta and f.read('variants.tsv')==(out/'variants.tsv').read_bytes()
+              base=json.loads(f.read('fit-summary.json'))
+              for rel in ('phase3','30x'):
+                  q=base[rel]
+                  assert q['converged'] is True and q['n_cs']==0 and q['fallback'] is False and 1.67<q['b_corrected']<1.69
+              (out/'prior-fit-summary.json').write_text(json.dumps(base,indent=2)+'\n')
+          PY
+      - name: Frozen no-N model ablation
+        shell: bash {0}
+        run: |
+          Rscript --vanilla - <<'RS'
+          library(susieR)
+          library(jsonlite)
+          stopifnot(as.character(packageVersion("susieR"))=="2.0.0")
+          meta <- fromJSON("results/inputs.json"); p <- meta$p; B <- meta$B
+          stopifnot(p==3560,B==503,is.null(meta$gwas_n))
+          v <- read.delim("results/variants.tsv",check.names=FALSE)
+          z <- readBin("inputs/z.bin","double",n=p,size=8,endian="little")
+          stopifnot(nrow(v)==p,length(z)==p,max(abs(v$z-z))<1e-12)
+          base <- fromJSON("results/prior-fit-summary.json",simplifyVector=FALSE)
+          writeLines(capture.output(sessionInfo()),"results/session.txt")
+          scalar <- function(x) if(length(x)==1) x else NA
+          all_rows <- list()
+          for(rel in c("phase3","30x")) {
+            R <- matrix(readBin(paste0("inputs/",rel,".bin"),"double",n=p*p,size=8,endian="little"),p,p,byrow=TRUE)
+            stopifnot(max(abs(R-t(R)))<1e-10,all(is.finite(R)),max(abs(diag(R)-1))<1e-10)
+            modes <- list(ordinary=list(),finite_only=list(R_finite=B,R_mismatch="none"),
+                          eb=list(R_finite=B,R_mismatch="eb"),
+                          single_effect_eb_mix=list(R_finite=B,R_mismatch="eb_mix",L=1))
+            for(m in names(modes)) {
+              warnings <- character();set.seed(1)
+              f <- tryCatch(withCallingHandlers(do.call(susie_rss,c(list(z=z,R=R),modes[[m]])),
+                warning=function(w){warnings <<- c(warnings,conditionMessage(w));invokeRestart("muffleWarning")}),error=function(e)e)
+              row <- list(release=rel,mode=m,p=p,reference_B=B,gwas_n_supplied=FALSE,scientific_status="HOLD",status="FIT_ERROR",warnings=warnings)
+              if(inherits(f,"error")) {
+                row$error <- conditionMessage(f)
+              } else {
+                d <- f$R_finite_diagnostics;cs <- f$sets$cs
+                row$status <- "FIT_RETURNED_EXPLORATORY"
+                row$converged <- scalar(f$converged);row$niter <- scalar(f$niter)
+                row$n_cs <- length(cs);row$fallback <- scalar(d$SER_fallback)
+                row$q_art <- scalar(d$Q_art);row$b_corrected <- scalar(d$B_corrected)
+                row$lambda_bias <- scalar(d$lambda_bias);row$r_over_B <- scalar(d$r_over_B)
+                row$artifact_flag <- scalar(d$artifact_flag);row$sensitivity_flag <- scalar(d$R_sensitivity_flag)
+                row$cs_bf_attenuation <- d$bf_attenuation$cs_max
+                row$max_abs_z <- max(abs(z))
+                row$max_pip <- if(length(f$pip)==p && all(is.finite(f$pip))) max(f$pip) else NA
+                row$top_pip_rsid <- if(is.finite(row$max_pip)) v$rsid[which.max(f$pip)] else NA
+                row$anchors <- lapply(c("rs2767060","rs994544"),function(rs){
+                  j <- which(v$rsid==rs)
+                  list(rsid=rs,z=z[j],pip=if(length(f$pip)==p) f$pip[j] else NA,cs_names=names(Filter(function(x)j %in% x,cs)))
+                })
+                row$credible_sets <- lapply(seq_along(cs),function(i){
+                  j <- cs[[i]]
+                  list(name=names(cs)[i],component=if(length(f$sets$cs_index)==length(cs))f$sets$cs_index[i] else NA,
+                       size=length(j),indices=j,lead_rsid=if(length(f$pip)==p)v$rsid[j[which.max(f$pip[j])]] else NA)
+                })
+                if(length(f$pip)==p)write.table(cbind(v,pip=f$pip),paste0("results/",rel,"-",m,"-pip.tsv"),sep="\t",row.names=FALSE,quote=FALSE)
+              }
+              all_rows[[paste(rel,m,sep="_")]] <- row
+              write_json(row,paste0("results/",rel,"-",m,".json"),auto_unbox=TRUE,pretty=TRUE,na="null",digits=16)
+              cat(toJSON(row,auto_unbox=TRUE,na="null",digits=16),"\n")
+              rm(f);gc()
+            }
+            rm(R);gc()
+          }
+          stopifnot(length(all_rows)==8)
+          write_json(list(status="ABLATION_EXECUTED",scientific_status="HOLD",formal_coloc="HOLD",rows=all_rows,
+            limits="Fixed eight alternative fits; original eb_mix not rerun. No preferred model selection, SNP removal, GWAS N imputation, formal coloc or proof of biological absence."),
+            "results/ablation-summary.json",auto_unbox=TRUE,pretty=TRUE,na="null",digits=16)
+          RS
+          rc=$?
+          if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+          python - <<'PY'
+          import hashlib,json
+          from pathlib import Path
+          p=Path('results')
+          (p/'manifest.json').write_text(json.dumps({x.name:{'sha256':hashlib.sha256(x.read_bytes()).hexdigest(),'bytes':x.stat().st_size} for x in sorted(p.iterdir()) if x.is_file()},indent=2)+'\n')
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-eur-rrss-ablation
+          path: results/
+          if-no-files-found: warn
