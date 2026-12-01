@@ -1,0 +1,93 @@
+name: IS fixed192 secondary contrast reproduction
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-fixed192-secondary-reproduction.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  reproduce:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-fixed192-secondary-reproduction-20261201'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Reproduce retrospective fixed-family secondary results
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/14987743346/zip" > source.zip
+          python - <<'PY'
+          import csv, hashlib, json, math, statistics, zipfile
+          from pathlib import Path
+          source=Path('source.zip'); out=Path('results'); out.mkdir()
+          expected='41fc1002cf10b3ac7ab94c7af945822b73dbdd4072b04e549a28eba156f09690'
+          assert hashlib.sha256(source.read_bytes()).hexdigest()==expected
+          with zipfile.ZipFile(source) as z:
+              assert z.testzip() is None
+              j=json.loads(z.read('contrasts.json'))
+          assert j['family']==len(j['contrasts'])==192 and j['matched_contrasts']==158
+          assert len(j['manifest']['rows'])==24
+          phenotypes=('AIS','CES','LAS','SVS')
+          assert set(j['studies'])=={a+'_'+p for a in ('EAS','EUR') for p in phenotypes}
+          pairs=[]; inter=[]; missing=[]
+          critical=statistics.NormalDist().inv_cdf(1-.05/(2*48))
+          def matched(x):
+              return x['status']=='MATCHED_HARMONISED_ROW'
+          for k,m in j['manifest']['rows'].items():
+              rs=m['rsid']; d={s:x['rows'][k] for s,x in j['studies'].items()}
+              for s,x in d.items():
+                  if not matched(x):
+                      missing.append(dict(rsid=rs,study=s,status=x['status']))
+                      continue
+                  assert x['rsid']==rs and x['historical_ALT']==m['alt'] and x['historical_REF']==m['ref']
+                  assert str(x['GRCh38_chr'])==str(m['chr']) and x['GRCh38_pos']==m['pos']
+                  assert all(math.isfinite(x[t]) for t in ('beta_alt','se','p','alt_eaf'))
+                  assert x['se']>0 and 0<=x['p']<=1 and 0<=x['alt_eaf']<=1
+              for ph in phenotypes:
+                  a,b=d['EAS_'+ph],d['EUR_'+ph]
+                  row=dict(rsid=rs,phenotype=ph,status='HOLD')
+                  if matched(a) and matched(b):
+                      row.update(status='EVALUABLE',beta_eas=a['beta_alt'],beta_eur=b['beta_alt'],se_eas=a['se'],se_eur=b['se'],p_eas=a['p'],p_eur=b['p'],eaf_eas=a['alt_eaf'],eaf_eur=b['alt_eaf'],same_direction=a['beta_alt']*b['beta_alt']>0,both_gws=max(a['p'],b['p'])<5e-8)
+                  pairs.append(row)
+              for ph in ('CES','LAS'):
+                  v=[d[s] for s in ('EAS_SVS','EAS_'+ph,'EUR_SVS','EUR_'+ph)]
+                  row=dict(rsid=rs,contrast='SVS-'+ph,status='HOLD')
+                  if all(map(matched,v)):
+                      delta=math.fsum(x['beta_alt']*w for x,w in zip(v,(1,-1,-1,1)))
+                      s=[x['se'] for x in v]
+                      se0=math.hypot(*s); seb=math.hypot(s[0]+s[1],s[2]+s[3]); sem=math.fsum(s)
+                      def padj(se): return min(1,48*math.erfc(abs(delta)/(math.sqrt(2)*se)))
+                      row.update(status='EVALUABLE',delta=delta,se_zero=se0,se_ancestry_blocks=seb,se_max=sem,padj_zero=padj(se0),padj_blocks=padj(seb),padj_max=padj(sem),ci_simul_max_lo=delta-critical*sem,ci_simul_max_hi=delta+critical*sem)
+                      assert 0<se0<=seb<=sem
+                      assert row['padj_zero']<=row['padj_blocks']<=row['padj_max']
+                      assert (row['ci_simul_max_lo']>0 or row['ci_simul_max_hi']<0)==(row['padj_max']<.05)
+                  inter.append(row)
+          assert len(pairs)==96 and len(inter)==48 and len(missing)==22
+          assert len({(x['rsid'],x['phenotype']) for x in pairs})==96
+          assert len({(x['rsid'],x['contrast']) for x in inter})==48
+          a=[x for x in pairs if x['status']=='EVALUABLE']; b=[x for x in inter if x['status']=='EVALUABLE']
+          assert len(a)==74 and len(b)==36
+          counts={p:[sum(x['phenotype']==p for x in a),sum(x['phenotype']==p and x['same_direction'] for x in a)] for p in phenotypes}
+          assert counts=={'AIS':[20,16],'CES':[18,11],'LAS':[18,12],'SVS':[18,14]}
+          assert {(x['rsid'],x['phenotype']) for x in a if x['both_gws']}=={('rs2129981','CES')}
+          assert all(x['study'].startswith('EUR_') for x in missing)
+          hits={c:sum(x[c]<.05 for x in b) for c in ('padj_zero','padj_blocks','padj_max')}
+          assert list(hits.values())==[2,0,0]
+          assert {(x['rsid'],x['contrast']) for x in b if x['padj_zero']<.05}=={('rs2767060','SVS-LAS'),('rs480','SVS-LAS')}
+          for name,rows in [('cross_ancestry_pairs',pairs),('subtype_difference_in_differences',inter),('missing_cells',missing)]:
+              fields=list(dict.fromkeys(k for row in rows for k in row))
+              with (out/(name+'.tsv')).open('w',newline='') as f:
+                  w=csv.DictWriter(f,fieldnames=fields,delimiter='\t',restval='NA');w.writeheader();w.writerows(rows)
+          audit=dict(status='TECHNICAL_REPRODUCTION_PASS',scientific_status='HOLD',source_artifact=14987743346,source_sha256=expected,original_family=192,secondary_family=48,evaluable=36,hold=12,pair_direction_counts=counts,significant=hits,limits='Retrospective same-release conditional reported-coefficient contrasts. No direct case-case model, independent replication, effect-scale certification, or causal inference. Block variance assumes between-ancestry covariance zero; full bound does not. No project-wide multiplicity correction.')
+          audit['members_sha256']={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(out.glob('*.tsv'))}
+          (out/'audit.json').write_text(json.dumps(audit,indent=2)+'\n');print(json.dumps(audit,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-fixed192-secondary-reproduction
+          path: results/
+          if-no-files-found: error
