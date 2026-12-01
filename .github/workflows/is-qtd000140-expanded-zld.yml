@@ -1,0 +1,138 @@
+name: IS QTD000140 expanded Z-LD compatibility
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-qtd000140-expanded-zld.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-qtd000140-expanded-zld-20261201'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install numpy==2.2.6
+      - name: Evaluate identical event-specific variants under both ancestry LD references
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import csv, hashlib, io, json, math, subprocess, zipfile
+          from pathlib import Path
+          from collections import defaultdict
+          import numpy as np
+
+          def sha(b): return hashlib.sha256(b).hexdigest()
+          def req(ok,msg):
+              if not ok: raise ValueError(msg)
+          def pin(aid,digest,cap):
+              b=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{aid}/zip'],timeout=120)
+              req(len(b)<=cap and sha(b)==digest,'archive digest or size')
+              z=zipfile.ZipFile(io.BytesIO(b))
+              req(z.testzip() is None,'archive CRC')
+              return z
+          def tsv(b):
+              return list(csv.DictReader(io.StringIO(b.decode()),delimiter='\t'))
+          def write(name,rows):
+              with open(name,'w',newline='') as f:
+                  w=csv.DictWriter(f,fieldnames=list(rows[0]),delimiter='\t')
+                  w.writeheader();w.writerows(rows)
+              return sha(Path(name).read_bytes())
+          out={'status':'HOLD','formal_coloc':'HOLD','scientific_validation':False,'fixed_family':192,'evaluable':158,'cells':[],'coverage':[]}
+          out['limits']=['Same-source GWAS summaries and external reference LD; not cohort-matched. Cross-reference residuals measure descriptive compatibility, not evidence of genetic interaction, causal sharing or calibrated association tests. No variants excluded from the frozen family, no inference of sample size, no replication.']
+          try:
+              with pin(15437253593,'4cca8489e90ae46dc893e16cd001712a6ac3553e9e49c47bffb25cf24196e5a0',2000000) as g:
+                  grid=g.read('qtl_las_coverage.tsv'); a=json.loads(g.read('audit.json'))
+                  req(sha(grid)==a['grid_sha256'] and a['status']=='FULL_REGION_COVERAGE_READBACK','grid provenance')
+              with pin(15437993887,'a04ad21dc5df5f3d01f98a6de6f2740e3bffc4aa1c249fdaf631d30af6d52211',60000000) as d:
+                  order=d.read('variant-order.tsv');mat=d.read('expanded-reference-ld.npz'); meta=json.loads(d.read('regional-audit.json'))
+                  req(sha(order)==meta['order_sha256'] and sha(mat)==meta['matrix_sha256'],'LD provenance')
+              data=tsv(grid); oo=tsv(order)
+              req(len(data)==24236 and len(oo)==2671,'frozen denominators')
+              ix={r['variant']:i for i,r in enumerate(oo)}
+              req(len(ix)==2671,'unique variant order')
+              for r in oo:
+                  c,p,ref,alt=r['variant'].split('_')
+                  req(c=='chr10' and int(p)==int(r['pos38']) and (alt,ref)==(r['effect_allele'],r['other_allele']),'matrix ALT direction')
+              sets=defaultdict(dict)
+              for row in data:
+                  if row['status']!='MATCHED_COORD_ALLELE': continue
+                  k=(row['event'],row['study']);v=row['variant']
+                  req(row['strict_nonpal']=='True' and v not in sets[k],'strict unique grid')
+                  sets[k][v]=row
+              events=sorted({e for e,s in sets})
+              common={e:set(sets[e,'EAS_LAS']) & set(sets[e,'EUR_LAS']) for e in events}
+              req(sorted(map(len,common.values()))==[2289,2480] and len(set.union(*common.values()))==2681,'common event sets')
+              pops=('EAS','EUR'); anchors=('rs2767060','rs2767061','rs994544')
+              details=[]
+              with np.load(io.BytesIO(mat),allow_pickle=False) as matrices:
+                  for e in events:
+                      vs=sorted(common[e]&set(ix),key=ix.get)
+                      ii=[ix[v] for v in vs]; n=len(vs)
+                      req(n>2200,'event coverage')
+                      ids=[oo[i]['rsid'] for i in ii]
+                      req(len(ids)==len(set(ids)),'unique rsIDs')
+                      zz={}
+                      for pop in pops:
+                          rr=[sets[e,pop+'_LAS'][v] for v in vs]
+                          req(all(x['gwas_rsid']==rs for x,rs in zip(rr,ids)),'rsID parity')
+                          beta=np.array([float(x['gwas_beta_qtl_ALT']) for x in rr])
+                          se=np.array([float(x['gwas_se']) for x in rr])
+                          req(np.isfinite(beta).all() and np.isfinite(se).all() and (se>0).all(),'GWAS inputs')
+                          zz[pop]=beta/se
+                      out['coverage'].append({'event':e,'common':len(common[e]),'retained':n,'missing':len(common[e])-n,'anchors_present':[a for a in anchors if a in ids]})
+                      for ref in pops:
+                          full=matrices[ref]
+                          req(full.shape==(2671,2671),'full shape')
+                          A=full[np.ix_(ii,ii)]
+                          req(np.isfinite(A).all() and np.max(abs(A-A.T))<1e-10 and np.max(abs(A.diagonal()-1))<1e-10,'LD integrity')
+                          eig,Q=np.linalg.eigh(A)
+                          req(eig[0]>=-1e-8,'LD PSD')
+                          for lam in (.05,.1,.2):
+                              w=1/((1-lam)*np.maximum(eig,0)+lam)
+                              diag=(Q*Q)@w
+                              req((diag>0).all(),'positive precision')
+                              for pop,z in zz.items():
+                                  res=(Q@(w*(Q.T@z)))/np.sqrt(diag)
+                                  req(np.isfinite(res).all(),'finite residuals')
+                                  top=int(np.argmax(abs(res)))
+                                  rec={'event':e,'gwas':pop,'reference':ref,'lambda':lam,'n':n,'rms':float(np.sqrt(np.mean(res*res))),'max_abs':float(abs(res[top])),'max_rsid':ids[top],'abs_ge_4':int(np.sum(abs(res)>=4))}
+                                  rec.update({a:float(res[ids.index(a)]) if a in ids else None for a in anchors})
+                                  out['cells'].append(rec)
+                                  for i,v in enumerate(vs):
+                                      details.append({'event':e,'gwas':pop,'reference':ref,'lambda':lam,'variant':v,'rsid':ids[i],'z':float(z[i]),'residual':float(res[i])})
+              req(len(out['cells'])==24 and len(details)==12*sum(x['retained'] for x in out['coverage']),'complete factorial')
+              lookup={(x['event'],x['gwas'],x['reference'],x['lambda']):x for x in out['cells']}
+              pairs=[]
+              for e in events:
+                  for pop in pops:
+                      for lam in (.05,.1,.2):
+                          own=lookup[e,pop,pop,lam]
+                          cross=lookup[e,pop,'EUR' if pop=='EAS' else 'EAS',lam]
+                          pairs.append({'event':e,'gwas':pop,'lambda':lam,'n':own['n'],'own_rms':own['rms'],'cross_rms':cross['rms'],'cross_minus_own_rms':cross['rms']-own['rms'],'own_abs_ge_4':own['abs_ge_4'],'cross_abs_ge_4':cross['abs_ge_4']})
+              out['residuals_sha256']=write('residuals.tsv',details)
+              out['summary_sha256']=write('matched_cross_reference.tsv',pairs)
+              out['comparisons']=pairs
+              out['status']='EXPANDED_ZLD_COMPATIBILITY_COMPLETE'
+          except Exception as e:
+              out['reason']=type(e).__name__+': '+str(e)[:300]
+          Path('audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          if out['status']!='EXPANDED_ZLD_COMPATIBILITY_COMPLETE': raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: is-qtd000140-expanded-zld
+          path: |
+            audit.json
+            residuals.tsv
+            matched_cross_reference.tsv
+          if-no-files-found: error
