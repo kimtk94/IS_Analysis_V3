@@ -34,3 +34,14 @@ The lack of returned chromatin-loop overlaps under the tested definitions does n
 - #1010: run 46664658660, artifact 15496013453, SHA256 fff25a5c030d4a9638a4892d5405acef769a29c2a862837a3abb03edeca5a7bc; registration follow-up workflow exists at head 77eded70466fe4f831654250a82c34edc87b841e, result not verified.
 - Current session verified both jobs' successful conclusions and live artifact metadata, and compared the actual #1004 text. It did not independently download these artifact bytes or re-run biological analysis. Arithmetic summaries are derived from the recorded counts, not new observations.
 - Article DOI recorded by source PR: 10.1038/s41586-026-11275-z; final reference formatting and direct article identity verification remain pending before insertion.
+
+## Registration follow-up — verified 2026-12-01
+Run 46665217617 (head 77eded70466fe4f831654250a82c34edc87b841e), job 142705201235 SUCCESS; artifact 15495653646, 1,622 bytes, SHA256 855a079ac5b19f994caef45ce2a9cd87b3b87b396903bd189e1d0b505a31ca89. Live run, artifact metadata and emitted JSON were read directly. This supersedes the earlier pending-registration statement; ZIP byte digest not independently recomputed here.
+
+| Registration | Finding | Eligibility |
+|---|---|---|
+| Crossref | Exact DOI/title; 3 article links (HTML/PDF, including duplicate PDF application); empty relation field | Article identity only |
+| Europe PMC | Exact PMID/DOI; no PMCID; OA=N; hasSuppl=N; subscription required | No qualified aggregate file via this registry |
+| DataCite | Two exact DOI-related records, both Cites, review/gap analysis concept/version DOIs 10.5281/zenodo.24565548 and 10.5281/zenodo.24565549 | Not author target-level data |
+
+Three registration responses parsed. Zero qualifying aggregate caQTL sources identified in this bounded inventory. Six fixed target rsIDs retained; zero target effect estimates obtained, not six negative associations. No inference of global nonavailability, biological absence, direction, causal gene or formal coloc. Do not repeat these identical requests without new source evidence. Reopen only with an authoritative data release or permitted file access satisfying the existing allele/statistics/identity gates. Prioritize independent comparable LAS replication and qualified GWAS signal inputs; preserve manuscript statistics. No new CI, schedule, main or external submission.
