@@ -1,0 +1,168 @@
+name: IS manuscript v5 internal review package
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-manuscript-v5-package.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  package:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-manuscript-v5-package-20261201'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Assemble and revalidate v5 evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import base64,csv,hashlib,io,json,math,os,subprocess,zipfile
+          from pathlib import Path
+          from collections import Counter
+          from itertools import permutations
+          from math import comb
+          repo=os.environ['GITHUB_REPOSITORY']
+          root=Path('review');root.mkdir()
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def gh(ep):return subprocess.check_output(['gh','api',ep],timeout=120)
+          def pin(i,d):
+              b=gh(f'repos/{repo}/actions/artifacts/{i}/zip')
+              assert len(b)<20_000_000 and sha(b)==d
+              z=zipfile.ZipFile(io.BytesIO(b));assert z.testzip() is None
+              return b,z
+          def rows(z,n):return list(csv.DictReader(io.StringIO(z.read(n).decode()),delimiter='\t'))
+          def write(n,rs):
+              with (root/n).open('w',newline='') as f:
+                  w=csv.DictWriter(f,fieldnames=list(rs[0]),delimiter='\t');w.writeheader();w.writerows(rs)
+          pins=[
+          ('v4',15459755922,'9d14f787c9a6615b2c1b71bb505d562f08b16027c73e8b819c534928edfd97d1'),
+          ('calibration',15465705380,'9af3e0567029ceb7d91ae33cec643dadc4ab8766f48a553c838d1aa32e81d24b'),
+          ('LBF',15435379921,'9b17c635bdbd54e3791ae513d69e6f1d2a6ca0fb35503a4becaf585eb6142063'),
+          ('nominal',15456086574,'004bbd5c2c6781c81727e7edc4ca4aa7b213f9c177fbb1fa236ce3d301329998'),
+          ('parity',15456024332,'770402d3d1c766029e268ed4bee21afcca29676c0592e6819dec93ea94cecd9c'),
+          ('CS_reconstruction',15451576496,'2e11c28c2e1bfab8ad6df602b5139b6c2991d43a2fcdcf91220c8b496d39b3bd'),
+          ('literal',15456057898,'6e9e6cfba20ebf5c7273039fce98e7ebd19d98c02364f3648a6bbe11194313ca')]
+          src={};manifest_pins=[]
+          (root/'source_archives').mkdir()
+          for label,i,d in pins:
+              b,z=pin(i,d);src[label]=z
+              (root/'source_archives'/f'{label}_{i}.zip').write_bytes(b)
+              manifest_pins.append(dict(label=label,artifact_id=i,sha256=d,bytes=len(b)))
+          v4=zipfile.ZipFile(io.BytesIO(src['v4'].read('IS_manuscript_v4_review.zip')))
+          assert v4.testzip() is None and len(v4.namelist())==71
+          old=json.loads(v4.read('manifest.json'))
+          assert (old['fixed'],old['evaluable'],old['hold'],old['significant_max'],old['significant_zero'])==(192,158,34,4,11)
+          assert old['scientific_status']=='HOLD' and len(old['source_archives'])==24
+          for a in old['source_archives']:
+              b=v4.read(f"source_archives/{a['label']}_{a['artifact_id']}.zip")
+              assert sha(b)==a['sha256'] and len(b)==a['bytes']
+              with zipfile.ZipFile(io.BytesIO(b)) as zz:assert zz.testzip() is None
+          for n in ['MainTable_components.tsv','S1_components_192.tsv']:
+              (root/n).write_bytes(v4.read(n))
+          s1=rows(v4,'S1_components_192.tsv')
+          assert len(s1)==192 and sum(bool(x['delta']) for x in s1)==158 and sum(x['status']=='HOLD_UNMATCHED' for x in s1)==34
+          docs=[
+          ('manuscript_v5.md','is_unified_review_manuscript_v5_20261201.md','e304041300630205ab0c8e51424d0a2cb424c9c2','8b3c8b19b11e93b63ffacbdb6ed0d9368daa087e'),
+          ('fallback_diagnostic.md','is_rsparsepro_fallback_diagnostic_20261201.md','b49499c48f46934839724bfeffce205426ffbecf','514fa2fb4b451493421a792380e055699b632d22'),
+          ('replication_protocol.md','is_las_independent_replication_protocol_20261201.md','7c499e55c9c83edd2265d52ddd93aea9fc2e8620','9f1ca8129fd8faaf9cc53d9681f03e8fabe547af'),
+          ('common_variant_sensitivity.md','is_ccny_common_variant_sensitivity_20261201.md','fac465c12da6f22cdf6bc24c0ba237fadca1b368','36e4961cba085f644c8b75f0fa43495aa904bcd4')]
+          dr=[]
+          for name,path,ref,blob in docs:
+              d=json.loads(gh(f'repos/{repo}/contents/docs/research/{path}?ref={ref}'))
+              b=base64.b64decode(d['content'])
+              assert d['sha']==blob and hashlib.sha1(b'blob '+str(len(b)).encode()+b'\0'+b).hexdigest()==blob
+              (root/name).write_bytes(b);dr.append(dict(file=name,commit=ref,blob=blob,sha256=sha(b)))
+          g=rows(src['nominal'],'ancestry_specific_nominal_grid.tsv')
+          l=rows(src['LBF'],'lbf_events.tsv');c=rows(src['LBF'],'credible_sets.tsv')
+          events=sorted({x['event'] for x in g});assert len(events)==2
+          s9=[];common={}
+          for e in events:
+              a=[x for x in l if x['molecular_trait_id']==e]
+              universe={x['variant'] for x in a};assert len(universe)==len(a)
+              es={x['variant'] for x in g if x['event']==e and x['study']=='EAS_LAS'}
+              us={x['variant'] for x in g if x['event']==e and x['study']=='EUR_LAS'}
+              cs={x['variant'] for x in c if x['molecular_trait_id']==e}
+              assert es|us<=universe
+              common[e]=es&us
+              m=max(float(x['lbf_variable1']) for x in a)
+              w={x['variant']:math.exp(float(x['lbf_variable1'])-m) for x in a}
+              tot=math.fsum(w.values())
+              for label,k in [('common',es&us),('EAS_only',es-us),('EUR_only',us-es),('neither',universe-(es|us))]:
+                  s9.append(dict(event=e,partition=label,total=len(universe),variants=len(k),cs_retained=len(cs&k),cs_total=len(cs),normalized_exp_LBF1=math.fsum(w[v] for v in k)/tot))
+          assert [len(common[e]) for e in events]==[2289,2480]
+          assert [x['cs_retained'] for x in s9 if x['partition']=='common']==[36,9]
+          write('S9A_common_variant_coverage.tsv',s9)
+          def lse(a):
+              m=max(a);return m+math.log(math.fsum(math.exp(v-m) for v in a))
+          def abf(b,s,w):
+              v=s*s;return .5*(math.log(v/(v+w))+w/(v+w)*(b/s)**2)
+          def h4(t,r):
+              a=[abf(float(x['gwas_beta_qtl_ALT']),float(x['gwas_se']),float(r['gwas_prior_sd'])**2) for x in t]
+              b=[abf(float(x['qtl_beta_source']),float(x['qtl_se']),(.15*float(r['assumed_qtl_sd']))**2) for x in t]
+              l1,l2,l12=lse(a),lse(b),lse([x+y for x,y in zip(a,b)])
+              p1,p2,p12=[float(r[k]) for k in ('p1','p2','p12')]
+              hs=[0,math.log(p1)+l1,math.log(p2)+l2,math.log(p1*p2)+l1+l2+math.log1p(-math.exp(l12-l1-l2)),math.log(p12)+l12]
+              return math.exp(hs[-1]-lse(hs))
+          e=events[1];s9b=[]
+          for r in rows(src['parity'],'ccny_R_coloc_parity.tsv'):
+              t=[x for x in g if x['event']==e and x['study']==r['study']]
+              u=[x for x in t if x['variant'] in common[e]]
+              assert len(t)==int(r['n']) and len(u)==2480
+              prev=h4(t,r);new=h4(u,r)
+              s9b.append(dict(study=r['study'],original_n=len(t),common_n=len(u),gwas_prior_sd=r['gwas_prior_sd'],assumed_qtl_sd=r['assumed_qtl_sd'],p1=r['p1'],p2=r['p2'],p12=r['p12'],archived_H4=r['conditional_H4'],replayed_H4=prev,common_H4=new,replay_error=abs(prev-float(r['conditional_H4']))))
+          assert len(s9b)==54 and max(x['replay_error'] for x in s9b)<1e-12
+          for study,expected in [('EAS_LAS',.03168172265290336),('EUR_LAS',.13756575285449824)]:
+              v=[x['common_H4'] for x in s9b if x['study']==study];assert len(v)==27 and abs(max(v)-expected)<1e-12
+          write('S9B_common_H4_54.tsv',s9b)
+          audit=json.loads(src['calibration'].read('audit.json'));assert audit['gate']=='HOLD' and audit['real_gwas_fit'] is False
+          r=[json.loads(x) for x in src['calibration'].read('replicates.jsonl').splitlines()]
+          assert len(r)==6400 and all(x['valid'] and x['converged'] for x in r)
+          assert all(len(set(x['causal'])&{v for s in x['sets'] for v in s})==x['covered'] for x in r)
+          def full(x):return x['covered']==x['ncausal']
+          def sep(x):
+              a,b=x['causal'];return any(a in s and b in t for s,t in permutations(x['sets'],2))
+          def key(x):return x['pop'],x['truth'],x['scenario'],x['rep']
+          def canon(x):return tuple(sorted(tuple(sorted(s)) for s in x['sets']))
+          two=[x for x in r if x['scenario']=='two6'];assert len(two)==1600
+          s10=[]
+          for fb in [False,True]:
+              t=[x for x in two if x['fallback']==fb]
+              s10.append(dict(fallback=fb,n=len(t),union=sum(full(x) for x in t),distinct=sum(sep(x) for x in t),failures=sum(not full(x) for x in t)))
+          assert [(x['n'],x['union'],x['distinct'],x['failures']) for x in s10]==[(1296,1235,1235,61),(304,18,0,286)]
+          write('S10_two_signal_fallback.tsv',s10)
+          m={key(x):x for x in r if x['truth']==x['fit']};u={key(x):x for x in r if x['truth']!=x['fit']}
+          assert len(m)==len(u)==3200 and m.keys()==u.keys() and all(m[k]['causal']==u[k]['causal'] for k in m)
+          pairs=[]
+          for k in sorted(m):
+              if k[2]!='two6':continue
+              a,b=m[k],u[k]
+              pairs.append(dict(pop=k[0],truth=k[1],scenario=k[2],rep=k[3],matched_full=full(a),substituted_full=full(b),membership_changed=canon(a)!=canon(b)))
+          assert len(pairs)==800
+          loss=sum(x['matched_full'] and not x['substituted_full'] for x in pairs);gain=sum(not x['matched_full'] and x['substituted_full'] for x in pairs)
+          assert (loss,gain,sum(x['membership_changed'] for x in pairs))==(5,8,109)
+          assert (sum(x['matched_full'] for x in pairs),sum(x['substituted_full'] for x in pairs))==(625,628)
+          write('S10_paired_two_signal_800.tsv',pairs)
+          p=min(1,2*sum(comb(loss+gain,i) for i in range(min(loss,gain)+1))/2**(loss+gain))
+          manifest=dict(status='TECHNICAL_PACKAGE_PASS',scientific_status='HOLD',formal_coloc='HOLD',independent_replication='HOLD',source_archives=manifest_pins,documents=dr,v4_nested_archives=24,v4_members=71,fixed=192,evaluable=158,hold=34,scenarios=54,replay_max_error=max(x['replay_error'] for x in s9b),simulation_fits=6400,paired_two_signal=800,paired_mcnemar_p=p,limitations=['Internal review only; no observed GWAS fitting or formal coloc.','Synthetic calibration gate HOLD.','Independent LAS replication HOLD.','S9/S10 exploratory; no change to fixed family.'])
+          (root/'manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
+          (root/'README.txt').write_text('INTERNAL REVIEW ONLY / Scientific HOLD\nCurrent manuscript_v5.md. Immutable v4 archive (including all prior figures and tables) retained under source_archives. S9/S10 regenerated; no scientific promotion or submission authorized.\n')
+          files=sorted(p for p in root.rglob('*') if p.is_file())
+          manifest['members']=[dict(path=str(p.relative_to(root)),bytes=p.stat().st_size,sha256=sha(p.read_bytes())) for p in files if p.name!='manifest.json']
+          (root/'manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
+          out=Path('IS_manuscript_v5_review.zip')
+          with zipfile.ZipFile(out,'w',compression=zipfile.ZIP_DEFLATED) as z:
+              for f in files:z.write(f,f.relative_to(root))
+          with zipfile.ZipFile(out) as z:
+              assert z.testzip() is None and len(z.namelist())==len(files)
+              for a in manifest['members']:assert sha(z.read(a['path']))==a['sha256']
+          print(json.dumps(dict(files=len(files),v4_members=71,v4_nested_archives=24,source_archives=len(pins),scenarios=54,replay_max_error=manifest['replay_max_error'],simulation_fits=6400,paired_two_signal=800,package_sha256=sha(out.read_bytes()),scientific_status='HOLD')))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-manuscript-v5-review
+          path: IS_manuscript_v5_review.zip
+          if-no-files-found: error
