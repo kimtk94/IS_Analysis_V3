@@ -1,0 +1,232 @@
+name: IS HGDP unrelated fixed-anchor allele frequency and LD
+on:
+  push:
+    branches: [research/is-hgdp-topld-reference-20261201]
+    paths: [.github/workflows/is-hgdp-unrelated-anchor-ld-20261201.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  join:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '11'
+      - name: Install version matching publisher Hail metadata
+        run: python -m pip install 'hail==0.2.130' 'pysam==0.23.3'
+      - name: Decode only Hail column table and join header metadata in temporary storage
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SPARK_LOCAL_IP: 127.0.0.1
+        run: |
+          python - <<'PY'
+          import base64,csv,gzip,hashlib,io,json,os,struct,subprocess,urllib.request,urllib.parse,zipfile
+          from pathlib import Path
+          from collections import Counter
+          from tempfile import TemporaryDirectory
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def get(url,cap,headers=None):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'IS-public-reference-audit/1.0','Accept-Encoding':'identity',**(headers or {})}),timeout=45) as r:
+                  assert urllib.parse.urlsplit(r.geturl()).scheme=='https'
+                  b=r.read(cap+1);assert len(b)<=cap
+                  return b,r.status,dict(r.headers)
+          def pin(i,d,n):
+              b=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{i}/zip'],timeout=60)
+              assert len(b)==n and sha(b)==d
+              z=zipfile.ZipFile(io.BytesIO(b));assert z.testzip() is None;return z
+          def obj(x):
+              return 'https://storage.googleapis.com/download/storage/v1/b/gcp-public-data--gnomad/o/'+urllib.parse.quote(x['name'],safe='')+'?alt=media&generation='+x['generation']
+          def exact(o):
+              b,s,_=get(obj(o),int(o['size']))
+              assert s==200 and len(b)==int(o['size']) and base64.b64encode(hashlib.md5(b).digest()).decode()==o['md5Hash']
+              return b
+          report={'scientific_status':'HOLD','status':'HOLD','limits':['Column membership plus four bounded public phased BCF sites; no Hail matrix variant rows or entries','Aggregate allele counts and LD only; never sample identifiers, individual genotypes or Hail logs','Publisher unrelated selection is for its source MatrixTable; intersect with actual phased BCF, not a new KING calculation','No GWAS cohort independence, source-cohort LD certification or coloc']}
+          stage='pin'
+          try:
+              z=pin(15491510173,'d09fef6abd61208cfed767f7d1ca81a27e323b49ec2b8777f9b8566b85c731ba',1856)
+              d=json.loads(z.read('column_schema_gate.json'))
+              assert d['status']=='COLUMN_SCHEMA_INVENTORY_READ'
+              assert d['cols_metadata']['spec']['name']=='TableSpec' and d['cols_metadata']['spec']['components']['partition_counts']['counts']==[3400]
+              assert d['cols_metadata']['spec']['components']['globals']['rel_path']=='../globals/rows'
+              assert d['cols_metadata']['spec']['references_rel_path']=='../references'
+              prefix=d['root']
+              with TemporaryDirectory(prefix='hgdp-cols-') as temp:
+                  root=Path(temp)/'column_only';root.mkdir()
+                  (root/'references').mkdir()
+                  stage='column_files'
+                  objects=[d['cols_metadata']['source_object']]+[x for x in d['column_parts']['objects'] if int(x['size'])>0]+[x for x in d['globals_inventory']['objects'] if x['name'].startswith(prefix+'globals/rows/') and int(x['size'])>0]
+                  assert len(objects)==5 and sum(int(x['size']) for x in objects)<5*1024*1024
+                  evidence=[]
+                  for o in objects:
+                      rel=o['name'][len(prefix):]
+                      assert rel.startswith(('cols/','globals/rows/')) and '..' not in Path(rel).parts
+                      q=exact(o)
+                      p=root/rel;p.parent.mkdir(parents=True,exist_ok=True);p.write_bytes(q)
+                      evidence.append({'path':rel,'bytes':len(q),'sha256':sha(q)})
+                  (root/'cols'/'_SUCCESS').touch()
+                  report['column_files']=evidence
+                  stage='hail_column_decode'
+                  # Read TableSpec directly. The local tree contains no variant rows/entries.
+                  # Avoid emitting Hail diagnostic messages/individual rows in workflow logs.
+                  import hail as hl
+                  import contextlib
+                  with open(os.devnull,'w') as sink, contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+                      hl.init(master='local[2]',quiet=True,log=str(Path(temp)/'hail.log'),tmp_dir=str(Path(temp)/'tmp'))
+                      ht=hl.read_table(str(root/'cols'))
+                      assert 's' in ht.row.dtype.fields and ht.s.dtype==hl.tstr
+                      ids=ht.s.collect()
+                      hl.stop()
+                  assert len(ids)==len(set(ids))==3400 and all(isinstance(x,str) and x for x in ids)
+                  unrelated=set(ids)
+                  report['decoded_unrelated_count']=len(unrelated)
+                  stage='bcf_header'
+                  z=pin(15490200009,'9d093ed8eb14debca6a35b5e1ef5ce5569c86f8bf25c07d8a8b2c211c5670fea',2613)
+                  bc=next(x for x in json.loads(z.read('reference_gate.json'))['public_sources']['HGDP_1KG']['chr10_candidates'] if x['name'].endswith('.bcf'))
+                  q,s,h=get(obj(bc),262144,{'Range':'bytes=0-262143'})
+                  assert s==206 and {k.lower():v for k,v in h.items()}.get('content-range')==f'bytes 0-262143/{bc["size"]}'
+                  assert len(q)==262144 and sha(q)=='9f9573ff34c9d79637fbe6d97eb0553fce3acf1a118265db1b82f6f82d9db05a'
+                  dec=bytearray();off=0;need=None
+                  while off+18<=len(q):
+                      assert q[off:off+4]==b'\x1f\x8b\x08\x04'
+                      xl=struct.unpack_from('<H',q,off+10)[0];j=off+12;end=j+xl;bs=None
+                      while j+4<=end:
+                          tag=q[j:j+2];n=struct.unpack_from('<H',q,j+2)[0]
+                          if tag==b'BC' and n==2:bs=struct.unpack_from('<H',q,j+4)[0]+1
+                          j+=4+n
+                      assert bs and bs<=65536
+                      if off+bs>len(q):break
+                      dec.extend(gzip.decompress(q[off:off+bs]));off+=bs
+                      if len(dec)>=9:
+                          assert dec[:5]==b'BCF\x02\x02'
+                          need=9+struct.unpack_from('<I',dec,5)[0]
+                          assert need<=2000000
+                          if len(dec)>=need:break
+                  assert need and len(dec)>=need
+                  head=bytes(dec[9:need]).rstrip(b'\x00').decode()
+                  samples=next(x for x in head.splitlines() if x.startswith('#CHROM\t')).split('\t')[9:]
+                  assert len(samples)==len(set(samples))==4091
+                  ss=set(samples)
+                  stage='metadata_join'
+                  q,s,_=get('https://storage.googleapis.com/gcp-public-data--gnomad/release/3.1/secondary_analyses/hgdp_1kg_v2/metadata_and_qc/gnomad_meta_updated.tsv',7000000)
+                  assert s==200 and len(q)==6158624 and sha(q)=='e18e7a29d0567b8063edc1a714bd31e57dc422823ba51af2c63fecef0dbc3cf1'
+                  rr=list(csv.DictReader(io.StringIO(q.decode('utf-8-sig')),delimiter='\t'))
+                  assert len(rr)==4150 and len({r['s'] for r in rr})==4150 and all(r['s']==r['project_meta.sample_id'] for r in rr)
+                  m={r['s']:r for r in rr}
+                  assert ss<=set(m)
+                  joined=unrelated&ss
+                  # Exact published flags/labels only. Never print individual records.
+                  counts=Counter();prior=Counter()
+                  for i in ss:
+                      r=m[i];project=r['hgdp_tgp_meta.Project'];region=r['hgdp_tgp_meta.Genetic.region']
+                      assert (r['subsets.hgdp'],r['subsets.tgp'],project) in [('true','false','HGDP'),('false','true','1000 Genomes')]
+                      assert region in ('AFR','AMR','CSA','EAS','EUR','MID','OCE')
+                      prior[(project,region)]+=1
+                      if i in joined:counts[(project,region)]+=1
+                  assert (prior['HGDP','EAS'],prior['HGDP','EUR'])==(233,153)
+                  report['counts']={'source_unrelated':len(unrelated),'phased_bcf':len(ss),'intersection':len(joined),'source_only':len(unrelated-ss),'bcf_only':len(ss-unrelated),'unrelated_in_metadata':len(unrelated&set(m))}
+                  report['project_region']=[{'project':p,'region':a,'bcf_n':n,'source_unrelated_in_bcf_n':counts[p,a]} for (p,a),n in sorted(prior.items()) if counts[p,a]>=5]
+                  report['suppressed_unrelated_n']=sum(n for n in counts.values() if n<5)
+
+                  stage='membership_parity'
+                  jz=pin(15491400763,'423ec35f7db7ebc66a59603de94f4fe7ff1c0ee9e0b2f0e5186acb55998f544d',1094)
+                  j=json.loads(jz.read('unrelated_join.json'))
+                  assert j['status']=='EXACT_COLUMN_MEMBERSHIP_JOIN' and report['counts']==j['counts'] and report['project_region']==j['project_region']
+                  groups={a:[i for i in samples if i in joined and m[i]['hgdp_tgp_meta.Project']=='HGDP' and m[i]['hgdp_tgp_meta.Genetic.region']==a] for a in ('EAS','EUR')}
+                  assert [len(groups[a]) for a in ('EAS','EUR')]==[228,151]
+                  stage='anchor_source'
+                  import pysam, math, itertools
+                  anchor_zip=pin(15489897360,'51aa4cf898c8cc834a9bcc6208631b5902c138c61ce203d2d8444791bb0bd277',1227)
+                  anchor=json.loads(anchor_zip.read('hgdp_anchor_gate.json'))
+                  expected={'rs2767060':(35833363,'C','T'),'rs994544':(36110736,'A','G'),'rs2767061':(35832984,'A','G'),'rs875656':(35740255,'G','T')}
+                  for rs,(pos,ref,alt) in expected.items():
+                      assert anchor['targets'][rs]==[pos,*sorted((ref,alt))]
+                      assert anchor['site_results'][rs]['exact_count']==1
+                  zz=pin(15490200009,'9d093ed8eb14debca6a35b5e1ef5ce5569c86f8bf25c07d8a8b2c211c5670fea',2613)
+                  candidates=json.loads(zz.read('reference_gate.json'))['public_sources']['HGDP_1KG']['chr10_candidates']
+                  ix=next(x for x in candidates if x['name'].endswith('.csi'))
+                  idx=exact(ix)
+                  assert sha(idx)=='3d6a6d84e463e40af777ccc39a5ca362cb1f9cba83553771b07c1f89c23cca46'
+                  ranges=anchor['range_hashes']
+                  assert len(ranges)==4 and sum(x['end']-x['start']+1 for x in ranges)<1100000
+                  path=Path(temp)/'sparse.bcf'
+                  Path(str(path)+'.csi').write_bytes(idx)
+                  total=int(bc['size'])
+                  with path.open('wb') as f:
+                      f.truncate(total)
+                      for item in ranges:
+                          lo,hi=item['start'],item['end']
+                          raw,s,h=get(obj(bc),hi-lo+1,{'Range':f'bytes={lo}-{hi}'})
+                          assert s==206 and len(raw)==hi-lo+1 and sha(raw)==item['sha256']
+                          assert {k.lower():v for k,v in h.items()}.get('content-range')==f'bytes {lo}-{hi}/{total}'
+                          f.seek(lo);f.write(raw)
+                      raw,s,h=get(obj(bc),28,{'Range':f'bytes={total-28}-{total-1}'})
+                      assert s==206 and len(raw)==28 and {k.lower():v for k,v in h.items()}.get('content-range')==f'bytes {total-28}-{total-1}/{total}'
+                      f.seek(total-28);f.write(raw)
+                  stage='aggregate'
+                  # Genotypes are decoded only for the four verified biallelic sites.
+                  # ALT-oriented LD: no imputation, no cross-population pooling.
+                  def corr(a,b):
+                      n=len(a)
+                      if n<2:return None
+                      sx,sy=sum(a),sum(b)
+                      vx=n*sum(x*x for x in a)-sx*sx
+                      vy=n*sum(x*x for x in b)-sy*sy
+                      if vx<=0 or vy<=0:return None
+                      return max(-1.,min(1.,(n*sum(x*y for x,y in zip(a,b))-sx*sy)/math.sqrt(vx*vy)))
+                  calls={a:{} for a in groups}; af=[]; ld=[]
+                  with pysam.VariantFile(str(path),'rb') as vf:
+                      assert list(vf.header.samples)==samples
+                      vf.subset_samples([i for i in samples if i in set(groups['EAS']+groups['EUR'])])
+                      for rs,(pos,ref,alt) in expected.items():
+                          records=[v for v in vf.fetch('chr10',pos-1,pos) if v.pos==pos and v.ref==ref and v.alts==(alt,)]
+                          assert len(records)==1
+                          v=records[0]
+                          for a,ids2 in groups.items():
+                              data={}
+                              for i in ids2:
+                                  s=v.samples[i]; gt=s.get('GT')
+                                  if gt is None or len(gt)!=2 or any(x not in (0,1) for x in gt):continue
+                                  data[i]=(tuple(gt),bool(s.phased),s.get('PS') if 'PS' in v.format else None)
+                              calls[a][rs]=data
+                              ac=sum(sum(x[0]) for x in data.values()); an=2*len(data); mac=min(ac,an-ac)
+                              af.append({'ancestry':a,'rsid':rs,'ref':ref,'alt':alt,'reference_n':len(ids2),'called_n':len(data),'missing_n':len(ids2)-len(data),'alt_count':ac,'allele_number':an,'alt_frequency':ac/an if an else None,'mac':mac,'ld_eligible_mac5':mac>=5})
+                  for a,ids2 in groups.items():
+                      for x,y in itertools.combinations(expected,2):
+                          A,B=calls[a][x],calls[a][y]
+                          common=[i for i in ids2 if i in A and i in B]
+                          u=[sum(A[i][0]) for i in common];v=[sum(B[i][0]) for i in common]
+                          m1=min(sum(u),2*len(u)-sum(u));m2=min(sum(v),2*len(v)-sum(v))
+                          r=corr(u,v) if min(m1,m2)>=5 else None
+                          # Phase is used only for pairs with phased heterozygotes
+                          # and no conflicting/missing-one-side explicit phase-set IDs.
+                          phase=[]
+                          for i in common:
+                              g,p,ps=A[i];h,q,qs=B[i]
+                              if (g[0]!=g[1] and not p) or (h[0]!=h[1] and not q):continue
+                              if g[0]!=g[1] and h[0]!=h[1] and ps!=qs:continue
+                              phase.append(i)
+                          hu=[j for i in phase for j in A[i][0]];hv=[j for i in phase for j in B[i][0]]
+                          hm1=min(sum(hu),len(hu)-sum(hu));hm2=min(sum(hv),len(hv)-sum(hv))
+                          pr=corr(hu,hv) if min(hm1,hm2)>=5 else None
+                          ld.append({'ancestry':a,'snp1':x,'snp2':y,'pair_called_n':len(common),'pair_mac1':m1,'pair_mac2':m2,'dosage_r':r,'dosage_r2':r*r if r is not None else None,'phase_pair_n':len(phase),'phase_mac1':hm1,'phase_mac2':hm2,'phased_r':pr,'phased_r2':pr*pr if pr is not None else None})
+                  assert len(af)==8 and len(ld)==12
+                  report['allele_frequency']=af
+                  report['ld_pairs']=ld
+                  report['limits']+=['ALT orientation; not GWAS-effect orientation unless identical','MAC>=5 descriptive gate, not evidence of precise LD; pairwise complete observations','Phased correlation inherits source phase across sites when PS absent; not independent phase validation','rs9418151 excluded for multiallelic identity; no full region matrix or fine-mapping']
+                  report['status']='FIXED_ANCHOR_AGGREGATES_READ'
+          except Exception as e:report.update(status='HOLD',failure_stage=stage,error_type=type(e).__name__)
+          Path('unrelated_anchor_ld.json').write_text(json.dumps(report,indent=2)+'\n')
+          print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-hgdp-unrelated-anchor-ld
+          path: unrelated_anchor_ld.json
+          if-no-files-found: error
