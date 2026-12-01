@@ -1,0 +1,116 @@
+name: IS ImmuNexUT fixed LAS conditional eQTL
+on:
+  push:
+    branches: [research/is-aida-sqtl-source-screen-20261202]
+    paths: ['.github/workflows/is-immunexut-las-conditional-20261202.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Extract fixed LAS and candidate gene records with source parity
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import collections,csv,hashlib,io,json,math,pathlib,re,subprocess,tarfile,urllib.request,zipfile
+          repo='kimtk94/IS_Analysis_V3';out=pathlib.Path('results');out.mkdir()
+          report={'status':'HOLD','scientific_status':'HOLD','formal_coloc':'HOLD','limits':'Conditional FDR-selected eQTL archive only; raw forward/backward fields are not marginal GWAS-compatible summary statistics. Exact coordinate/allele pair when parsable, otherwise coordinate only. No SE or N inferred; no causal claim.'}
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def get(i,n,h):
+              b=subprocess.check_output(['gh','api',f'repos/{repo}/actions/artifacts/{i}/zip'],timeout=90)
+              assert len(b)==n and sha(b)==h
+              z=zipfile.ZipFile(io.BytesIO(b));assert z.testzip() is None;return z
+          def copy_hash(s,p,cap):
+              md=hashlib.md5();h=hashlib.sha256();n=0
+              with p.open('wb') as f:
+                  while chunk:=s.read(1024*1024):
+                      n+=len(chunk);assert n<=cap
+                      md.update(chunk);h.update(chunk);f.write(chunk)
+              return dict(size=n,md5=md.hexdigest(),sha256=h.hexdigest())
+          def poskey(s):
+              m=re.fullmatch(r'(?:chr)?10[:_](\d+)[:_]([ACGT]+)[:_]([ACGT]+)(?:_b38)?',s)
+              if not m:return None
+              p,a,b=m.groups()
+              return (int(p),*sorted((a,b)))
+          assert poskey('chr10:35833363:C:T')==(35833363,'C','T')
+          assert poskey('10_35833363_T_C')==(35833363,'C','T')
+          assert poskey('rs2767060') is None
+          header='Gene_id Gene_name CHR TSS_position Number_of_variants_cis Variant_ID Variant_CHR Variant_position_start Variant_position_end Rank_of_association Forward_nominal_P Forward_slope Backward_P Backward_slope'.split()
+          wanted={'ENSG00000108100','ENSG00000271335','ENSG00000177283'}
+          try:
+              with get(15518040205,3860,'647d7fbdb93c10652b682181ac1e333481803bdc68ee2f4e6a0130953ca3278b') as z:
+                  a=json.loads(z.read('audit.json'));assert a['status']=='COORDINATE_SCREEN'
+                  targets={tuple(x['key']):x for x in a['targets']};assert len(targets)==19 and sum(x['in_cs'] for x in targets.values())==18
+                  positions=collections.defaultdict(list)
+                  for k in targets:positions[k[0]].append(k)
+              with get(15517318669,1919,'bd3a0935651f6c46881843459884ca49039771ace65a705a80a158c3ae92620d') as z:
+                  old=json.loads(z.read('audit.json'));assert old['status']=='CONDITIONAL_TOKEN_INVENTORY'
+                  baseline={x['name']:x for x in old['files']};assert len(baseline)==28
+              url=old['source'];p=pathlib.Path('conditional.zip');t=pathlib.Path('conditional.tar')
+              with urllib.request.urlopen(url,timeout=60) as r:outer=copy_hash(r,p,564882709)
+              assert outer==old['outer']
+              with zipfile.ZipFile(p) as z:
+                  assert z.namelist()==['conditional_eQTL_FDR0.05.tar']
+                  with z.open(z.infolist()[0]) as s:inner=copy_hash(s,t,4133191680)
+              assert inner==old['inner']
+              summaries=[];grid=[];seen=set();selected=0
+              with (out/'selected.tsv').open('w',newline='') as fo,tarfile.open(t,'r:') as tar:
+                  writer=csv.writer(fo,delimiter='\t');writer.writerow(['source_file','line','reason','match_status','matched_rsid']+header)
+                  for member in tar:
+                      if not member.isfile():continue
+                      name=member.name;assert name in baseline and name not in seen;seen.add(name)
+                      assert member.size==baseline[name]['size']
+                      cnt=collections.Counter();gene=collections.Counter();hits=collections.Counter();examples={};rows=0
+                      with tar.extractfile(member) as raw:
+                          first=raw.readline(1000000);assert first.decode().strip().split()==header;rows=1
+                          while line:=raw.readline(1000001):
+                              rows+=1;assert len(line)<=1000000
+                              # Avoid decoding unselected rows except for field-level position and identity.
+                              f=line.split()
+                              assert len(f)==14
+                              gid=f[0].decode().split('.')[0]
+                              g=gid in wanted
+                              ischr=f[6] in (b'10',b'chr10')
+                              pp=int(f[7]) if ischr else -1
+                              cand=positions.get(pp,[])
+                              # Do not infer a 0-based offset if positions differ.
+                              if not g and not cand:continue
+                              fs=[x.decode() for x in f];vk=poskey(fs[5]) if ischr else None
+                              if g:
+                                  gene[(gid,fs[1],fs[0])]+=1
+                                  examples.setdefault(gid,fs)
+                              matches=[k for k in cand if vk==k and int(fs[8])==pp]
+                              if matches:
+                                  for k in matches:hits[k]+=1
+                                  st='COORDINATE_ALLELE_PAIR';rid=';'.join(targets[k]['rsid'] for k in matches)
+                              elif cand:
+                                  st='POSITION_ONLY_OR_ALLELE_CONFLICT';rid=';'.join(targets[k]['rsid'] for k in cand)
+                              else:st='GENE_ONLY';rid=''
+                              cnt[st]+=1
+                              writer.writerow([name,rows,'gene+position' if g and cand else ('gene' if g else 'position'),st,rid]+fs);selected+=1
+                              assert selected<=1000000
+                      assert rows==baseline[name]['rows']
+                      for k,x in sorted(targets.items()):grid.append(dict(cell_file=name,rsid=x['rsid'],key=list(k),in_cs=x['in_cs'],matched_rows=hits[k],status='MATCHED_CONDITIONAL' if hits[k] else 'NOT_OBSERVED_IN_FILTERED_SOURCE'))
+                      summaries.append(dict(cell_file=name,rows=rows,counts=dict(cnt),gene_counts=[dict(id=k[0],symbol=k[1],version=k[2],n=v) for k,v in sorted(gene.items())],examples=examples))
+              assert len(seen)==28 and len(grid)==532
+              report.update(status='CONDITIONAL_FIXED_LAS_SCREEN',outer=outer,inner=inner,selected_rows=selected,cells=summaries,grid=grid)
+              print(json.dumps({'selected':selected,'positive_grid':[x for x in grid if x['matched_rows']],'cells':summaries}))
+          except Exception as e:report['error']=type(e).__name__+': '+str(e)[:500]
+          finally:
+              (out/'audit.json').write_text(json.dumps(report,indent=2,allow_nan=False))
+              print(json.dumps({k:v for k,v in report.items() if k not in ('cells','grid')}))
+          if report['status']!='CONDITIONAL_FIXED_LAS_SCREEN':raise SystemExit(1)
+          PY
+          rc=$?
+          if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-immunexut-las-conditional
+          path: results/
+          if-no-files-found: error
