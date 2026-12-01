@@ -42,19 +42,8 @@ jobs:
                   if self.cur is not None:self.cur[1]+=d
               def handle_endtag(self,t):
                   if t=='a' and self.cur is not None:self.links.append(self.cur);self.cur=None
-          a['prior_artifact']=15532258773
-          # Exact URLs resolved from official download.html links 90/91.
-          for pop in ('EAS','EUR'):
-              row={'population':pop,'status':'HOLD'};a['archives'].append(row)
-              u='https://yanglab.westlake.edu.cn/data/SMR/'+pop+'.tar.gz'
-              row['source']=u
-              try:
-                  with urllib.request.urlopen(urllib.request.Request(u,method='HEAD'),timeout=35) as r:
-                      row.update(http_status=r.status,final_host=urllib.parse.urlsplit(r.geturl()).hostname,content_length=r.headers.get('Content-Length'),content_type=r.headers.get('Content-Type'),accept_ranges=r.headers.get('Accept-Ranges'))
-                      if urllib.parse.urlsplit(r.geturl()).scheme!='https' or r.status!=200:raise ValueError('unexpected response')
-                      if 'text/html' in (row['content_type'] or '').lower():raise ValueError('HTML landing page')
-                      row['status']='HEAD_METADATA_ONLY'
-              except Exception as e:row['error']=type(e).__name__+': '+str(e)[:160]
+          a['prior_artifact']=15534640822
+          a['archives']=[{'population':p,'status':'HOLD_HTTP403_NO_RETRY'} for p in ('EAS','EUR')]
           s=a['supplement'];s['status']='HOLD'
           try:
               b=read(supp,20000000);s.update(bytes=len(b),sha256=hashlib.sha256(b).hexdigest())
@@ -77,11 +66,41 @@ jobs:
                           if len(row['target_hits'])>=100:raise ValueError('hit cap')
                           row['target_hits'].append({'row':i,'rsids':hit,'values':cells})
                       if any(re.search(r'\bstroke\b|\bLAA\b|\bLAS\b',v,re.I) for v in cells):row['stroke_terms']+=1;row['stroke_rows'].append({'row':i,'values':aligned})
-              w.close();s['status']='SELECTED_SUPPLEMENT_SCREEN_COMPLETE'
+              w.close()
+              # New semantic analysis: exact phenotype code, not free text tokens.
+              import collections,math
+              w=load_workbook(io.BytesIO(b),read_only=True,data_only=True)
+              it=iter(w['Supplementary Data 1'].values); h=next(it)
+              assert len(set(h))==len(h) and 'Abbr' in h and 'Phenotype' in h
+              traits={}
+              for vals in it:
+                  r=dict(zip(h,vals))
+                  if r['Abbr'] is None:continue
+                  assert r['Abbr'] not in traits
+                  traits[r['Abbr']]=r['Phenotype']
+              assert len(traits)==220 and traits['IS']=='Ischemic stroke'
+              it=iter(w['Supplementary Data 2'].values);h=next(it)
+              required={'Trait','probeID','probeChr','Probe_bp','leadSNP','leadSNP_bp','p_SMR','p_HEIDI','driving ancestry'}
+              assert required<=set(h) and len(set(h))==len(h)
+              counts=collections.Counter();ancestry=collections.Counter();is_rows=[];chrom_rows=[];unmapped=set();gate_fail=[]
+              n=0
+              for vals in it:
+                  r=dict(zip(h,vals))
+                  if r['Trait'] is None:continue
+                  n+=1;t=r['Trait'];counts[t]+=1;ancestry[r['driving ancestry']]+=1
+                  if t not in traits:unmapped.add(t)
+                  if t=='IS':is_rows.append(r)
+                  if str(r['probeChr']) in ('4','10'):chrom_rows.append(r)
+                  p,q=float(r['p_SMR']),float(r['p_HEIDI'])
+                  if not (math.isfinite(p) and math.isfinite(q) and 0<=p<1e-6 and .01<q<=1):gate_fail.append(n)
+              w.close()
+              assert n==163
+              s['semantic_audit']={'rows':n,'trait_count':len(counts),'trait_counts':dict(counts),'ancestry_counts':dict(ancestry),'unmapped_trait_codes':sorted(unmapped),'exact_IS_rows':is_rows,'probe_chr4_10_rows':chrom_rows,'published_threshold_fail_rows':gate_fail,'coordinate_limit':'Chromosome only; build not inferred; no locus equivalence or LAS replication.'}
+              s['status']='EXACT_TRAIT_SCREEN_COMPLETE'
           except Exception as e:s['error']=type(e).__name__+': '+str(e)[:200]
           (out/'audit.json').write_text(json.dumps(a,indent=2))
           print(json.dumps(a,indent=2))
-          if s['status']!='SELECTED_SUPPLEMENT_SCREEN_COMPLETE' and not any(r['status']=='HEAD_METADATA_ONLY' for r in a['archives']):raise SystemExit(1)
+          if s['status']!='EXACT_TRAIT_SCREEN_COMPLETE' and not any(r['status']=='HEAD_METADATA_ONLY' for r in a['archives']):raise SystemExit(1)
       - uses: actions/upload-artifact@v4
         if: always()
         with:
