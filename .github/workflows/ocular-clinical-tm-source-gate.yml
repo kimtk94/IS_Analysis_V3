@@ -1,0 +1,152 @@
+name: Ocular clinical TM source and identity gate
+on:
+  push:
+    branches: [research/ocular-clinical-tm-source-gate-20261201]
+    paths: ['.github/workflows/ocular-clinical-tm-source-gate.yml']
+permissions:
+  contents: read
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        accession: [GSE27276, GSE138125]
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify official matrix, platform and clinical design without expression inference
+        env:
+          ACCESSION: ${{ matrix.accession }}
+        run: |
+          python -u - <<'PY'
+          import os,io,csv,gzip,json,hashlib,urllib.request,urllib.parse,collections,math,re
+          from pathlib import Path
+          acc=os.environ["ACCESSION"]
+          specs={"GSE27276":("GPL2507",674408,36,19,17,13,15),"GSE138125":("GPL21827",4100729,8,4,4,4,4)}
+          platform,start,n,nc,np,dc,dp=specs[acc]
+          fixed=set("PIK3R1 PIK3R3 SOCS2 TSLP ACKR4 BDKRB1 CHRM3 CXCL12 CYSLTR1 FPR1 GPER1 PTHLH WNT2".split())
+          out={"accession":acc,"platform":platform,"sources":{},"technical_status":"HOLD","scientific_status":"HOLD_CLINICAL_DESIGN_AND_GENE_MAPPING"}
+          def need(ok,msg):
+              if not ok: raise ValueError(msg)
+          def retrieve(url,tag,cap,pin=None):
+              req=urllib.request.Request(url,headers={"User-Agent":"MASTER-research/1.0","Accept-Encoding":"identity"})
+              with urllib.request.urlopen(req,timeout=75) as f:
+                  need(f.status==200 and urllib.parse.urlparse(f.geturl()).hostname==urllib.parse.urlparse(url).hostname,"source identity")
+                  b=f.read(cap+1)
+              need(0<len(b)<=cap,"compressed cap")
+              sha=hashlib.sha256(b).hexdigest()
+              out["sources"][tag]={"url":url,"bytes":len(b),"sha256":sha}
+              need(pin is None or sha==pin,"source pin")
+              return b
+          def expand(b,cap=200000000):
+              with gzip.GzipFile(fileobj=io.BytesIO(b)) as f: v=f.read(cap+1)
+              need(len(v)<=cap,"expanded cap")
+              return v.decode("utf-8-sig")
+          def parse_matrix(s,expected):
+              m=collections.defaultdict(list);table=[];inside=False;begins=ends=0
+              for line in s.splitlines():
+                  if line=="!series_matrix_table_begin":inside=True;begins+=1;continue
+                  if line=="!series_matrix_table_end":inside=False;ends+=1;continue
+                  if inside:table.append(line)
+                  elif line.startswith("!"):
+                      row=next(csv.reader([line],delimiter="\t"));m[row[0]].append(row[1:])
+              need(begins==ends==1 and not inside and table,"matrix markers")
+              ids=m["!Sample_geo_accession"]
+              need(len(ids)==1 and len(ids[0])==len(set(ids[0]))==len(expected) and set(ids[0])==expected,"exact sample set")
+              r=csv.reader(table,delimiter="\t");head=next(r)
+              need(head==["ID_REF"]+ids[0],"exact matrix column order")
+              seen=set();missing=0
+              for row in r:
+                  need(len(row)==len(head) and row[0] and row[0] not in seen,"unique rectangular probe rows")
+                  seen.add(row[0])
+                  for x in row[1:]:
+                      if x in ("","NA","null","NaN"):missing+=1
+                      else:need(math.isfinite(float(x)),"finite numeric signal")
+              need(len(seen)>0,"nonempty matrix")
+              return m,seen,missing
+          try:
+              expected={"GSM"+str(i) for i in range(start,start+n)}
+              folder=acc[:-3]+"nnn"
+              base="https://ftp.ncbi.nlm.nih.gov/geo/series/"+folder+"/"+acc
+              m,probes,missing=parse_matrix(expand(retrieve(base+"/matrix/"+acc+"_series_matrix.txt.gz","series_matrix",40000000)),expected)
+              need(m["!Series_geo_accession"]==[[acc]],"series accession")
+              ids=m["!Sample_geo_accession"][0];titles=m["!Sample_title"][0]
+              need(len(titles)==n and len(set(titles))==n,"unique titles")
+              need(all(x==platform for x in m["!Sample_platform_id"][0]),"platform identity")
+              attrs=[collections.defaultdict(set) for _ in ids]
+              for row in m["!Sample_characteristics_ch1"]:
+                  need(len(row)==n,"metadata width")
+                  for i,s in enumerate(row):
+                      key,sep,v=s.partition(":")
+                      if sep:attrs[i][key.strip().lower()].add(v.strip())
+              group=[]
+              for title,a in zip(titles,attrs):
+                  g="case" if re.fullmatch(r"POAG \d+",title) else "control" if re.fullmatch(r"(Control|Normal) \d+",title) else None
+                  need(g is not None,"title group")
+                  vals=a["disease state"] if acc=="GSE27276" else a["diagnosis"]
+                  need(len(vals)==1,"explicit disease field")
+                  value=next(iter(vals)).lower()
+                  need(("glaucoma" in value or value=="poag") if g=="case" else ("normal" in value or "control" in value or "non-glaucoma" in value),"disease/title concordance")
+                  need(len(a["tissue"])==1 and next(iter(a["tissue"])).lower()=="trabecular meshwork","TM tissue")
+                  group.append(g)
+              need(collections.Counter(group)=={"control":nc,"case":np},"fixed group counts")
+              keys=sorted(set().union(*(a.keys() for a in attrs)))
+              donor_keys=[k for k in keys if re.fullmatch(r"(patient|donor|subject|individual)([ _-]?(id|identifier|number))?",k)]
+              collection={}
+              for g in ("case","control"):
+                  collection[g]=dict(collections.Counter(next(iter(a["collection"])) if len(a["collection"])==1 else "missing_or_ambiguous" for a,x in zip(attrs,group) if x==g))
+              out["design"]={"array_counts":dict(collections.Counter(group)),"published_people":{"control":dc,"case":dp},"metadata_keys":keys,"explicit_donor_fields":donor_keys,"collection_by_arm":collection,"donor_crosswalk_certified":False,"matrix_rows":len(probes),"missing_values":missing}
+              out["gate"]="HOLD_DONOR_CROSSWALK_AND_CLINICAL_CONFOUNDING"
+              pbase="https://ftp.ncbi.nlm.nih.gov/geo/platforms/"+platform[:-3]+"nnn/"+platform+"/soft/"+platform+"_family.soft.gz"
+              p=expand(retrieve(pbase,"platform_soft",40000000))
+              lines=p.splitlines()
+              starts=[i for i,s in enumerate(lines) if s=="!platform_table_begin"]
+              ends=[i for i,s in enumerate(lines) if s=="!platform_table_end"]
+              need(len(starts)==len(ends)==1 and starts[0]<ends[0],"platform table markers")
+              reader=csv.DictReader(lines[starts[0]+1:ends[0]],delimiter="\t")
+              need("ID" in reader.fieldnames,"platform probe field")
+              fields=reader.fieldnames;ann={}
+              for row in reader:
+                  k=row["ID"]
+                  need(k and k not in ann,"unique platform probe")
+                  ann[k]=row
+              overlap=probes&set(ann)
+              out["platform_contract"]={"fields":fields,"platform_rows":len(ann),"matrix_probe_overlap":len(overlap),"unmapped_matrix_probes":len(probes-overlap)}
+              if acc=="GSE27276":
+                  need("GB_ACC" in fields,"official RefSeq accession field")
+                  h=retrieve("https://storage.googleapis.com/public-download-files/hgnc/tsv/tsv/hgnc_complete_set.txt","hgnc",70000000,"46b83736ec351f15e22331575dce2f08416c5233765b26a08c65e6b42e56b651")
+                  r=csv.DictReader(io.StringIO(h.decode("utf-8-sig")),delimiter="\t")
+                  need({"symbol","status","refseq_accession"}<=set(r.fieldnames),"HGNC RefSeq schema")
+                  ref=collections.defaultdict(set)
+                  for row in r:
+                      if row["status"]=="Approved":
+                          for a in row["refseq_accession"].split("|"):
+                              if re.fullmatch(r"(NM|NR)_[0-9]+(?:\.[0-9]+)?",a):ref[a.split(".")[0]].add(row["symbol"])
+                  hits=collections.Counter()
+                  for k in overlap:
+                      a=ann[k]["GB_ACC"].strip()
+                      if re.fullmatch(r"NM_[0-9]+(?:\.[0-9]+)?",a):
+                          gs=ref.get(a.split(".")[0],set())
+                          if len(gs)==1 and next(iter(gs)) in fixed:hits[next(iter(gs))]+=1
+                  out["fixed13_mapping_diagnostic"]={"method":"unique approved HGNC stable RefSeq accession; not sequence specificity or original annotation certification","probe_counts":{g:hits[g] for g in sorted(fixed)},"mapped_genes":sum(hits[g]>0 for g in fixed)}
+              else:
+                  out["fixed13_mapping_diagnostic"]={"status":"HOLD_SEQUENCE_ONLY_PLATFORM","reason":"No asserted gene symbol or RefSeq accession column in official GPL21827 schema; no inferred probe-to-gene join"}
+              out["technical_status"]="TECHNICAL_PASS_CLINICAL_SOURCE_INVENTORY"
+              out["limits"]="Source inventory only, 36 arrays not 36 patients in GSE27276. No expression testing, no inferred patient mapping, no diagnostic performance, no independence or disease-specific causal claim."
+          except Exception as e:
+              out["reason"]=str(e)[:180] if isinstance(e,ValueError) else type(e).__name__
+          Path("evidence").mkdir(exist_ok=True)
+          Path("evidence/result.json").write_text(json.dumps(out,indent=2,allow_nan=False))
+          print(json.dumps(out,indent=2,allow_nan=False))
+          if not out["technical_status"].startswith("TECHNICAL_PASS"):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ocular-clinical-${{ matrix.accession }}
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
