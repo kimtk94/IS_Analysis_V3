@@ -1,0 +1,77 @@
+name: IS coloc literal candidate coverage ceiling
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-coloc-literal-coverage-ceiling.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  ceiling:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-coloc-literal-coverage-ceiling-20261201'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Evaluate descriptive literal-match ceiling without harmonization
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/15437253593/zip" > region.zip
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/15437229613/zip" > missing.zip
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/15455414496/zip" > gate.zip
+          python - <<'PY'
+          import csv,io,json,math,hashlib,zipfile
+          from pathlib import Path
+          out=Path('results');out.mkdir()
+          def pin(path,h):
+              b=Path(path).read_bytes();assert hashlib.sha256(b).hexdigest()==h
+              z=zipfile.ZipFile(io.BytesIO(b));assert z.testzip() is None;return z
+          with pin('region.zip','4cca8489e90ae46dc893e16cd001712a6ac3553e9e49c47bffb25cf24196e5a0') as z:
+              rows=list(csv.DictReader(io.StringIO(z.read('qtl_las_coverage.tsv').decode()),delimiter='\t'))
+          with pin('missing.zip','fcfe4374c784698691fdc7650e3a88dc9b97cacff0f046da81eab9c2322e1b0b') as z:
+              raw=z.read('raw_candidates.json');a=json.loads(z.read('audit.json'));assert hashlib.sha256(raw).hexdigest()==a['result_sha256'];missing=json.loads(raw)
+          with pin('gate.zip','5cfd44e24b061ba857bfd094c5a9d7dd2e968a4128885f8541b5646e4f97a02c') as z:
+              gate=json.loads(z.read('audit.json'))
+          assert len(rows)==24236 and len(missing)==20 and gate['formal_coloc']=='HOLD'
+          assert len({(r['event'],r['study'],r['variant']) for r in missing})==20
+          pal={'chr10_35331531_A_T','chr10_35535856_C_G'}
+          for r in missing:
+              assert r['harmonization']=='HOLD'
+              if r['variant'] in pal:
+                  assert r['exact_pair_rows']==1 and len(r['nearby_or_alias_rows'])==1
+                  v=r['nearby_or_alias_rows'][0];assert v['hm_code']=='6' and v['exact_pair'] and v['alias_match']
+              else:
+                  assert r['exact_pair_rows']==r['alias_rows_in_fixed_intervals']==r['same_position_rows']==0 and not r['nearby_or_alias_rows']
+          result=[]
+          for e in sorted({x['event'] for x in rows}):
+              for s in ('EAS_LAS','EUR_LAS'):
+                  a=[x for x in rows if x['event']==e and x['study']==s]
+                  cs=[x for x in a if x['cs_member']=='True']
+                  obs=[x for x in a if x['status']=='MATCHED_COORD_ALLELE']
+                  lit=[x for x in a if x['status']=='HOLD' and x['literal_key_present']=='True']
+                  add=[x for x in lit if x['variant'] in pal and x['cs_member']=='True']
+                  assert len(add)==1
+                  m=max(float(x['lbf1']) for x in a)
+                  w=lambda x:math.exp(float(x['lbf1'])-m)
+                  den=math.fsum(map(w,a))
+                  frac=lambda rr:math.fsum(map(w,rr))/den
+                  pipden=math.fsum(float(x['source_pip']) for x in cs)
+                  pipfrac=lambda rr:math.fsum(float(x['source_pip']) for x in rr if x['cs_member']=='True')/pipden
+                  lead=max(a,key=w)
+                  result.append(dict(event=e,study=s,strict_n=len(obs),literal_candidate_n=len(lit),strict_weight=frac(obs),hypothetical_add_one_CS_weight=frac(obs+add),literal_only_ceiling=frac(obs+lit),strict_cs_pip_sum_fraction=pipfrac(obs),hypothetical_cs_pip_sum_fraction=pipfrac(obs+add),lbf1_lead=lead['variant'],lbf1_lead_weight=w(lead)/den,lbf1_lead_retained=lead in obs))
+          assert [r['literal_candidate_n'] for r in result]==[423,532,467,560]
+          assert [r['lbf1_lead_retained'] for r in result]==[False,False,True,True]
+          assert all(abs(r['literal_only_ceiling']-v)<1e-12 for r,v in zip(result,[.79473220836917,.7943223866912149,.9283442849553575,.9280181772254416]))
+          with (out/'literal_coverage_ceiling.tsv').open('w',newline='') as f:
+              w=csv.DictWriter(f,fieldnames=list(result[0]),delimiter='\t');w.writeheader();w.writerows(result)
+          audit=dict(status='DESCRIPTIVE_COVERAGE_CEILING_COMPLETE',scientific_status='HOLD',formal_coloc='HOLD',sources=[15437253593,15437229613,15455414496],results=result,limitations=['Literal-only ceiling conditional on the currently archived GWAS rows and allele keys; not a global bound or successful harmonization.','Normalized exp(LBF1) descriptive weights are not posterior probabilities or PP.H4; CS marginal PIP-sum fractions are not signal posterior mass.','Two palindromic CS SNPs have hm_code 6 (assume forward, flipped alleles); direction not independently resolved.','No new testing, posterior, causal exclusion or independent replication. Fixed192/158 unchanged.'])
+          (out/'audit.json').write_text(json.dumps(audit,indent=2)+'\n');print(json.dumps(audit,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-coloc-literal-coverage-ceiling
+          path: results/
+          if-no-files-found: error
