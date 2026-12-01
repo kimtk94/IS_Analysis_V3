@@ -1,0 +1,64 @@
+name: Ocular GSE202372 NCBI count source gate
+on:
+  push:
+    branches: [research/ocular-gse202372-ncbi-counts-20261201]
+    paths: ['.github/workflows/ocular-gse202372-ncbi-counts.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Verify NCBI count matrix against pinned GEO sample inventory
+        run: |
+          python - <<'PY'
+          import csv,gzip,hashlib,io,json,pathlib,re,urllib.request
+          out=pathlib.Path("evidence");out.mkdir()
+          r={"accession":"GSE202372","technical_status":"HOLD","scientific_status":"HOLD_DONOR_INDEPENDENCE_AND_EXPRESSION_VALIDATION","sources":{}}
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          def get(url,cap,expanded_cap):
+              with urllib.request.urlopen(url,timeout=90) as f:
+                  need(f.status==200,"HTTP status")
+                  raw=f.read(cap+1)
+              need(len(raw)<=cap and raw[:2]==b"\x1f\x8b","compressed contract")
+              r["sources"][url]={"bytes":len(raw),"sha256":hashlib.sha256(raw).hexdigest()}
+              with gzip.GzipFile(fileobj=io.BytesIO(raw)) as f:
+                  data=f.read(expanded_cap+1)
+              need(len(data)<=expanded_cap,"expanded cap")
+              return data.decode("utf-8-sig")
+          try:
+              soft=get("https://ftp.ncbi.nlm.nih.gov/geo/series/GSE202nnn/GSE202372/soft/GSE202372_family.soft.gz",1000000,1000000)
+              need(next(iter(r["sources"].values()))["sha256"]=="f5b71d63352177a5add72ce614116227f18dabf7cf24e6e5c5d006dcde362743","SOFT digest")
+              gsms=re.findall(r"^\^SAMPLE = (GSM\d+)\s*$",soft,re.M)
+              need(len(gsms)==len(set(gsms))==10,"sample inventory")
+              url="https://www.ncbi.nlm.nih.gov/geo/download/?type=rnaseq_counts&acc=GSE202372&format=file&file=GSE202372_raw_counts_GRCh38.p13_NCBI.tsv.gz"
+              s=get(url,30000000,100000000)
+              rows=csv.reader(io.StringIO(s),delimiter="\t");header=next(rows)
+              need(len(header)==11 and len(set(header[1:]))==10 and set(header[1:])==set(gsms),"exact GSM count columns")
+              seen=set();totals=[0]*10;detected=[0]*10
+              for row in rows:
+                  need(len(row)==11 and re.fullmatch(r"[0-9]+",row[0]) and row[0] not in seen,"unique NCBI GeneID")
+                  seen.add(row[0]);need(len(seen)<=100000,"row cap")
+                  need(all(re.fullmatch(r"[0-9]+",x) for x in row[1:]),"nonnegative integer counts")
+                  for i,x in enumerate(row[1:]):
+                      v=int(x);totals[i]+=v;detected[i]+=v>0
+              need(len(seen)>10000 and all(v>0 for v in totals),"nonempty count inventory")
+              r.update(technical_status="TECHNICAL_PASS_NCBI_COUNTS_EXACT_GSM",rows=len(seen),matched_samples=10,library_total_min=min(totals),library_total_max=max(totals),detected_gene_min=min(detected),detected_gene_max=max(detected),count_origin="NCBI independent quantification, not author featureCounts matrix")
+              (out/"ncbi_counts.tsv.gz").write_bytes(gzip.compress(s.encode(),mtime=0))
+          except Exception as e:
+              r["error"]=str(e)[:250]
+              raise
+          finally:
+              r["limits"]="No biological donor certification, no differential expression or replication. NCBI counts may differ from author counts; shared BioSample not proof of shared donor."
+              (out/"summary.json").write_text(json.dumps(r,indent=2)+"\n");print(json.dumps(r,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ocular-gse202372-ncbi-counts
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
