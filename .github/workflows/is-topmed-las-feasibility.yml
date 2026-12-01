@@ -1,0 +1,75 @@
+name: IS TOPMed LAS source feasibility
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-topmed-las-feasibility.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-topmed-las-feasibility-20261201'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Verify published aggregate cohort table
+        run: |
+          python - <<'PY'
+          import hashlib,json,re,urllib.request,xml.etree.ElementTree as ET
+          from pathlib import Path
+          out={'status':'HOLD','scientific_replication':'HOLD','family':192,'evaluable':158,'source':'PMC8885789','doi':'10.1161/STROKEAHA.120.031792'}
+          def norm(t):return ' '.join(t.split())
+          def tag(x):return x.tag.rsplit('}',1)[-1]
+          def txt(x):return norm(' '.join(x.itertext()))
+          try:
+              url='https://www.ebi.ac.uk/europepmc/webservices/rest/PMC8885789/fullTextXML'
+              with urllib.request.urlopen(url,timeout=35) as f:
+                  assert f.status==200
+                  b=f.read(8_000_001)
+              assert 0<len(b)<=8_000_000
+              out['source_sha256']=hashlib.sha256(b).hexdigest()
+              out['source_bytes']=len(b)
+              root=ET.fromstring(b)
+              ids=[txt(x) for x in root.iter() if tag(x)=='article-id']
+              assert '10.1161/STROKEAHA.120.031792'.lower() in [x.lower() for x in ids] and '34727735' in ids
+              tables=[]
+              for t in root.iter():
+                  if tag(t)!='table-wrap':continue
+                  rows=[[txt(c) for c in tr if tag(c) in ('td','th')] for tr in t.iter() if tag(tr)=='tr']
+                  label=next((txt(x) for x in t if tag(x)=='label'),'')
+                  caption=next((txt(x) for x in t if tag(x)=='caption'),'')
+                  tables.append({'label':label,'caption':caption,'rows':rows})
+              out['table_inventory']=[{'label':t['label'],'caption':t['caption'],'rows':len(t['rows'])} for t in tables]
+              matches=[t for t in tables if 'ancestry distributions' in t['caption'].lower() and any('asian'==c.lower() for r in t['rows'] for c in r)]
+              assert len(matches)==1
+              t=matches[0]
+              out['table']=t
+              rows=t['rows']
+              las=[r for r in rows if r and r[0]=='LAS']
+              assert len(las)==1
+              # Preserve explicit table values and confirm columns, never infer missing subtype-specific control N.
+              vals=[re.sub(r'[,\s]','',v) for v in las[0]]
+              assert vals[-7:]==['352','296','33','19','4','-','-'] or vals[-7:]==['352','296','33','19','4','–','–']
+              controls=[r for r in rows if r and r[0]=='Control']
+              assert len(controls)==1
+              assert [re.sub(r'[,\s]','',v) for v in controls[0]][-7:]==['27116','17021','6855','2256','734','34','216']
+              paragraphs=[txt(x) for x in root.iter() if tag(x)=='p']
+              m=[p for p in paragraphs if 'ancestry-specific analyses' in p.lower() and 'european' in p.lower()]
+              out['ancestry_specific_method_paragraph_count']=len(m)
+              assert len(m)>=1 and any('AA ancestry' in p or 'African American' in p for p in m)
+              out.update(status='SOURCE_TABLE_VERIFIED',asian_las_cases=4,asian_all_stroke_controls=734,asian_las_eligible_controls=None,ancestry_specific_groups=['European','African American'],decision='NOT_QUALIFIED_FOR_INDEPENDENT_EAS_LAS_REPLICATION')
+          except Exception as e:
+              out['error']={'type':type(e).__name__,'http_code':getattr(e,'code',None)}
+          out['limits']='Published Asian category is not proven genetic EAS; overall controls are not LAS-specific controls; no Asian-only GWAS or target SNP results verified; no individual data, access requests, or new association. Source gate only.'
+          Path('audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          if out['status']=='HOLD':raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: is-topmed-las-feasibility
+          path: audit.json
+          if-no-files-found: error
