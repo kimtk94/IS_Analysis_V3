@@ -1,0 +1,105 @@
+name: Muscle fixed rank1 reported SE recovery
+on:
+  push:
+    branches: [research/muscle-rank1-se29-20261201]
+    paths: ['.github/workflows/muscle-rank1-se29.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  exposure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 040eee7a16e3a1079e4ab5e2bcbd74ac3bea9bc7
+          path: indexed
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install PyYAML==6.0.2
+      - name: Recover reported nominal beta and SE at frozen rank1 variants
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PYTHONPATH: indexed/scripts:indexed/scripts/is
+        run: |
+          python -u - <<'PY'
+          import csv,hashlib,json,math,os,pathlib,re,subprocess,zipfile,collections
+          import fixed_subtype_indexed as idx
+          out={"technical_status":"HOLD","scientific_status":"HOLD_ANCESTRY_LD_OUTCOME_AND_EXPOSURE_VALIDITY","rows":[],"source_release":"GTEx_V8"}
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          try:
+              p=pathlib.Path("rank1.zip")
+              subprocess.run(["curl","-fLsS","--max-time","90","--max-filesize","4000000","-H","Authorization: Bearer "+os.environ["GH_TOKEN"],"https://api.github.com/repos/"+os.environ["GITHUB_REPOSITORY"]+"/actions/artifacts/15494698463/zip","-o",str(p)],check=True)
+              need(hashlib.sha256(p.read_bytes()).hexdigest()=="95ede6e218e178546deabcbe2ca3f7c86bcecc27bb846fba10054d5d13ac9665","fixed rank1 digest")
+              with zipfile.ZipFile(p) as z:
+                  members=[x for x in z.infolist() if pathlib.Path(x.filename).name=="result.json" and x.file_size<4000000]
+                  need(len(members)==1,"unique result")
+                  old=json.loads(z.read(members[0]))
+              need(old["technical_status"]=="TECHNICAL_PASS_FIXED_INDEPENDENT_SIGNAL_INVENTORY","prior technical gate")
+              targets=old["rank1"]
+              need(len(targets)==29 and len({x["gencodeId"] for x in targets})==29 and all(x["rank"]==1 and x["marginal"] for x in targets),"fixed 29 rank1")
+              url="https://ftp.ebi.ac.uk/pub/databases/spot/eQTL/imported/GTEx_V8/ge/Muscle_Skeletal.tsv.gz"
+              ir,_=idx.get(url+".tbi",12000000);tbi=idx.parse_index(ir)
+              first,cr=idx.get(url,65536,(0,65535));total=int(cr.rsplit("/",1)[1])
+              need(idx.sha(ir)=="de8fc85bf6f2aa44259dc0e7eec864b49bfe423d4a8ee11f1e5867b317bdebed" and idx.sha(first)=="d8823a8e9bd00e780afbf43d734d43c17c2e24f8330438cb75d7bc85a14ad7e4","pinned source drift")
+              h=idx.parse_bgzf_range(first,0,0)["data_lines"].readline().lstrip("#").rstrip("\r\n").split("\t")
+              need(set("variant chromosome position ref alt molecular_trait_id gene_id beta se pvalue maf an".split())<=set(h) and len(h)==len(set(h)) and h[tbi["seq"]-1]=="chromosome" and h[tbi["begin"]-1]=="position" and not tbi["format"]&0x10000,"source schema")
+              out["source"]={"url":url,"index_sha256":idx.sha(ir),"header_sha256":idx.sha(first),"remote_bytes":total}
+              cache={};transferred=0
+              for t in targets:
+                  a={"gencodeId":t["gencodeId"],"geneSymbol":t["geneSymbol"],"variantId":t["variantId"],"status":"HOLD"}
+                  out["rows"].append(a)
+                  m=re.fullmatch(r"chr([0-9]+|X|Y)_([0-9]+)_([ACGT]+)_([ACGT]+)_b38",t["variantId"])
+                  need(m is not None,"target b38 identity")
+                  chrom,pos,ref,alt=m.groups();pos=int(pos)
+                  span=idx.indexed_span(tbi,chrom,pos,pos,total)
+                  if span is None:a["status"]="NO_INDEX_SPAN";continue
+                  lo,hi,x,y=span
+                  need(hi-lo+1<=32000000,"per range cap")
+                  if (lo,hi) not in cache:
+                      transferred+=hi-lo+1;need(transferred<=320000000,"total transfer cap")
+                      rr,rc=idx.get(url,hi-lo+1,(lo,hi));cache[(lo,hi)]=(rr,rc)
+                  rr,rc=cache[(lo,hi)]
+                  a.update(range=rc,range_sha256=idx.sha(rr))
+                  matches=[]
+                  for row in csv.reader(idx.parse_bgzf_range(rr,x,y)["data_lines"],delimiter="\t"):
+                      if len(row)!=len(h):continue
+                      d=dict(zip(h,row))
+                      if d["chromosome"].removeprefix("chr")!=chrom or d["position"]!=str(pos) or d["ref"]!=ref or d["alt"]!=alt:continue
+                      if d["variant"] not in (f"chr{chrom}_{pos}_{ref}_{alt}",f"{chrom}_{pos}_{ref}_{alt}"):continue
+                      if d["gene_id"].split(".")[0]!=t["gencodeId"].split(".")[0] or d["molecular_trait_id"].split(".")[0]!=t["gencodeId"].split(".")[0]:continue
+                      matches.append(d)
+                  if len(matches)!=1:a.update(status="HOLD_EXACT_ROW_COUNT",matches=len(matches));continue
+                  d=matches[0]
+                  try:b,se,pv,maf,an=map(float,[d[k] for k in ("beta","se","pvalue","maf","an")])
+                  except (ValueError,TypeError):a["status"]="HOLD_NUMERIC_PARSE";continue
+                  if not (all(math.isfinite(v) for v in (b,se,pv,maf,an)) and se>0 and 0<=pv<=1 and 0<maf<=.5 and an>=2 and an.is_integer()):a["status"]="HOLD_NUMERIC_DOMAIN";continue
+                  # Compare like-for-like marginal statistics; conditional NES is not interchangeable.
+                  b0=t["marginal"]["marginal_nes"];p0=t["marginal"]["marginal_p"]
+                  concordant=math.isclose(b,b0,rel_tol=1e-4,abs_tol=1e-7) and math.isclose(pv,p0,rel_tol=1e-3,abs_tol=0)
+                  a.update(beta_alt=b,se=se,p=pv,maf=maf,an=int(an),source_gene_id=d["gene_id"],source_molecular_trait_id=d["molecular_trait_id"],api_marginal_beta=b0,api_marginal_p=p0,marginal_concordant=concordant,wald_f_proxy=(b/se)**2,nonpalindromic_snv=t["nonpalindromic_snv"],gene_threshold=t["nominal_threshold"])
+                  a["status"]="EXACT_MARGINAL_CONCORDANT" if concordant else "HOLD_CROSS_SOURCE_STATISTICS"
+                  a["preliminary_strength_pass"]=bool(concordant and (b/se)**2>=10 and pv<=t["nominal_threshold"] and t["nonpalindromic_snv"])
+              need(len(out["rows"])==29,"fixed denominator accounting")
+              out["status_counts"]=dict(collections.Counter(a["status"] for a in out["rows"]))
+              out["preliminary_strength_count"]=sum(a.get("preliminary_strength_pass",False) for a in out["rows"])
+              out["technical_status"]="TECHNICAL_PASS_FIXED29_REPORTED_SE_AUDIT"
+              out["limits"]="Reported marginal SE only; conditional rank is not cross-gene LD independence. No ancestry match, outcome identity, MR, colocalization or causal claim. Source gene base match recorded; versions need release confirmation. Unmatched or discordant rows not treated as null. F proxy not a validated causal instrument."
+          except Exception as e:
+              out["reason"]=str(e)[:180] if isinstance(e,ValueError) else type(e).__name__
+          pathlib.Path("evidence").mkdir(exist_ok=True)
+          pathlib.Path("evidence/result.json").write_text(json.dumps(out,indent=2,allow_nan=False))
+          print(json.dumps(out,indent=2,allow_nan=False))
+          if not out["technical_status"].startswith("TECHNICAL_PASS"):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: muscle-fixed29-rank1-reported-se
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
