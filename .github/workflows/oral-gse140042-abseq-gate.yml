@@ -36,7 +36,13 @@ jobs:
                           raise ValueError("byte cap exceeded")
                       h.update(chunk)
                       f.write(chunk)
-              result["source_files"].append({"file":name,"bytes":total,"sha256":h.hexdigest()})
+              digest=h.hexdigest()
+              pins={"panel.gz":"191dd1c2b4b1fbd8d686e7529f98f44635961ad71fcbdc18e117e892b30d9d76",
+                    "GSM4151981_cellranger_36-plex_7239_M_filtered_feature_bc_matrix.h5":"be26becdeeec1aa4f63d9c487082e3e64189ff7bba898efb552f027adc4e44e5",
+                    "GSM4151981_AbSeq_36-plex_7239_M_filteredMolsPerCell.csv.gz":"a7e5cb74534c449d0a7eeb5188e0c2f269b194bbd1df6df192d72c1ab5a75653"}
+              if name in pins and digest!=pins[name]:
+                  raise ValueError("previous source digest changed")
+              result["source_files"].append({"file":name,"bytes":total,"sha256":digest})
               return target
           def require(condition, msg):
               if not condition:
@@ -85,12 +91,25 @@ jobs:
                   require(row_ok != col_ok,"AbSeq exact barcode bijection absent or ambiguous")
                   feature_names=rows[0][1:] if row_ok else [r[0] for r in rows[1:]]
                   require(len(set(feature_names))==len(feature_names),"AbSeq feature identity ambiguous")
-                  numbers=np.asarray([r[1:] for r in rows[1:]],dtype=float)
-                  require(np.all(np.isfinite(numbers)) and np.all(numbers>=0),"AbSeq value contract")
+                  raw=np.asarray([r[1:] for r in rows[1:]],dtype=str)
+                  missing=raw==""
+                  observed=raw[~missing].astype(float)
+                  require(observed.size>0 and np.all(np.isfinite(observed)) and np.all(observed>=0),"AbSeq observed value contract")
+                  feature_axis=0 if row_ok else 1
+                  cell_axis=1 if row_ok else 0
+                  missing_per_feature=missing.sum(axis=feature_axis)
+                  missing_per_cell=missing.sum(axis=cell_axis)
                   info.update({"barcode_exact_bijection":True,"AbSeq_features":len(feature_names),
-                               "AbSeq_integer_values":bool(np.all(numbers==np.floor(numbers))),
+                               "AbSeq_missing_entries":int(missing.sum()),
+                               "AbSeq_total_entries":int(raw.size),
+                               "AbSeq_explicit_zero_entries":int((observed==0).sum()),
+                               "AbSeq_cells_with_missing":int((missing_per_cell>0).sum()),
+                               "AbSeq_missing_by_feature":{k:int(v) for k,v in zip(feature_names,missing_per_feature)},
+                               "AbSeq_observed_integer_values":bool(np.all(observed==np.floor(observed))),
                                "candidate_marker_tokens":{m:any(re.search(r"(?<![A-Za-z0-9])"+re.escape(m)+r"(?![A-Za-z0-9])",v,re.I) for v in feature_names) for m in markers}})
-              result["technical_status"]="SOURCE_GATE_PASS"
+              result["technical_status"]="SOURCE_GATE_HOLD_MISSING_SEMANTICS" if any(x["AbSeq_missing_entries"] for x in result["samples"]) else "SOURCE_GATE_PASS"
+              if result["technical_status"]!="SOURCE_GATE_PASS":
+                  raise ValueError("AbSeq blank values unresolved; no zero imputation")
           except Exception as exc:
               result["technical_status"]="SOURCE_GATE_HOLD"
               result["error_type"]=type(exc).__name__
