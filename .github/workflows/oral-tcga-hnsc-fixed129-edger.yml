@@ -1,0 +1,280 @@
+name: Oral TCGA fixed 129 cohort edgeR
+on:
+  push:
+    branches: [research/oral-tcga-hnsc-cohort-gate-20261201]
+    paths: ['.github/workflows/oral-tcga-hnsc-fixed129-edger.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  fixed-cohort:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Reproduce frozen 129 complete-case cohort
+        run: |
+          python -u - <<'PY'
+          import collections as C,csv,hashlib,io,json,pathlib,re,urllib.request,math
+          out=pathlib.Path("evidence");out.mkdir(exist_ok=True)
+          report={"technical_status":"HOLD","scientific_status":"HOLD_HPV_ORAL_SITE_AND_EXPRESSION_VALIDATION","sources":{}}
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          def get(url,cap,label,payload=None,pin=None,n=None):
+              req=urllib.request.Request(url,data=None if payload is None else json.dumps(payload).encode(),headers={"Accept":"application/json" if payload is not None else "*/*","Content-Type":"application/json","User-Agent":"academic-cohort-source-audit"})
+              with urllib.request.urlopen(req,timeout=60) as f:b=f.read(cap+1)
+              digest=hashlib.sha256(b).hexdigest()
+              need(0<len(b)<=cap and (pin is None or digest==pin) and (n is None or len(b)==n),"source contract "+label)
+              report["sources"][label]={"bytes":len(b),"sha256":digest}
+              return b
+          def clinical(name,pin,n):
+              base="https://media.githubusercontent.com/media/cBioPortal/datahub/master/public/hnsc_tcga_pan_can_atlas_2018/"
+              b=get(base+name,1000000,name,pin=pin,n=n)
+              rows=list(csv.reader(io.StringIO(b.decode("utf-8-sig")),delimiter="\t"))
+              rows=[r for r in rows if r and not r[0].startswith("#")]
+              h=rows.pop(0);need(len(h)==len(set(h)) and all(len(r)==len(h) for r in rows),"clinical rectangle")
+              return h,[dict(zip(h,r)) for r in rows]
+          def one(vals):
+              z={v.strip() for v in vals if isinstance(v,str) and v.strip() and v.strip().lower() not in {"unknown","not reported","not available","[not available]","na","n/a","not applicable"}}
+              return next(iter(z)) if len(z)==1 else None
+          def eq(field,value):return {"op":"in","content":{"field":field,"value":[value]}}
+          def query(endpoint,filters,fields,label):
+              p={"filters":{"op":"and","content":filters},"fields":",".join(fields),"format":"JSON","size":2000}
+              j=json.loads(get("https://api.gdc.cancer.gov/"+endpoint,32000000,label,payload=p))["data"]
+              hits=j["hits"];need(len(hits)==j["pagination"]["total"] and len(hits)>0,"bounded complete response "+label)
+              return hits
+          def summarize(rows,fields):
+              return {k:dict(C.Counter((r.get(k) or "MISSING") for r in rows)) for k in fields}
+          def nclass(v):
+              if v is None:return None
+              if re.fullmatch(r"(?:p)?N0(?:\(i-\))?",v,re.I):return "N0"
+              if re.fullmatch(r"(?:p)?N[123](?:[abc])?",v,re.I):return "N+"
+              return None
+          need(nclass("N0")=="N0" and nclass("N2b")=="N+" and nclass("NX") is None and nclass("N0(i+)") is None,"N-stage test")
+          try:
+              ph,patients=clinical("data_clinical_patient.txt","bb4a5e490d1b51a532c806d81f55fde447476e59e094bedf9602ac708290b46d",158837)
+              sh,samples=clinical("data_clinical_sample.txt","cb7beef2111e56636674f50af28d5653f416ea2ca5ccaa2704448c3e13864fcb",118661)
+              need("PATIENT_ID" in ph and {"PATIENT_ID","SAMPLE_ID"}<=set(sh),"explicit clinical IDs")
+              pi={r["PATIENT_ID"]:r for r in patients};si={r["SAMPLE_ID"]:r for r in samples}
+              need(len(pi)==len(patients) and len(si)==len(samples) and all(r["PATIENT_ID"] in pi for r in samples),"clinical keys")
+              report["pancan"]={"patients":len(pi),"samples":len(si),"patient_fields":ph,"sample_fields":sh}
+              allowed_fields=re.compile(r"HPV|P16|ANATOMIC.*SUBDIVISION|PATHOLOGIC_N|SAMPLE_TYPE|TISSUE_ORGAN|CANCER_TYPE_DETAILED",re.I)
+              for scope,h,rows in [("patient",ph,patients),("sample",sh,samples)]:
+                  fields=[k for k in h if allowed_fields.search(k)]
+                  report["pancan"][scope+"_category_counts"]={k:v for k,v in summarize(rows,fields).items() if len(v)<=60}
+              cases=query("cases",[eq("project.project_id","TCGA-HNSC")],["case_id","submitter_id","diagnoses.tissue_or_organ_of_origin","diagnoses.ajcc_pathologic_n","diagnoses.ajcc_pathologic_t","diagnoses.primary_diagnosis"],"gdc_cases")
+              ci={r["case_id"]:r for r in cases};need(len(ci)==len(cases) and len({r["submitter_id"] for r in cases})==len(cases),"GDC unique cases")
+              files=query("files",[eq("cases.project.project_id","TCGA-HNSC"),eq("data_type","Gene Expression Quantification"),eq("analysis.workflow_type","STAR - Counts"),eq("access","open")],["file_id","file_size","md5sum","access","data_type","analysis.workflow_type","associated_entities.entity_type","associated_entities.entity_id","associated_entities.case_id","cases.case_id","cases.submitter_id","cases.samples.sample_id","cases.samples.sample_type","cases.samples.submitter_id","cases.samples.portions.analytes.aliquots.aliquot_id"],"gdc_open_counts")
+              need(len({r["file_id"] for r in files})==len(files),"unique file IDs")
+              links=C.defaultdict(set);unresolved=0;not_primary=0
+              for f in files:
+                  need(f.get("access")=="open" and f.get("analysis",{}).get("workflow_type")=="STAR - Counts","open STAR file")
+                  keys={(e.get("case_id"),e.get("entity_type"),e.get("entity_id")) for e in f.get("associated_entities",[])}
+                  hits=set()
+                  for c in f.get("cases",[]):
+                      for s in c.get("samples",[]):
+                          ids={(c["case_id"],"sample",s["sample_id"])}
+                          ids|={(c["case_id"],"aliquot",a["aliquot_id"]) for p in s.get("portions",[]) for an in p.get("analytes",[]) for a in an.get("aliquots",[]) if a.get("aliquot_id")}
+                          if keys&ids:hits.add((c["case_id"],s["submitter_id"],s["sample_type"]))
+                  if len(hits)!=1:unresolved+=1;continue
+                  c,s,t=next(iter(hits))
+                  if t!="Primary Tumor":not_primary+=1;continue
+                  need(c in ci,"case linkage")
+                  links[c].add((s,f["file_id"]))
+              unique={c:next(iter(v)) for c,v in links.items() if len(v)==1}
+              report["gdc"]={"cases":len(ci),"open_star_files":len(files),"unresolved_file_links":unresolved,"resolved_nonprimary_files":not_primary,"cases_with_primary_count":len(links),"unique_primary_count_cases":len(unique),"multiple_primary_files_cases":len(links)-len(unique)}
+              base="https://www.cbioportal.org/api/studies/hnsc_tcga_pub/clinical-data?clinicalDataType="
+              def data(kind):
+                  d=json.loads(get(base+kind+"&pageSize=10000&projection=DETAILED",5000000,"cbio_"+kind))
+                  need(isinstance(d,list) and len(d)<10000,"bounded cBioPortal response")
+                  return d
+              pp=data("PATIENT");ss=data("SAMPLE")
+              def attrs(d,kind,key):
+                  q=[x for x in d if x["clinicalAttributeId"]==key]
+                  idfield="patientId" if kind=="PATIENT" else "sampleId"
+                  need(len(q)==279 and len({x[idfield] for x in q})==279 and all(x["studyId"]=="hnsc_tcga_pub" for x in q),"publication attribute contract "+key)
+                  return {x[idfield]:(x["patientId"],x["value"]) for x in q}
+              hp=attrs(pp,"PATIENT","HPV_STATUS");sites=attrs(ss,"SAMPLE","PRIMARY_SITE");st=attrs(ss,"SAMPLE","SAMPLE_TYPE")
+              need(C.Counter(v[1] for v in hp.values())=={"HPV-":243,"HPV+":36},"fixed HPV inventory")
+              need(C.Counter(v[1] for v in sites.values())=={"Oral Cavity":172,"Larynx":72,"Oropharynx":33,"Hypopharynx":2},"fixed site inventory")
+              need(set(st)==set(sites) and all(v[1]=="Primary" and v[0]==sites[k][0] for k,v in st.items()),"primary sample source")
+              need(len({v[0] for v in sites.values()})==279 and all(k[:12]==v[0] and v[0] in hp for k,v in sites.items()),"source hierarchy")
+              files_by_id={f["file_id"]:f for f in files}
+              flow=C.Counter();n_counts=C.Counter();exclusions=C.Counter();hist=C.Counter();t_counts=C.Counter();eligible=[]
+              def tclass(v):
+                  m=re.fullmatch(r"(?:p)?T([1234])(?:[abc])?",v or "",re.I)
+                  return "T"+m.group(1) if m else None
+              def age(v):
+                  try:
+                      a=float(v)
+                      return a if math.isfinite(a) and 18<=a<=100 else None
+                  except (ValueError,TypeError):return None
+              for c,(sid,fid) in unique.items():
+                  r=ci[c];pid=r["submitter_id"]
+                  if pid not in hp:continue
+                  flow["publication_patient"]+=1
+                  if not re.fullmatch(r"TCGA-[A-Z0-9]{2}-[A-Z0-9]{4}-01[A-Z]?",sid):continue
+                  stem=sid[:15]
+                  if stem not in sites or sites[stem][0]!=pid:continue
+                  flow["publication_primary_sample_type"]+=1
+                  if sites[stem][1]!="Oral Cavity" or hp[pid][1]!="HPV-":continue
+                  flow["oral_hpv_negative"]+=1
+                  ds=r.get("diagnoses",[])
+                  nc=nclass(one([d.get("ajcc_pathologic_n") for d in ds]))
+                  n_counts[nc or "UNRESOLVED"]+=1
+                  if nc is None:continue
+                  flow["N_resolved"]+=1
+                  diag=one([d.get("primary_diagnosis") for d in ds])
+                  hist[diag or "UNRESOLVED"]+=1
+                  ct=pi.get(pid,{})
+                  a=age(ct.get("AGE"));sex=(ct.get("SEX") or "").strip().lower()
+                  gt=tclass(one([d.get("ajcc_pathologic_t") for d in ds]));pt=tclass(ct.get("PATH_T_STAGE"))
+                  pn=nclass(ct.get("PATH_N_STAGE"))
+                  t_counts[gt or "UNRESOLVED"]+=1
+                  reasons=[]
+                  if not diag or not re.fullmatch(r"Squamous cell carcinoma(?:, .+)?",diag,re.I):reasons.append("histology_unresolved_or_other")
+                  if a is None:reasons.append("age_unresolved")
+                  if sex not in {"male","female"}:reasons.append("sex_unresolved")
+                  if gt is None:reasons.append("GDC_T_unresolved")
+                  if pt and gt and pt!=gt:reasons.append("T_stage_conflict")
+                  if pn and nc!=pn:reasons.append("N_stage_conflict")
+                  if reasons:exclusions.update(reasons);continue
+                  f=files_by_id[fid]
+                  need(isinstance(f.get("file_size"),int) and f["file_size"]>0 and re.fullmatch(r"[0-9a-f]{32}",f.get("md5sum","")),"GDC count file checksum contract")
+                  eligible.append({"file_id":fid,"size":f["file_size"],"md5":f["md5sum"],"N":nc,"T":gt,"age":a,"sex":sex})
+              need(flow["publication_primary_sample_type"]==279 and flow["oral_hpv_negative"]==160 and n_counts=={"N0":55,"N+":76,"UNRESOLVED":29},"fixed previous cohort reproduction")
+              eligible.sort(key=lambda z:z["file_id"])
+              groups=C.Counter(z["N"] for z in eligible)
+              digest=hashlib.sha256(json.dumps(eligible,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+              report["cohort"]={"flow":dict(flow),"N_before_covariates":dict(n_counts),"histology_counts":dict(hist),"T_counts":dict(t_counts),"exclusion_reasons_nonexclusive":dict(exclusions),"eligible":len(eligible),"N_eligible":dict(groups),"T_eligible":dict(C.Counter(z["T"] for z in eligible)),"sex_eligible":dict(C.Counter(z["sex"] for z in eligible)),"declared_bytes":sum(z["size"] for z in eligible),"cohort_sha256":digest}
+              need(groups=={"N0":55,"N+":74} and digest=="fd46d5a478809fb512937b59dbee51206b5fb207fe297bf8e817f4f1257bfbd9","fixed live cohort fingerprint")
+              need(sum(z["size"] for z in eligible)<=650000000 and max(z["size"] for z in eligible)<=8000000,"bounded transfer")
+              work=pathlib.Path("work");work.mkdir(exist_ok=True)
+              (work/"cohort.json").write_text(json.dumps(eligible))
+              report["technical_status"]="TECHNICAL_PASS_COVARIATE_AND_COHORT_GATE"
+          except Exception as e:
+              report["error_type"]=type(e).__name__
+              report["error"]=str(e)[:140] if isinstance(e,ValueError) else "source retrieval or schema failure"
+              raise
+          finally:
+              report["limits"]="Fixed complete-case cohort; primary sample-type link, not same vial certification. PanCancer AGE/SEX and GDC pathologic T/N. No individual records exported or independence claim."
+              (out/"cohort_summary.json").write_text(json.dumps(report,indent=2)+"\n")
+              print(json.dumps(report,indent=2))
+          PY
+      - name: Fetch exact public STAR counts and validate MD5
+        run: |
+          python -u - <<'PY'
+          import array,collections,csv,hashlib,io,json,pathlib,re,time,urllib.request,urllib.error
+          from concurrent.futures import ThreadPoolExecutor
+          out=pathlib.Path("evidence");work=pathlib.Path("work")
+          cohort=json.loads((work/"cohort.json").read_text())
+          r={"technical_status":"HOLD","scientific_status":"HOLD_PENDING_MODEL_AND_INTERPRETATION","files_validated":0}
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          def download(z):
+              need(re.fullmatch(r"[0-9a-f-]{36}",z["file_id"]) and 0<z["size"]<=8000000,"file manifest")
+              for attempt in range(3):
+                  try:
+                      with urllib.request.urlopen("https://api.gdc.cancer.gov/data/"+z["file_id"],timeout=60) as f:b=f.read(z["size"]+1)
+                      break
+                  except urllib.error.HTTPError as e:
+                      if e.code not in {429,500,502,503,504} or attempt==2:raise
+                      time.sleep(3*(attempt+1))
+                  except (TimeoutError,urllib.error.URLError):
+                      if attempt==2:raise
+                      time.sleep(3*(attempt+1))
+              need(len(b)==z["size"] and hashlib.md5(b).hexdigest()==z["md5"],"GDC MD5/length mismatch")
+              lines=b.decode("utf-8-sig").splitlines()
+              comments=tuple(x for x in lines if x.startswith("#"))
+              reader=csv.DictReader((x for x in lines if not x.startswith("#")),delimiter="\t")
+              need({"gene_id","gene_name","gene_type","unstranded"}<=set(reader.fieldnames or []),"STAR count columns")
+              seen=set();rows=[];v=array.array("Q");summary=set()
+              for x in reader:
+                  g=x["gene_id"]
+                  if g in {"N_unmapped","N_multimapping","N_noFeature","N_ambiguous"}:
+                      need(g not in summary,"summary duplicate");summary.add(g);continue
+                  need(re.fullmatch(r"ENSG[0-9]+(?:\.[0-9]+)?(?:_PAR_Y)?",g) and g not in seen,"unique Ensembl gene ID")
+                  need(re.fullmatch(r"[0-9]+",x["unstranded"]),"nonnegative integer count")
+                  seen.add(g);rows.append((g,x["gene_name"],x["gene_type"]));v.append(int(x["unstranded"]))
+              need(50000<=len(rows)<=80000 and sum(v)>0,"gene count and library size")
+              return tuple(rows),comments,v,hashlib.sha256(b).hexdigest()
+          try:
+              need(len(cohort)==129 and collections.Counter(z["N"] for z in cohort)=={"N0":55,"N+":74},"frozen cohort counts")
+              vectors=[];hashes=[];ref=None;ann=None
+              with ThreadPoolExecutor(max_workers=4) as pool:
+                  for rows,comments,v,h in pool.map(download,cohort):
+                      if ref is None:ref=rows;ann=comments
+                      need(rows==ref and comments==ann,"gene annotation or row order drift")
+                      vectors.append(v);hashes.append(h);r["files_validated"]+=1
+              need(len(vectors)==129,"complete count cohort")
+              ids={}
+              for gene,sym,typ in ref:
+                  core=gene.split(".")[0]
+                  if core in {"ENSG00000118785","ENSG00000121966"}:
+                      need(core not in ids and (core,sym) in {("ENSG00000118785","SPP1"),("ENSG00000121966","CXCR4")},"fixed gene identity")
+                      ids[core]=gene
+              need(len(ids)==2,"fixed gene coverage")
+              with (work/"counts.csv").open("w",newline="") as f:
+                  w=csv.writer(f);w.writerow(["gene_id"]+[f"S{i+1:03d}" for i in range(129)])
+                  for row,vals in zip(ref,zip(*vectors)):w.writerow([row[0],*vals])
+              with (work/"meta.csv").open("w",newline="") as f:
+                  w=csv.writer(f);w.writerow(["sample","age","sex","T","N"])
+                  for i,z in enumerate(cohort):w.writerow([f"S{i+1:03d}",z["age"],z["sex"],z["T"],z["N"]])
+              (work/"targets.json").write_text(json.dumps(ids))
+              r.update(technical_status="TECHNICAL_PASS_129_OPEN_STAR_COUNTS",genes=len(ref),min_library_total=min(map(sum,vectors)),max_library_total=max(map(sum,vectors)),ordered_source_sha256=hashlib.sha256("".join(hashes).encode()).hexdigest(),fixed_gene_ids=ids,annotation_comments=list(ann))
+          except Exception as e:
+              r["error_type"]=type(e).__name__;r["error"]=str(e)[:120] if isinstance(e,ValueError) else "download or parsing failure"
+              raise
+          finally:
+              (out/"count_summary.json").write_text(json.dumps(r,indent=2)+"\n");print(json.dumps(r,indent=2))
+          PY
+      - name: Install edgeR
+        run: sudo apt-get update && sudo apt-get install -y r-base r-bioc-edger r-cran-statmod
+      - name: Fit fixed candidate adjusted model and unadjusted sensitivity
+        run: |
+          Rscript --vanilla - <<'RS'
+          suppressPackageStartupMessages(library(edgeR))
+          m <- read.csv("work/meta.csv", stringsAsFactors=FALSE)
+          x <- read.csv("work/counts.csv", row.names=1, check.names=FALSE)
+          stopifnot(nrow(m)==129L, ncol(x)==129L, identical(colnames(x),m$sample),
+                    all(is.finite(as.matrix(x))), all(x>=0), all(as.matrix(x)==floor(as.matrix(x))))
+          m$N <- factor(m$N,levels=c("N0","N+"))
+          m$T <- factor(m$T,levels=c("T1","T2","T3","T4"))
+          m$sex <- factor(m$sex,levels=c("female","male"))
+          stopifnot(identical(as.integer(table(m$N)),c(55L,74L)),!anyNA(m))
+          ids <- c(SPP1=grep("^ENSG00000118785([.]|$)",rownames(x),value=TRUE),
+                   CXCR4=grep("^ENSG00000121966([.]|$)",rownames(x),value=TRUE))
+          stopifnot(length(ids)==2L,identical(names(ids),c("SPP1","CXCR4")))
+          d <- model.matrix(~ age + sex + T + N,m)
+          stopifnot(qr(d)$rank==ncol(d),tail(colnames(d),1)=="NN+",nrow(d)>ncol(d))
+          y <- DGEList(counts=as.matrix(x))
+          keep <- filterByExpr(y,design=d)
+          stopifnot(all(ids %in% rownames(y)[keep]))
+          y <- y[keep,,keep.lib.sizes=FALSE]
+          fit_one <- function(des, label) {
+            stopifnot(qr(des)$rank==ncol(des),tail(colnames(des),1)=="NN+")
+            z <- calcNormFactors(y,method="TMM")
+            z <- estimateDisp(z,des,robust=TRUE)
+            f <- glmQLFit(z,des,robust=TRUE)
+            tab <- glmQLFTest(f,coef=ncol(des))$table
+            stopifnot(all(is.finite(tab[ids,"logFC"])),all(is.finite(tab[ids,"PValue"])))
+            data.frame(model=label,gene=names(ids),gene_id=unname(ids),log2FC=tab[ids,"logFC"],logCPM=tab[ids,"logCPM"],
+              p=tab[ids,"PValue"],holm_two=p.adjust(tab[ids,"PValue"],"holm"),
+              BH_genome=p.adjust(tab$PValue,"BH")[match(ids,rownames(tab))],tested_genes=nrow(tab),
+              rank=qr(des)$rank,residual_df=nrow(des)-ncol(des),row.names=NULL)
+          }
+          res <- rbind(fit_one(d,"primary_adjusted"),fit_one(model.matrix(~N,m),"sensitivity_unadjusted"))
+          write.table(res,"evidence/fixed_candidates.tsv",sep="\t",quote=FALSE,row.names=FALSE)
+          print(res,row.names=FALSE,digits=10)
+          writeLines(c(paste("R",R.version.string),paste("edgeR",packageVersion("edgeR")),
+            "technical_status=TECHNICAL_PASS_FIXED_TWO_EDGE_R_MODELS",
+            "scientific_status=HOLD_CELL_TYPE_SPECIFICITY_AND_COHORT_INDEPENDENCE",
+            "Cross-sectional primary tumor nodal-status association; not paired tissue contrast, causal effect or independent cell-intrinsic replication."),
+            "evidence/model_status.txt")
+          RS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-tcga-fixed129-edger
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
