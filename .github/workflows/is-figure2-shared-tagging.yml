@@ -1,0 +1,88 @@
+name: IS manuscript Figure 2 shared tagging
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-figure2-shared-tagging.yml']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  render:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-figure2-shared-tagging-20261201'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install numpy==2.2.6 matplotlib==3.10.3
+      - name: Render pinned real-data Figure 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import csv,hashlib,io,json,zipfile,subprocess
+          from pathlib import Path
+          import numpy as np
+          import matplotlib
+          matplotlib.use('Agg')
+          import matplotlib.pyplot as plt
+          from matplotlib.lines import Line2D
+          out=Path('results');out.mkdir()
+          def pin(aid,digest):
+              b=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{aid}/zip'],timeout=90)
+              assert len(b)<2_000_000 and hashlib.sha256(b).hexdigest()==digest
+              z=zipfile.ZipFile(io.BytesIO(b));assert z.testzip() is None;return z
+          with pin(14998202102,'6553d594e883a5edc57a8533ff8e6b37432b3df8d6227e7838d22afd90874226') as z:g=json.loads(z.read('las-region.json'))
+          with pin(15446743953,'472b0dc8fb4ce97eca728d9ad7c7a8196cb01053659fb58f51bba92d43d10ca6') as z:audit=json.loads(z.read('audit.json'));raw=z.read('tagging-sensitivity.tsv')
+          assert hashlib.sha256(raw).hexdigest()==audit['tsv_sha256']
+          rows=g['rows'];reg={r['rsid']:r for r in rows};assert len(rows)==len(reg)==1099
+          groups={};releases=['phase3','30x'];labels=['Phase 3','30× WGS'];targets=[('EUR','rs2767060'),('EAS','rs994544'),('EUR','rs994544')]
+          for r in csv.DictReader(io.StringIO(raw.decode()),delimiter='\t'):groups.setdefault((r['release'],r['candidate']),[]).append(r)
+          assert len(groups)==2174 and all(sum(k[0]==rel for k in groups)==1087 for rel in releases)
+          eligible={};passing={};counts=[]
+          for rel in releases:
+              e={s:rr for (r,s),rr in groups.items() if r==rel and rr[0]['status']=='DESCRIPTIVE'}
+              assert all(len(rr)==3 and [(r['ancestry'],r['tag']) for r in rr]==targets for rr in e.values())
+              for rr in e.values():
+                  for r in rr:assert (abs(float(r['gap_over_max_se']))<=1.96)==(r['within_descriptive_band']=='True')
+              eligible[rel]=set(e);passing[rel]={s for s,rr in e.items() if all(r['within_descriptive_band']=='True' for r in rr)}
+              counts.append([len(e),sum(rr[0]['within_descriptive_band']=='True' for rr in e.values()),len(passing[rel])])
+          assert counts==[[253,71,7],[253,69,5]]
+          common=sorted(passing['phase3']&passing['30x'])
+          assert len(eligible['phase3']&eligible['30x'])==252 and set(common)=={'rs10827532','rs12251391','rs34796844','rs4534521','rs606623'}
+          fig,ax=plt.subplots(2,2,figsize=(12,8),layout='constrained');fig.suptitle('Regional LAS effects and conditional shared-effect tagging',fontsize=15)
+          x=np.array([r['pos']/1e6 for r in rows])
+          for i,pop in enumerate(['EAS','EUR']):
+              a=ax[0,i];p=np.array([r[pop+'_p'] for r in rows]);assert np.all((p>0)&(p<=1))
+              a.scatter(x,-np.log10(p),s=10,alpha=.6,color='#74828e',linewidths=0)
+              for s,m,c in [('rs2767060','D','#bd581d'),('rs994544','s','#1565a8')]:
+                  r=reg[s];a.scatter(r['pos']/1e6,-np.log10(r[pop+'_p']),marker=m,s=65,color=c,zorder=4)
+              for s in common:
+                  r=reg[s];a.scatter(r['pos']/1e6,-np.log10(r[pop+'_p']),marker='^',s=45,facecolor='none',edgecolor='#168476',zorder=3)
+              a.set(title=f'{"AB"[i]}  {pop} LAS: 1,099 matched variants',xlabel='GRCh38 chr10 position (Mb)',ylabel='−log10(reported P)',xlim=(x.min()-.015,x.max()+.015),ylim=(-.12,max(7.4,max(-np.log10(p))+.3)));a.spines[['top','right']].set_visible(False)
+          ax[0,0].legend(handles=[Line2D([],[],marker='D',linestyle='none',color='#bd581d',label='rs2767060'),Line2D([],[],marker='s',linestyle='none',color='#1565a8',label='rs994544'),Line2D([],[],marker='^',linestyle='none',markerfacecolor='none',markeredgecolor='#168476',label='5 shared compatible candidates')],loc='upper left',fontsize=8,frameon=False)
+          a=ax[1,0];y=np.arange(3);colors=['#597797','#168476']
+          for i in range(2):
+              bars=a.barh(y+(i-.5)*.32,counts[i],height=.30,label=labels[i],color=colors[i]);a.bar_label(bars,padding=3,fontsize=9)
+          a.set_yticks(y,['Stable calibration','EUR anchor band','All three bands']);a.invert_yaxis();a.set(xlim=(0,300),xlabel='Candidate count (of 1,087 per release)',title='C  Descriptive compatibility counts');a.legend(frameon=False,fontsize=8);a.spines[['top','right']].set_visible(False)
+          a=ax[1,1];ids=['rs2767060']+common;plotrows=[]
+          for j,rel in enumerate(releases):
+              vals=[]
+              for s in ids:
+                  rr=groups[(rel,s)];v=max(abs(float(r['gap_over_max_se'])) for r in rr);vals.append(v)
+                  plotrows.append(dict(release=rel,candidate=s,max_abs_gap_over_max_se=v,all_three_bands=all(r['within_descriptive_band']=='True' for r in rr),EAS_p=reg[s]['EAS_p'],EUR_p=reg[s]['EUR_p']))
+              a.scatter(vals,np.arange(len(ids))+(j-.5)*.23,label=labels[j],marker=['o','s'][j],color=colors[j],s=40)
+          a.axvline(1.96,color='#777',ls='--',lw=1);a.set_yticks(range(len(ids)),ids);a.invert_yaxis();a.set(xlabel='Maximum absolute gap / maximal SE bound',title='D  Fixed anchor vs. five shared candidates');a.legend(frameon=False,fontsize=8,loc='lower right');a.spines[['top','right']].set_visible(False)
+          fig.savefig(out/'IS_Figure2_shared_tagging.png',dpi=300);fig.savefig(out/'IS_Figure2_shared_tagging.svg');plt.close(fig)
+          with (out/'IS_Figure2_candidate_summary.tsv').open('w',newline='') as f:
+              w=csv.DictWriter(f,fieldnames=list(plotrows[0]),delimiter='\t');w.writeheader();w.writerows(plotrows)
+          result=dict(source_artifacts=[14998202102,15446743953],regional_variants=1099,candidate_release_pairs=2174,input_tsv_rows=sum(map(len,groups.values())),counts=dict(zip(releases,counts)),common_candidates=common,common_candidates_nominal_p_min={p:min(reg[s][p+'_p'] for s in common) for p in ['EAS','EUR']},status='DESCRIPTIVE_FIGURE_COMPLETE',scientific_status='HOLD',limits='Bands are descriptive, not confidence intervals or calibrated tests; candidates are not causal or independently replicated. Both LD releases share samples. No new association.')
+          (out/'IS_Figure2_audit.json').write_text(json.dumps(result,indent=2)+'\n')
+          print(json.dumps(result,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-manuscript-figure2-shared-tagging
+          path: results/
+          if-no-files-found: error
