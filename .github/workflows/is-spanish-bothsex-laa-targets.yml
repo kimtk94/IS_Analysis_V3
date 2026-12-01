@@ -20,7 +20,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           python - <<'PY'
-          import csv,gzip,hashlib,io,json,math,re,subprocess,time,urllib.request,urllib.parse,zipfile
+          import csv,gzip,hashlib,io,json,math,re,subprocess,time,urllib.request,urllib.parse,zipfile,traceback
           from pathlib import Path
           def sha(b):return hashlib.sha256(b).hexdigest()
           def pin(aid,h):
@@ -76,6 +76,10 @@ jobs:
                   return b''.join(parts)
           r=None
           try:
+              out['stage']='prior_failure_pin'
+              fail=pin(15445163033,'4fd548b35091706de15341599779d4bd5a41e8a409ac08b42ba2da78f9f6bcd4')
+              assert fail['status']=='HOLD' and fail['error']['type']=='AssertionError'
+              out['stage']='source_metadata_pin'
               p=pin(15446106759,'c9d78d27ce9c9d47f0899d8409d7b01590416f0c07fab0b3f951e8cd77779795')
               q=pin(15445740953,'3d06e47987030aeeaef2e13749acff0d42af531f067a4a46beb49434862a0102')
               assert p['status']=='SPANISH_ARCHIVE_INVENTORY_COMPLETE'
@@ -89,26 +93,38 @@ jobs:
               targets={m['rsid']:m for m in q['mappings'] if m['assembly']=='GRCh37'}
               assert set(targets)=={'rs2767060','rs2767061','rs994544'}
               pos={m['pos']:rs for rs,m in targets.items()}
+              out['stage']='remote_zip_open'
               r=RemoteZip('https://api.kpndataregistry.org/api/d/6mK4o2')
               assert r.size==p['archive']['bytes']==2733182300
               with zipfile.ZipFile(r) as z:
-                  i=z.getinfo(name);assert (i.compress_size,i.file_size,i.CRC)==(185559841,185503301,1363611554)
+                  out['stage']='member_metadata'
+                  i=z.getinfo(name);out['member_observed']={'compressed':i.compress_size,'size':i.file_size,'crc32':i.CRC}
+                  assert (i.compress_size,i.file_size,i.CRC)==(185559841,185503301,1363611554), 'member pin mismatch'
+                  out['stage']='member_header'
                   with z.open(i) as member,gzip.GzipFile(fileobj=member) as source:
                       h=hashlib.sha256();header=source.readline(65537);h.update(header)
                       fields=header.decode('utf-8-sig').split()
-                      assert fields==['CHR','POS','A1','A2','SNP','ID','AF1','BETA','SE','P','N_ca','N_co','N','N_eff']
+                      out['observed_header']=fields
+                      documented=['CHR','POS','A1','A2','SNP','ID','AF1','BETA','SE','P','N_ca','N_co','N','N_eff']
+                      assert len(fields)==len(set(fields)), 'duplicate header'
+                      assert set(documented)<=set(fields), 'documented fields missing'
+                      idx={k:fields.index(k) for k in documented}
+                      out['stage']='member_full_scan'
                       n=0;total=len(header)
                       for line in source:
                           n+=1;total+=len(line);h.update(line)
                           if len(line)>65536 or total>4_000_000_000 or n>40_000_000:raise ValueError('expanded cap')
                           if n%100000==0 and time.monotonic()-r.start>780:raise TimeoutError('scan cap')
                           vals=line.split()
-                          if len(vals)!=len(fields):raise ValueError('row width')
-                          if vals[0] not in (b'10',b'chr10') and vals[5].decode() not in targets:continue
-                          rs=vals[5].decode();bp=int(vals[1])
+                          if len(vals)!=len(fields):
+                              out['row_width_error']={'row':n,'expected':len(fields),'observed':len(vals)}
+                              raise ValueError('row width')
+                          chrom=vals[idx['CHR']];rs=vals[idx['ID']].decode()
+                          if chrom not in (b'10',b'chr10') and rs not in targets:continue
+                          bp=int(vals[idx['POS']])
                           if rs not in targets and bp not in pos:continue
                           f=dict(zip(fields,[v.decode() for v in vals]));candidate=targets.get(rs) or targets[pos[bp]]
-                          exact=(rs==candidate['rsid'] and vals[0] in (b'10',b'chr10') and bp==candidate['pos'] and {f['A1'],f['A2']}==set(candidate['alleles'].split('/')))
+                          exact=(rs==candidate['rsid'] and chrom in (b'10',b'chr10') and bp==candidate['pos'] and {f['A1'],f['A2']}==set(candidate['alleles'].split('/')))
                           out['rows'].append({'candidate_rsid':candidate['rsid'],'exact_key':exact,'raw':f})
                           assert len(out['rows'])<=50
                       out.update(member=name,rows_scanned=n,expanded_bytes=total,uncompressed_sha256=h.hexdigest(),header=fields)
@@ -117,7 +133,10 @@ jobs:
                   assert len(matches)<=1
               out['exact_count']=sum(x['exact_key'] for x in out['rows'])
               out['status']='SPANISH_BOTHSEX_LAA_SCAN_COMPLETE'
-          except Exception as e:out['error']={'type':type(e).__name__,'http_code':getattr(e,'code',None)}
+              out['stage']='complete'
+          except Exception as e:
+              frame=traceback.extract_tb(e.__traceback__)[-1]
+              out['error']={'type':type(e).__name__,'http_code':getattr(e,'code',None),'line':frame.lineno,'function':frame.name,'stage':out.get('stage')}
           finally:
               if r:out.update(range_bytes=r.total,range_calls=r.calls)
           out['limits']='Linear-regression beta is not a log odds ratio. No transformation, meta-analysis, effect-size heterogeneity test, inferred nonoverlap, EAS replication or new association. Both-sex LAA selected a priori for phenotype and sex-stratum compatibility, not association significance. No signed URL queries saved.'
