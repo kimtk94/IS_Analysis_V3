@@ -25,12 +25,22 @@ jobs:
           Rscript - <<'RS'
           dir.create("evidence",showWarnings=FALSE)
           tryCatch({
-            install.packages("BiocManager")
+            install.packages(c("BiocManager","digest"))
             stopifnot(getRversion() >= "4.5.0",getRversion() < "4.6.0")
             print(BiocManager::version())
             BiocManager::install(c("SingleR","celldex","BiocParallel"),version="3.22",ask=FALSE,update=FALSE,Ncpus=2)
-            stopifnot(as.character(BiocManager::version())=="3.22",requireNamespace("SingleR",quietly=TRUE),requireNamespace("celldex",quietly=TRUE),requireNamespace("BiocParallel",quietly=TRUE))
-            writeLines("PASS_BIOC_3_22","evidence/dependency-status.txt")
+            stopifnot(as.character(BiocManager::version())=="3.22",requireNamespace("SingleR",quietly=TRUE),requireNamespace("celldex",quietly=TRUE),requireNamespace("BiocParallel",quietly=TRUE),requireNamespace("SummarizedExperiment",quietly=TRUE),requireNamespace("digest",quietly=TRUE))
+            library(SingleR)
+            library(celldex)
+            library(SummarizedExperiment)
+            library(digest)
+            ref <- HumanPrimaryCellAtlasData()
+            stopifnot(!anyDuplicated(rownames(ref)),all(!is.na(ref$label.main)), "logcounts" %in% assayNames(ref), "T_cells" %in% as.character(ref$label.main))
+            ref <- ref[!rownames(ref) %in% c("SPP1","CXCR4"),]
+            refhash <- digest::digest(list(rownames(ref),as.character(ref$label.main),assay(ref,"logcounts")),algo="sha256")
+            saveRDS(ref,"hpca-preflight.rds")
+            writeLines(c(paste0("reference_serialized_sha256=",refhash),capture.output(sessionInfo())),"evidence/reference-session.txt")
+            writeLines("PASS_BIOC_3_22_HPCA_DIGEST","evidence/dependency-status.txt")
           },error=function(e){
             writeLines(conditionMessage(e),"evidence/dependency-status.txt")
             stop(e)
@@ -103,6 +113,8 @@ jobs:
               need(len(bars)==len(set(bars))==268131,"barcode inventory")
               total_bytes=0
               prior={"GSM5944923":"a5d32a9bd2213703f9b4b1eccaf63a0c0fc833fb823e2e87b498ed3f8f1d71c8","GSM5944924":"254c5659d9f13d154889bb7504a431788e2210b861d3adc7784acadc43fce2d5"}
+              # Verified artifact 15491680297 SHA256 96b43752b1e99c73d0815922c06c3539eb02ce5fb6bb367fe14c8c8cbc96a4f2; pinned metadata fixes pair order.
+              replay_pins=["a5d32a9bd2213703f9b4b1eccaf63a0c0fc833fb823e2e87b498ed3f8f1d71c8","254c5659d9f13d154889bb7504a431788e2210b861d3adc7784acadc43fce2d5","c1083f3fdfdb282f1ffb70bba0bce2cd0f97a67a022e6db2a3b63fee1e01072e","6c6d0d1026a9736af0449d5ef45f1b5ee9c54ff7815024df05ec610b018777a5","be93935282f3d7dd3fcc3575120b69016fcb7a0460b4593b6498c2fd87fdd89b","89996766fae11b879dfc2f66c0f3b10b20f007c86a896dc58777650eba2ac317","bd6f2a2fee81c56fa811c5d37d258cf48865131e5bcc9ec7b7cad11ae7ad08ab","b6e7e23fda2a9b63a906944111bf2ef930f0b7d546184ccb5978abc31ef39fd0","c3daf2359fafd3becbdf2c0a16b48fd4de831f42055c09f1393905931d512d1b","9cdc3ad1417e430fbcbb48cc65ddf850ef84a1f6468944fd1fc598ba12498852","e1a8d0666e32be214c91cdea186a33eab5febed5a93f7cd29fe0c1c46ee045ee","359dfa1403ecff73aec0a861f9e0be771d7bf357deb40e3340d77d7244eeffe4","7009ae89939f94460b6b8ecb202cd76779008efc29813759722a46a87566bbca","e3d5915ac6ef63c37d26c2642f1b1e63524c16cd79647b64ad275f8334aaf5a1","fbd64343eed4a98a54b5abbb2f8f88e960bd5e49f80c469a873451a80748e382","fa5e5d6e63e8d15bdb85d8dd80237a4a03da06e1ee407bae3c3b8343cf0e7765","702c2481cb9e6ad5bb7fe9fe9e6f91a92a9f941efca01cbc06421a4d4221d56a","0250045782be2045410558c3e28d598a370e92ed39b7b1b2f1252b7bcc6a9cdf","c72d15831ae4243898b848e93b4451d7b23f4885a02811d3951368cd0d9c9187","d565228d3760b0173f460072ddbf69d12f7c2a1c35b576b43fbedb8f79ac15b2"]
               for pair,donor in enumerate(sorted(design),1):
                   for site in ("primary","node"):
                       gsm,title,url=design[donor][site]
@@ -110,7 +122,9 @@ jobs:
                       expected={k for k in bars if k.startswith(title+"_")}
                       need(len(expected)>0,"no exact barcode namespace")
                       ncell=len(expected);p=work/"source.gz"
-                      n,digest=get(url,p,min(600000000,8000000000-total_bytes),prior.get(gsm));total_bytes+=n
+                      replay_pin=replay_pins[2*(pair-1)+(site=="node")]
+                      need(gsm not in prior or prior[gsm]==replay_pin,"prior anchor conflict")
+                      n,digest=get(url,p,min(600000000,8000000000-total_bytes),replay_pin);total_bytes+=n
                       def read_rows():
                           with gzip.open(p,"rb") as f:
                               h=f.readline(2000001);need(len(h)<=2000000,"header cap")
@@ -162,11 +176,10 @@ jobs:
           library(celldex)
           library(SummarizedExperiment)
           library(digest)
-          ref <- HumanPrimaryCellAtlasData()
-          stopifnot(!anyDuplicated(rownames(ref)),all(!is.na(ref$label.main)), "logcounts" %in% assayNames(ref))
-          ref <- ref[!rownames(ref) %in% c("SPP1","CXCR4"),]
+          ref <- readRDS("hpca-preflight.rds")
+          stopifnot(!anyDuplicated(rownames(ref)),all(!is.na(ref$label.main)), "logcounts" %in% assayNames(ref),!any(rownames(ref)%in%c("SPP1","CXCR4")))
           refhash <- digest::digest(list(rownames(ref),as.character(ref$label.main),assay(ref,"logcounts")),algo="sha256")
-          writeLines(c(paste0("reference_serialized_sha256=",refhash),capture.output(sessionInfo())),"evidence/reference-session.txt")
+          stopifnot(identical(readLines("evidence/reference-session.txt",n=1),paste0("reference_serialized_sha256=",refhash)))
           common0 <- NULL
           summary <- matrix(NA_real_,10,4)
           colnames(summary)<-c("primary_prop","node_prop","primary_CXCR4","node_CXCR4")
