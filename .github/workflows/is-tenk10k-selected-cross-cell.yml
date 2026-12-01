@@ -37,6 +37,20 @@ jobs:
           assert key("10:1:C:C") is None
           audit={"status":"HOLD","scientific_status":"HOLD","formal_coloc":"HOLD","revision":rev,"files":[],"limits":"selected rows only; predominantly EUR; unordered allele identity, not effect harmonization"}
           hits=[]
+          def parse_table(text):
+              required={"phenotype_id","variant_id","slope","slope_se","pval_nominal"}
+              options=[]
+              for sep in (",","\t"):
+                  r=csv.DictReader(io.StringIO(text),delimiter=sep)
+                  cols=r.fieldnames or []
+                  if required.issubset(cols) and len(cols)==len(set(cols)):
+                      options.append((sep,r,cols))
+              assert len(options)==1,"ambiguous or unsupported header"
+              return options[0]
+          header="phenotype_id,variant_id,slope,slope_se,pval_nominal\n"
+          assert parse_table(header)[0]==","
+          assert parse_table(header.replace(",","\t"))[0]=="\t"
+          assert list(parse_table(header)[1])==[]
           try:
               b=subprocess.check_output(["gh","api","repos/kimtk94/IS_Analysis_V3/actions/artifacts/15522941201/zip"],timeout=90)
               assert sha(b)=="a0a280db0f45bcb0f2d5c253112362f0b04e85724b395edc0a7d892c08b75b80" and len(b)<100000
@@ -67,6 +81,16 @@ jobs:
               inventory.sort(key=lambda x:(x[3]!=4,x[1],x[2]))
               audit["inventory_count"]=len(inventory)
               audit["inventory"]=[x[0] for x in inventory]
+              # Prior failed run downloaded all 49 tables; require byte-identical recovery.
+              b=subprocess.check_output(["gh","api","repos/kimtk94/IS_Analysis_V3/actions/artifacts/15521981923/zip"],timeout=90)
+              assert len(b)<100000 and sha(b)=="a75e64c8c939fd4e4832a58a2fa945999b983f2b5c9006398880a36f278ba2ce"
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  assert z.testzip() is None
+                  prev=json.loads(z.read("audit.json"))
+              assert prev["revision"]==rev and prev["status"]=="PARTIAL_HOLD"
+              pins={x["file"]:(x["bytes"],x["sha256"]) for x in prev["files"]}
+              assert len(pins)==49 and set(pins)==set(audit["inventory"])
+              audit["prior_failed_artifact"]=15521981923
               cap=512*1024*1024;total=0
               for f,cell,kind,chrom in inventory:
                   entry={"file":f,"cell":cell,"kind":kind,"chrom":chrom,"status":"HOLD","match_counts":{rs:0 for k,rs in targets.items() if k[0]==chrom}}
@@ -75,12 +99,19 @@ jobs:
                       b=get(base+"resolve/"+rev+"/"+urllib.parse.quote(f,safe="/"),32*1024*1024)
                       total+=len(b)
                       entry.update(bytes=len(b),sha256=sha(b))
-                      reader=csv.DictReader(io.StringIO(b.decode("utf-8-sig")))
-                      assert {"phenotype_id","variant_id","slope","slope_se","pval_nominal"}.issubset(reader.fieldnames or [])
+                      assert (len(b),sha(b))==pins[f],"prior byte digest mismatch"
+                      text=b.decode("utf-8-sig")
+                      entry["header_preview"]=text.splitlines()[0][:500] if text else ""
+                      sep,reader,cols=parse_table(text)
+                      entry.update(delimiter="TAB" if sep=="\t" else "COMMA",columns=cols)
                       n=parsed=0;unparsed=[]
                       local=[]
                       for row in reader:
-                          n+=1;k=key(row["variant_id"])
+                          n+=1
+                          if None in row or any(v is None for v in row.values()):
+                              if len(unparsed)<10:unparsed.append("RAGGED_ROW")
+                              continue
+                          k=key(row["variant_id"])
                           if k is None or k[0]!=chrom:
                               if len(unparsed)<10:unparsed.append(row["variant_id"])
                               continue
@@ -89,7 +120,8 @@ jobs:
                               rs=targets[k];entry["match_counts"][rs]+=1
                               local.append({"cell":cell,"kind":kind,"rsid":rs,"row":row})
                       entry.update(rows=n,parsed=parsed,unparsed=unparsed)
-                      assert n>0 and n==parsed,"identifier schema or chromosome mismatch"
+                      assert n==parsed,"identifier schema or chromosome mismatch"
+                      entry["empty_table"]=(n==0)
                       hits.extend(local)
                       entry["status"]="SELECTED_SCREEN_EXECUTED"
                   except Exception as e:entry.update(error=type(e).__name__,detail=str(e)[:160])
@@ -106,6 +138,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: is-tenk10k-cross-cell-selected
+          name: is-tenk10k-cross-cell-selected-recovery
           path: results/
           if-no-files-found: error
