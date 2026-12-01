@@ -1,0 +1,67 @@
+name: IS AIDA sQTL source screen
+on:
+  push:
+    branches: [research/is-aida-sqtl-source-screen-20261202]
+    paths: ['.github/workflows/is-aida-sqtl-source-screen-20261202.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  screen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Retrieve pinned open aggregate archive and screen exact tokens
+        shell: python
+        run: |
+          import hashlib, json, pathlib, urllib.request, zipfile, gzip, re, collections
+          out=pathlib.Path("results");out.mkdir(exist_ok=True)
+          url="https://zenodo.org/records/8343365/files/AIDA_PBMC_over_1e-4_cis-sQTL.zip?download=1"
+          expected="adbfb5f566d8c90eeef6f70521decba5"
+          path=pathlib.Path("aida.zip")
+          result={"source":url,"expected_md5":expected,"scientific_status":"HOLD","formal_coloc":"HOLD","status":"HOLD","files":[],"limits":"Token inventory only, not allele harmonization or nominal completeness. Mixed Asian ancestry. No individual data."}
+          pattern=re.compile(rb"(?<![A-Za-z0-9_-])(?:rs2767060|rs994544|CCNY-AS1|CCNY|FZD8|ENSG00000177283)(?![A-Za-z0-9_-])")
+          try:
+              md=hashlib.md5();sha=hashlib.sha256();size=0
+              with urllib.request.urlopen(url,timeout=45) as r,path.open("wb") as f:
+                  while chunk:=r.read(1024*1024):
+                      size+=len(chunk)
+                      if size>150_000_000: raise ValueError("download cap")
+                      md.update(chunk);sha.update(chunk);f.write(chunk)
+              result.update(size=size,md5=md.hexdigest(),sha256=sha.hexdigest())
+              if md.hexdigest()!=expected: raise ValueError("publisher MD5 mismatch")
+              with zipfile.ZipFile(path) as z:
+                  infos=z.infolist()
+                  if len(infos)>1000 or sum(i.file_size for i in infos)>4_000_000_000: raise ValueError("archive bounds")
+                  total=0
+                  for i in infos:
+                      if i.is_dir(): continue
+                      row={"name":i.filename,"size":i.file_size,"crc":format(i.CRC,"08x"),"status":"UNSUPPORTED","rows":0,"hits":{}}
+                      result["files"].append(row)
+                      if not i.filename.lower().endswith((".txt",".tsv",".csv",".bed",".gz")): continue
+                      with z.open(i) as raw:
+                          stream=gzip.GzipFile(fileobj=raw) if i.filename.lower().endswith(".gz") else raw
+                          counts=collections.Counter()
+                          while True:
+                              line=stream.readline(1_000_001)
+                              if not line: break
+                              total+=len(line)
+                              if len(line)>1_000_000 or total>4_000_000_000: raise ValueError("decoded stream cap")
+                              if row["rows"]==0: row["first_line"]=line[:2000].decode("utf-8",errors="replace").rstrip()
+                              row["rows"]+=1
+                              counts.update(set(x.decode() for x in pattern.findall(line)))
+                          row["hits"]=dict(counts);row["status"]="SCANNED"
+                  result["status"]="SOURCE_TOKEN_SCREEN" if any(x["status"]=="SCANNED" for x in result["files"]) else "HOLD_NO_SUPPORTED_TABLE"
+          except Exception as e:
+              result["error"]=type(e).__name__+": "+str(e)[:500]
+          finally:
+              (out/"audit.json").write_text(json.dumps(result,indent=2))
+              print(json.dumps(result))
+          if result["status"]!="SOURCE_TOKEN_SCREEN": raise SystemExit(1)
+      - name: Upload audit only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: is-aida-sqtl-source-screen
+          path: results/audit.json
+          if-no-files-found: error
