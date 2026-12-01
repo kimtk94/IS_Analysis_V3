@@ -1,0 +1,56 @@
+name: IS UKB external LD chromosome 10 source gate
+on:
+  push:
+    branches: [research/is-ukb-external-ld-source-gate-20261201]
+    paths: [.github/workflows/is-ukb-external-ld-source-gate-20261201.yml]
+permissions:
+  contents: read
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Read only documented public chromosome ZIP metadata
+        run: |
+          python - <<'PY'
+          import hashlib,io,json,urllib.request,urllib.parse,zipfile
+          from pathlib import Path
+          MAX=64*1024*1024
+          result={'scientific_status':'HOLD','source':'https://shz9.github.io/viprs/download_ld/','doi':'10.1016/j.ajhg.2025.05.002','limitations':['HapMap3+ subset; block-diagonal LD; int8 quantization','External UKB reference, not source-cohort LD','No GWAS signal LBF, no variant eligibility or formal coloc claim'],'populations':{}}
+          for pop,n in [('EAS',2700),('EUR',362446)]:
+              url=f'https://huggingface.co/datasets/shz9/ukb-ld/resolve/main/{pop}/chr_10.zip'
+              rec={'url':url,'reported_reference_n':n,'status':'HOLD'}
+              result['populations'][pop]=rec
+              try:
+                  req=urllib.request.Request(url,headers={'User-Agent':'IS-research-public-source/1.0','Accept-Encoding':'identity'})
+                  with urllib.request.urlopen(req,timeout=45) as f:
+                      if urllib.parse.urlsplit(f.geturl()).scheme!='https':raise ValueError('non HTTPS redirect')
+                      length=f.headers.get('Content-Length')
+                      if length is not None and int(length)>MAX:raise ValueError('declared byte cap exceeded')
+                      data=f.read(MAX+1)
+                      rec.update(http_status=f.status,bytes=len(data),sha256=hashlib.sha256(data).hexdigest(),etag=f.headers.get('ETag'))
+                  if not data or len(data)>MAX or (length is not None and len(data)!=int(length)):raise ValueError('download length gate')
+                  with zipfile.ZipFile(io.BytesIO(data)) as z:
+                      names=z.namelist()
+                      if len(names)!=len(set(names)) or len(names)>50000 or sum(x.file_size for x in z.infolist())>512*1024*1024:raise ValueError('ZIP inventory cap')
+                      if z.testzip() is not None:raise ValueError('CRC failure')
+                      meta={}
+                      for item in z.infolist():
+                          if item.filename.split('/')[-1] in ('.zarray','.zattrs','.zgroup','zarr.json','.zmetadata'):
+                              if item.file_size>1024*1024:raise ValueError('metadata cap')
+                              obj=json.loads(z.read(item))
+                              if not isinstance(obj,dict):raise ValueError('unexpected metadata type')
+                              meta[item.filename]=obj
+                      rec.update(status='ZIP_METADATA_READ',members=len(names),metadata=meta,metadata_paths=sorted(meta),zip_crc='PASS')
+                      if not meta:rec.update(status='HOLD',error='no recognized Zarr metadata')
+              except Exception as e:
+                  rec.update(status='HOLD',error=type(e).__name__+': '+str(e)[:180])
+                  # Never retry a denied or rate-limited source.
+          Path('ukb_ld_gate.json').write_text(json.dumps(result,indent=2)+'\n')
+          print(json.dumps({p:{k:v for k,v in a.items() if k!='metadata'} for p,a in result['populations'].items()}))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-ukb-external-ld-source-gate
+          path: ukb_ld_gate.json
+          if-no-files-found: error
