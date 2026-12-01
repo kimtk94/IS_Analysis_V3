@@ -36,7 +36,7 @@ The lack of returned chromatin-loop overlaps under the tested definitions does n
 - Article DOI recorded by source PR: 10.1038/s41586-026-11275-z; final reference formatting and direct article identity verification remain pending before insertion.
 
 ## Registration follow-up — verified 2026-12-01
-Run 46665217617 (head 77eded70466fe4f831654250a82c34edc87b841e), job 142705201235 SUCCESS; artifact 15495653646, 1,622 bytes, SHA256 855a079ac5b19f994caef45ce2a9cd87b3b87b396903bd189e1d0b505a31ca89. Live run, artifact metadata and emitted JSON were read directly. This supersedes the earlier pending-registration statement; ZIP byte digest not independently recomputed here.
+Run 46665217617 (head 77eded70466fe4f831654250a82c34edc87b841e), job 142705201235 SUCCESS; artifact 15495653646, 1,622 bytes, SHA256 855a079ac5b19f994caef45ce2a9cd87b3b87b396903bd189e1d0b505a31ca89. Live run, artifact metadata and emitted JSON were read directly. This supersedes the earlier pending-registration statement; Subsequent direct artifact ZIP download: 1,622 bytes, SHA256 exactly matches registered digest, ZIP CRC PASS, registration.json parse PASS, six targets and three parsed sources independently verified. Drive transfer attempted twice but rejected connector reference format; no Drive copy claimed.
 
 | Registration | Finding | Eligibility |
 |---|---|---|
