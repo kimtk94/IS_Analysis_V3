@@ -1,0 +1,88 @@
+name: IS TenK10K published peak eQTL link screen
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/is-tenk10k-peak-eqtl-link-screen.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  screen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Read published selected molecular colocalization table
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          python - <<'PY'
+          import csv,hashlib,io,json,pathlib,re,subprocess,urllib.request,zipfile
+          out=pathlib.Path("results");out.mkdir()
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def get(url,cap):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={"User-Agent":"IS-aggregate-research/1.0"}),timeout=60) as r:
+                  b=r.read(cap+1)
+                  if len(b)>cap:raise ValueError("byte cap exceeded")
+                  return b
+          rev="1f5ba7b13d0fa8e92b44169234781dd53d01b4d1"
+          path="colocalization/coloc_sig_H4_results_caQTL2eQTL.csv.zip"
+          base="https://huggingface.co/datasets/anglixue/TenK10K_multiome/"
+          audit={"status":"HOLD","scientific_status":"HOLD","formal_GWAS_coloc":"HOLD","revision":rev,"tables":[],"limits":"Publisher-selected molecular H4 table, not full tested universe or GWAS colocalization; exact peak token only, no causal interpretation. No pickle deserialization."}
+          hits=[]
+          try:
+              b=subprocess.check_output(["gh","api","repos/kimtk94/IS_Analysis_V3/actions/artifacts/15522197796/zip"],timeout=90)
+              assert len(b)<100000 and sha(b)=="3baf6071c3b1696254bb4b914c080ccd7b78780719ff402a64390261ce6816c0"
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  assert z.testzip() is None
+                  prior=json.loads(z.read("audit.json"))
+              assert prior["status"]=="ANNOTATION_EXECUTED" and len(prior["peaks"])==3
+              peaks={x["peak"] for x in prior["peaks"]}
+              assert peaks=={"chr10:35498352-35499342","chr10:35466204-35466555","chr10:35195370-35196592"}
+              audit["peaks"]=sorted(peaks)
+              meta=get("https://huggingface.co/api/datasets/anglixue/TenK10K_multiome/revision/"+rev,4000000)
+              d=json.loads(meta);assert d["sha"]==rev
+              assert path in {x["rfilename"] for x in d["siblings"]},"selected table absent at frozen revision"
+              audit["metadata_sha256"]=sha(meta)
+              b=get(base+"resolve/"+rev+"/"+path,24*1024*1024)
+              audit["source"]={"path":path,"bytes":len(b),"sha256":sha(b)}
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  members=[i for i in z.infolist() if not i.is_dir()]
+                  assert len(members)<=32 and sum(i.file_size for i in members)<=160*1024*1024
+                  assert z.testzip() is None
+                  tables=[i for i in members if i.filename.lower().endswith((".csv",".tsv",".txt"))]
+                  assert tables,"no text table"
+                  audit["members"]=[{"name":i.filename,"bytes":i.file_size} for i in members]
+                  for i in tables:
+                      with z.open(i) as raw:
+                          r=io.TextIOWrapper(raw,encoding="utf-8-sig",newline="")
+                          header=r.readline()
+                          dialect=csv.Sniffer().sniff(header,delimiters=",\t")
+                          cols=next(csv.reader([header],dialect))
+                          assert len(cols)==len(set(cols)) and len(cols)>1
+                          reader=csv.DictReader(r,fieldnames=cols,dialect=dialect)
+                          n=0;counts={p:0 for p in peaks};examples=[]
+                          for row in reader:
+                              n+=1
+                              assert None not in row and all(v is not None for v in row.values()),"ragged record"
+                              if len(examples)<2:examples.append({k:v[:160] for k,v in row.items()})
+                              for p in peaks:
+                                  fields=[k for k,v in row.items() if v.strip()==p]
+                                  if fields:
+                                      counts[p]+=1;hits.append({"member":i.filename,"peak":p,"matched_fields":fields,"row":row})
+                          audit["tables"].append({"name":i.filename,"columns":cols,"rows":n,"matches":counts,"examples":examples})
+              audit["status"]="EXACT_TOKEN_SCREEN_EXECUTED"
+          except Exception as e:audit.update(error=type(e).__name__,detail=str(e)[:200])
+          (out/"audit.json").write_text(json.dumps(audit,indent=2))
+          (out/"matches.json").write_text(json.dumps(hits,indent=2))
+          print(json.dumps(audit))
+          print("Exact peak token match rows:",len(hits))
+          if audit["status"]!="EXACT_TOKEN_SCREEN_EXECUTED":raise SystemExit(1)
+          PY
+      - name: Preserve source audit
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: is-tenk10k-published-peak-eqtl-links
+          path: results/
+          if-no-files-found: error
