@@ -1,0 +1,92 @@
+name: IS three LAS candidates molecular inventory
+on:
+  push:
+    branches: [research/is-manuscript-v13-evidence-20261202]
+    paths: ['.github/workflows/is-las3-molecular-inventory.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  inventory:
+    if: github.repository == 'kimtk94/IS_Analysis_V3' && github.ref == 'refs/heads/research/is-manuscript-v13-evidence-20261202'
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify source and qualify exact alleles
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import subprocess,zipfile,io,json,csv,hashlib,pathlib,urllib.request,urllib.parse,concurrent.futures,collections,math
+          p=pathlib.Path("las3_inventory");p.mkdir()
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          b=subprocess.check_output(["gh","api","repos/kimtk94/IS_Analysis_V3/actions/artifacts/15540722992/zip"],timeout=45)
+          assert sha(b)=="d06da2c6a24d2d90b89d6cb99f3ab8d36373b047416eebe6d57a25617ecbc27b" and len(b)==7737
+          with zipfile.ZipFile(io.BytesIO(b)) as z:
+              assert z.testzip() is None
+              m=json.loads(z.read("manifest.json"));assert all(sha(z.read(n))==h for n,h in m.items())
+              r=list(csv.DictReader(io.StringIO(z.read("profile96.csv").decode())))
+          assert len(r)==96
+          targets={x["rsid"]:x for x in r if x["phenotype"]=="LAS" and x["category"]=="both_nominal_same"}
+          spec={"rs60401382":("10",122468108,"C","T","HTRA1"),"rs12610411":("19",10782398,"G","A","DNM2"),"rs6021246":("20",51492425,"T","C","NFATC2")}
+          assert set(targets)==set(spec)
+          urls={}
+          for n,(c,pos,ref,alt,gene) in spec.items():
+              t=targets[n];assert (t["chr"],int(t["pos"]),{t["REF"],t["ALT"]})==(c,pos,{ref,alt})
+              urls[n+"_variation"]="https://rest.ensembl.org/variation/human/"+n+"?content-type=application/json"
+              urls[n+"_vep"]=f"https://rest.ensembl.org/vep/human/region/{c}:{pos}-{pos}:1/{alt}?content-type=application/json;regulatory=1"
+          ids={n:f"chr{c}_{pos}_{ref}_{alt}_b38" for n,(c,pos,ref,alt,gene) in spec.items()}
+          ids["control"]="chr11_61803311_T_C_b38"
+          for n,v in ids.items():
+              for rel in ("v8","v10"):
+                  for kind in ("Eqtl","Sqtl"):
+                      urls[n+"_"+rel+"_"+kind]="https://gtexportal.org/api/v2/association/singleTissue"+kind+"?"+urllib.parse.urlencode({"variantId":v,"datasetId":"gtex_"+rel,"itemsPerPage":2000})
+          def fetch(k):
+              with urllib.request.urlopen(urllib.request.Request(urls[k],headers={"Accept":"application/json"}),timeout=30) as h:
+                  b=h.read(3000001);assert h.status==200 and len(b)<=3000000
+              (p/(k+".json")).write_bytes(b)
+              return k,json.loads(b)
+          with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:data=dict(ex.map(fetch,urls))
+          annotations={}
+          for n,(c,pos,ref,alt,gene) in spec.items():
+              a=data[n+"_variation"];mm=[x for x in a["mappings"] if x["assembly_name"]=="GRCh38"]
+              assert len(mm)==1 and (mm[0]["seq_region_name"],mm[0]["start"],mm[0]["strand"])==(c,pos,1)
+              assert mm[0]["allele_string"].split("/")[0]==ref and alt in mm[0]["allele_string"].split("/")
+              v=data[n+"_vep"];assert len(v)==1 and v[0]["allele_string"]==ref+"/"+alt and v[0]["most_severe_consequence"]=="intron_variant"
+              assert any(x.get("gene_symbol")==gene and "intron_variant" in x["consequence_terms"] for x in v[0]["transcript_consequences"])
+              annotations[n]=dict(gene=gene,alleles=mm[0]["allele_string"],reference=ref,alternate=alt,reported_effect=targets[n]["ALT"],reported_other=targets[n]["REF"],gwas_sign_multiplier=1 if targets[n]["ALT"]==alt else -1)
+          counts={};shared={};out=[];control_duplicates={}
+          for n,v in ids.items():
+              for kind in ("Eqtl","Sqtl"):
+                  maps={}
+                  for rel in ("v8","v10"):
+                      k=n+"_"+rel+"_"+kind;a=data[k];d=a["data"]
+                      assert len(d)==a["paging_info"]["totalNumberOfItems"] and a["paging_info"]["numberOfPages"] in (0,1)
+                      assert all(x["variantId"]==v and x["datasetId"]=="gtex_"+rel and x["snpId"]==(n if n!="control" else "rs174547") and math.isfinite(x["nes"]) and 0<x["pValue"]<=1 for x in d)
+                      def key(x):return (x["gencodeId"].split(".")[0],x["tissueSiteDetailId"]) if kind=="Eqtl" else (x["gencodeId"].split(".")[0],x["tissueSiteDetailId"],x["phenotypeId"])
+                      cc=collections.Counter(key(x) for x in d)
+                      if n=="control":
+                          assert len(d)>0
+                          control_duplicates[k]=[dict(key=list(q),n=m) for q,m in cc.items() if m>1]
+                      else:
+                          assert len(cc)==len(d)
+                          maps[rel]={key(x):x for x in d}
+                          for x in d:out.append(dict(rsid=n,release=rel,type=kind,variantId=v,gene=x["geneSymbol"],gencodeId=x["gencodeId"],tissue=x["tissueSiteDetailId"],phenotypeId=x.get("phenotypeId"),nes=x["nes"],p=x["pValue"]))
+                      counts[k]=len(d)
+                  if kind=="Eqtl" and n!="control":
+                      common=set(maps["v8"])&set(maps["v10"]);shared[n]=dict(n=len(common),same_sign=sum(maps["v8"][k]["nes"]*maps["v10"][k]["nes"]>0 for k in common))
+          assert [counts[n+"_"+r+"_"+k] for n in spec for r in ("v8","v10") for k in ("Eqtl","Sqtl")]==[10,2,41,5,17,5,26,15,1,0,3,0]
+          assert len(out)==125 and shared=={"rs60401382":{"n":10,"same_sign":10},"rs12610411":{"n":15,"same_sign":15},"rs6021246":{"n":1,"same_sign":1}}
+          with (p/"target_qtl125.csv").open("w",newline="",encoding="utf8") as f:
+              w=csv.DictWriter(f,fieldnames=list(out[0]));w.writeheader();w.writerows(out)
+          audit=dict(scientific_status="HOLD",source_artifact=15540722992,source_sha256=sha(b),annotations=annotations,counts=counts,shared_eqtl=shared,control_duplicate_keys=control_duplicates,urls=urls,scope="Significant inventory, not regional full statistics or independent GTEx releases; no harmonized QTL effect direction inference, formal coloc, causal genes or replication. Control duplicate keys preserved. Current source responses, not historical byte equivalence.")
+          (p/"audit.json").write_text(json.dumps(audit,indent=2))
+          (p/"workflow.yml").write_bytes(pathlib.Path(".github/workflows/is-las3-molecular-inventory.yml").read_bytes())
+          (p/"manifest.json").write_text(json.dumps({x.name:sha(x.read_bytes()) for x in p.iterdir()},indent=2))
+          print(json.dumps(audit,indent=2))
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-las3-molecular-inventory
+          path: las3_inventory/
+          if-no-files-found: error
