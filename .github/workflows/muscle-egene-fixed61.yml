@@ -1,0 +1,92 @@
+name: Muscle fixed 61 gene significant eGene source
+on:
+  push:
+    branches: [research/muscle-egene-fixed61-20261201]
+    paths: ['.github/workflows/muscle-egene-fixed61.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  egene:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: GTEx v8 skeletal muscle fixed candidate eGene qualification
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import hashlib,json,math,os,re,subprocess,urllib.request,urllib.parse,zipfile
+          from pathlib import Path
+          out={"technical_status":"HOLD","scientific_status":"HOLD_EXPOSURE_INSTRUMENT_VALIDITY","prior_qtl_artifact":15358760778,"dataset":"gtex_v8","tissue":"Muscle_Skeletal"}
+          def need(ok,msg):
+              if not ok: raise ValueError(msg)
+          def probability(v):
+              f=float(v)
+              need(math.isfinite(f) and 0<=f<=1,"invalid probability")
+              return f
+          try:
+              p=Path("prior.zip")
+              subprocess.run(["curl","-fLsS","--max-time","90","--max-filesize","4000000","-H","Authorization: Bearer "+os.environ["GH_TOKEN"],"https://api.github.com/repos/"+os.environ["GITHUB_REPOSITORY"]+"/actions/artifacts/15358760778/zip","-o",str(p)],check=True)
+              need(hashlib.sha256(p.read_bytes()).hexdigest()=="b5d6dcc7e2e706ffd62e4e4c97f00cef11812bc34be5cf19633dc8325ce79d3e","prior digest")
+              with zipfile.ZipFile(p) as z:
+                  members=[x for x in z.infolist() if Path(x.filename).name=="result.json" and x.file_size<4000000]
+                  need(len(members)==1,"prior result identity")
+                  previous=json.loads(z.read(members[0]))
+              need(len(previous["all_rows"])==121,"prior fixed QTL scope")
+              skeletal=[r for r in previous["all_rows"] if r["tissue"]=="Muscle_Skeletal"]
+              genes={x["gene_id"].split(".")[0] for x in skeletal}
+              need(len(skeletal)==len(genes)==61 and all(re.fullmatch(r"ENSG[0-9]{11}",g) for g in genes),"fixed 61 genes")
+              out["fixed_gene_count"]=len(genes)
+              endpoint="https://gtexportal.org/api/v2/association/egene"
+              params={"datasetId":"gtex_v8","tissueSiteDetailId":"Muscle_Skeletal","page":0,"itemsPerPage":100000}
+              url=endpoint+"?"+urllib.parse.urlencode(params)
+              with urllib.request.urlopen(urllib.request.Request(url,headers={"Accept":"application/json","Accept-Encoding":"identity"}),timeout=120) as f:
+                  need(f.status==200 and urllib.parse.urlparse(f.geturl()).hostname=="gtexportal.org","official API")
+                  raw=f.read(40000001)
+              need(0<len(raw)<=40000000,"response size bound")
+              out["source"]={"endpoint":endpoint,"query":params,"sha256":hashlib.sha256(raw).hexdigest(),"bytes":len(raw)}
+              obj=json.loads(raw)
+              need(isinstance(obj,dict) and isinstance(obj.get("data"),list),"data response contract")
+              paging=obj.get("paging_info",obj.get("pagingInfo"))
+              need(isinstance(paging,dict),"paging evidence")
+              out["paging"]=paging
+              rows=obj["data"]
+              need(int(paging["totalNumberOfItems"])==len(rows) and int(paging["numberOfPages"])==1 and int(paging["page"])==0,"complete single page required")
+              need(1000<len(rows)<=100000,"plausible tissue inventory")
+              out["tissue_egene_rows"]=len(rows)
+              observed={}
+              for r in rows:
+                  need(r.get("datasetId")=="gtex_v8" and r.get("tissueSiteDetailId")=="Muscle_Skeletal","dataset and tissue identity")
+                  gid=r["gencodeId"]
+                  need(isinstance(gid,str) and re.fullmatch(r"ENSG[0-9]{11}\.[0-9]+(?:_PAR_Y)?",gid) is not None,"versioned GENCODE identity")
+                  base=gid.split(".")[0]
+                  if base not in genes:continue
+                  need(base not in observed,"ambiguous versioned gene")
+                  observed[base]={"gencodeId":gid,"geneSymbol":r.get("geneSymbol"),"qValue":probability(r["qValue"]),"pValue":probability(r["pValue"]),"pValueThreshold":probability(r["pValueThreshold"]),"empiricalPValue":probability(r["empiricalPValue"])}
+              qualified={k:v for k,v in observed.items() if v["qValue"]<=0.05 and v["pValue"]<=v["pValueThreshold"]}
+              out["matched_gene_count"]=len(observed)
+              out["qualified_gene_count"]=len(qualified)
+              out["unmatched_gene_ids"]=sorted(genes-set(observed))
+              out["matched_not_qualified_gene_ids"]=sorted(set(observed)-set(qualified))
+              out["qualified_genes"]=[qualified[k] for k in sorted(qualified)]
+              need(len(qualified)+len(out["unmatched_gene_ids"])+len(out["matched_not_qualified_gene_ids"])==61,"candidate accounting")
+              out["technical_status"]="TECHNICAL_PASS_FIXED_EGENE_SOURCE"
+              out["limits"]="eGene eligibility only. No variant identity, beta/SE, LD, ancestry, exposure specificity, outcome selection, MR, or colocalization. Unreturned genes are not interpreted as null. This is fixed legacy gene-panel qualification, not a genome-wide discovery analysis."
+          except Exception as e:
+              out["reason"]=str(e)[:180] if isinstance(e,ValueError) else type(e).__name__
+          Path("evidence").mkdir(exist_ok=True)
+          Path("evidence/result.json").write_text(json.dumps(out,indent=2,allow_nan=False))
+          print(json.dumps(out,indent=2,allow_nan=False))
+          if not out["technical_status"].startswith("TECHNICAL_PASS"): raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: muscle-fixed61-egene
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
