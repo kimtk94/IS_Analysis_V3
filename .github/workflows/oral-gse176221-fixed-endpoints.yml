@@ -1,0 +1,165 @@
+name: Oral GSE176221 fixed two-endpoint bulk analysis
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/oral-gse176221-fixed-endpoints.yml'
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install fixed statistical dependency
+        run: python -m pip install scipy==1.14.1
+      - name: Official-source gate and fixed exploratory analysis
+        run: |
+          python - <<'PY'
+          import csv, gzip, hashlib, itertools, json, math, pathlib, re, statistics, urllib.request
+          from scipy.stats import t
+          out = pathlib.Path("oral-evidence")
+          out.mkdir(exist_ok=True)
+          report = {"accession":"GSE176221","status":"HOLD","scientific_status":"HOLD_EXPLORATORY_BULK","endpoints":["SPP1","CXCR4"],"sources":{}}
+          expected = {i: ("+" if i in (1,2,3,7,8) else "-") for i in range(1,10)}
+          class GateError(Exception): pass
+          def need(ok, code):
+              if not ok: raise GateError(code)
+          def download(name, url, cap):
+              p = out.parent / name
+              h = hashlib.sha256()
+              n = 0
+              with urllib.request.urlopen(url, timeout=60) as response, p.open("wb") as f:
+                  while True:
+                      chunk = response.read(1024*1024)
+                      if not chunk: break
+                      n += len(chunk)
+                      need(n <= cap, "COMPRESSED_SIZE_CAP")
+                      h.update(chunk)
+                      f.write(chunk)
+              need(n > 0, "EMPTY_SOURCE")
+              report["sources"][name] = {"url":url,"bytes":n,"sha256":h.hexdigest()}
+              return p
+          def lines(p, cap):
+              n = 0
+              with gzip.open(p,"rt",encoding="utf-8-sig",errors="strict") as f:
+                  for line in f:
+                      n += len(line.encode("utf-8"))
+                      need(n <= cap,"DECOMPRESSED_SIZE_CAP")
+                      yield line
+          def sample_count_col(s):
+              # Explicit count field and Tumor label only; no column-order inference.
+              x = s.strip()
+              m = re.fullmatch(r"(?i)Tumor[\s_.-]*([1-9])(?:[\s_.-]*\(LNM([+-])\))?[\s_.-]+(?:raw[\s_.-]*)?(?:read[\s_.-]*)?counts?",x)
+              if not m:
+                  m = re.fullmatch(r"(?i)(?:raw[\s_.-]*)?(?:read[\s_.-]*)?counts?[\s_.-]+Tumor[\s_.-]*([1-9])(?:[\s_.-]*\(LNM([+-])\))?",x)
+              if not m: return None
+              i = int(m[1])
+              need(m[2] is None or m[2] == expected[i],"HEADER_GROUP_CONFLICT")
+              return i
+          def count(x):
+              x=x.strip()
+              need(re.fullmatch(r"[0-9]+(?:\.0+)?",x) is not None,"NONINTEGER_COUNT")
+              v=int(x.split(".")[0])
+              need(v <= 2**53,"COUNT_RANGE")
+              return v
+          def difference(v, group):
+              return statistics.mean(v[i] for i in group)-statistics.mean(v[i] for i in range(len(v)) if i not in group)
+          def exact(v, group):
+              obs=abs(difference(v,group))
+              perms=list(itertools.combinations(range(len(v)),len(group)))
+              return sum(abs(difference(v,g))>=obs-1e-12 for g in perms)/len(perms)
+          def holm(ps):
+              ans=[0.0]*len(ps); last=0.0
+              for rank,i in enumerate(sorted(range(len(ps)), key=lambda i: ps[i])):
+                  last=max(last,min(1.,(len(ps)-rank)*ps[i])); ans[i]=last
+              return ans
+          def welch_ci(a,b):
+              va=statistics.variance(a)/len(a); vb=statistics.variance(b)/len(b)
+              if va+vb==0: return None
+              df=(va+vb)**2/(va**2/(len(a)-1)+vb**2/(len(b)-1))
+              delta=statistics.mean(a)-statistics.mean(b)
+              margin=float(t.ppf(.975,df))*math.sqrt(va+vb)
+              return [delta-margin,delta+margin]
+          try:
+              need(sample_count_col("Tumor1_raw_count")==1 and sample_count_col("FPKM_Tumor1") is None and sample_count_col("Tumor4_(LNM-)_counts")==4,"SYNTHETIC_COLUMN")
+              need(count("123.00")==123 and holm([.01,.03])==[.02,.03],"SYNTHETIC_COUNT_HOLM")
+              need(abs(exact([10]*5+[0]*4,tuple(range(5)))-1/126)<1e-12,"SYNTHETIC_PERMUTATION")
+              report["synthetic_checks"]="PASS"
+              root="https://ftp.ncbi.nlm.nih.gov/geo/series/GSE176nnn/GSE176221/"
+              soft=download("GSE176221_family.soft.gz",root+"soft/GSE176221_family.soft.gz",5*1024*1024)
+              titles={}; gsm=None
+              for ln in lines(soft,30*1024*1024):
+                  if ln.startswith("^SAMPLE = "): gsm=ln.split(" = ",1)[1].strip()
+                  if ln.startswith("!Sample_title = ") and gsm:
+                      need(gsm not in titles,"DUPLICATE_GSM_TITLE")
+                      titles[gsm]=ln.split(" = ",1)[1].strip()
+              need(set(titles)=={f"GSM{5360294+i}" for i in range(1,10)},"GSM_SET_MISMATCH")
+              for i in expected:
+                  m=re.fullmatch(r"(?i)Tumor\s*([1-9])\s*_?\s*\(LNM([+-])\)",titles[f"GSM{5360294+i}"])
+                  need(m is not None and int(m[1])==i and m[2]==expected[i],"SOURCE_TITLE_MISMATCH")
+              report["source_group_sizes"]={"LNM+":5,"LNM-":4}
+              p=download("GSE176221_genes_fpkm_expression.txt.gz",root+"suppl/GSE176221_genes_fpkm_expression.txt.gz",16*1024*1024)
+              reader=csv.reader(lines(p,200*1024*1024),delimiter="\t")
+              header=next(reader)
+              need(len(header)==len(set(header)),"DUPLICATE_HEADER")
+              report["header_columns"]=len(header)
+              normalized=[re.sub(r"[\s_.-]+","",s.strip().lower()) for s in header]
+              # Diagnostic only: expose column names only when made of known field tokens.
+              report["column_schema"]=[s if re.fullmatch(r"(?i)[A-Za-z0-9_. ()+-]{1,80}",s) and re.search(r"(?i)gene|tumor|count|fpkm|symbol|chrom|strand|start|end|length|description",s) else "<unrecognized>" for s in header[:100]]
+              ids=[j for j,s in enumerate(normalized) if s in ("geneid","ensemblgeneid","ensemblid","gene")]
+              syms=[j for j,s in enumerate(normalized) if s in ("genesymbol","genename","symbol","externalgenename")]
+              need(len(ids)==1 and len(syms)==1 and ids[0]!=syms[0],"EXPLICIT_GENE_ID_SYMBOL_REQUIRED")
+              cols={}
+              for j,s in enumerate(header):
+                  i=sample_count_col(s)
+                  if i is not None:
+                      need(i not in cols,"DUPLICATE_COUNT_COLUMN")
+                      cols[i]=j
+              need(set(cols)==set(expected),"EXPLICIT_NINE_COUNT_COLUMNS_REQUIRED")
+              total=[0]*9; targets={}; seen=set(); nr=0
+              for row in reader:
+                  need(len(row)==len(header),"NONRECTANGULAR_TSV")
+                  geneid=row[ids[0]].strip(); symbol=row[syms[0]].strip()
+                  need(geneid and geneid not in seen,"DUPLICATE_OR_EMPTY_GENE_ID")
+                  seen.add(geneid)
+                  vals=[count(row[cols[i]]) for i in range(1,10)]
+                  total=[a+b for a,b in zip(total,vals)]
+                  nr+=1
+                  if symbol in report["endpoints"]:
+                      need(symbol not in targets,"AMBIGUOUS_ENDPOINT_SYMBOL")
+                      targets[symbol]=vals
+              need(nr>=10000 and all(x>0 for x in total),"COUNT_MATRIX_DIMENSIONS")
+              need(set(targets)==set(report["endpoints"]),"ENDPOINT_MISSING")
+              report["count_matrix"]={"genes":nr,"samples":9,"integer_nonnegative":True,"positive_library_totals":True}
+              group=tuple(i-1 for i in expected if expected[i]=="+")
+              results=[]
+              for gene in report["endpoints"]:
+                  # Fixed alternative to edgeR: library-size CPM and an exact label-permutation test.
+                  # This is not TMM or a count likelihood, and exchangeability is unverified.
+                  v=[math.log2(1+1e6*x/n) for x,n in zip(targets[gene],total)]
+                  a=[v[i] for i in group]; b=[v[i] for i in range(9) if i not in group]
+                  loo=[statistics.mean([v[i] for i in group if i!=j])-statistics.mean([v[i] for i in range(9) if i not in group and i!=j]) for j in range(9)]
+                  results.append({"gene":gene,"mean_log2_cpm_plus1_difference":difference(v,group),"nominal_welch_95ci":welch_ci(a,b),"exact_permutation_p":exact(v,group),"loo_min":min(loo),"loo_max":max(loo)})
+              for r,padj in zip(results,holm([r["exact_permutation_p"] for r in results])): r["holm_two"]=padj
+              report["results"]=results
+              report["method"]="Fixed log2(CPM+1), exact two-sided absolute mean difference over 126 label allocations, Holm two, nominal Welch CI, LOO; unadjusted exploratory bulk associations, not edgeR, not lineage-specific or paired tissue replication. Exchangeability, HPV and independent cohort status not certified."
+              report["status"]="TECHNICAL_PASS_EXPLORATORY_BULK"
+          except GateError as e:
+              report["failure"]=str(e)
+          except Exception as e:
+              report["failure"]="SOURCE_OR_RUNTIME_"+type(e).__name__
+          finally:
+              (out/"aggregate.json").write_text(json.dumps(report,indent=2,allow_nan=False)+"\n")
+              print(json.dumps(report,indent=2,allow_nan=False))
+          if report["status"]=="HOLD": raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-gse176221-fixed-endpoints
+          path: oral-evidence/aggregate.json
+          retention-days: 30
