@@ -1,0 +1,133 @@
+name: IS robust LBF coloc synthetic operating characteristics
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-rrss-coloc-calibration.yml']
+permissions:
+  contents: read
+jobs:
+  calibration:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-rrss-coloc-calibration-20261202'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: stephenslab/susieR
+          ref: 30aac059e81eeb3f79e04e5db44620b27fdc232d
+          path: upstream
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: chr1swallace/coloc
+          ref: 27776b1bb14e19d1542798ac7477fa378fc2fc0d
+          path: upstream-coloc
+          persist-credentials: false
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: '4.4.3'
+          use-public-rspm: true
+      - uses: r-lib/actions/setup-r-dependencies@v2
+        with:
+          working-directory: upstream
+          extra-packages: |
+            any::jsonlite
+            any::data.table
+            any::viridis
+          dependencies: '"hard"'
+      - name: Install pinned packages
+        shell: bash {0}
+        run: |
+          test "$(git -C upstream rev-parse HEAD)" = 30aac059e81eeb3f79e04e5db44620b27fdc232d || exit 1
+          test "$(git -C upstream-coloc rev-parse HEAD)" = 27776b1bb14e19d1542798ac7477fa378fc2fc0d || exit 1
+          R CMD INSTALL upstream || exit 1
+          R CMD INSTALL upstream-coloc || exit 1
+      - name: Fixed independent score simulations
+        shell: bash {0}
+        run: |
+          mkdir -p results || exit 1
+          Rscript --vanilla - <<'RS'
+          library(susieR);library(coloc);library(jsonlite)
+          stopifnot(as.character(packageVersion("susieR"))=="2.0.0",as.character(packageVersion("coloc"))=="6.0.3")
+          writeLines(capture.output(sessionInfo()),"results/session.txt")
+          p <- 60L; B <- 503L; reps <- 40L
+          ids <- paste0("v",seq_len(p)); truth <- c("H0","H1","H2","H3","H4")
+          Rtrue <- outer(seq_len(p),seq_len(p),function(i,j) .8^abs(i-j))
+          Ralt <- outer(seq_len(p),seq_len(p),function(i,j) .55^abs(i-j))
+          priors <- c(1e-6,5e-6,1e-5)
+          set.seed(20261202)
+          fit <- function(args) tryCatch(suppressMessages(suppressWarnings(do.call(susie_rss,args))),error=function(e)e)
+          ok <- function(f) !inherits(f,"error") && isTRUE(f$converged) && is.matrix(f$lbf_variable) && identical(dim(f$lbf_variable),c(1L,p)) && all(is.finite(f$lbf_variable))
+          gate <- function(f,robust=FALSE) ok(f) && length(f$sets$cs)==1L && (!robust || isFALSE(f$R_finite_diagnostics$SER_fallback))
+          data <- list(); it <- 0L
+          for(h in truth) for(rep in seq_len(reps)) {
+            zg <- as.vector(t(chol(Rtrue)) %*% rnorm(p))
+            zq <- as.vector(t(chol(Rtrue)) %*% rnorm(p))
+            if(h %in% c("H1","H3","H4")) zg <- zg+8*Rtrue[,20]
+            if(h %in% c("H2","H3","H4")) zq <- zq+8*Rtrue[,if(h=="H3")40 else 20]
+            q <- fit(list(z=zq,R=Rtrue,L=1,n=838,z_method="score"))
+            X <- matrix(rnorm(B*p),B,p)
+            for(ref in c("matched_population","mismatched_population")) {
+              R <- cor(X %*% chol(if(ref=="matched_population")Rtrue else Ralt))
+              stopifnot(all(is.finite(R)),max(abs(diag(R)-1))<1e-10)
+              for(method in c("ordinary","robust")) {
+                args <- list(z=zg,R=R,L=1)
+                if(method=="robust")args <- c(args,list(R_finite=B,R_mismatch="eb_mix"))
+                g <- fit(args)
+                eligible <- gate(g,method=="robust") && gate(q)
+                for(pr in priors) {
+                  it <- it+1L
+                  row <- data.frame(truth=h,replicate=rep,reference=ref,method=method,p12=pr,
+                    g_fit=ok(g),q_fit=ok(q),g_cs=if(!inherits(g,"error"))length(g$sets$cs) else NA,
+                    q_cs=if(!inherits(q,"error"))length(q$sets$cs) else NA,
+                    eligible=eligible,H0=NA_real_,H1=NA_real_,H2=NA_real_,H3=NA_real_,H4=NA_real_,
+                    status="FIT_HOLD",error="",stringsAsFactors=FALSE)
+                  if(ok(g)&&ok(q)){
+                    a <- setNames(as.numeric(g$lbf_variable[1,]),ids)
+                    b <- setNames(as.numeric(q$lbf_variable[1,]),ids)
+                    c <- tryCatch(coloc.bf_bf(a,b,p1=1e-4,p2=1e-4,p12=pr,overlap.min=.9),error=function(e)e)
+                    if(inherits(c,"error")) {row$status <- "COLOC_ERROR";row$error <- conditionMessage(c)}
+                    else {
+                      v <- as.numeric(unlist(c$summary[1,paste0("PP.H",0:4,".abf"),with=FALSE]))
+                      stopifnot(length(v)==5,all(is.finite(v)),abs(sum(v)-1)<1e-8)
+                      row[,paste0("H",0:4)] <- as.list(v)
+                      row$status <- if(eligible)"GATED_SYNTHETIC_PAIR" else "UNGATED_DIAGNOSTIC_ONLY"
+                    }
+                  }
+                  data[[it]] <- row
+                }
+              }
+            }
+          }
+          tab <- do.call(rbind,data);stopifnot(nrow(tab)==2400)
+          tab$high_h4 <- !is.na(tab$H4)&tab$H4>=.8
+          tab$gated_high_h4 <- tab$eligible&tab$high_h4
+          write.table(tab,"results/replicates.tsv",sep="\t",row.names=FALSE,quote=TRUE,na="NA")
+          groups <- split(tab,interaction(tab$truth,tab$reference,tab$method,tab$p12,drop=TRUE))
+          summary <- do.call(rbind,lapply(groups,function(x){
+            stopifnot(nrow(x)==reps)
+            n <- sum(x$gated_high_h4);ci <- binom.test(n,reps)$conf.int
+            data.frame(truth=x$truth[1],reference=x$reference[1],method=x$method[1],p12=x$p12[1],
+              attempts=nrow(x),both_fit=sum(x$g_fit&x$q_fit),eligible=sum(x$eligible),
+              returned=sum(!is.na(x$H4)),ungated_high_h4=sum(x$high_h4),gated_high_h4=n,
+              rate=n/reps,ci_low=ci[1],ci_high=ci[2])
+          }))
+          stopifnot(nrow(summary)==60)
+          write.table(summary,"results/summary.tsv",sep="\t",row.names=FALSE,quote=TRUE)
+          print(summary[summary$p12==5e-6,],row.names=FALSE)
+          write_json(list(status="SYNTHETIC_OPERATING_CHARACTERISTICS",scientific_status="HOLD",formal_coloc="HOLD",
+            seed=20261202,p=p,B=B,reps=reps,rows=nrow(tab),summary_rows=nrow(summary),
+            limits="Five fixed truth scenarios, Gaussian score model, AR1 population LD, single effect, independent trait noise, complete overlap, 40 replicates per cell. This is not posterior calibration under a generative prior, not real LAS/CCNY, not a general multi-signal validation. No scientific promotion."),
+            "results/audit.json",auto_unbox=TRUE,pretty=TRUE)
+          RS
+          rc=$?
+          if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-rrss-coloc-calibration
+          path: results/
+          if-no-files-found: warn
