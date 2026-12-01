@@ -1,0 +1,159 @@
+name: Muscle fixed phenotype GWAS source qualification
+on:
+  push:
+    branches: [research/muscle-fixed-outcome-source-20261201]
+    paths: ['.github/workflows/muscle-fixed-outcome-source.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        accession: [GCST90000025, GCST90007526, GCST90014019]
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Official GWAS directory, signed header and bounded primary full scan
+        env:
+          ACCESSION: ${{ matrix.accession }}
+        run: |
+          python -u - <<'PY'
+          import os,io,csv,gzip,json,hashlib,urllib.request,urllib.parse,urllib.error,re,math,time
+          from pathlib import Path
+          from html.parser import HTMLParser
+          acc=os.environ["ACCESSION"]
+          specs={"GCST90000025":("appendicular lean mass",450243),"GCST90007526":("low grip strength age 60+",256523),"GCST90014019":("left hand grip strength",406552)}
+          out={"accession":acc,"planned_phenotype":specs[acc][0],"published_N":specs[acc][1],"technical_status":"HOLD","scientific_status":"HOLD_EXPOSURE_AND_PHENOTYPE_ALIGNMENT","sources":{}}
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          host="ftp.ebi.ac.uk"
+          n=int(acc[4:]);first=(n-1)//1000*1000+1
+          base=f"https://{host}/pub/databases/gwas/summary_statistics/GCST{first}-GCST{first+999}/{acc}/"
+          def request(url,headers=None):
+              need(urllib.parse.urlparse(url).hostname==host and url.startswith(base),"official source scope")
+              f=urllib.request.urlopen(urllib.request.Request(url,headers={"Accept-Encoding":"identity",**(headers or {})}),timeout=90)
+              need(f.geturl().startswith(base) and urllib.parse.urlparse(f.geturl()).hostname==host,"redirect scope")
+              return f
+          def get(url,cap,tag):
+              with request(url) as f:
+                  need(f.status==200,"HTTP source")
+                  b=f.read(cap+1)
+              need(0<len(b)<=cap,"small object cap")
+              out["sources"][tag]={"bytes":len(b),"sha256":hashlib.sha256(b).hexdigest()}
+              return b
+          class Links(HTMLParser):
+              def __init__(self):super().__init__();self.links=[]
+              def handle_starttag(self,tag,attrs):
+                  if tag=="a":
+                      v=dict(attrs).get("href")
+                      if v:self.links.append(v)
+          def listing(url,tag):
+              p=Links();p.feed(get(url,2000000,tag).decode("utf-8"))
+              result=set()
+              for a in p.links:
+                  u=urllib.parse.urljoin(url,a)
+                  if u.startswith(url) and u!=url and not urllib.parse.urlparse(u).query and not urllib.parse.urlparse(u).fragment:
+                      name=u[len(url):]
+                      if re.fullmatch(r"[A-Za-z0-9_.-]+/?",name) and name not in (".","..","../"):result.add(name)
+              return sorted(result)
+          try:
+              root=listing(base,"root_directory")
+              out["root_files"]=root
+              need("harmonised/" in root,"official harmonised directory unavailable")
+              folder=base+"harmonised/"
+              names=listing(folder,"harmonised_directory")
+              out["harmonised_files"]=names
+              eligible=[x for x in names if x.startswith(acc) and x.endswith(".h.tsv.gz")]
+              need(len(eligible)==1,"unique official harmonised file")
+              filename=eligible[0];url=folder+filename
+              out["selected_file"]=filename
+              # Read provider metadata only, preserve raw identity rather than infer assembly from filename.
+              metanames=[x for x in names if x in (filename+".yaml",filename+".yml",filename[:-3]+".yaml",filename[:-3]+".yml")]
+              if len(metanames)==1:
+                  meta=get(folder+metanames[0],1000000,"provider_metadata").decode("utf-8")
+                  out["metadata_fields"]=[s[:200] for s in meta.splitlines() if re.match(r"^\s*(genome_assembly|coordinate_system|data_file_name|data_file_md5sum|is_harmonised|file_type|sample_size|trait_description|analysis_software)\s*:",s)][:30]
+              else:meta=""
+              md5s=set()
+              for line in meta.splitlines():
+                  m=re.fullmatch(r"\s*data_file_md5sum:\s*['\"]?([a-fA-F0-9]{32})['\"]?\s*",line)
+                  if m:md5s.add(m[1].lower())
+              for name in names:
+                  if name==filename+".md5" or name.lower() in ("md5sum.txt","md5sums.txt","md5sum","checksums.md5"):
+                      b=get(folder+name,1000000,"checksum_"+name).decode("utf-8")
+                      for line in b.splitlines():
+                          m=re.fullmatch(r"([a-fA-F0-9]{32})\s+\*?(?:\./)?"+re.escape(filename),line.strip())
+                          if m:md5s.add(m[1].lower())
+                          elif name==filename+".md5" and re.fullmatch(r"[a-fA-F0-9]{32}",line.strip()):md5s.add(line.strip().lower())
+              need(len(md5s)<=1,"provider checksum conflict")
+              out["provider_md5"]=next(iter(md5s),None)
+              # Read at most 64 KiB compressed prefix; never interpret it as a full download.
+              with request(url,{"Range":"bytes=0-65535"}) as f:
+                  need(f.status in (200,206),"prefix HTTP status")
+                  if f.status==206:need((f.headers.get("Content-Range") or "").startswith("bytes 0-"),"range identity")
+                  prefix=f.read(65536)
+                  out["prefix"]={"http_status":f.status,"content_range":f.headers.get("Content-Range"),"content_length":f.headers.get("Content-Length"),"bytes":len(prefix),"sha256":hashlib.sha256(prefix).hexdigest()}
+              import zlib
+              need(prefix[:2]==b"\x1f\x8b","gzip magic")
+              raw=zlib.decompressobj(31).decompress(prefix,2000000)
+              firstline=raw.split(b"\n",1)[0].decode("utf-8-sig").rstrip("\r")
+              cols=firstline.split("\t");need(len(cols)==len(set(cols)),"unique header")
+              required={"chromosome","base_pair_location","effect_allele","other_allele","beta","standard_error","p_value"}
+              # GWAS Catalog harmonised schema explicitly carries hm_ fields.
+              aliases={k:("hm_"+k if "hm_"+k in cols else k) for k in required}
+              need(set(aliases.values())<=set(cols),"signed summary header")
+              out["header"]=cols;out["selected_columns"]=aliases
+              out["technical_status"]="TECHNICAL_PASS_BOUNDED_SIGNED_HEADER"
+              if acc=="GCST90007526":
+                  need(len(md5s)==1,"full scan requires declared checksum")
+                  out["technical_status"]="HOLD_FULL_TRANSFER"
+                  p=Path("primary.gz");size=0;sha=hashlib.sha256();md5=hashlib.md5()
+                  start=time.monotonic()
+                  with request(url) as f,p.open("wb") as w:
+                      need(f.status==200,"full HTTP")
+                      declared=f.headers.get("Content-Length")
+                      if declared:need(0<int(declared)<=1500000000,"declared transfer cap")
+                      for block in iter(lambda:f.read(1048576),b""):
+                          size+=len(block);need(size<=1500000000 and time.monotonic()-start<1200,"full transfer cap")
+                          sha.update(block);md5.update(block);w.write(block)
+                      if declared:need(size==int(declared),"complete content length")
+                  out["full_source"]={"bytes":size,"sha256":sha.hexdigest(),"md5":md5.hexdigest()}
+                  need(md5.hexdigest()==next(iter(md5s)),"provider MD5 mismatch")
+                  nrows=valid=invalid=0;chroms=set();significant=0
+                  with gzip.open(p,"rt",encoding="utf-8-sig",newline="") as f:
+                      reader=csv.DictReader(f,delimiter="\t");need(reader.fieldnames==cols,"full header parity")
+                      for row in reader:
+                          nrows+=1;need(nrows<=40000000,"row cap")
+                          if nrows%2000000==0:print("scanned rows",nrows,flush=True)
+                          try:
+                              if None in row:raise ValueError()
+                              a=row[aliases["effect_allele"]];b=row[aliases["other_allele"]]
+                              beta=float(row[aliases["beta"]]);se=float(row[aliases["standard_error"]]);pv=float(row[aliases["p_value"]])
+                              chrom=row[aliases["chromosome"]];pos=int(row[aliases["base_pair_location"]])
+                              if not (a and b and a!=b and chrom and pos>0 and math.isfinite(beta) and math.isfinite(se) and se>0 and math.isfinite(pv) and 0<=pv<=1):raise ValueError()
+                              valid+=1;chroms.add(chrom);significant+=pv<=5e-8
+                          except (TypeError,ValueError,KeyError):invalid+=1
+                  need(nrows>1000000 and valid>1000000 and nrows==valid+invalid,"full row accounting")
+                  out["full_scan"]={"rows":nrows,"valid_signed_rows":valid,"invalid_rows":invalid,"chromosomes":sorted(chroms),"nominal_genome_wide_significant_rows":significant,"gzip_crc":"PASS"}
+                  p.unlink()
+                  out["technical_status"]="TECHNICAL_PASS_FULL_MD5_CRC_SIGNED_SCAN"
+              out["limits"]="Distinct strength/mass phenotypes, not resistance-training response. No effect alignment, exposure selection, LD clumping, independent replication or MR. Primary full scan only if provider checksum available; other two prefix only. No raw GWAS files exported."
+          except Exception as e:
+              out["reason"]=str(e)[:160] if isinstance(e,ValueError) else type(e).__name__
+              if isinstance(e,urllib.error.HTTPError):out["http_status"]=e.code
+              out["technical_status"]="HOLD_SOURCE_OR_CONTRACT"
+          Path("evidence").mkdir(exist_ok=True)
+          Path("evidence/result.json").write_text(json.dumps(out,indent=2,allow_nan=False))
+          print(json.dumps(out,indent=2,allow_nan=False))
+          if not out["technical_status"].startswith("TECHNICAL_PASS"):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: muscle-gwas-${{ matrix.accession }}
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
