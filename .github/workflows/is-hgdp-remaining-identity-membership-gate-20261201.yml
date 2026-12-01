@@ -1,0 +1,61 @@
+name: IS HGDP remaining variant and relatedness inventory
+on:
+  push:
+    branches: [research/is-hgdp-topld-reference-20261201]
+    paths: [.github/workflows/is-hgdp-remaining-identity-membership-gate-20261201.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Inspect exact remaining rsID placement and official metadata object inventory
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import hashlib,io,json,subprocess,urllib.request,urllib.parse,zipfile,re
+          from pathlib import Path
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def get(url,cap):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'IS-public-reference-audit/1.0','Accept-Encoding':'identity'}),timeout=25) as r:
+                  assert r.status==200 and urllib.parse.urlsplit(r.geturl()).scheme=='https'
+                  b=r.read(cap+1)
+              assert 0<len(b)<=cap
+              return b
+          result={'scientific_status':'HOLD','limits':['No genotypes or sample identifiers retrieved from metadata objects; object inventory only','No unrelated membership or LD certification','Do not promote biallelic BCF subset to complete multiallelic dbSNP identity']}
+          raw=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/15488324004/zip'],timeout=60)
+          assert len(raw)==943 and sha(raw)=='4729baca5ba6f614a0ff315581d5ee29e50cd33db35d6940df73fc388577bd59'
+          with zipfile.ZipFile(io.BytesIO(raw)) as z:
+              assert z.testzip() is None
+              prior=json.loads(z.read('hgdp_dbsnp_ref_gate.json'))
+          assert prior['exact_count']==4 and prior['variants']['rs9418151']['status']=='HOLD'
+          result['prior_exact_count']=4
+          try:
+              q=get('https://api.ncbi.nlm.nih.gov/variation/v0/refsnp/9418151',2000000)
+              d=json.loads(q)
+              ps=[]
+              for p in d.get('primary_snapshot_data',{}).get('placements_with_allele',[]):
+                  ann=p['placement_annot']
+                  if not any(t.get('assembly_name','').startswith('GRCh38') and t.get('is_chromosome') for t in ann.get('seq_id_traits_by_assembly',[])):continue
+                  sp=[v['allele']['spdi'] for v in p['alleles']]
+                  ps.append({'is_ptlp':p.get('is_ptlp'),'spdi':sp})
+              result['remaining_variant']={'requested':'rs9418151','returned_id':d.get('refsnp_id'),'sha256':sha(q),'grch38_chromosome_placements':ps,'status':'DIAGNOSTIC_ONLY'}
+          except Exception as e:result['remaining_variant']={'status':'HOLD','error_type':type(e).__name__}
+          try:
+              prefix='release/3.1/secondary_analyses/hgdp_1kg_v2/metadata_and_qc/'
+              url='https://storage.googleapis.com/storage/v1/b/gcp-public-data--gnomad/o?'+urllib.parse.urlencode({'prefix':prefix,'delimiter':'/','maxResults':100,'fields':'nextPageToken,prefixes,items(name,size,md5Hash,generation)'})
+              q=get(url,1000000);d=json.loads(q);items=d.get('items',[])
+              assert all(x['name'].startswith(prefix) for x in items)
+              result['metadata_inventory']={'url':url,'sha256':sha(q),'complete_page':not bool(d.get('nextPageToken')),'objects':items,'prefixes':d.get('prefixes',[]),'status':'PUBLIC_INVENTORY_READ'}
+          except Exception as e:result['metadata_inventory']={'status':'HOLD','error_type':type(e).__name__}
+          Path('remaining_gate.json').write_text(json.dumps(result,indent=2)+'\n')
+          print(json.dumps(result,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-hgdp-remaining-identity-membership-gate
+          path: remaining_gate.json
+          if-no-files-found: error
