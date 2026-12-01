@@ -1,0 +1,108 @@
+name: IS fixed two candidate annotation
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-fixed-two-candidate-annotation.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  annotate:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-fixed-two-candidate-annotation-20261202'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Check fixed anchor identities and bounded public source records
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/14987743346/zip" > source.zip
+          python - <<'PY'
+          import json,hashlib,zipfile,urllib.request,urllib.error,math
+          from pathlib import Path
+          out=Path('results');out.mkdir()
+          source=Path('source.zip')
+          digest='41fc1002cf10b3ac7ab94c7af945822b73dbdd4072b04e549a28eba156f09690'
+          assert hashlib.sha256(source.read_bytes()).hexdigest()==digest
+          with zipfile.ZipFile(source) as z:
+              assert z.testzip() is None
+              d=json.loads(z.read('contrasts.json'))
+          assert d['family']==192 and d['matched_contrasts']==158
+          ids=('rs13026829','rs480')
+          anchors={m['rsid']:(k,m) for k,m in d['manifest']['rows'].items() if m['rsid'] in ids}
+          assert set(anchors)==set(ids)
+          limit=2*1024*1024
+          def query(url,name):
+              rec={'url':url,'status':'HOLD'}
+              try:
+                  req=urllib.request.Request(url,headers={'Accept':'application/json','User-Agent':'IS-aggregate-research/1.0'})
+                  with urllib.request.urlopen(req,timeout=25) as f:
+                      rec.update(http=f.status,final_url=f.url)
+                      data=f.read(limit+1)
+                  if len(data)>limit: raise ValueError('response exceeds limit')
+                  rec.update(bytes=len(data),sha256=hashlib.sha256(data).hexdigest())
+                  value=json.loads(data)
+                  (out/(name+'.json')).write_bytes(data)
+                  rec['status']='JSON_PARSED'
+                  return rec,value
+              except Exception as e:
+                  rec['reason']=str(e)[:300]
+                  return rec,None
+          result=[]
+          for rs,(k,m) in anchors.items():
+              a=d['studies']['EAS_AIS']['rows'][k]
+              assert a['status']=='MATCHED_HARMONISED_ROW' and a['rsid']==rs
+              chrom=str(a['GRCh38_chr']).removeprefix('chr');pos=int(a['GRCh38_pos'])
+              ref,alt=a['historical_REF'],a['historical_ALT']
+              assert ref!=alt and ref in 'ACGT' and alt in 'ACGT'
+              row=dict(rsid=rs,region=k,chrom=chrom,pos=pos,ref=ref,alt=alt,studies={},source={})
+              for s,v in d['studies'].items():
+                  x=v['rows'][k]
+                  if x['status']=='MATCHED_HARMONISED_ROW':
+                      assert x['rsid']==rs and x['GRCh38_pos']==pos and x['historical_REF']==ref and x['historical_ALT']==alt
+                      row['studies'][s]={t:x[t] for t in ('status','beta_alt','se','p','alt_eaf')}
+                  else: row['studies'][s]={'status':x['status']}
+              row['contrasts']=[x for x in d['contrasts'] if x['rsid']==rs]
+              u='https://rest.ensembl.org/variation/human/'+rs+'?content-type=application/json'
+              rec,v=query(u,rs+'_ensembl_variation')
+              row['source']['variation']=rec
+              matches=[]
+              if isinstance(v,dict) and v.get('name')==rs:
+                  matches=[x for x in v.get('mappings',[]) if x.get('assembly_name')=='GRCh38' and str(x.get('seq_region_name'))==chrom and x.get('start')==pos and x.get('end')==pos and x.get('strand')==1 and {ref,alt}<=set(x.get('allele_string','').split('/'))]
+              row['identity']='PASS' if matches else 'HOLD'
+              row['matching_mappings']=matches
+              u='https://rest.ensembl.org/vep/human/id/'+rs+'?content-type=application/json'
+              rec,v=query(u,rs+'_vep')
+              row['source']['vep']=rec
+              ann=[]
+              if row['identity']=='PASS' and isinstance(v,list):
+                  for x in v:
+                      if x.get('id')!=rs or str(x.get('seq_region_name'))!=chrom or x.get('start')!=pos or x.get('end')!=pos or x.get('strand')!=1:continue
+                      if not {ref,alt}<=set(x.get('allele_string','').split('/')):continue
+                      for field in ('transcript_consequences','regulatory_feature_consequences','motif_feature_consequences','intergenic_consequences'):
+                          for t in x.get(field,[]):
+                              if t.get('variant_allele')==alt:ann.append({q:t[q] for q in ('variant_allele','gene_id','gene_symbol','transcript_id','biotype','consequence_terms','impact','regulatory_feature_id','motif_feature_id') if q in t}|{'type':field})
+              row['alt_consequences']=ann
+              row['annotation_status']='QUALIFIED_ALT_ANNOTATION' if ann else 'HOLD'
+              u='https://www.ebi.ac.uk/gwas/rest/api/singleNucleotidePolymorphisms/'+rs+'/associations?size=100'
+              rec,v=query(u,rs+'_catalog')
+              row['source']['catalog']=rec
+              page=v.get('page',{}) if isinstance(v,dict) else {}
+              records=v.get('_embedded',{}).get('associations',[]) if isinstance(v,dict) else []
+              row['catalog_page']=page
+              row['catalog_count']=len(records)
+              row['catalog_complete']=bool(page and page.get('totalElements')==len(records) and page.get('totalPages',999)<=1 and '_embedded' in v and 'associations' in v['_embedded'])
+              row['catalog_records']=[{q:x.get(q) for q in ('associationId','pvalueMantissa','pvalueExponent','pvalue','riskFrequency','orPerCopyNum','betaNum','betaUnit','betaDirection','loci','_links')} for x in records]
+              result.append(row)
+          audit=dict(status='SOURCE_SCREEN_EXECUTED',scientific_status='HOLD',source_artifact=14987743346,source_sha256=digest,targets=result,limits='Two frozen retrospective candidates only; no inference of novelty from empty/unavailable inventory, no independent replication or causal gene. VEP annotation is allele-specific sequence context, not disease mechanism. Catalog first page only; complete only if verified. No new GWAS test.')
+          (out/'audit.json').write_text(json.dumps(audit,indent=2)+'\n')
+          print(json.dumps([{k:v for k,v in x.items() if k not in ('catalog_records','contrasts','alt_consequences','studies')} for x in result],indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-fixed-two-candidate-annotation
+          path: results/
+          if-no-files-found: error
