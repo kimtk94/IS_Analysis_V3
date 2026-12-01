@@ -1,0 +1,161 @@
+name: IS manuscript v7 internal review package
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-manuscript-v7-package.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  package:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-manuscript-v7-package-20261201'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Assemble v7 and independently regenerate S11 S12
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import base64,csv,hashlib,io,json,math,os,statistics,subprocess,zipfile
+          from collections import Counter,defaultdict
+          from pathlib import Path
+          repo=os.environ['GITHUB_REPOSITORY']
+          root=Path('review');root.mkdir()
+          (root/'source_archives').mkdir()
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def gh(ep):return subprocess.check_output(['gh','api',ep],timeout=120)
+          def pin(label,i,d):
+              b=gh(f'repos/{repo}/actions/artifacts/{i}/zip')
+              assert len(b)<20_000_000 and sha(b)==d,(i,len(b),sha(b))
+              z=zipfile.ZipFile(io.BytesIO(b));assert z.testzip() is None
+              (root/'source_archives'/f'{label}_{i}.zip').write_bytes(b)
+              return z,dict(label=label,artifact_id=i,sha256=d,bytes=len(b))
+          def readrows(z,n):return list(csv.DictReader(io.StringIO(z.read(n).decode()),delimiter='\t'))
+          def write(n,rows):
+              assert rows
+              with (root/n).open('w',newline='') as f:
+                  w=csv.DictWriter(f,fieldnames=list(rows[0]),delimiter='\t');w.writeheader();w.writerows(rows)
+          pins=[
+          ('v5',15466167621,'4376ed5785ea28e098647088c948fffb4ddddbe4ef7387a3ac4d1e977d7a3310'),
+          ('comparison',15467387092,'de3535ea56505e5cb003e109f8f8676b98bd1ae179c122a38d8d61d2465b7f74'),
+          ('cohort_models',15322791040,'7acc84f34dd2bb464d824f496b197f67a89416bf677befb24f56bcc09cff7dbf'),
+          ('sidecars',15373074665,'fe0d4dd823ad0f1cb2f08c63ab238e4650b8344dc670c362b603576983adcdd2'),
+          ('cohort_fields',15373534626,'ea4dca5c0b521b751362adc10e3e34173e880c970d3dd7cc7faee40f97ef3180'),
+          ('candidate_links',15468816077,'565376aef3b9bdc26d54782982f3af8386b3050d28bb1972db0ae15ea0ab585c'),
+          ('scoped_supplement',15467817737,'a8b9adf03da9e98cf006fe7c6fc6ba45bfff44c2e4a66b6c8ce6af7a7d1277ef')]
+          src={};records=[]
+          for label,i,d in pins:
+              src[label],row=pin(label,i,d);records.append(row)
+          v5=zipfile.ZipFile(io.BytesIO(src['v5'].read('IS_manuscript_v5_review.zip')))
+          assert v5.testzip() is None and len(v5.namelist())==19
+          m5=json.loads(v5.read('manifest.json'))
+          assert m5['scientific_status']=='HOLD' and (m5['fixed'],m5['evaluable'],m5['hold'])==(192,158,34)
+          assert len(m5['members'])==18 and len(m5['source_archives'])==7
+          for a in m5['members']:
+              b=v5.read(a['path']);assert len(b)==a['bytes'] and sha(b)==a['sha256']
+          for a in m5['source_archives']:
+              b=v5.read(f"source_archives/{a['label']}_{a['artifact_id']}.zip")
+              assert len(b)==a['bytes'] and sha(b)==a['sha256']
+              with zipfile.ZipFile(io.BytesIO(b)) as z:assert z.testzip() is None
+          with zipfile.ZipFile(io.BytesIO(v5.read('source_archives/v4_15459755922.zip'))) as z:
+              v4=zipfile.ZipFile(io.BytesIO(z.read('IS_manuscript_v4_review.zip')))
+          assert v4.testzip() is None and len(v4.namelist())==71
+          m4=json.loads(v4.read('manifest.json'));assert m4['scientific_status']=='HOLD' and len(m4['source_archives'])==24
+          for a in m4['source_archives']:
+              b=v4.read(f"source_archives/{a['label']}_{a['artifact_id']}.zip")
+              assert sha(b)==a['sha256'] and len(b)==a['bytes']
+              with zipfile.ZipFile(io.BytesIO(b)) as z:assert z.testzip() is None
+          # Standalone convenience copies; original archives retained unchanged.
+          for n in ['MainTable_components.tsv','S1_components_192.tsv','S9A_common_variant_coverage.tsv','S9B_common_H4_54.tsv','S10_two_signal_fallback.tsv','S10_paired_two_signal_800.tsv']:
+              (root/n).write_bytes(v5.read(n))
+          figs=[n for n in v4.namelist() if n.startswith('figures/') and n.lower().endswith('.png')]
+          assert len(figs)>=4
+          for n in figs:
+              p=Path(n);assert len(p.parts)==2 and '..' not in p.parts
+              dst=root/p;dst.parent.mkdir(exist_ok=True);dst.write_bytes(v4.read(n))
+          s1=readrows(v5,'S1_components_192.tsv')
+          assert len(s1)==192 and sum(bool(x['delta']) for x in s1)==158 and sum(x['status']=='HOLD_UNMATCHED' for x in s1)==34
+          assert sum(bool(x['adjusted_p']) and float(x['adjusted_p'])<.05 for x in s1)==4
+          docs=[
+          ('manuscript_v7.md','is_unified_review_manuscript_v7_20261201.md','11c604a9a5a1736c6b455194104a3d47f7f8a005','c5888e5a155f7eb95aa82368de2d73195c989c42'),
+          ('is_manuscript_v7_supplement_20261201.md','is_manuscript_v7_supplement_20261201.md','11c604a9a5a1736c6b455194104a3d47f7f8a005','e1847c3c76f185e19c760d7c743c7b0a4f3b1748'),
+          ('manuscript_v6_historical.md','is_unified_review_manuscript_v6_20261201.md','c40f2546c9aa829909e88dd1a1425c179db3f2e6','3549f9408f4ec26f2a923c7d07794882d39beed7'),
+          ('reviewer_matrix.md','is_reviewer_readiness_v6_20261201.md','64296dc78b5cae271d7cb7f76647726fca99064b','4033e535ebfbd9e58d4949e688e5daac83b4b6ed'),
+          ('localization_diagnostic.md','is_finemap_localization_precision_20261201.md','754f0a3bcccc07446c9ed8fde890ea08041134af','60ef104421d1ec8881da4bee63ed70d3adc709e9'),
+          ('las_estimand_crosswalk.md','is_las_estimand_crosswalk_20261201.md','06b5db5bf99e018ae8f6b760d80f31ea963a34cc','a1a5657c7a5623639371b66f4708192fb12648ed')]
+          dr=[]
+          for name,path,ref,blob in docs:
+              d=json.loads(gh(f'repos/{repo}/contents/docs/research/{path}?ref={ref}'))
+              b=base64.b64decode(d['content'])
+              assert d['sha']==blob and hashlib.sha1(b'blob '+str(len(b)).encode()+b'\0'+b).hexdigest()==blob
+              (root/name).write_bytes(b);dr.append(dict(file=name,commit=ref,blob=blob,sha256=sha(b)))
+          main=(root/'manuscript_v7.md').read_text()
+          assert len(main.split('## Abstract\n',1)[1].split('\n## Introduction',1)[0].split())==213
+          assert 'Scientific HOLD' in main and 'is_manuscript_v7_supplement_20261201.md' in main
+          rows=[json.loads(x) for x in src['comparison'].read('replicates.jsonl').splitlines()]
+          key=lambda x:tuple(x[k] for k in ('pop','truth','fit','scenario','rep'))
+          assert len(rows)==12800 and len({(key(x),x['method']) for x in rows})==12800
+          def full(x):return x['valid'] and x['converged'] and x['reported'] and x['covered']==x['ncausal']
+          s11a=[];s11b=[];s11c=[]
+          for scenario in ('null','one4','one8','two6'):
+              groups={m:[x for x in rows if x['scenario']==scenario and x['method']==m] for m in ('enumerated','RSparsePro')}
+              for m,g in groups.items():
+                  assert len(g)==1600
+                  rep=[x for x in g if x['reported']]
+                  f=[x for x in g if full(x)]
+                  s11c.append(dict(scenario=scenario,method=m,false_high_pip=sum(x['false_high_pip'] for x in g),all_high_pip=sum(x['high_pip'] for x in g)))
+                  if scenario!='null':
+                      s11a.append(dict(scenario=scenario,method=m,n=len(g),reported=len(rep),full=len(f),median_reported_union=statistics.median(x['union_size'] for x in rep),full_le5=sum(x['union_size']<=5 for x in f),full_le10=sum(x['union_size']<=10 for x in f),full_le20=sum(x['union_size']<=20 for x in f)))
+              if scenario!='null':
+                  e={key(x):x for x in groups['enumerated']};r={key(x):x for x in groups['RSparsePro']}
+                  assert e.keys()==r.keys() and all(e[k]['causal']==r[k]['causal'] for k in e)
+                  both=[e[k]['union_size']-r[k]['union_size'] for k in e if full(e[k]) and full(r[k])]
+                  s11b.append(dict(scenario=scenario,both=len(both),enumerated_only=sum(full(e[k]) and not full(r[k]) for k in e),RSparsePro_only=sum(full(r[k]) and not full(e[k]) for k in e),smaller=sum(d<0 for d in both),equal=sum(d==0 for d in both),larger=sum(d>0 for d in both)))
+          assert [(x['full'],x['median_reported_union'],x['full_le10']) for x in s11a]==[(744,60,0),(922,13,364),(1600,47,0),(1464,6,963),(1578,19,264),(1256,15,287)]
+          assert [(x['both'],x['smaller'],x['equal'],x['larger']) for x in s11b]==[(628,0,0,628),(1464,0,0,1464),(1256,0,451,805)]
+          assert [(x['false_high_pip'],x['all_high_pip']) for x in s11c]==[(0,0),(2,2),(0,60),(0,114),(2,360),(4,384),(0,496),(3,525)]
+          write('S11A_joint_recovery.tsv',s11a);write('S11B_paired_localization.tsv',s11b);write('S11C_high_pip_errors.tsv',s11c)
+          a=json.loads(src['cohort_models'].read('all_subtype_model_coverage.json'))
+          fields=readrows(src['cohort_fields'],'cohort-fields.tsv')
+          g=defaultdict(dict)
+          for x in fields:g[(x['ancestry'],int(x['table1_row']))][x['header']]=x['value']
+          assert len(fields)==1207 and len(g)==71 and len(a['rows'])==71
+          s12=[];joint=Counter()
+          for x in a['rows']:
+              n=x['combined_cases']['LAS']
+              if not n:continue
+              pop=x['ancestry'];t=x['table1_row'];f=g[(pop,t)]
+              s12.append(dict(ancestry=pop,table1_row=t,study=x['study'],LAS_cases=n,population_type=x['population_type'],table2_row=x['table2_row'],link_status=x['match'],regression=x['model'],covariates=f.get('Covariates',''),combined_controls=x['combined_controls']))
+              joint[(pop,x['population_type'],x['model'])]+=n
+          assert len(s12)==22
+          expected={('EAS','Clinic-based case-control study','LOGISTIC'):404,('EAS','Clinic-based case-control study','UNRESOLVED'):1331,('EUR','Clinic-based case-control study','LOGISTIC'):4112,('EUR','Clinic-based case-control study','UNRESOLVED'):1861,('EUR','Population-based, incident','COX'):269,('EUR','Population-based, incident','LOGISTIC'):128,('EUR','Population-based, incident','UNRESOLVED'):29}
+          assert dict(joint)==expected,(dict(joint),expected)
+          write('S12A_design_model.tsv',[dict(ancestry=p,population_type=t,model=m,LAS_cases=n) for (p,t,m),n in sorted(joint.items())])
+          write('S12B_cohort_crosswalk_22.tsv',s12)
+          scope=json.loads(src['scoped_supplement'].read('audit.json'))
+          assert scope['status']=='SCOPED_SOURCE_READ' and not scope['alias_promoted'] and scope['common_estimand']=='HOLD'
+          cand=scope['candidate_table2'];assert len(cand)==13
+          write('S12C_candidate_models_UNPROMOTED.tsv',cand)
+          manifest=dict(status='TECHNICAL_PACKAGE_PASS',scientific_status='HOLD',formal_coloc='HOLD',independent_replication='HOLD',common_estimand='HOLD',source_archives=records,documents=dr,v5_verified_members=18,v4_nested_archives=24,fixed=192,evaluable=158,hold=34,comparison_method_fits=12800,cohort_rows=22,design_model_cells=7,candidate_rows_unpromoted=13,figures=figs,limitations=['Internal review only; no submission authorized.','Synthetic comparator not official FINEMAP; no observed LAS fitting.','Common estimand, formal coloc and independent replication remain HOLD.','Original publisher DOCX/XLSX source bytes not duplicated; pinned extracted audit evidence preserved.','Earlier figures retained; no new figure analysis.'])
+          (root/'README.txt').write_text('INTERNAL REVIEW ONLY / Scientific HOLD\nOpen manuscript_v7.md and companion supplement. Original v5/v4 source chain retained. S11/S12 machine-readable summaries recomputed. Figure PNG copies from immutable v4; detailed S1-S10 within original evidence archives. No submission authorized.\n')
+          files=sorted(p for p in root.rglob('*') if p.is_file())
+          manifest['members']=[dict(path=str(p.relative_to(root)),bytes=p.stat().st_size,sha256=sha(p.read_bytes())) for p in files]
+          (root/'manifest.json').write_text(json.dumps(manifest,indent=2)+'\n')
+          files=sorted(p for p in root.rglob('*') if p.is_file())
+          out=Path('IS_manuscript_v7_review.zip')
+          with zipfile.ZipFile(out,'w',compression=zipfile.ZIP_DEFLATED) as z:
+              for p in files:z.write(p,p.relative_to(root))
+          with zipfile.ZipFile(out) as z:
+              assert z.testzip() is None and len(z.namelist())==len(files)
+              for a in manifest['members']:assert sha(z.read(a['path']))==a['sha256']
+          print(json.dumps(dict(files=len(files),verified_members=len(manifest['members']),figures=len(figs),v5_verified_members=18,v4_nested_archives=24,source_archives=len(records),comparison_method_fits=12800,cohort_rows=22,design_model_cells=7,candidate_rows_unpromoted=13,package_sha256=sha(out.read_bytes()),scientific_status='HOLD')))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-manuscript-v7-review
+          path: IS_manuscript_v7_review.zip
+          if-no-files-found: error
