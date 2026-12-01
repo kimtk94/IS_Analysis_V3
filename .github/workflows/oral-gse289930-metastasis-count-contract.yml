@@ -1,0 +1,103 @@
+name: Oral GSE289930 metastasis count and label contract
+on:
+  push:
+    branches: [research/oral-explicit-subject-crosswalk-20261201]
+    paths: ['.github/workflows/oral-gse289930-metastasis-count-contract.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Validate official integer RNA counts and explicit nodal outcome
+        run: |
+          python -u - <<'PY'
+          import collections,csv,gzip,hashlib,io,json,pathlib,re,urllib.request
+          out=pathlib.Path("evidence");out.mkdir()
+          r={"technical_status":"HOLD","scientific_status":"HOLD_EXPLICIT_NODAL_LABEL_AND_BULK_ANALYSIS","sources":{}}
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          def get(url,cap,label):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={"Accept-Encoding":"identity"}),timeout=90) as f:
+                  need(f.status==200,"HTTP status");b=f.read(cap+1)
+              need(0<len(b)<=cap,"source cap")
+              r["sources"][label]={"url":url,"bytes":len(b),"sha256":hashlib.sha256(b).hexdigest()}
+              return b
+          try:
+              root="https://ftp.ncbi.nlm.nih.gov/geo/series/GSE289nnn/GSE289930/"
+              soft=get(root+"soft/GSE289930_family.soft.gz",4*1024*1024,"family_SOFT")
+              records={};cur=None
+              for line in gzip.decompress(soft).decode("utf-8-sig").splitlines():
+                  if line.startswith("^SAMPLE = "):
+                      cur=line.split(" = ",1)[1];need(cur not in records,"duplicate accession");records[cur]=collections.defaultdict(list)
+                  elif line.startswith("^"):cur=None
+                  elif cur and line.startswith("!Sample_") and " = " in line:
+                      k,v=line.split(" = ",1);records[cur][k].append(v)
+              need(len(records)==33,"33 GEO samples")
+              titles={v["!Sample_title"][0]:g for g,v in records.items()}
+              need(len(titles)==33,"unique exact titles")
+              chars={};key_counts=collections.Counter()
+              for g,v in records.items():
+                  a=collections.defaultdict(set)
+                  for s in v["!Sample_characteristics_ch1"]:
+                      k,sep,val=s.partition(":")
+                      if sep:a[re.sub(r"[^a-z0-9]","",k.lower())].add(val.strip())
+                  chars[g]=a;key_counts.update(a.keys())
+              r["characteristic_key_coverage"]=dict(key_counts)
+              # Only explicit nodal status fields; no inferred outcome from sample numbers, stage or order.
+              allowed={"lymphnodemetastasis","lymphnodemetastasisstatus","nodalstatus","pathologicalnodalstatus","plnstatus","lnmetastasis"}
+              cand={}
+              for k in sorted(allowed&set(key_counts)):
+                  cc=collections.Counter(v for a in chars.values() for v in a.get(k,set()))
+                  cand[k]=dict(cc)
+              r["explicit_nodal_field_value_counts"]=cand
+              b=get(root+"suppl/GSE289930_gene_count_matrix.csv.gz",8*1024*1024,"gene_count_matrix")
+              with gzip.GzipFile(fileobj=io.BytesIO(b)) as f:
+                  raw=f.read(80*1024*1024+1)
+              need(len(raw)<=80*1024*1024,"expanded cap")
+              reader=csv.reader(io.StringIO(raw.decode("utf-8-sig")))
+              header=next(reader);need(len(header)==len(set(header)),"unique CSV column names")
+              # Exact GSM or exact title only; no numeric patient code conversion in this audit.
+              candidates={c:({c} if c in records else set())|({titles[c]} if c in titles else set()) for c in header}
+              sample_columns={c:next(iter(v)) for c,v in candidates.items() if len(v)==1}
+              r.update(matrix_columns=len(header),exact_GSM_or_title_matches=len(sample_columns),unique_matched_GSM=len(set(sample_columns.values())),nonmatched_column_count=len(header)-len(sample_columns))
+              # Validate whole 33-column count rectangle if exact joins are present.
+              if len(sample_columns)==33 and len(set(sample_columns.values()))==33:
+                  idx=[header.index(c) for c in sample_columns];features=[i for i,c in enumerate(header) if c not in sample_columns]
+                  need(bool(features),"feature columns")
+                  totals=[0]*33;rows=0;bad=0;fractional=0;target_rows=collections.Counter();seen=set();duplicate=0
+                  for row in reader:
+                      need(len(row)==len(header),"rectangular CSV")
+                      rows+=1;key=tuple(row[i] for i in features)
+                      if key in seen:duplicate+=1
+                      seen.add(key)
+                      for j,i in enumerate(idx):
+                          v=row[i]
+                          if not re.fullmatch(r"[0-9]+",v):
+                              bad+=1
+                              try:
+                                  if float(v)!=int(float(v)):fractional+=1
+                              except (ValueError,OverflowError):pass
+                          else:totals[j]+=int(v)
+                      for g in ("SPP1","CXCR4","CD68","CSF1R","LST1","TYROBP","FCER1G","AIF1"):
+                          if g in key:target_rows[g]+=1
+                  r.update(gene_rows=rows,duplicate_feature_keys=duplicate,noninteger_lexemes=bad,fractional_values=fractional,positive_library_count=sum(v>0 for v in totals),exact_symbol_rows=dict(target_rows))
+                  need(rows>10000 and bad==0 and duplicate==0 and all(v>0 for v in totals),"integer count contract")
+                  r["technical_status"]="TECHNICAL_PASS_EXACT_MATRIX_CONTRACT"
+              else:
+                  r["technical_status"]="HOLD_EXACT_SAMPLE_COLUMN_MAP"
+              r["limits"]="No inferred sample order, no diagnosis inferred from identifiers, no group test, no deconvolution or cell-intrinsic claim. Bulk RNA-seq only. Article denominator 9 pLN+ and 24 pLN- requires independent explicit sample-level linkage."
+          except Exception as e:
+              r.update(error_type=type(e).__name__,error=str(e)[:160] if isinstance(e,ValueError) else "source/schema failure")
+          (out/"summary.json").write_text(json.dumps(r,indent=2)+"\n");print(json.dumps(r,indent=2))
+          if not r["technical_status"].startswith("TECHNICAL_PASS"):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-gse289930-metastasis-count-contract
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
