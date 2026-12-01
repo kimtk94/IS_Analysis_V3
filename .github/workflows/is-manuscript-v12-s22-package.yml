@@ -1,0 +1,87 @@
+name: IS v12 S22 evidence package
+on:
+  push:
+    branches: [research/is-manuscript-v12-diagnostics-20261202]
+    paths: ['.github/workflows/is-manuscript-v12-s22-package.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install matplotlib==3.10.8 numpy==2.3.5
+      - name: Pin manuscript and replay archive, render S22
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import base64,csv,hashlib,io,json,subprocess,zipfile
+          from pathlib import Path
+          import matplotlib
+          matplotlib.use('Agg')
+          import matplotlib.pyplot as plt
+          import numpy as np
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def gh(p):return subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/'+p],timeout=120)
+          def doc(ver,ref,blob):
+              p=f'docs/research/is_unified_review_manuscript_v{ver}_20261202.md'
+              j=json.loads(gh('contents/'+p+'?ref='+ref));b=base64.b64decode(j['content'])
+              assert j['sha']==blob==hashlib.sha1(b'blob '+str(len(b)).encode()+b'\0'+b).hexdigest()
+              return b
+          old=doc(11,'b91bccaf0d47a1a2afa533044f2a2a2556b6762e','7e57c14097d50c266582be0a8944ef43cc9306c9')
+          new=doc(12,'423172de135f025e417d7a76b4af27d15589be6c','60b1343c113a401c3a37982f13cf749604f1dd5e')
+          tables=lambda b:[l for l in b.decode().splitlines() if l.strip().startswith('|')]
+          assert len(tables(old))==73 and tables(old)==tables(new)
+          abstract=lambda b:b.decode().split('## Abstract\n',1)[1].split('## Introduction\n',1)[0]
+          assert abstract(old)==abstract(new) and b'Scientific HOLD' in new
+          raw=gh('actions/artifacts/15527224635/zip')
+          assert len(raw)==573436 and sha(raw)=='926460e489147b266ea13e1a6fa23603c5b59d2a73188fad76423c1c00c7b720'
+          z=zipfile.ZipFile(io.BytesIO(raw));assert z.testzip() is None
+          a=json.loads(z.read('audit.json'));assert a['status']=='KEY_SUMMARY_PARITY_PASS' and a['scientific_status']=='HOLD'
+          assert len(a['sha256'])==6 and set(z.namelist())==set(a['sha256'])|{'audit.json'}
+          assert all(sha(z.read(n))==h for n,h in a['sha256'].items())
+          def rows(n):return list(csv.DictReader(io.StringIO(z.read(n).decode())))
+          assert [len(rows(n)) for n in ('covariance.csv','transfer.csv','selfcheck.csv','two_signal_predictions.csv','two_signal_summary.csv','two_signal_fits.csv')]==[4396,36,1010,21740,60,20]
+          fig,ax=plt.subplots(2,2,figsize=(10.5,7.5),layout='constrained')
+          x=np.arange(4);counts=[v[1] for v in a['counts']]
+          assert counts==[0,1,13,44]
+          ax[0,0].bar(x,counts);ax[0,0].set_xticks(x,['−1','−0.5','0','+0.5']);ax[0,0].set(xlabel='Assumed estimator correlation',ylabel='Regional threshold crossings',title='A  Regional covariance sensitivity',ylim=(0,50))
+          for i,v in enumerate(counts):ax[0,0].text(i,v+.7,str(v),ha='center',fontsize=9)
+          u=[a['upper']['rs2767060:'+str(k)]*100 for k in (-1,0,.5)]
+          ax[0,1].bar(range(3),u);ax[0,1].set_xticks(range(3),['−1','0','+0.5']);ax[0,1].set(xlabel='Assumed estimator correlation',ylabel='Nominal upper limit (%)',title='B  Proportional marginal effect',ylim=(0,26))
+          for i,v in enumerate(u):ax[0,1].text(i,v+.4,f'{v:.2f}',ha='center',fontsize=9)
+          c=[len(a['prior_common']),len(set(a['survivors']['phase3'])&set(a['survivors']['30x']))];assert c==[5,0]
+          ax[1,0].bar([0,1],c);ax[1,0].set_xticks([0,1],['Prior three bands','+ Own-coefficient check']);ax[1,0].set(ylabel='Common compatible candidates',title='C  Shared single-effect compatibility',ylim=(0,6))
+          for i,v in enumerate(c):ax[1,0].text(i,v+.1,str(v),ha='center')
+          ms=['M0_zero','M1_shared_anchor1','M2_shared_two','M3_specific_two','M2_EAS_transfer'];x=np.arange(5);rr=rows('two_signal_summary.csv')
+          for i,p in enumerate(['EAS','EUR']):
+              v=[float(next(t['rmse'] for t in rr if t['release']=='30x' and t['model']==m and t['pop']==p and t['stratum']=='nonanchors')) for m in ms]
+              ax[1,1].bar(x+(i-.5)*.35,v,.35,label=p)
+          ax[1,1].set_xticks(x,['M0','M1','M2','M3','M2-T']);ax[1,1].set(ylabel='Standardized residual RMSE',title='D  Nonanchor model discrepancy (30×)');ax[1,1].legend(frameon=False)
+          for t in ax.flat:
+              t.spines[['top','right']].set_visible(False);t.title.set_fontsize(11);t.title.set_fontweight('bold');t.title.set_ha('left');t.title.set_position((0,1))
+          fig.suptitle('Supplementary Figure S22 | Retrospective regional diagnostics\nSame discovery GWAS; descriptive model checks, not independent replication',fontsize=13)
+          out={'manuscript_v11.md':old,'manuscript_v12.md':new,'source_archives/IS_four_diagnostics_replay.zip':raw}
+          for ext in ['png','svg']:
+              b=io.BytesIO();fig.savefig(b,format=ext,dpi=300);out['supplement/Figure_S22.'+ext]=b.getvalue()
+          for n in z.namelist():out['supplement/S22/'+n]=z.read(n)
+          out['README.txt']=b'Internal incremental S22 package, not a replacement for the preserved complete v11 evidence archive. Same GWAS and external LD; no independent replication, formal coloc, causal inference or submission-ready claim. Scientific HOLD.\n'
+          manifest={'status':'TECHNICAL_PACKAGE_PASS','scientific_status':'HOLD','source_artifact':15527224635,'original_table_lines':73,'abstract_unchanged':True,'fixed':192,'evaluable':158,'hold':34,'members':[{'path':p,'bytes':len(b),'sha256':sha(b)} for p,b in sorted(out.items())]}
+          out['manifest.json']=(json.dumps(manifest,indent=2)+'\n').encode()
+          p=Path('IS_manuscript_v12_S22.zip')
+          with zipfile.ZipFile(p,'w',zipfile.ZIP_DEFLATED) as zz:
+              for n,b in sorted(out.items()):zz.writestr(n,b)
+          with zipfile.ZipFile(p) as zz:
+              assert zz.testzip() is None and set(zz.namelist())==set(out) and all(sha(zz.read(m['path']))==m['sha256'] for m in manifest['members'])
+          print(json.dumps(dict(status=manifest['status'],scientific_status='HOLD',members=len(manifest['members']),bytes=p.stat().st_size,sha256=sha(p.read_bytes()))))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-manuscript-v12-s22
+          path: IS_manuscript_v12_S22.zip
+          if-no-files-found: error
