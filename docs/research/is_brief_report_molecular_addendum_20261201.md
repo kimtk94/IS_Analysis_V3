@@ -45,3 +45,18 @@ Run 46665217617 (head 77eded70466fe4f831654250a82c34edc87b841e), job 14270520123
 | DataCite | Two exact DOI-related records, both Cites, review/gap analysis concept/version DOIs 10.5281/zenodo.24565548 and 10.5281/zenodo.24565549 | Not author target-level data |
 
 Three registration responses parsed. Zero qualifying aggregate caQTL sources identified in this bounded inventory. Six fixed target rsIDs retained; zero target effect estimates obtained, not six negative associations. No inference of global nonavailability, biological absence, direction, causal gene or formal coloc. Do not repeat these identical requests without new source evidence. Reopen only with an authoritative data release or permitted file access satisfying the existing allele/statistics/identity gates. Prioritize independent comparable LAS replication and qualified GWAS signal inputs; preserve manuscript statistics. No new CI, schedule, main or external submission.
+
+## Independent LAS source stop and 2026 novelty boundary — follow-up
+The bounded search surfaced previously evaluated Taiwan early-onset IS (#826), Yixing MEF2A (#967), BBJ GRS (#713), CKB (#985), and EOSC LAA (#903–906). Do not reopen them without new qualified data. Existing stop protocol #950/#997 remains unchanged. No independent EAS LAS target coefficient was obtained.
+
+| Public record | What it establishes | Boundary for this manuscript |
+|---|---|---|
+| DOI 10.64898/2026.07.10.26357754, version 1 (medRxiv preprint) | TIA meta-analysis includes CKB 2,742 TIA cases/73,812 controls and TWB 9,928/304,660; sources describe G45/phecode TIA | Not clinical LAS; no target LAS estimate or nonoverlap certification; do not use as replication |
+| PMID 42003665, DOI 10.1161/JAHA.125.046208 | Published 2026 brain-cell and bulk eQTL integration with stroke/subtype GWAS, SMR and coloc; indexed methods identify GCST90104539–43 | Overlaps existing EUR GIGASTROKE source, not independent validation. Generic single-cell eQTL integration/coloc is not a novel method claim. |
+| PMID 42033474, DOI 10.1007/s10571-026-01722-w | Published 2026 single-nucleus eQTL integration with EOS Consortium GWAS; mixed-ancestry early-onset context | Derivative EOSC analysis, not a new EAS LAS susceptibility source; no qualified ancestry-specific LAS effect obtained. |
+
+Sources: https://www.medrxiv.org/content/10.64898/2026.07.10.26357754v1.full ; https://pubmed.ncbi.nlm.nih.gov/42003665/ ; https://pmc.ncbi.nlm.nih.gov/articles/PMC13279166/ ; https://pubmed.ncbi.nlm.nih.gov/42033474/ ; https://link.springer.com/article/10.1007/s10571-026-01722-w . PubMed abstracts, publisher/indexed text were used; direct PMC page opens returned challenge. No full-text audit or supplementary file inspection; not a systematic novelty search.
+
+Proposed manuscript positioning: Recent cell-type QTL studies prioritize stroke-related genes using existing GWAS sources. In contrast, the present retrospective sensitivity analysis examines reported cross-ancestry and subtype coefficient contrasts in a historically selected panel, emphasizing covariance bounds, outcome reuse, estimand uncertainty and locus-specific reference/QTL eligibility. This is a bounded distinction, not a first-in-field claim. No inference of stronger biological evidence than these studies.
+
+Decision: keep EAS LAS replication HOLD, end unchanged broad source searches, and move to the next actionable evidence gap (qualified observed GWAS signal input or investigator decision). Reopen only with an authoritative independent clinical LAS dataset and exact target allele, comparable model and effect/SE, case/control definitions and documented overlap. No association, formal coloc, new raw-data analysis, external request or schedule/main changes.
