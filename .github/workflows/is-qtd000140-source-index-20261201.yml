@@ -1,0 +1,68 @@
+name: IS QTD000140 source index qualification
+on:
+  push:
+    branches: [research/is-qtd000140-source-index-20261201]
+    paths: [.github/workflows/is-qtd000140-source-index-20261201.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Verify source-defined LBF index against immutable archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import base64,csv,hashlib,io,json,os,subprocess,zipfile
+          from collections import defaultdict
+          from pathlib import Path
+          repo=os.environ['GITHUB_REPOSITORY']
+          def gh(ep):return subprocess.check_output(['gh','api',ep],timeout=90)
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def archive(a,d):
+              b=gh(f'repos/{repo}/actions/artifacts/{a}/zip')
+              assert sha(b)==d
+              z=zipfile.ZipFile(io.BytesIO(b));assert z.testzip() is None
+              return z
+          def rows(z,n):return list(csv.DictReader(io.StringIO(z.read(n).decode()),delimiter='\t'))
+          ref='48318a7824dd2b0b3fd93c9ccb0305cf59a09efc'
+          def code(path,blob):
+              j=json.loads(gh(f'repos/eQTL-Catalogue/qtlmap/contents/{path}?ref={ref}'))
+              b=base64.b64decode(j['content'])
+              assert j['sha']==blob and hashlib.sha1(b'blob '+str(len(b)).encode()+b'\0'+b).hexdigest()==blob
+              return b.decode()
+          a=code('bin/run_susie.R','f49e5971d65e09d955741fa9f6cf48605e371336')
+          b=code('bin/susie_merge_cs.R','5de25fb7d169beee188810a4d58ee3d590d90905')
+          for s in ['cs_id = susie_object$sets$cs_index[[index]]','cs_id = paste0("L", cs_id)','lbf_variable_mat = t(susie_object$lbf_variable)','colnames(lbf_variable_mat) = paste0("lbf_variable", seq(ncol(lbf_variable_mat)))','cs_id = paste(phenotype_id, cs_index, sep = "_")']:
+              assert s in a,s
+          assert 'dplyr::select(molecular_trait_id, gene_id, cs_id, variant' in b
+          z=archive(15435379921,'9b17c635bdbd54e3791ae513d69e6f1d2a6ca0fb35503a4becaf585eb6142063')
+          q=archive(15451576496,'2e11c28c2e1bfab8ad6df602b5139b6c2991d43a2fcdcf91220c8b496d39b3bd')
+          cs=rows(z,'credible_sets.tsv');lbf=rows(z,'lbf_events.tsv');recon=rows(q,'reconstruction.tsv')
+          assert (len(cs),len(lbf),len(recon))==(64,12118,20)
+          groups=defaultdict(set);lbfsets=defaultdict(set)
+          for x in cs:
+              e=x['molecular_trait_id'];assert x['cs_id']==e+'_L1'
+              groups[e].add(x['variant'])
+          for x in lbf:lbfsets[x['molecular_trait_id']].add(x['variant'])
+          expected={'10:35316409:35335928:clu_48285_-':(44,5899),'10:35566185:35569054:clu_22991_+':(11,6219)}
+          assert set(groups)==set(lbfsets)==set(expected)
+          out=[]
+          for e,(n,m) in expected.items():
+              assert len(groups[e])==n and len(lbfsets[e])==m and groups[e]<=lbfsets[e]
+              hit=[x for x in recon if x['event']==e and x['exact_set_match']=='True']
+              assert len(hit)==1 and hit[0]['column']=='lbf_variable1' and int(hit[0]['intersection'])==n
+              out.append(dict(event=e,cs_id=e+'_L1',column='lbf_variable1',cs_variants=n,lbf_variants=m,normalized_cs_weight=float(hit[0]['source_cs_weight'])))
+          result=dict(status='SOURCE_CONVENTION_SUPPORTED',source_commit=ref,events=out,source_file_exact_execution_revision='UNVERIFIED',formal_coloc='HOLD',scientific_status='HOLD',new_association=False)
+          Path('index_gate.json').write_text(json.dumps(result,indent=2)+'\n')
+          print(json.dumps(result))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-qtd000140-source-index
+          path: index_gate.json
+          if-no-files-found: error
+          retention-days: 90
