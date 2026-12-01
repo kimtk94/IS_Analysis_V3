@@ -1,0 +1,71 @@
+name: Glaucoma all16 public SRA storage feasibility
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/glau-16-run-storage-preflight.yml']
+permissions:
+  contents: read
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: All16 object inventory and conservative disk gate
+        run: |
+          python - <<'PY'
+          import urllib.request, urllib.error, urllib.parse
+          import shutil, json, pathlib, re, os
+          pins={
+              "SRR14535078":(3274254960,'"dacd63e66bd2170268a56d01b73447bd-391"'),
+              "SRR14535085":(3967829846,'"7d46cc920250ff11354105b54bb4a9b5-474"'),
+              "SRR14535088":(3014596413,'"05874fd4777692d8e22936ece2b66241-360"')
+          }
+          runs=[f"SRR145350{i}" for i in range(77,93)]
+          host="sra-pub-run-odp.s3.amazonaws.com"
+          free=shutil.disk_usage(".").free
+          # 17x conversion heuristic per official NCBI wiki, plus proposed
+          # 5 GiB reserve for tools/index/results (not measured reference size).
+          reserve=5*1024**3
+          out={"project":"PRJNA729873","run_id":os.environ["GITHUB_RUN_ID"],"scientific_status":"HOLD_UNIFORM_16_RUN_QUANTIFICATION","runner_free_bytes":free,"proposed_reserve_bytes":reserve,"runs":{},"planning_source":"https://github.com/ncbi/sra-tools/wiki/08.-prefetch-and-fasterq-dump"}
+          for run in runs:
+              x={"status":"HOLD"}
+              out["runs"][run]=x
+              try:
+                  req=urllib.request.Request(f"https://{host}/sra/{run}/{run}",method="HEAD")
+                  with urllib.request.urlopen(req,timeout=10) as r:
+                      if r.status!=200 or urllib.parse.urlsplit(r.geturl()).hostname!=host:
+                          raise ValueError("HEAD_CONTRACT")
+                      n=int(r.headers.get("Content-Length","0"))
+                      etag=r.headers.get("ETag")
+                      if n<=65536 or not etag:raise ValueError("OBJECT_METADATA")
+                      if run in pins and (n,etag)!=pins[run]:raise ValueError("PR981_PIN_DRIFT")
+                  x.update(status="TECHNICAL_PASS_HEAD",declared_bytes=n,etag=etag,
+                           fasterq_heuristic_plus_reserve=17*n+reserve,
+                           fits_runner_heuristic=(17*n+reserve<=free))
+              except urllib.error.HTTPError as e:
+                  x.update(http_status=e.code,reason="HTTP_ERROR_NO_RETRY")
+              except Exception as e:
+                  x.update(reason=type(e).__name__)
+          good=[v for v in out["runs"].values() if v["status"]=="TECHNICAL_PASS_HEAD"]
+          out["head_pass"]=len(good)
+          out["declared_bytes_qualified"]=sum(x["declared_bytes"] for x in good)
+          out["max_per_run_planning_bytes"]=max((x["fasterq_heuristic_plus_reserve"] for x in good),default=None)
+          out["runs_fitting_heuristic"]=sum(x["fits_runner_heuristic"] for x in good)
+          out["technical_status"]="TECHNICAL_PASS_ALL16_HEAD_INVENTORY" if len(good)==16 else "HOLD_INCOMPLETE_OBJECT_INVENTORY"
+          out["fasterq_status"]="PLANNING_FITS_ONLY" if len(good)==16 and out["runs_fitting_heuristic"]==16 else "HOLD_DISK_OR_INVENTORY"
+          out["limits"]="HEAD only, not complete downloads or SRA validation. Multipart ETag not MD5. 17x is a planning heuristic, not measured FASTQ output/scratch. No disk expansion, runner upgrade, paid resources, count inference or workflow schedule. A compressed split-3 extraction pilot with a fixed toolkit and paired-read checks is a separate future gate."
+          pathlib.Path("evidence").mkdir(exist_ok=True)
+          pathlib.Path("evidence/result.json").write_text(json.dumps(out,indent=2)+"\n")
+          print(json.dumps(out,indent=2))
+          if len(good)!=16:raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-16-run-storage-preflight
+          path: evidence/result.json
+          retention-days: 30
+          if-no-files-found: error
