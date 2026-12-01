@@ -1,0 +1,101 @@
+name: IS fixed G0014 coronary HiChIP loop pilot
+on:
+  push:
+    branches: [research/is-g0014-hichip-loop-20261201]
+    paths: [.github/workflows/is-g0014-hichip-loop-20261201.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  pilot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Read fixed public processed loop files with fail-closed schema
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import gzip,hashlib,io,json,os,re,subprocess,zipfile
+          from pathlib import Path
+          from urllib.request import Request,urlopen
+          from urllib.parse import urlsplit
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          repo=os.environ['GITHUB_REPOSITORY']
+          b=subprocess.check_output(['gh','api',f'repos/{repo}/actions/artifacts/15354762223/zip'],timeout=45)
+          assert sha(b)=='a7614b4ded1c4b5130a510146ad4710bff7867159e2312b83ec38b7fa8790000'
+          with zipfile.ZipFile(io.BytesIO(b)) as z:
+              assert z.testzip() is None
+              a=json.loads(z.read('audit.json'))
+          p=a['tracks']['cCREregistry']['proxies']['EAS']['overlapping_rows']
+          fixed={'rs495369':'EH38E1462648','rs582921':'EH38E4006515','rs2804819':'EH38E2896221','rs1475385':'EH38E1462650','rs2767051':'EH38E4006518'}
+          assert {x['rsid']:x['element_ids'] for x in p}==fixed
+          targets={'rs2767060':35833363,**{x['rsid']:int(x['pos38']) for x in p}}
+          assert len(targets)==6
+          def parse_header(fields):
+              norm=lambda s:re.sub(r'[^a-z0-9]','',s.lower())
+              f=[norm(x) for x in fields]
+              groups=[('chr1','chrom1','chromosome1'),('start1','chromstart1','s1'),('end1','chromend1','e1'),('chr2','chrom2','chromosome2'),('start2','chromstart2','s2'),('end2','chromend2','e2')]
+              ids=[]
+              for group in groups:
+                  hit=[i for i,x in enumerate(f) if x in group]
+                  if len(hit)!=1:return None
+                  ids.append(hit[0])
+              return ids if len(set(ids))==6 else None
+          # Exact coordinate rule: 1-based SNP in 0-based half-open BED interval.
+          assert 100<=101-1<105 and not 100<=106-1<105
+          assert parse_header(['chr1','start1','end1','chr2','start2','end2','qvalue'])==list(range(6))
+          assert parse_header(['chr10','100','5100','chr10','25100','30100']) is None
+          reports=[];result=[]
+          for cell in ['EC','SMC']:
+              filename=f'GSE282557_FITHiChIP_{cell}_5kb.interactions_FitHiC_Q0.01_MergeNearContacts_filteredwDistance.bed.gz'
+              url='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE282nnn/GSE282557/suppl/'+filename
+              r=dict(cell=cell,filename=filename,url=url,status='HOLD_SOURCE')
+              hits={k:[] for k in targets}
+              try:
+                  with urlopen(Request(url,headers={'Accept-Encoding':'identity','User-Agent':'IS-public-aggregate-HiChIP/1.0'}),timeout=60) as f:
+                      assert f.status==200 and urlsplit(f.geturl()).scheme=='https' and urlsplit(f.geturl()).hostname=='ftp.ncbi.nlm.nih.gov'
+                      raw=f.read(16*1024*1024+1)
+                  assert 0<len(raw)<=16*1024*1024
+                  r.update(http_status=200,compressed_bytes=len(raw),sha256=sha(raw))
+                  with gzip.GzipFile(fileobj=io.BytesIO(raw)) as f:
+                      data=f.read(128*1024*1024+1)
+                  assert 0<len(data)<=128*1024*1024
+                  lines=data.decode('utf-8').splitlines()
+                  assert lines
+                  r.update(expanded_bytes=len(data),expanded_sha256=sha(data),first_row=lines[0].split('\t'),line_count=len(lines))
+                  head=lines[0].split('\t');idx=parse_header(head)
+                  # Headerless BEDPE is not assumed to be documented BEDPE; preserve schema HOLD.
+                  assert idx is not None,'unqualified header; inspect source convention before assigning coordinates'
+                  parsed=0
+                  for line in lines[1:]:
+                      if not line:continue
+                      fields=line.split('\t');assert len(fields)==len(head)
+                      c1,s1,e1,c2,s2,e2=[fields[i] for i in idx]
+                      s1,e1,s2,e2=map(int,(s1,e1,s2,e2))
+                      assert re.fullmatch(r'chr(?:[0-9]+|X|Y|M)',c1) and re.fullmatch(r'chr(?:[0-9]+|X|Y|M)',c2)
+                      assert 0<=s1<e1 and 0<=s2<e2
+                      parsed+=1
+                      for snp,pos in targets.items():
+                          left=c1=='chr10' and s1<=pos-1<e1
+                          right=c2=='chr10' and s2<=pos-1<e2
+                          if left or right:hits[snp].append(dict(anchor1=[c1,s1,e1],anchor2=[c2,s2,e2],overlaps_left=left,overlaps_right=right))
+                  assert parsed>0
+                  r.update(status='PARSED_PUBLIC_LOOPS',parsed_rows=parsed)
+              except Exception as e:
+                  r.update(status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,error=str(e)[:200])
+              for snp,pos in targets.items():
+                  ok=r['status']=='PARSED_PUBLIC_LOOPS'
+                  result.append(dict(cell=cell,rsid=snp,pos38=pos,status='OVERLAP' if ok and hits[snp] else 'NO_RETURNED_LOOP' if ok else 'HOLD',loop_count=len(hits[snp]) if ok else None,loops=hits[snp] if ok else []))
+              reports.append(r)
+          assert len(result)==12
+          out=dict(status='BOUNDED_SOURCE_PILOT',scientific_status='HOLD',formal_coloc='HOLD',targets=targets,sources=reports,results=result,limitations=['GSE282557 cultured coronary EC and SMC, one published experiment per type; not independent LAS patients.','Source GSM8646100/1 report hg38, 5kb FitHiChIP, FDR<0.01, 20kb–2Mb.','Loop interval overlap is not allele-specific binding, enhancer-to-gene causality, independent replication or new association.','No promoter assignment until independently verified transcript annotation and loop coordinate convention.'])
+          Path('hichip_pilot.json').write_text(json.dumps(out,indent=2)+'\n')
+          print(json.dumps(out))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-g0014-hichip-loop-pilot
+          path: hichip_pilot.json
+          if-no-files-found: error
+          retention-days: 90
