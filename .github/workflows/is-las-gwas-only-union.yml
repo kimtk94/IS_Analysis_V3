@@ -1,0 +1,136 @@
+name: IS ancestry-specific LAS GWAS-only regional union
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-las-gwas-only-union.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  coverage:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-las-gwas-only-union-20261201'
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dea5733170cebab70946721e4d599ddff91c13bd
+          path: source
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 81c9a0760c185f8c6f357a70e7c199f172df1015
+          path: source/indexed_helpers
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install pinned reader dependencies
+        run: python -m pip install 'PyYAML==6.0.2' 'pysam==0.23.3' 'pyliftover==0.4.1'
+      - name: Recover all strict GWAS keys in previously frozen chr10 window
+        working-directory: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import csv,collections,hashlib,io,importlib,json,math,pathlib,re,subprocess,sys,zipfile
+          out=pathlib.Path("../evidence");out.mkdir(exist_ok=True)
+          START,END=34317740,36567620
+          audit={"status":"HOLD","formal_coloc":"HOLD","family":192,"evaluable":158,"region":[START,END],"studies":{}}
+          def req(ok,msg):
+              if not ok:raise ValueError(msg)
+          def pin(aid,sha):
+              b=subprocess.check_output(["gh","api",f"repos/kimtk94/IS_Analysis_V3/actions/artifacts/{aid}/zip"],timeout=60)
+              req(len(b)<10000000 and hashlib.sha256(b).hexdigest()==sha,"artifact hash")
+              z=zipfile.ZipFile(io.BytesIO(b));req(z.testzip() is None,"artifact CRC");return z
+          def key(pos,a,b):
+              return (int(pos),*sorted((a.upper(),b.upper())))
+          def strict(k):
+              return base.pair(k[1],k[2])
+          def qkey(v):
+              p=v.split("_");req(len(p)==4 and p[0]=="chr10","QTL key schema")
+              return key(p[1],p[2],p[3])
+          def write(name,rows):
+              req(bool(rows),"empty table")
+              p=out/name
+              with p.open("w",newline="") as f:
+                  w=csv.DictWriter(f,fieldnames=list(rows[0]),delimiter="\t");w.writeheader();w.writerows(rows)
+              return hashlib.sha256(p.read_bytes()).hexdigest()
+          try:
+              sys.path.insert(0,str(pathlib.Path.cwd()))
+              base=importlib.import_module("scripts.is.plcg2_region_coverage_gate")
+              base.CH="10"
+              prev=pin(15437253593,"4cca8489e90ae46dc893e16cd001712a6ac3553e9e49c47bffb25cf24196e5a0")
+              previous=json.loads(prev.read("audit.json"))
+              grid=prev.read("qtl_las_coverage.tsv")
+              req(previous["status"]=="FULL_REGION_COVERAGE_READBACK" and hashlib.sha256(grid).hexdigest()==previous["grid_sha256"],"prior grid")
+              old=json.loads(pin(14998202102,"6553d594e883a5edc57a8533ff8e6b37432b3df8d6227e7838d22afd90874226").read("las-region.json"))
+              req(len(old["rows"])==1099,"old source identity")
+              prior={key(r["pos"],r["effect_allele"],r["other_allele"]):r for r in old["rows"]}
+              req(len(prior)==1099,"old key duplicates")
+              results={}
+              for study in ("EAS_LAS","EUR_LAS"):
+                  ancestry=study.split("_")[0]
+                  src,info=base.gwas.open_source(study)
+                  for field in ("source","metadata_sha256","index_sha256","header_range_sha256","source_total_bytes","publisher_full_file_md5"):
+                      req(info[field]==old["sources"][study]["source"][field],"GWAS source changed: "+field)
+                  url,t,total,h,f=src;groups=collections.defaultdict(list);ranges=[]
+                  for lo in range(START,END+1,500000):
+                      hi=min(lo+499999,END)
+                      rr,meta=base.read_interval(url,t,h,total,lo,hi,f["chr"],f["pos"]);ranges.append(meta)
+                      for r in rr:
+                          groups[key(r[f["pos"]],r[f["ea"]],r[f["oa"]])].append(r)
+                  valid={};literal=set();invalid=collections.Counter()
+                  for k,rr in groups.items():
+                      if len(rr)!=1:invalid["duplicate_key"]+=1;continue
+                      r=rr[0]
+                      literal.add(k)
+                      if not strict(k):invalid["non_strict"]+=1;continue
+                      try:
+                          rs=r[f["rsid"]].strip().lower()
+                          req(re.fullmatch(r"rs[0-9]+",rs) is not None and int(r[f["code"]]) in {10,11,12,13},"source identity")
+                          beta,se,p,eaf=(float(r[f[x]]) for x in ("beta","se","p","eaf"))
+                          req(all(math.isfinite(x) for x in (beta,se,p,eaf)) and se>0 and 0<=p<=1 and 0<eaf<1,"numeric")
+                          valid[k]={"rsid":rs,"ea":r[f["ea"]].upper(),"oa":r[f["oa"]].upper(),"beta":beta,"se":se,"p":p,"eaf":eaf}
+                      except (ValueError,TypeError,KeyError):invalid["invalid"]+=1
+                  for k,r in prior.items():
+                      req(k in valid,"prior 1099 SNP missing");v=valid[k];sign=1 if v["ea"]==r["effect_allele"] else -1
+                      req(v["rsid"]==r["rsid"] and sign*v["beta"]==r[ancestry+"_beta"] and v["se"]==r[ancestry+"_se"] and v["p"]==r[ancestry+"_p"] and math.isclose(v["eaf"] if sign==1 else 1-v["eaf"],r[ancestry+"_eaf"],abs_tol=1e-12),"prior regional row drift")
+                  audit["studies"][study]={"source":info,"ranges":ranges,"strict_keys":len(valid),"prior_1099_parity":True,"exclusions":dict(invalid)}
+                  req(ranges==previous["studies"][study]["ranges"] and len(valid)==previous["studies"][study]["strict_keys"],"prior range/count drift")
+                  results[study]=(valid,literal)
+              E,U=[results[t][0] for t in ("EAS_LAS","EUR_LAS")]
+              req((len(E),len(U))==(3528,3602),"fixed source counts")
+              qsets={s:set() for s in results}
+              for r in csv.DictReader(io.StringIO(grid.decode()),delimiter="\t"):
+                  if r["status"]!="MATCHED_COORD_ALLELE":continue
+                  _,p,ref,alt=r["variant"].split("_");k=key(p,ref,alt);v=results[r["study"]][0][k]
+                  sign=1 if v["ea"]==alt else -1
+                  req(v["rsid"]==r["gwas_rsid"] and sign*v["beta"]==float(r["gwas_beta_qtl_ALT"]) and v["se"]==float(r["gwas_se"]) and v["p"]==float(r["gwas_p"]) and math.isclose(v["eaf"] if sign==1 else 1-v["eaf"],float(r["gwas_eaf_qtl_ALT"]),abs_tol=1e-12),"QTL grid component parity")
+                  qsets[r["study"]].add(k)
+              for study,(vv,lit) in results.items():
+                  rows=[]
+                  for k,v in sorted(vv.items()):
+                      rows.append(dict(chrom="10",pos38=k[0],allele1=k[1],allele2=k[2],rsid=v["rsid"],effect_allele=v["ea"],other_allele=v["oa"],beta=v["beta"],se=v["se"],p=v["p"],eaf=v["eaf"],z=v["beta"]/v["se"],in_old_window=35333363<=k[0]<=36333363,in_prior_1099=k in prior,in_prior_qtl_grid=k in qsets[study]))
+                  audit["studies"][study].update(qtl_grid_unique=len(qsets[study]),gwas_only_additional=len(vv)-len(qsets[study]),old_window=sum(r["in_old_window"] for r in rows),lead=min(rows,key=lambda r:r["p"]),duplicate_rsid_count=sum(n>1 for n in collections.Counter(r["rsid"] for r in rows).values()),table_sha256=write(study+"_strict.tsv",rows))
+              union=[]
+              for k in sorted(set(E)|set(U)):
+                  a,b=E.get(k),U.get(k)
+                  state="BOTH_RSID_MATCH" if a and b and a["rsid"]==b["rsid"] else "BOTH_RSID_CONFLICT" if a and b else "EAS_ONLY" if a else "EUR_ONLY"
+                  union.append(dict(chrom="10",pos38=k[0],allele1=k[1],allele2=k[2],status=state,EAS_rsid=a["rsid"] if a else "",EUR_rsid=b["rsid"] if b else "",EAS_in_qtl_grid=k in qsets["EAS_LAS"],EUR_in_qtl_grid=k in qsets["EUR_LAS"]))
+              audit["union_counts"]=dict(collections.Counter(r["status"] for r in union))
+              audit["union_count"]=len(union)
+              audit["union_sha256"]=write("gwas_only_union.tsv",union)
+              audit["status"]="GWAS_ONLY_REGION_READBACK"
+          except Exception as e:
+              audit.update(error_type=type(e).__name__,error=str(e)[:300])
+          audit["limits"]="All strict ancestry-specific GWAS keys in previously frozen chr10 union; QTL membership is annotated, not an inclusion condition. No REF normalization, reference LD, PIP, posterior, new association family or replication. Source range hashes not full-file checksums."
+          (out/"audit.json").write_text(json.dumps(audit,indent=2,allow_nan=False)+"\n")
+          print(json.dumps(audit,indent=2,allow_nan=False))
+          if audit["status"]!="GWAS_ONLY_REGION_READBACK":raise SystemExit(1)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: is-las-gwas-only-union
+          path: evidence/
+          if-no-files-found: error
