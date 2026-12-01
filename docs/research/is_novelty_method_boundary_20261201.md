@@ -1,0 +1,27 @@
+# Novelty and reviewer evidence update, 2026-12-01
+Addendum to #921, #936 and #938. Targeted public literature review, not systematic or proof of priority. Fixed192/158/34 HOLD unchanged.
+
+## Additional comparative evidence
+- Surakka et al. (2023), Cell Genomics 3:100345, https://doi.org/10.1016/j.xgen.2023.100345, PMC10435368. GBMI meta-analysis across 16 biobanks (60,176 ischemic stroke cases and 1,310,725 controls) and combination with MEGASTROKE, identified five additional loci and studied sex/ancestry effect heterogeneity. Broad heterogeneity is established; not an independent LAS anchor replication. Indexed PMC text and publisher abstract read; direct PubMed returned challenge.
+- SuSiEx (2024), Nature Genetics 56:1841–1850, https://doi.org/10.1038/s41588-024-01870-z. Models ancestry-specific frequencies and LD and multiple causal variants in regional summary statistics; publisher abstract and data/code availability checked, full text subscription restricted. Our simplified single-effect tagging diagnostic is not a new fine-mapping method or superiority demonstration.
+- SuShiE (2024), https://pmc.ncbi.nlm.nih.gov/articles/PMC11065034/. Joint multi-ancestry molecular QTL fine-mapping and cross-ancestry effect size correlation; indexed text. Molecular integration alone is not novel.
+- ANCHOR (2025), Nature Genetics 57:379–389, https://doi.org/10.1038/s41588-024-02035-8. Publisher abstract and methods context: uses local ancestry in admixed individuals, estimates high effect sharing for 47 of 53 quantitative phenotypes in UKB African/European groups. Not evidence for EAS/EUR LAS causal effect sharing. Marginal beta contrast cannot identify causal interaction.
+- Chen et al. (2026), Briefings in Bioinformatics 27(5):bbag574, https://doi.org/10.1093/bib/bbag574, PMC13677793. Indexed publisher/PMC content and PubMed identity: benchmark of joint and other multi-ancestry fine-mapping under heterogeneous effects, variant availability and LD mismatch; direct DOI fetch failed. Supports need for calibrated LD sensitivity, not validation of current model.
+- RSparsePro (2026), Nature Genetics 58:2993–3003, https://doi.org/10.1038/s41588-026-02780-y, PMID 42995229. Indexed abstract identifies probabilistic fine-mapping robust to LD mismatch. Candidate future method only; no application or input eligibility demonstrated.
+- Existing #921 references MEGASTROKE and GIGASTROKE remain; GIGASTROKE publisher text also explicitly notes subtype follow-up limitations. Prior cell-type-specific stroke coloc PMID 38744227 already covered #348/#349; not counted as newly discovered.
+
+## Evidence-based contribution
+A transparent regional reanalysis of historically EAS-selected markers: component-level effect comparisons with covariance bounds (192 fixed contrasts, 158 evaluable, four conservative survivors; only rs2767060 LAS is cross-ancestry, adjusted P .032826844, delta .3672), regional frequency/precision decomposition, two external reference release shared-effect tagging diagnostics, and explicit molecular evidence eligibility gates. This is an incremental application, not a novel locus, method, causal effect, independent validation or first-ever study.
+Proposed title: Regional cross-ancestry and stroke-subtype effect heterogeneity in ischemic stroke: a retrospective summary-statistic sensitivity analysis.
+## Reviewer matrix
+1. Why not GIGASTROKE/GBMI? Same data and prior heterogeneity work; specify local estimand, explicit covariance uncertainty and transparent limitations; novelty remains provisional.
+2. Is ancestry interaction confirmed? No. Historical EAS selection; simultaneous interval conditional on model and reported SE; no selection correction, no direct interaction model.
+3. Does LD explain the effect gap? Restricted compatibility diagnostic only; non-cohort-matched reference and low cross-lead LD are insufficient to identify causes. No fraction causally explained.
+4. Why no SuSiEx or RSparsePro? Methods exist; qualified trait-specific regional LD, variant completeness, signal strength and sensitivity assumptions must be evaluated before fitting. No superiority claim; candidate future eligibility review.
+5. Is CCNY excluded? No. #935 R package implementation parity succeeded for restricted model (actual version 6.0.3 per previous artifact readback); 0/54 hypothetical scenarios conditional H4 >= .8; incomplete coverage and ancestry portability limit interpretation. No formal PP.H4 or causal exclusion.
+6. Is rs994544 independent evidence? No. Post hoc regional lead, not fixed 24, no multiplicity-adjusted or independent replication claim.
+7. Why no replication? #937 documents historical Hisayama-FSR discovery overlap risk; no eligible independent LAS target estimates. Broad AIS/prognosis/case-case proxies not equivalent.
+8. Is a new method or clinical target claimed? Neither. Exploratory secondary analysis, internal review only.
+
+## Decision
+No increase in scientific completion solely for literature review. Next: update manuscript using #935 successful run 46586332562/artifact 15456024332 and #938 component table, preserve v3. Then evaluate whether one scientifically qualified new analysis is possible; stop redundant QC. No main merge, workflow changes, external submission, other-worker paths, new association, or replication. Search was bounded; absence of a prior exact application is not established. No new statistical run.
