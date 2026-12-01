@@ -1,0 +1,52 @@
+name: IS LAS original source access gate
+on:
+  push:
+    branches: [research/is-manuscript-v13-evidence-20261202]
+    paths: ['.github/workflows/is-htra1-source-access-gate.yml']
+permissions:
+  contents: read
+jobs:
+  source:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Bounded publisher directory and index inventory
+        shell: python
+        run: |
+          import urllib.request,urllib.error,html.parser,json,pathlib,hashlib,urllib.parse,re,time
+          p=pathlib.Path("source_gate");p.mkdir()
+          class Links(html.parser.HTMLParser):
+              def __init__(self):super().__init__();self.links=[]
+              def handle_starttag(self,t,a):
+                  if t=="a":self.links.extend(v for k,v in a if k=="href" and v)
+          out={}
+          for acc in ("GCST90104547","GCST90104542"):
+              root="https://ftp.ebi.ac.uk/pub/databases/gwas/summary_statistics/GCST90104001-GCST90105000/"+acc+"/"
+              d={"url":root,"status":"HOLD","files":[]};out[acc]=d
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(root,headers={"User-Agent":"IS-source-gate/1.0"}),timeout=20) as r:
+                      b=r.read(1000001);assert len(b)<=1000000
+                      d.update(http=r.status,listing_sha256=hashlib.sha256(b).hexdigest())
+                  h=Links();h.feed(b.decode("utf8"))
+                  names=sorted({urllib.parse.unquote(x) for x in h.links if re.fullmatch(r"[A-Za-z0-9_.-]+",x) and x not in (".","..")})
+                  d["files"]=names
+                  d["source_candidates"]=[n for n in names if n.endswith((".tsv.gz",".txt.gz",".bgz",".zip"))]
+                  d["index_candidates"]=[n for n in names if n.endswith((".tbi",".csi"))]
+                  d["status"]="LISTING_PASS"
+                  d["head"]={}
+                  for n in d["source_candidates"][:4]:
+                      try:
+                          with urllib.request.urlopen(urllib.request.Request(root+urllib.parse.quote(n),method="HEAD"),timeout=15) as r:
+                              d["head"][n]={"http":r.status,"bytes":r.headers.get("Content-Length"),"accept_ranges":r.headers.get("Accept-Ranges"),"last_modified":r.headers.get("Last-Modified")}
+                      except Exception as e:d["head"][n]={"status":"HOLD","error":str(e)[:160]}
+                  time.sleep(2)
+              except Exception as e:d["error"]=type(e).__name__+": "+str(e)[:160]
+          audit={"scientific_status":"HOLD","scope":"Publisher directory and HEAD metadata only. No full source transfer, no variant absence inference, no harmonization or H4.","studies":out}
+          (p/"audit.json").write_text(json.dumps(audit,indent=2))
+          (p/"manifest.json").write_text(json.dumps({"audit.json":hashlib.sha256((p/"audit.json").read_bytes()).hexdigest()}))
+          print(json.dumps(audit,indent=2))
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-htra1-source-access-gate
+          path: source_gate/
+          if-no-files-found: error
