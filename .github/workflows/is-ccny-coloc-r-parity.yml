@@ -19,7 +19,7 @@ jobs:
       - name: Initialize recovery audit
         run: |
           mkdir -p results
-          printf '%s\n' 'Previous runs 46585110386 and 46585421164 failed before analysis: CRAN version unavailable and remote DESCRIPTION retrieval failed. Scientific HOLD.' > results/install_status.txt
+          printf '%s\n' 'Previous runs 46585110386 and 46585421164 failed before analysis. Run 46585738534 installed official source and ran all 54 scenarios, but public wrapper did not forward custom effect_priors. Preserve failure artifact 15456538014. Scientific HOLD.' > results/install_status.txt
       - name: Check out immutable public upstream source
         uses: actions/checkout@v4
         with:
@@ -61,7 +61,7 @@ jobs:
                   (Path(target)/n).write_bytes(z.read(n))
           Path('results').mkdir(exist_ok=True)
           PY
-      - name: Compare all 270 conditional hypothesis probabilities
+      - name: Compare package internals and public default controls separately
         run: |
           Rscript - <<'RS'
           options(digits=17)
@@ -81,22 +81,36 @@ jobs:
               all(is.finite(d$gwas_se)),all(d$gwas_se>0),all(is.finite(d$qtl_se)),all(d$qtl_se>0))
             D1 <- list(type="cc",snp=d$variant,beta=d$gwas_beta_qtl_ALT,varbeta=d$gwas_se^2)
             D2 <- list(type="quant",snp=d$variant,beta=d$qtl_beta_source,varbeta=d$qtl_se^2,sdY=x$assumed_qtl_sd)
-            fit <- withCallingHandlers(coloc::coloc.abf(D1,D2,p1=x$p1,p2=x$p2,p12=x$p12,
-               effect_priors=c(quant=.15,cc=x$gwas_prior_sd)),
+            # Public wrapper in this pinned release does not forward effect_priors.
+            # Keep its unmodified default as a separate control for every scenario.
+            fit <- withCallingHandlers(coloc::coloc.abf(D1,D2,p1=x$p1,p2=x$p2,p12=x$p12),
                warning=function(w){warns <<- c(warns,paste(i,conditionMessage(w)));invokeRestart("muffleWarning")})
             stopifnot(as.integer(fit$summary[["nsnps"]])==x$n,all(names_pp %in% names(fit$summary)))
-            y <- unname(fit$summary[names_pp]);old <- as.numeric(unlist(x[paste0("conditional_H",0:4)]))
+            public <- unname(fit$summary[names_pp])
+            # Explicit custom priors through original, unmodified package internals.
+            abf <- getFromNamespace("approx.bf.estimates","coloc")
+            combine <- getFromNamespace("combine.abf","coloc")
+            priors <- c(quant=.15,cc=x$gwas_prior_sd)
+            aa <- abf(z=D1$beta/sqrt(D1$varbeta), V=D1$varbeta, type="cc",effect_priors=priors)
+            bb <- abf(z=D2$beta/sqrt(D2$varbeta), V=D2$varbeta, type="quant",sdY=D2$sdY,effect_priors=priors)
+            y <- unname(combine(aa$lABF,bb$lABF,x$p1,x$p2,x$p12,quiet=TRUE)[names_pp])
+            stopifnot(x$n*x$p1<1,x$n*x$p2<1,x$n*x$p12<1)
+            old <- as.numeric(unlist(x[paste0("conditional_H",0:4)]))
             stopifnot(all(is.finite(y)),abs(sum(y)-1)<1e-10)
+            if(x$gwas_prior_sd==.2) stopifnot(max(abs(public-y))<1e-10)
             delta <- abs(y-old)
             rows[[i]] <- cbind(x,as.data.frame(as.list(setNames(y,paste0("R_H",0:4)))),
-                           as.data.frame(as.list(setNames(delta,paste0("abs_diff_H",0:4)))),max_abs_diff=max(delta))
+                           as.data.frame(as.list(setNames(delta,paste0("abs_diff_H",0:4)))),max_abs_diff=max(delta),
+                           as.data.frame(as.list(setNames(public,paste0("public_default_H",0:4)))),public_max_abs_diff=max(abs(public-old)))
           }
           res <- do.call(rbind,rows)
           write.table(res,"results/ccny_R_coloc_parity.tsv",sep="\t",row.names=FALSE,quote=FALSE)
           writeLines(capture.output(sessionInfo()),"results/R_sessionInfo.txt")
           writeLines(warns,"results/R_warnings.txt")
           maxerr <- max(res$max_abs_diff)
-          writeLines(c("status: conditional implementation parity only",paste("scenarios:",nrow(res)),paste("max_abs_diff:",format(maxerr,digits=17)),paste("coloc:",packageVersion("coloc")),"scientific_status: HOLD","formal_coloc: HOLD","Assumed scale and one causal signal; incomplete variant coverage and QTL ancestry transferability unresolved."),"results/audit.txt")
+          default_pass <- sum(res$public_max_abs_diff<1e-10)
+          stopifnot(default_pass==18L,all(res$public_max_abs_diff[res$gwas_prior_sd==.2]<1e-10),all(res$public_max_abs_diff[res$gwas_prior_sd!=.2]>=1e-10))
+          writeLines(c("status: conditional implementation parity only; custom priors through unmodified R package internals, public wrapper default controls separately","previous failed parity run: 46585738534 / artifact 15456538014",paste("public_default_matching_scenarios:",default_pass),paste("internal_matching_scenarios:",sum(res$max_abs_diff<1e-10)),paste("scenarios:",nrow(res)),paste("max_abs_diff:",format(maxerr,digits=17)),paste("coloc:",packageVersion("coloc")),"scientific_status: HOLD","formal_coloc: HOLD","Assumed scale and one causal signal; incomplete variant coverage and QTL ancestry transferability unresolved."),"results/audit.txt")
           stopifnot(maxerr<1e-10,all(res$R_H4<.8))
           png("results/Supplementary_Figure4_CCNY.png",width=2100,height=1500,res=300)
           par(mfrow=c(2,1),mar=c(4.2,5,2.8,1))
