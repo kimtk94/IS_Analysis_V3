@@ -5,16 +5,19 @@ on:
       - '.github/workflows/is-tenk10k-caqtl-chr10-pilot.yml'
 permissions:
   contents: read
+  actions: read
 jobs:
   audit:
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
       - name: Screen bounded public aggregate sources
+        env:
+          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           python - <<'PY'
-          import csv, hashlib, io, json, math, pathlib, urllib.request, re
+          import csv, hashlib, io, json, math, pathlib, urllib.request, re, subprocess, zipfile
           out=pathlib.Path("results"); out.mkdir()
           base="https://huggingface.co/datasets/anglixue/TenK10K_multiome/"
           targets=["rs2767060","rs994544","rs2129981"]
@@ -30,12 +33,15 @@ jobs:
           audit={"scientific_status":"HOLD","formal_coloc":"HOLD","source":"10.1038/s41586-026-11173-4","ancestry":"predominantly European, not EAS","revision":rev,"prior_artifact":15523270161,"targets":{},"files":[]}
           matches=[]
           def normalize(v):
-              m=re.fullmatch(r"(?:chr)?(10):([1-9][0-9]*):([ACGT]):([ACGT])",v)
+              m=re.fullmatch(r"(?:chr)?(10):([1-9][0-9]*):([ACGT]+):([ACGT]+)",v)
               if not m or m[3]==m[4]: return None
               return ":".join(m.groups())
           assert normalize("chr10:35833363:C:T")=="10:35833363:C:T"
           assert normalize("10:35833363:T:C")!="10:35833363:C:T"
           assert normalize("chr10_35833363_C_T") is None
+          assert normalize("10:51728:TCTC:T")=="10:51728:TCTC:T"
+          assert normalize("10:76139:CA:C")=="10:76139:CA:C"
+          assert normalize("10:76139:C:C") is None
           for rs in targets:
               try:
                   b,m=get("https://rest.ensembl.org/variation/human/"+rs+"?content-type=application/json",1024*1024)
@@ -50,13 +56,43 @@ jobs:
                   audit["targets"][rs]={"keys":sorted(keys),"source":m,"status":("MAPPED" if next(iter(keys)).startswith("10:") else "OUT_OF_SCOPE_CHR10") if len(keys)==1 else "HOLD"}
               except Exception as e:
                   audit["targets"][rs]={"status":"HOLD","error":type(e).__name__}
+          # Independently verify the original EAS fit artifact before using any CS variants.
+          cs={}
+          try:
+              b=subprocess.check_output(["gh","api","repos/kimtk94/IS_Analysis_V3/actions/artifacts/15513906648/zip"],timeout=90)
+              assert len(b)<5_000_000 and hashlib.sha256(b).hexdigest()=="a37b2801e17fd470730c5f3531a41247fb193878cf5cf6fdada68e229cb755a6"
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  assert z.testzip() is None
+                  manifest=json.loads(z.read("manifest.json"))
+                  assert set(z.namelist())==set(manifest)|{"manifest.json"}
+                  for name,m in manifest.items():
+                      d=z.read(name)
+                      assert len(d)==m["bytes"] and hashlib.sha256(d).hexdigest()==m["sha256"]
+                  variants=list(csv.DictReader(io.StringIO(z.read("variants.tsv").decode()),delimiter="\t"))
+                  assert len(variants)==3500
+                  fits=[json.loads(z.read(r+"-audit.json")) for r in ("phase3","30x")]
+                  assert all(x["computational_gate"] and x["n_cs"]==1 and x["credible_sets"][0]["name"]=="L1" for x in fits)
+                  indices=fits[0]["credible_sets"][0]["indices"]
+                  assert indices==fits[1]["credible_sets"][0]["indices"] and len(set(indices))==18 and all(1<=i<=3500 for i in indices)
+                  for i in indices:
+                      x=variants[i-1]
+                      a,b=x["ea"],x["oa"]
+                      assert len(a)==len(b)==1 and a in "ACGT" and b in "ACGT" and a!=b
+                      k=(int(x["pos38"]),*sorted((a,b)))
+                      assert k not in cs
+                      cs[k]=x["rsid"]
+                  assert len(cs)==18 and cs[(35833363,"C","T")]=="rs2767060"
+              audit["cs"]={"status":"VERIFIED","artifact":15513906648,"variants":[{"pos38":k[0],"alleles":list(k[1:]),"rsid":v} for k,v in sorted(cs.items())]}
+          except Exception as e:
+              cs={}
+              audit["cs"]={"status":"HOLD","error":type(e).__name__,"detail":str(e)[:180]}
           for kind in ("independent","sig"):
               f="caQTL_common_TensorQTL/CD14_Mono/TenK10K."+kind+"_cis_qtl_pairs.chr10.csv"
               entry={"file":f,"selection":"selected pairs, not full nominal coverage","status":"HOLD"}
               try:
                   assert rev is not None
                   b,m=get(base+"resolve/"+rev+"/"+f,16*1024*1024)
-                  entry.update(m)
+                  entry["source"]=m
                   assert m["sha256"]==pins[kind], "source digest mismatch"
                   s=b.decode("utf-8-sig")
                   dialect=csv.Sniffer().sniff(s[:16384],delimiters=",\t")
@@ -64,14 +100,23 @@ jobs:
                   cols=reader.fieldnames or []
                   assert {"phenotype_id","variant_id"}.issubset(cols),cols
                   entry["columns"]=cols
-                  n=0; parsed=0; examples=[]; counts={rs:0 for rs in targets if audit["targets"][rs]["status"]=="MAPPED"}; reversed_counts={rs:0 for rs in counts}; positions={rs:0 for rs in counts}
+                  n=0; parsed=0; snv=0; non_snv=0; unknown=[]; cs_counts={rs:0 for rs in cs.values()}; examples=[]; counts={rs:0 for rs in targets if audit["targets"][rs]["status"]=="MAPPED"}; reversed_counts={rs:0 for rs in counts}; positions={rs:0 for rs in counts}
                   for row in reader:
                       n+=1
                       raw=row["variant_id"]
                       if len(examples)<5 and raw not in examples: examples.append(raw)
                       v=normalize(raw)
-                      if v is None: continue
+                      if v is None:
+                          if len(unknown)<10: unknown.append(raw)
+                          continue
                       parsed+=1
+                      _,pos,a,b=v.split(":")
+                      if len(a)==len(b)==1: snv+=1
+                      else: non_snv+=1
+                      k_cs=(int(pos),*sorted((a,b)))
+                      if k_cs in cs:
+                          rs=cs[k_cs]; cs_counts[rs]+=1
+                          matches.append({"source":kind,"rsid":rs,"match_type":"CS_UNORDERED_ALLELES_NO_EFFECT_ALIGNMENT","row":row})
                       for rs in counts:
                           k=audit["targets"][rs]["keys"][0]
                           if v.split(":")[:2]==k.split(":")[:2]:
@@ -82,13 +127,13 @@ jobs:
                           elif v==":".join(k.split(":")[:2]+k.split(":")[2:][::-1]):
                               reversed_counts[rs]+=1
                   assert n>0
-                  entry.update(rows=n,parsed=parsed,variant_examples=examples,position_only=positions,reversed_alleles=reversed_counts,exact_matches=counts)
+                  entry.update(rows=n,parsed=parsed,snv=snv,non_snv=non_snv,unknown_examples=unknown,cs_match_counts=cs_counts,variant_examples=examples,position_only=positions,reversed_alleles=reversed_counts,exact_matches=counts)
                   assert parsed==n, "unverified variant identifier schema"
                   entry["status"]="SELECTED_SCREEN_EXECUTED"
               except Exception as e:
                   entry.update(error=type(e).__name__,detail=str(e)[:180])
               audit["files"].append(entry)
-          audit["status"]="SELECTED_SCREEN_EXECUTED" if all(x["status"]=="SELECTED_SCREEN_EXECUTED" for x in audit["files"]) and all(audit["targets"][rs]["status"]=="MAPPED" for rs in ("rs2767060","rs994544")) and audit["targets"]["rs2129981"]["status"] in ("MAPPED","OUT_OF_SCOPE_CHR10") else "PARTIAL_HOLD"
+          audit["status"]="SELECTED_SCREEN_EXECUTED" if audit["cs"]["status"]=="VERIFIED" and all(x["status"]=="SELECTED_SCREEN_EXECUTED" for x in audit["files"]) and all(audit["targets"][rs]["status"]=="MAPPED" for rs in ("rs2767060","rs994544")) and audit["targets"]["rs2129981"]["status"] in ("MAPPED","OUT_OF_SCOPE_CHR10") else "PARTIAL_HOLD"
           (out/"audit.json").write_text(json.dumps(audit,indent=2))
           (out/"matches.json").write_text(json.dumps(matches,indent=2))
           print(json.dumps(audit))
@@ -99,6 +144,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: is-tenk10k-cd14-chr10-schema-audit
+          name: is-tenk10k-cd14-chr10-cs-screen
           path: results/
           if-no-files-found: error
