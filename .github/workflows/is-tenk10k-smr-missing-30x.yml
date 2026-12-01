@@ -129,6 +129,20 @@ jobs:
               gw=[(int(x["pos38"]),tuple(sorted(x["alleles"])),x["rsid"]) for x in cs["cs"]["variants"]]
               missing=[(35218125,("A","T"),"CREM_B_naive"),(35434176,("A","T"),"CCNY-AS1_CD4_Naive")]
               assert len(gw)==18 and len({x[0] for x in gw})==18
+              # Resolve rsID independently before accepting a coordinate-only VCF ID.
+              verified={}
+              req=urllib.request.Request("https://rest.ensembl.org/variation/human",data=json.dumps({"ids":[x[2] for x in gw]}).encode(),headers={"Content-Type":"application/json","Accept":"application/json","User-Agent":"IS-aggregate-research/1.0"})
+              with urllib.request.urlopen(req,timeout=45) as res:
+                  raw=res.read(2_000_001)
+              assert len(raw)<=2_000_000
+              data=json.loads(raw)
+              out["ensembl_sha256"]=sha(raw)
+              out["rsid_mapping"]=[]
+              for pos,alleles,rs in gw:
+                  x=data.get(rs,{})
+                  m=[v for v in x.get("mappings",[]) if v.get("assembly_name")=="GRCh38" and v.get("seq_region_name")=="10" and v.get("start")==pos and v.get("end")==pos and v.get("strand")==1 and tuple(sorted(v.get("allele_string","").split("/")))==alleles]
+                  verified[rs]=len(m)==1 and x.get("name")==rs
+                  out["rsid_mapping"].append({"rsid":rs,"pos38":pos,"verified":verified[rs]})
               assert {x["instrument"] for x in ld["summary"] if not x["instrument_in_reference"]}=={"10:35218125:A:T","10:35434176:A:T"}
               base='https://ftp.1000genomes.ebi.ac.uk/vol1/ftp/'
               url=base+'data_collections/1000G_2504_high_coverage/working/20220422_3202_phased_SNV_INDEL_SV/1kGP_high_coverage_Illumina.chr10.filtered.SNV_INDEL_SV_phased_panel.vcf.gz'
@@ -156,10 +170,22 @@ jobs:
                       matched=[r for r in recs if int(r[1])==pos and len(r[3])==len(r[4])==1 and tuple(sorted((r[3],r[4])))==alleles]
                       site={"label":label,"pos38":pos,"alleles":alleles,"records":len(matched),"groups":{},"status":"HOLD"}
                       out["sites"].append(site)
-                      if len(matched)!=1:continue
+                      if len(matched)!=1:
+                          site["reason"]="MISSING_OR_AMBIGUOUS_ALLELES";continue
                       r=matched[0]
-                      if label.startswith('rs') and label not in r[2].split(';'):continue
-                      if len(r)!=3211 or r[6] not in ('PASS','.') or r[8].split(':')[0]!='GT':continue
+                      site["reference_id"]=r[2];site["ref"]=r[3];site["alt"]=r[4]
+                      coord="10:"+str(pos)+":"+r[3]+":"+r[4]
+                      aliases=r[2].split(";")
+                      if label.startswith("rs"):
+                          if label in aliases:site["identity"]="EXACT_RSID"
+                          elif coord in aliases and verified.get(label,False):site["identity"]="COORDINATE_ID_PLUS_ENSEMBL_RSID"
+                          else:
+                              site["reason"]="HOLD_REFERENCE_ID";continue
+                      elif coord in aliases:site["identity"]="EXACT_COORDINATE_ID"
+                      else:
+                          site["reason"]="HOLD_INSTRUMENT_ID";continue
+                      if len(r)!=3211 or r[6] not in ('PASS','.') or r[8].split(':')[0]!='GT':
+                          site["reason"]="HOLD_RECORD_SCHEMA";continue
                       gt=[v.split(':')[0] for v in r[9:]]
                       site["reference_id"]=r[2];site["ref"]=r[3];site["alt"]=r[4]
                       for pop,ix in groups.items():
@@ -181,7 +207,8 @@ jobs:
                           out["pairs"].append(row)
               assert len(out["sites"])==20 and len(out["pairs"])==72
               out["range_bytes"]=transferred
-              out["status"]="DIRECT_REFERENCE_SCREEN_EXECUTED"
+              out["matched_pairs"]=sum(x["status"]=="MATCHED" for x in out["pairs"])
+              out["status"]="DIRECT_REFERENCE_SCREEN_EXECUTED" if out["matched_pairs"]>0 else "HOLD_NO_EVALUABLE_PAIRS"
           except Exception as e:out.update(error=type(e).__name__,detail=str(e)[:250])
           Path("audit.json").write_text(json.dumps(out,indent=2,allow_nan=False))
           print(json.dumps(out,allow_nan=False))
@@ -190,6 +217,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: is-tenk10k-smr-missing-30x
+          name: is-tenk10k-smr-missing-30x-identity-recovery
           path: audit.json
           if-no-files-found: error
