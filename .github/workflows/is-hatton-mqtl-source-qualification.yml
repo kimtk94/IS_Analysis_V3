@@ -22,7 +22,7 @@ jobs:
           from html.parser import HTMLParser
           from openpyxl import load_workbook
           out=pathlib.Path('results');out.mkdir(exist_ok=True)
-          page='https://yanglab.westlake.edu.cn/software/smr'
+          page='https://yanglab.westlake.edu.cn/software/smr/download.html'
           supp='https://media.springernature.com/original/springer-static/esm/art%3A10.1038%2Fs41467-024-47005-0/MediaObjects/41467_2024_47005_MOESM4_ESM.xlsx'
           targets={'rs2767060','rs994544','rs2129981'}
           pattern=re.compile(r'(?<![A-Za-z0-9])(?:rs2767060|rs994544|rs2129981)(?![A-Za-z0-9])')
@@ -42,44 +42,41 @@ jobs:
                   if self.cur is not None:self.cur[1]+=d
               def handle_endtag(self,t):
                   if t=='a' and self.cur is not None:self.links.append(self.cur);self.cur=None
-          try:
-              b=read(page,3000000);a['page_sha256']=hashlib.sha256(b).hexdigest()
-              p=Links();p.feed(b.decode('utf-8'))
-              for pop in ('EAS','EUR'):
-                  row={'population':pop,'status':'HOLD'};a['archives'].append(row)
-                  try:
-                      links={urllib.parse.urljoin(page,h) for h,t in p.links if t.strip()==pop+'.tar.gz'}
-                      if len(links)!=1:raise ValueError('ambiguous/missing archive link')
-                      u=links.pop()
-                      if urllib.parse.urlsplit(u).scheme!='https':raise ValueError('non HTTPS link')
-                      row['publisher_link_host']=urllib.parse.urlsplit(u).hostname
-                      req=urllib.request.Request(u,method='HEAD')
-                      with urllib.request.urlopen(req,timeout=35) as r:
-                          row.update(http_status=r.status,final_host=urllib.parse.urlsplit(r.geturl()).hostname,content_length=r.headers.get('Content-Length'),content_type=r.headers.get('Content-Type'),accept_ranges=r.headers.get('Accept-Ranges'))
-                          if urllib.parse.urlsplit(r.geturl()).scheme!='https' or r.status!=200:raise ValueError('unexpected response')
-                          if 'text/html' in (row['content_type'] or '').lower():raise ValueError('HTML landing page')
-                          row['status']='HEAD_METADATA_ONLY'
-                  except Exception as e:row['error']=type(e).__name__
-          except Exception as e:a['page_error']=type(e).__name__
+          a['prior_artifact']=15532258773
+          # Exact URLs resolved from official download.html links 90/91.
+          for pop in ('EAS','EUR'):
+              row={'population':pop,'status':'HOLD'};a['archives'].append(row)
+              u='https://yanglab.westlake.edu.cn/data/SMR/'+pop+'.tar.gz'
+              row['source']=u
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(u,method='HEAD'),timeout=35) as r:
+                      row.update(http_status=r.status,final_host=urllib.parse.urlsplit(r.geturl()).hostname,content_length=r.headers.get('Content-Length'),content_type=r.headers.get('Content-Type'),accept_ranges=r.headers.get('Accept-Ranges'))
+                      if urllib.parse.urlsplit(r.geturl()).scheme!='https' or r.status!=200:raise ValueError('unexpected response')
+                      if 'text/html' in (row['content_type'] or '').lower():raise ValueError('HTML landing page')
+                      row['status']='HEAD_METADATA_ONLY'
+              except Exception as e:row['error']=type(e).__name__+': '+str(e)[:160]
           s=a['supplement'];s['status']='HOLD'
           try:
               b=read(supp,20000000);s.update(bytes=len(b),sha256=hashlib.sha256(b).hexdigest())
+              if s['sha256']!='f8019b0923bbf69225706f4f4c8e84da83daf10b34d42e337ded4293a0d30738':raise ValueError('prior supplement hash mismatch')
               with zipfile.ZipFile(io.BytesIO(b)) as z:
                   if sum(i.file_size for i in z.infolist())>100000000 or z.testzip():raise ValueError('XLSX archive bounds/CRC')
               w=load_workbook(io.BytesIO(b),read_only=True,data_only=True)
               s['sheets']=[]
               for sh in w:
-                  row={'name':sh.title,'rows':0,'target_hits':[],'stroke_terms':0};s['sheets'].append(row)
+                  row={'name':sh.title,'rows':0,'target_hits':[],'stroke_terms':0,'stroke_rows':[],'first_rows':[]};s['sheets'].append(row)
                   if sh.max_row and sh.max_row>100000 or sh.max_column and sh.max_column>200:raise ValueError('worksheet dimensions')
                   for i,vals in enumerate(sh.iter_rows(values_only=True),1):
                       row['rows']=i
                       if i>100000 or len(vals)>200:raise ValueError('sheet bounds')
                       cells=[str(v) for v in vals if v is not None]
+                      aligned=[None if v is None else str(v) for v in vals]
+                      if i<=3:row['first_rows'].append(aligned)
                       hit=sorted(set(pattern.findall(' '.join(cells))))
                       if hit:
                           if len(row['target_hits'])>=100:raise ValueError('hit cap')
                           row['target_hits'].append({'row':i,'rsids':hit,'values':cells})
-                      if any(re.search(r'\bstroke\b|\bLAA\b|\bLAS\b',v,re.I) for v in cells):row['stroke_terms']+=1
+                      if any(re.search(r'\bstroke\b|\bLAA\b|\bLAS\b',v,re.I) for v in cells):row['stroke_terms']+=1;row['stroke_rows'].append({'row':i,'values':aligned})
               w.close();s['status']='SELECTED_SUPPLEMENT_SCREEN_COMPLETE'
           except Exception as e:s['error']=type(e).__name__+': '+str(e)[:200]
           (out/'audit.json').write_text(json.dumps(a,indent=2))
