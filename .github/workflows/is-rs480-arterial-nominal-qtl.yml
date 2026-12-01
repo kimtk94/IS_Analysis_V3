@@ -1,0 +1,98 @@
+name: IS rs480 arterial nominal QTL fixed panel
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-rs480-arterial-nominal-qtl.yml']
+permissions:
+  contents: read
+jobs:
+  lookup:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-rs480-arterial-nominal-qtl-20261202'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 040eee7a16e3a1079e4ab5e2bcbd74ac3bea9bc7
+          path: indexed
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install PyYAML==6.0.2
+      - name: Fixed allele nominal QTL readback
+        env:
+          PYTHONPATH: indexed/scripts:indexed/scripts/is
+        run: |
+          python -u - <<'PY'
+          import csv,hashlib,json,math,time
+          from pathlib import Path
+          import fixed_subtype_indexed as idx
+          targets={'rs480':(126316243,'C','T'),'rs4731310':(126362015,'C','T'),'rs484':(126318167,'A','G'),'rs488':(126327186,'C','G'),'rs490':(126329303,'A','G'),'rs494':(126332624,'A','G')}
+          sources=[('QTD000131','aorta','ge',387,'all'),('QTD000136','coronary','ge',213,'all'),('QTD000141','tibial','ge',584,'all'),('QTD000140','coronary','leafcutter',213,'cc')]
+          prior='07918a267afdc1c84b5444bea9bd902e7201728f'
+          gene_ids={'ENSG00000305210','ENSG00000241921','ENSG00000303933','ENSG00000179603','ENSG00000287568','ENSG00000227249','ENSG00000197462','ENSG00000305646'}
+          out=Path('results');out.mkdir()
+          results=[]
+          for ds,tissue,method,n,suffix in sources:
+              url=f'https://ftp.ebi.ac.uk/pub/databases/spot/eQTL/sumstats/QTS000015/{ds}/{ds}.{suffix}.tsv.gz'
+              r=dict(dataset=ds,tissue=tissue,method=method,dataset_N=n,source_class=suffix,url=url,status='HOLD',cells={rs:{'status':'HOLD_PALINDROMIC' if rs=='rs488' else 'HOLD_SOURCE'} for rs in targets})
+              results.append(r)
+              try:
+                  ir,_=idx.get(url+'.tbi',8000000);tbi=idx.parse_index(ir)
+                  time.sleep(5)
+                  first,cr=idx.get(url,65536,(0,65535));total=int(cr.rsplit('/',1)[1])
+                  h=idx.parse_bgzf_range(first,0,0)['data_lines'].readline().lstrip('#').rstrip('\r\n').split('\t')
+                  assert set('variant chromosome position ref alt molecular_trait_id gene_id beta se pvalue maf an'.split())<=set(h)
+                  assert len(h)==len(set(h)) and h[tbi['seq']-1]=='chromosome' and h[tbi['begin']-1]=='position' and not tbi['format']&0x10000
+                  r.update(index_sha256=idx.sha(ir),header_sha256=idx.sha(first),remote_bytes=total,header=h)
+                  span=idx.indexed_span(tbi,'7',126316243,126362015,total)
+                  assert span is not None,'missing interval'
+                  lo,hi,x,y=span
+                  assert hi-lo+1<=12000000,'range cap'
+                  time.sleep(5)
+                  rr,rc=idx.get(url,hi-lo+1,(lo,hi));assert int(rc.rsplit('/',1)[1])==total
+                  r.update(range=rc,range_sha256=idx.sha(rr),range_bytes=len(rr))
+                  site={rs:0 for rs in targets};matches={rs:{} for rs in targets};bad={rs:0 for rs in targets}
+                  posmap={str(v[0]):rs for rs,v in targets.items()}
+                  for row in csv.reader(idx.parse_bgzf_range(rr,x,y)['data_lines'],delimiter='\t'):
+                      assert len(row)==len(h),'malformed range row'
+                      a=dict(zip(h,row))
+                      if a['chromosome'].removeprefix('chr')!='7' or a['position'] not in posmap:continue
+                      rs=posmap[a['position']];site[rs]+=1
+                      if rs=='rs488':continue
+                      p,ref,alt=targets[rs]
+                      if (a['ref'],a['alt'])!=(ref,alt) or a['variant'] not in (f'chr7_{p}_{ref}_{alt}',f'7_{p}_{ref}_{alt}'):continue
+                      try:
+                          beta,se,pv,maf,an=map(float,[a[k] for k in ('beta','se','pvalue','maf','an')])
+                          assert all(map(math.isfinite,(beta,se,pv,maf,an))) and se>0 and 0<=pv<=1 and 0<maf<=.5 and an>=2 and an.is_integer()
+                          assert a['gene_id'] and a['molecular_trait_id']
+                          key=(a['gene_id'],a['molecular_trait_id'])
+                          val=(beta,se,pv,maf,int(an))
+                          matches[rs].setdefault(key,set()).add(val)
+                      except Exception:bad[rs]+=1
+                  for rs in targets:
+                      if rs=='rs488':continue
+                      m=matches[rs];conflicts=sum(len(v)!=1 for v in m.values())
+                      eligible=[]
+                      for (gene,trait),vals in sorted(m.items()):
+                          if len(vals)!=1:continue
+                          b,s,pv,maf,an=next(iter(vals))
+                          eligible.append(dict(gene_id=gene,molecular_trait_id=trait,beta_alt=b,se=s,p=pv,maf=maf,an=an,nearby_gene_base_id=gene.split('.')[0] in gene_ids))
+                      r['cells'][rs]=dict(status='HOLD_CONFLICT_OR_INVALID' if conflicts or bad[rs] else 'RETURNED_NOMINAL_ROWS' if eligible else 'HOLD_NOT_RETURNED',site_rows=site[rs],unique_valid=len(eligible),conflicts=conflicts,invalid=bad[rs],rows=eligible)
+                  r['status']='INTERVAL_READBACK'
+              except Exception as e:r['reason']=str(e)[:300] or type(e).__name__
+              finally:time.sleep(5)
+              print(json.dumps({k:v for k,v in r.items() if k!='cells'}),flush=True)
+          assert len(results)==4 and all(len(r['cells'])==6 for r in results)
+          audit=dict(scientific_status='HOLD',manifest_commit=prior,metadata_blob='df3163482aca99c481840caf47691f6da4acb76d',paths_blob='2a5aea0b8fe7f75ace257dc3b4ff59ec18b97a68',source_manifest_checked_before_commit=True,targets=targets,nearby_gene_ids=sorted(gene_ids),sources=results,limits='Fixed exploratory exact allele readback only. cc filtered splicing file, not all tested events. No inferred per-gene N or allele frequency from MAF, no version equivalence, no new multiplicity-adjusted claim, ancestry matching, full cis coverage, formal coloc, independent replication or causal assignment. Missing not zero.')
+          (out/'audit.json').write_text(json.dumps(audit,indent=2,allow_nan=False)+'\n')
+          print(json.dumps({r['dataset']:{'status':r['status'],'cells':{k:{a:b for a,b in v.items() if a!='rows'} for k,v in r['cells'].items()}} for r in results},indent=2))
+          if not all(r['status']=='INTERVAL_READBACK' for r in results):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-rs480-arterial-nominal-qtl
+          path: results/
+          if-no-files-found: error
