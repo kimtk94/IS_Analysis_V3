@@ -1,0 +1,100 @@
+name: IS BBJ METASTROKE source linkage audit
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-bbj-metastroke-source-linkage.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-bbj-metastroke-source-linkage-20261201'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install openpyxl==3.1.5
+      - name: Bounded source inventory and cohort label candidates
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import csv,io,json,re,hashlib,zipfile,urllib.request,subprocess,xml.etree.ElementTree as ET
+          from pathlib import Path
+          from openpyxl import load_workbook
+          out=Path('audit');out.mkdir()
+          report={'scientific_status':'HOLD','common_estimand':'HOLD','alias_promoted':False,'sources':[]}
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def fetch(label,url,cap):
+              row={'label':label,'url':url}
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'IS-research-source-audit/1.0'}),timeout=35) as resp:
+                      b=resp.read(cap+1);row.update(http=resp.status,bytes=len(b),sha256=sha(b))
+                  assert len(b)<=cap
+                  row['status']='RETRIEVED';return b
+              except Exception as e:row.update(status='HOLD',error=type(e).__name__+': '+str(e)[:150]);return None
+              finally:report['sources'].append(row)
+          norm=lambda v:' '.join(str(v if v is not None else '').split())
+          base='https://static-content.springer.com/esm/art%3A10.1038%2Fs41586-022-05165-3/MediaObjects/'
+          raw=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/15322791040/zip'],timeout=90)
+          assert sha(raw)=='7acc84f34dd2bb464d824f496b197f67a89416bf677befb24f56bcc09cff7dbf'
+          with zipfile.ZipFile(io.BytesIO(raw)) as z:
+              assert z.testzip() is None
+              old=json.loads(z.read('all_subtype_model_coverage.json'))
+          target=[x for x in old['rows'] if x['table1_row'] in (30,62)]
+          assert len(target)==2 and all(x['match']=='UNMATCHED' for x in target)
+          report['frozen_targets']=target
+          book=fetch('pinned_workbook',base+'41586_2022_5165_MOESM4_ESM.xlsx',2_000_000)
+          if book is not None and sha(book)=='7c688f864c73ec2e9624bde9f53ac48a9880a6a08e59f5e1266690e243618ba4':
+              w=load_workbook(io.BytesIO(book),read_only=True,data_only=True);s=w['Suppl.Table2']
+              assert (s.max_row,s.max_column)==(114,17)
+              allrows=list(s.values);header=[norm(v) for v in allrows[2]];assert header[13]=='Regression (cox/logistic)'
+              anc=None;candidates=[];inventory=[]
+              for i,row in enumerate(allrows[3:],4):
+                  a,name=norm(row[0]),norm(row[1])
+                  if a in ('EUR','EAS','AFR','HIS','SAS'):anc=a
+                  if not name:continue
+                  inventory.append(dict(row=i,ancestry=anc,study=name,model=norm(row[13])))
+                  if re.search(r'biobank[ _-]*japan|\bBBJ\b|meta[ _-]*stroke|mega[ _-]*stroke',name,re.I):
+                      candidates.append(dict(row=i,ancestry=anc,study=name,fields=dict(zip(header,map(norm,row)))))
+              report['workbook_status']='PINNED_READ';report['candidate_rows']=candidates
+              (out/'table2_label_inventory.json').write_text(json.dumps(inventory,indent=2))
+              w.close()
+          else:report['workbook_status']='HOLD'
+          # Read at most two distinct publicly linked supplementary sources, no repeated retries.
+          urls=[('publisher_static_docx',base+'41586_2022_5165_MOESM1_ESM.docx'),('cambridge_supporting','https://api.repository.cam.ac.uk/server/api/core/bitstreams/e1347f56-84e1-4266-8ceb-4294684c7f0c/content')]
+          for label,url in urls:
+              b=fetch(label,url,12_000_000)
+              if b is None:continue
+              rec={'source':label,'sha256':sha(b),'format':'UNKNOWN','matches':[]}
+              try:
+                  with zipfile.ZipFile(io.BytesIO(b)) as z:
+                      assert z.testzip() is None
+                      rec['members']=z.namelist()[:100]
+                      if 'word/document.xml' in z.namelist():
+                          assert z.getinfo('word/document.xml').file_size<60_000_000
+                          ns={'w':'http://schemas.openxmlformats.org/wordprocessingml/2006/main'}
+                          root=ET.fromstring(z.read('word/document.xml'))
+                          ps=[''.join(p.itertext()) for p in []]
+                          ps=[''.join(t.text or '' for t in p.findall('.//w:t',ns)) for p in root.findall('.//w:p',ns)]
+                          rec['format']='DOCX';rec['paragraphs']=len(ps)
+                          for i,p in enumerate(ps):
+                              if re.search(r'biobank[ _-]*japan|\bBBJ\b|meta[ _-]*stroke|mega[ _-]*stroke',p,re.I):
+                                  rec['matches'].append(dict(index=i,sha256=sha(p.encode()),chars=len(p),heading_candidate=len(p)<160,terms=[k for k,pat in [('logistic',r'logistic'),('cox',r'\bcox\b'),('TOAST',r'\btoast\b'),('LAS',r'\bLAS\b|large.artery'),('control',r'control'),('1331',r'1,?331'),('1817',r'1,?817')] if re.search(pat,p,re.I)]))
+                          # Save only short headings and paragraph indices, not long copyrighted text.
+                          rec['short_headings']=[dict(index=i,text=p) for i,p in enumerate(ps) if len(p)<100 and re.search(r'biobank[ _-]*japan|\bBBJ\b|meta[ _-]*stroke|mega[ _-]*stroke',p,re.I)][:40]
+                      else:rec['format']='OTHER_ZIP'
+              except zipfile.BadZipFile:rec['format']='PDF' if b.startswith(b'%PDF') else 'OTHER'
+              except Exception as e:rec['error']=type(e).__name__+': '+str(e)[:150]
+              report.setdefault('supplements',[]).append(rec)
+          report['decision']='HOLD: candidate label or paragraph occurrence alone does not prove exact cohort/model linkage. No model promotion.'
+          (out/'audit.json').write_text(json.dumps(report,indent=2,ensure_ascii=False));print(json.dumps(report,ensure_ascii=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-bbj-metastroke-source-linkage
+          path: audit/
+          if-no-files-found: error
