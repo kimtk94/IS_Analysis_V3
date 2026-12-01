@@ -1,0 +1,71 @@
+name: IS caQTL alternate official registration inventory
+on:
+  push:
+    branches: [research/is-g0014-caqtl-source-20261201]
+    paths: [.github/workflows/is-g0014-caqtl-registration-20261201.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check distinct public registration and archival metadata routes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import hashlib,io,json,os,subprocess,zipfile
+          from pathlib import Path
+          from urllib.request import Request,urlopen
+          from urllib.parse import urlencode,urlsplit
+          sha=lambda b:hashlib.sha256(b).hexdigest()
+          repo=os.environ['GITHUB_REPOSITORY']
+          b=subprocess.check_output(['gh','api',f'repos/{repo}/actions/artifacts/15496013453/zip'],timeout=45)
+          assert len(b)==1541 and sha(b)=='fff25a5c030d4a9638a4892d5405acef769a29c2a862837a3abb03edeca5a7bc'
+          with zipfile.ZipFile(io.BytesIO(b)) as z:
+              assert z.testzip() is None
+              prior=json.loads(z.read('caqtl_source_inventory.json'))
+          assert 'error=cookies_not_supported' in prior['sources'][0]['final_url']
+          doi='10.1038/s41586-026-11275-z'
+          title='Single-cell variant-to-enhancer-to-gene map for coronary artery disease'
+          def get(url,host):
+              with urlopen(Request(url,headers={'Accept':'application/json','Accept-Encoding':'identity','User-Agent':'IS-public-registration-inventory/1.0'}),timeout=35) as f:
+                  assert f.status==200 and urlsplit(f.geturl()).hostname==host and urlsplit(f.geturl()).scheme=='https'
+                  b=f.read(2*1024*1024+1)
+              assert 0<len(b)<=2*1024*1024
+              return json.loads(b),dict(bytes=len(b),sha256=sha(b),http_status=200)
+          queries=[
+              ('crossref','https://api.crossref.org/works/'+doi,'api.crossref.org'),
+              ('europe_pmc','https://www.ebi.ac.uk/europepmc/webservices/rest/search?'+urlencode({'query':'EXT_ID:43086439','format':'json','resultType':'core'}),'www.ebi.ac.uk'),
+              ('datacite','https://api.datacite.org/dois?'+urlencode({'query':'relatedIdentifiers.relatedIdentifier:"'+doi+'"','page[size]':50}),'api.datacite.org')]
+          reports=[]
+          for label,url,host in queries:
+              r=dict(source=label,url=url,status='HOLD')
+              try:
+                  d,m=get(url,host);r.update(m)
+                  if label=='crossref':
+                      x=d['message'];assert x['DOI'].lower()==doi and x['title'][0].lower()==title.lower()
+                      r.update(relation=x.get('relation',{}),links=x.get('link',[]),resource=x.get('resource',{}))
+                  elif label=='europe_pmc':
+                      rr=d['resultList']['result'];x=[x for x in rr if x.get('pmid')=='43086439' and x.get('doi','').lower()==doi];assert len(x)==1
+                      x=x[0];r.update(pmcid=x.get('pmcid'),isOpenAccess=x.get('isOpenAccess'),hasSuppl=x.get('hasSuppl'),fullTextUrlList=x.get('fullTextUrlList',{}))
+                  else:
+                      rr=d['data'];r.update(total=d['meta']['total'],matches=[])
+                      for x in rr:
+                          a=x['attributes'];rels=a.get('relatedIdentifiers',[])
+                          if any(v.get('relatedIdentifier','').lower()==doi for v in rels):
+                              r['matches'].append(dict(doi=a.get('doi'),titles=a.get('titles'),url=a.get('url'),relatedIdentifiers=rels))
+                  r['status']='METADATA_PARSED'
+              except Exception as e:r.update(error_type=type(e).__name__,error=str(e)[:180])
+              reports.append(r)
+          out=dict(status='ALTERNATE_REGISTRATION_INVENTORY',scientific_status='HOLD',targets=prior['targets'],prior_publisher='HOLD_COOKIE_REDIRECT',sources=reports,limits=['Only exact final article registration metadata, not preprint substitute.','Crossref article links may be full text rather than supplements; metadata presence is not file access.','No guessed file URLs, no repeated publisher request, no access bypass, no target caQTL effects or controlled data.','Empty registration result is not proof of global absence.'])
+          Path('registration.json').write_text(json.dumps(out,indent=2)+'\n');print(json.dumps(out))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-g0014-caqtl-registration
+          path: registration.json
+          if-no-files-found: error
+          retention-days: 90
