@@ -1,0 +1,118 @@
+name: IS pinned robust RSS vignette benchmark
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-rrss-benchmark.yml']
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-rrss-benchmark-20261202'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: stephenslab/susieR
+          ref: 30aac059e81eeb3f79e04e5db44620b27fdc232d
+          path: upstream
+          persist-credentials: false
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: '4.4.3'
+          use-public-rspm: true
+      - uses: r-lib/actions/setup-r-dependencies@v2
+        with:
+          working-directory: upstream
+          extra-packages: any::jsonlite
+          dependencies: '"hard"'
+      - name: Verify pinned source and install
+        shell: bash {0}
+        run: |
+          test "$(git -C upstream rev-parse HEAD)" = 30aac059e81eeb3f79e04e5db44620b27fdc232d || exit 1
+          R CMD INSTALL upstream || exit 1
+      - name: Reproduce fixed public vignette examples and N-omission sensitivity
+        shell: bash {0}
+        run: |
+          mkdir -p results || exit 1
+          Rscript --vanilla - <<'RS'
+          library(susieR)
+          stopifnot(as.character(packageVersion("susieR")) == "2.0.0")
+          data(rss_mismatch_cases, package="susieR")
+          cases <- rss_mismatch_cases
+          names_fixed <- c("ld_mismatch","ld_mismatch_sketch","ser_fallback")
+          stopifnot(all(names_fixed %in% names(cases)))
+          writeLines(capture.output(sessionInfo()),"results/session.txt")
+          rows <- list()
+          fit_one <- function(case,method,args,causal,p) {
+            warns <- character()
+            set.seed(1)
+            f <- tryCatch(withCallingHandlers(do.call(susie_rss,args),
+              warning=function(w) {warns <<- c(warns,conditionMessage(w)); invokeRestart("muffleWarning")}),
+              error=function(e)e)
+            d <- data.frame(case=case,method=method,n_supplied=!is.null(args$n),
+              n_cs=NA_integer_,n_cs_causal=NA_integer_,converged=NA,
+              q_art=NA_real_,fallback=NA,b_corrected=NA_real_,lbf_rows=NA_integer_,
+              lbf_cols=NA_integer_,lbf_finite=NA,causal_pip=NA_real_,status="FIT_ERROR",
+              warnings=paste(warns,collapse=" | "),error="",stringsAsFactors=FALSE)
+            if(inherits(f,"error")) {d$error <- conditionMessage(f);return(d)}
+            cs <- f$sets$cs
+            dg <- f$R_finite_diagnostics
+            scalar <- function(x) if(length(x)==1) x else NA
+            d$n_cs <- length(cs)
+            d$n_cs_causal <- sum(vapply(cs,function(x) any(x %in% causal),logical(1)))
+            d$converged <- scalar(f$converged)
+            d$q_art <- scalar(dg$Q_art)
+            d$fallback <- scalar(dg$SER_fallback)
+            d$b_corrected <- scalar(dg$B_corrected)
+            lbf <- f$lbf_variable
+            if(is.matrix(lbf)) {
+              d$lbf_rows <- nrow(lbf);d$lbf_cols <- ncol(lbf)
+              d$lbf_finite <- ncol(lbf)==p && all(is.finite(lbf))
+            }
+            if(length(f$pip)==p) d$causal_pip <- max(f$pip[causal])
+            d$status <- "FIT_RETURNED"
+            d
+          }
+          for(nm in names_fixed) {
+            x <- cases[[nm]]
+            p <- length(x$z)
+            stopifnot(p==121, length(x$causal)==1, is.finite(x$n), is.finite(x$B))
+            external <- if(nm=="ld_mismatch_sketch") list(X=x$X) else list(R=x$R)
+            a <- c(list(z=x$z,n=x$n),external)
+            robust <- c(a,list(R_finite=x$B,R_mismatch="eb_mix"))
+            missing <- robust
+            missing$n <- NULL
+            fits <- list(in_sample=list(z=x$z_insample,R=x$R_insample,n=x$n),
+              ordinary=a,robust=robust,robust_no_n=missing)
+            for(m in names(fits)) {
+              row <- fit_one(nm,m,fits[[m]],x$causal,p)
+              rows[[length(rows)+1]] <- row
+              print(row)
+            }
+          }
+          tab <- do.call(rbind,rows)
+          stopifnot(nrow(tab)==12)
+          write.table(tab,"results/benchmark.tsv",sep="\t",row.names=FALSE,quote=TRUE,na="NA")
+          one <- function(c,m) tab[tab$case==c & tab$method==m,]
+          checks <- c(
+            ld_ordinary=isTRUE(one("ld_mismatch","ordinary")$n_cs==2),
+            ld_robust=isTRUE(one("ld_mismatch","robust")$n_cs==1) && isTRUE(one("ld_mismatch","robust")$n_cs_causal==1) && isFALSE(one("ld_mismatch","robust")$fallback),
+            sketch_ordinary=isTRUE(one("ld_mismatch_sketch","ordinary")$n_cs==4),
+            sketch_robust=isTRUE(one("ld_mismatch_sketch","robust")$n_cs==1) && isTRUE(one("ld_mismatch_sketch","robust")$n_cs_causal==1) && isFALSE(one("ld_mismatch_sketch","robust")$fallback),
+            fallback_flag=isTRUE(one("ser_fallback","robust")$fallback))
+          print(checks)
+          writeLines(c("scientific_status=HOLD","scope=three fixed official synthetic examples only",
+            "no_n_is_exploratory=TRUE","no_real_GWAS_fit=TRUE",
+            paste(names(checks),checks,sep="=")),"results/gates.txt")
+          if(!all(checks)) quit(status=2)
+          RS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-rrss-benchmark
+          path: results/
+          if-no-files-found: warn
