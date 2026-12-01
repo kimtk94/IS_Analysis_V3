@@ -1,0 +1,107 @@
+name: Oral GSE289930 author supplementary linkage
+on:
+  push:
+    branches: [research/oral-explicit-subject-crosswalk-20261201]
+    paths: ['.github/workflows/oral-gse289930-supplement-linkage.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - run: python -m pip install openpyxl==3.1.5
+      - name: Source-pinned matrix and publication supplement schema
+        run: |
+          python -u - <<'PY'
+          import collections,csv,gzip,hashlib,io,json,pathlib,re,urllib.request,zipfile
+          import openpyxl
+          out=pathlib.Path("evidence");out.mkdir()
+          r={"technical_status":"HOLD","scientific_status":"HOLD_NODAL_OUTCOME_LINKAGE","sources":{}}
+          def need(x,msg):
+              if not x:raise ValueError(msg)
+          def get(url,cap,label,sha=None):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={"Accept-Encoding":"identity","User-Agent":"public-study-source-audit/1.0"}),timeout=60) as f:
+                  need(f.status==200,"HTTP status");b=f.read(cap+1)
+              need(0<len(b)<=cap,"source cap")
+              h=hashlib.sha256(b).hexdigest();need(not sha or h==sha,"source drift")
+              r["sources"][label]={"bytes":len(b),"sha256":h,"url":url}
+              return b
+          def code(x):
+              # Strict full field, preserving numeric zero padding. Explicit title suffix only.
+              m=re.fullmatch(r"(QM[0-9]+)(?:-Tumor-RNAseq)?",str(x or ""))
+              return m.group(1) if m else None
+          try:
+              root="https://ftp.ncbi.nlm.nih.gov/geo/series/GSE289nnn/GSE289930/"
+              z=get(root+"soft/GSE289930_family.soft.gz",4000000,"GEO","caeff450107592cf236bf3387f4db70895a42e83423f6118697b314ddb65fd7c")
+              titles=[s.split(" = ",1)[1] for s in gzip.decompress(z).decode().splitlines() if s.startswith("!Sample_title = ")]
+              need(len(titles)==33 and len({code(v) for v in titles})==33 and all(code(v) for v in titles),"source title pattern")
+              known={code(v) for v in titles}
+              b=get(root+"suppl/GSE289930_gene_count_matrix.csv.gz",8000000,"matrix","86f5ec2020f5c4d8a6748191eef944beca36162b8acdac3809645333f742ad24")
+              rd=csv.reader(io.StringIO(gzip.decompress(b).decode("utf-8-sig")));h=next(rd)
+              need(len(h)==34 and len(set(h))==34,"matrix columns")
+              def shape(s):return re.sub(r"[0-9]+","#",s)
+              r["header_patterns"]=dict(collections.Counter(shape(v) for v in h))
+              mapping={i:code(v) for i,v in enumerate(h) if code(v) in known}
+              r["exact_full_QM_code_matches"]=len(mapping)
+              # Numeric domain is independent of sample identity. Only certify when exactly one nonnumeric feature column.
+              rows=0;bad=collections.Counter();seen=set();dup=0;tot=[0]*len(h);endpoints=collections.Counter()
+              feature=0
+              for row in rd:
+                  need(len(row)==len(h),"matrix rectangle");rows+=1
+                  if row[feature] in seen:dup+=1
+                  seen.add(row[feature])
+                  if row[feature] in ("SPP1","CXCR4","CD68","CSF1R","LST1","TYROBP","FCER1G","AIF1"):endpoints[row[feature]]+=1
+                  for i in range(1,len(h)):
+                      if re.fullmatch(r"[0-9]+",row[i]):tot[i]+=int(row[i])
+                      else:bad[i]+=1
+              r.update(gene_rows=rows,first_column_duplicate_keys=dup,noninteger_values_in_columns_2_to_34=sum(bad.values()),positive_count_columns=sum(v>0 for v in tot[1:]),endpoint_exact_first_column_matches=dict(endpoints),feature_header=shape(h[0]))
+              # Article-linked archive, not an alternative route around a denied request.
+              try:
+                  sup=get("https://www.ebi.ac.uk/europepmc/webservices/rest/PMC11879901/supplementaryFiles",100*1024*1024,"article_supplements")
+                  with zipfile.ZipFile(io.BytesIO(sup)) as zz:
+                      ms=[m for m in zz.infolist() if pathlib.PurePosixPath(m.filename).name=="CTM2-15-e70261-s001.xlsx"]
+                      need(len(ms)==1 and ms[0].file_size<40*1024*1024,"unique article workbook")
+                      wbdata=zz.read(ms[0])
+                  r["workbook_sha256"]=hashlib.sha256(wbdata).hexdigest()
+                  wb=openpyxl.load_workbook(io.BytesIO(wbdata),read_only=True,data_only=True)
+                  sheets=[];links=[]
+                  for s in wb:
+                      if s.max_row>100000 or s.max_column>1000:
+                          sheets.append({"sheet":s.title,"status":"size_cap"});continue
+                      ar=list(s.iter_rows(values_only=True))
+                      # Recognize exact code column by full-field overlap. No demographics or arbitrary ID transform.
+                      counts=[sum(code(row[c]) in known for row in ar) for c in range(s.max_column)]
+                      cols=[i for i,v in enumerate(counts) if v>=5]
+                      info={"sheet":s.title,"rows":s.max_row,"columns":s.max_column,"code_overlap_columns":[{"column":c+1,"overlap_rows":counts[c]} for c in cols],"candidate_headers":[]}
+                      for ri,row in enumerate(ar[:12]):
+                          for ci,val in enumerate(row):
+                              k=re.sub(r"[^a-z0-9]","",str(val or "").lower())
+                              if k in {"pln","plnstatus","lnm","lnmetastasis","lymphnodemetastasis","lymphnodemetastasisstatus","nodalstatus","pathologicalnodalstatus","pn","pnstage","pathologicalnstage","lymphnodeinvolvement"}:
+                                  info["candidate_headers"].append({"row":ri+1,"column":ci+1,"header":str(val)})
+                                  for c in cols:
+                                      vals=collections.defaultdict(set)
+                                      for rr in ar[ri+1:]:
+                                          key=code(rr[c]);v=rr[ci]
+                                          if key in known and v is not None:vals[key].add(str(v).strip())
+                                      links.append({"sheet":s.title,"header":str(val),"code_column":c+1,"outcome_column":ci+1,"unique_codes":len(vals),"conflicts":sum(len(v)!=1 for v in vals.values()),"outcome_value_counts":dict(collections.Counter(v for vs in vals.values() for v in vs))})
+                      sheets.append(info)
+                  r["sheets"]=sheets;r["candidate_linkages"]=links
+                  r["supplement_status"]="WORKBOOK_SCHEMA_INSPECTED"
+              except Exception as e:
+                  r["supplement_status"]="HOLD";r["supplement_error_type"]=type(e).__name__
+                  if isinstance(e,urllib.error.HTTPError):r["supplement_http_status"]=e.code
+              r["technical_status"]="TECHNICAL_PASS_SOURCE_SCHEMA_DIAGNOSTIC"
+              r["limits"]="Aggregate source schema only, first-column numeric diagnostic not proof of identity. No individual rows exported, no outcome recoding, no assumed column order, no effect tests. Full linkage requires exact code match and explicit author outcome category."
+          except Exception as e:r.update(error_type=type(e).__name__,error=str(e)[:160] if isinstance(e,ValueError) else "source or schema error")
+          (out/"summary.json").write_text(json.dumps(r,indent=2)+"\n");print(json.dumps(r,indent=2))
+          if not r["technical_status"].startswith("TECHNICAL_PASS"):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-gse289930-supplement-linkage
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error

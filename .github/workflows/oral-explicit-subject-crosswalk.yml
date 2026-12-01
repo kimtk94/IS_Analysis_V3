@@ -1,0 +1,95 @@
+name: Oral explicit subject crosswalk
+on:
+  push:
+    branches: [research/oral-explicit-subject-crosswalk-20261201]
+    paths: ['.github/workflows/oral-explicit-subject-crosswalk.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  crosswalk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Verify exact author subject codes with independent metadata consistency
+        run: |
+          python - <<'PY'
+          import collections,csv,gzip,hashlib,io,json,pathlib,re,urllib.request
+          out=pathlib.Path("evidence");out.mkdir()
+          report={"technical_status":"HOLD","scientific_status":"HOLD_EXTERNAL_VALIDATION","source_rule":"GEO GSM titles and subject fields explicitly identify patient HN codes; GSM supplementary format describes HNxxx_gex_raw_counts.rds. Only identical full codes are joined. No suffix stripping, demographic linkage, or cross-cohort identity matching.","source_rule_url":"https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSM7480742","sources":{}}
+          root="https://ftp.ncbi.nlm.nih.gov/geo/series/GSE234nnn/GSE234933/"
+          def require(ok,msg):
+              if not ok:raise ValueError(msg)
+          def get(path,cap,digest):
+              with urllib.request.urlopen(root+path,timeout=90) as f:
+                  require(f.status==200,"HTTP status")
+                  b=f.read(cap+1)
+              h=hashlib.sha256(b).hexdigest()
+              require(0<len(b)<=cap and h==digest,"source digest or size")
+              report["sources"][path]={"sha256":h,"bytes":len(b)}
+              return gzip.decompress(b).decode("utf-8-sig")
+          def field(k):
+              return re.sub(r"[^a-z0-9]","",k.lower())
+          def code(s):
+              m=re.fullmatch(r"patient (HN[0-9]+)",s.strip(),re.I)
+              return m.group(1).upper() if m else None
+          def join_key(s):
+              return s if re.fullmatch(r"HN[0-9]+",s) else None
+          require(join_key("HN1")=="HN1" and join_key("HN1TS") is None and join_key("HN1-2") is None and code("patient HN1")=="HN1","synthetic exact code rules")
+          try:
+              a=get("suppl/GSE234933_MGH_HNSCC_sample_annotation.txt.gz",131072,"53e3c6daa8092c875a166a54b374019bbbfd3cf382f3b12c1cbfa183e99c964a")
+              rows=list(csv.DictReader(io.StringIO(a),delimiter="\t"))
+              require(len(rows)==52 and len({x["Sample"] for x in rows})==52,"sample universe")
+              keys={"Original anatomic site":"originalanatomicsite","HPV-Status":"hpvstatus","Anatomic location of scRNA-seq specimen":"anatomiclocationofscrnaseqspecimen"}
+              eligible=[x for x in rows if (x["Original anatomic site"],x["HPV-Status"],x["Anatomic location of scRNA-seq specimen"])==("Oral cavity","Negative","Primary")]
+              require(len(eligible)==11,"fixed eligibility")
+              soft=get("soft/GSE234933_family.soft.gz",16*1024*1024,"83664fe60240cadc5b4b43a692d78bb64a425b5a0a8b63a5b283e5bbd7d31e68")
+              records={};cur=None
+              for line in soft.splitlines():
+                  if line.startswith("^SAMPLE = "):
+                      cur=line.split(" = ",1)[1];require(cur not in records,"duplicate GSM");records[cur]=collections.defaultdict(list)
+                  elif line.startswith("^"):cur=None
+                  elif cur and line.startswith("!Sample_") and " = " in line:
+                      k,v=line.split(" = ",1);records[cur][k].append(v)
+              require(len(records)==52,"GSM universe")
+              index=collections.defaultdict(list);source_eligible=0
+              for gsm,row in records.items():
+                  titles=[re.search(r"\bpatient (HN[0-9]+)\b",s,re.I) for s in row["!Sample_title"]]
+                  chars=collections.defaultdict(set)
+                  for s in row["!Sample_characteristics_ch1"]:
+                      k,sep,v=s.partition(":")
+                      if sep:chars[field(k)].add(v.strip())
+                  subjects={code(x) for x in chars["subject"]}
+                  require(len(titles)==1 and titles[0] and subjects=={titles[0].group(1).upper()},"title/subject agreement")
+                  donor=next(iter(subjects));require(donor is not None,"subject code")
+                  index[donor].append((gsm,chars))
+                  if all(chars[k]=={v} for k,v in zip(keys.values(),["Oral cavity","Negative","Primary"])):source_eligible+=1
+              require(len(index)==52 and all(len(v)==1 for v in index.values()),"unique subject codes")
+              def check(rows):
+                  matched=0;consistent=0;unique=set();mismatch=collections.Counter();unmatched=0
+                  for x in rows:
+                      k=join_key(x["Sample"])
+                      if k is None or len(index.get(k,[]))!=1:unmatched+=1;continue
+                      matched+=1;gsm,c=index[k][0]
+                      bad=[label for label,f in keys.items() if c[f]!={x[label]}]
+                      if bad:mismatch.update(bad);continue
+                      consistent+=1;unique.add(gsm)
+                  return {"rows":len(rows),"exact_code_matches":matched,"categorically_consistent":consistent,"unique_GSM":len(unique),"unmatched":unmatched,"mismatch_fields":dict(mismatch)}
+              report.update(source_GSM_count=len(records),source_distinct_subjects=len(index),source_eligible_GSM_count=source_eligible,all_samples=check(rows),eligible_primary=check(eligible))
+              result=report["eligible_primary"]
+              report["technical_status"]="TECHNICAL_PASS_EXPLICIT_CODE_AUDIT"
+              report["crosswalk_status"]="PASS_SOURCE_LEVEL_11_OF_11" if result["categorically_consistent"]==result["unique_GSM"]==source_eligible==11 else "HOLD_PARTIAL_SOURCE_CROSSWALK"
+              report["limits"]="Identical author-issued codes and categorical agreement establish within-source linkage only. No cross-study person-level disjointness certification, no expression, no external model validation. No row-level codes exported."
+          except Exception as e:
+              report.update(error_type=type(e).__name__,error=str(e)[:140] if isinstance(e,ValueError) else "source processing failed")
+          (out/"summary.json").write_text(json.dumps(report,indent=2)+"\n")
+          print(json.dumps(report,indent=2))
+          if not report["technical_status"].startswith("TECHNICAL_PASS"):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-explicit-subject-crosswalk
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error

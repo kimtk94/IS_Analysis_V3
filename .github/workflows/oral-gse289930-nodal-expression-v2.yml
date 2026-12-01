@@ -1,0 +1,131 @@
+name: Oral GSE289930 nodal expression v2
+on:
+  push:
+    branches: [research/oral-explicit-subject-crosswalk-20261201]
+    paths: ['.github/workflows/oral-gse289930-nodal-expression-v2.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - run: python -m pip install openpyxl==3.1.5
+      - name: Read exact clinical headers and aggregate outcome categories
+        run: |
+          python -u - <<'PY'
+          import collections,csv,gzip,hashlib,io,json,pathlib,re,urllib.request,zipfile
+          import openpyxl
+          out=pathlib.Path("evidence");out.mkdir()
+          r={"technical_status":"HOLD","scientific_status":"HOLD_NODAL_AND_GENE_ANNOTATION","sources":{}}
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          def get(url,cap,label,digest=None):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={"Accept-Encoding":"identity","User-Agent":"public-study-source-audit/1.0"}),timeout=60) as f:
+                  need(f.status==200,"HTTP status");b=f.read(cap+1)
+              h=hashlib.sha256(b).hexdigest();need(0<len(b)<=cap and (not digest or h==digest),"source contract")
+              r["sources"][label]={"bytes":len(b),"sha256":h}
+              return b
+          try:
+              root="https://ftp.ncbi.nlm.nih.gov/geo/series/GSE289nnn/GSE289930/"
+              b=get(root+"suppl/GSE289930_gene_count_matrix.csv.gz",8000000,"matrix","86f5ec2020f5c4d8a6748191eef944beca36162b8acdac3809645333f742ad24")
+              reader=csv.reader(io.StringIO(gzip.decompress(b).decode("utf-8-sig")));h=next(reader)
+              need(h[0]=="gene_id" and len(h)==34 and len(set(h[1:]))==33 and all(re.fullmatch(r"QM[0-9]+",x) for x in h[1:]),"matrix header")
+              known=set(h[1:]);gene_shapes=collections.Counter();ids=set()
+              for row in reader:
+                  need(len(row)==34 and row[0] not in ids,"matrix features");ids.add(row[0])
+                  g=row[0]
+                  k="Ensembl_gene_versioned" if re.fullmatch(r"ENSG[0-9]+\.[0-9]+",g) else "Ensembl_gene_unversioned" if re.fullmatch(r"ENSG[0-9]+",g) else "other"
+                  gene_shapes[k]+=1
+              need(len(ids)==58243,"fixed feature count")
+              r["gene_identifier_types"]=dict(gene_shapes)
+              s=get("https://www.ebi.ac.uk/europepmc/webservices/rest/PMC11879901/supplementaryFiles",100*1024*1024,"article_supplements")
+              with zipfile.ZipFile(io.BytesIO(s)) as z:
+                  ms=[m for m in z.infolist() if pathlib.PurePosixPath(m.filename).name=="CTM2-15-e70261-s001.xlsx"]
+                  need(len(ms)==1 and ms[0].file_size<40000000,"unique workbook")
+                  w=z.read(ms[0])
+              need(hashlib.sha256(w).hexdigest()=="2987b7e3c496aca43e38671d0d597866c914ccb6da12765d9a86efa9cbd520e6","workbook digest")
+              wb=openpyxl.load_workbook(io.BytesIO(w),read_only=True,data_only=True)
+              ws=wb["Clinical Information"];need(ws.max_row==49 and ws.max_column==26,"clinical dimensions")
+              rows=list(ws.iter_rows(values_only=True))
+              hit=[row for row in rows if row[1] in known]
+              need(len(hit)==33 and {row[1] for row in hit}==known,"exact clinical bijection")
+              header=next(row for row in rows if row[1]=="Patient ID")
+              need(header[3]=="Group" and header[12]=="N stage","fixed source headers")
+              def group(v):
+                  s=str(v if v is not None else "").strip().replace("−","-").replace("–","-")
+                  if s=="Lymph node metastasis":return "positive"
+                  if s=="Non-metastasis":return "negative"
+                  return None
+              need(group("Lymph node metastasis")=="positive" and group("Non-metastasis")=="negative" and group("unknown") is None,"exact source vocabulary regression")
+              raw_groups=collections.Counter(str(row[3]) for row in hit)
+              r["group_categories"]=dict(raw_groups)
+              groups={row[1]:group(row[3]) for row in hit}
+              r["group_counts"]=dict(collections.Counter(groups.values()))
+              need(collections.Counter(groups.values())=={"positive":9,"negative":24},"explicit author groups do not match paper")
+              def nstage(v):
+                  s=str(v if v is not None else "").strip()
+                  m=re.fullmatch(r"(?i)(?:p?N\s*)?([0-3])(?:\.0|[abc])?",s)
+                  return ("negative" if m.group(1)=="0" else "positive") if m else None
+              nstatus={row[1]:nstage(row[12]) for row in hit}
+              need(nstage(0)=="negative" and nstage("N0")=="negative" and nstage(None) is None and nstage("pN2b")=="positive","N-stage regression")
+              r["n_stage_raw_categories"]=dict(collections.Counter(str(row[12]) if row[12] is not None else "missing" for row in hit))
+              r["n_stage_crosscheck"]={"resolved":sum(v is not None for v in nstatus.values()),"discordant":sum(v is not None and v!=groups[k] for k,v in nstatus.items())}
+              need(r["n_stage_crosscheck"]["discordant"]==0,"author group and N-stage conflict")
+              # Official HGNC approved symbol-to-stable-Ensembl mapping, not an asserted original annotation release.
+              hg=get("https://storage.googleapis.com/public-download-files/hgnc/tsv/tsv/hgnc_complete_set.txt",100*1024*1024,"HGNC")
+              targets=("SPP1","CXCR4","CD68","CSF1R","LST1","TYROBP","FCER1G","AIF1")
+              maps=collections.defaultdict(set)
+              for z in csv.DictReader(io.StringIO(hg.decode("utf-8-sig")),delimiter="\t"):
+                  if z["symbol"] in targets and z["status"]=="Approved":
+                      maps[z["symbol"]].add(z["ensembl_gene_id"])
+              need(all(len(maps[k])==1 and next(iter(maps[k])) in ids for k in targets),"unique official target ID mapping")
+              target_ids={k:next(iter(maps[k])) for k in targets}
+              r["target_ids"]=target_ids
+              need(len(set(target_ids.values()))==8,"distinct target IDs")
+              # Local temporary data only; never upload participant codes or group-labelled individual rows.
+              rd=csv.reader(io.StringIO(gzip.decompress(b).decode("utf-8-sig")));hh=next(rd)
+              need(hh==h,"header identity")
+              with open("counts.tsv","w") as f:
+                  wr=csv.writer(f,delimiter="\t");wr.writerow(["gene_id"]+["S%02d"%i for i in range(1,34)])
+                  for row in rd:
+                      need(len(row)==34 and all(re.fullmatch(r"[0-9]+",v) for v in row[1:]),"integer domain");wr.writerow(row)
+              with open("groups.txt","w") as f:f.write("\n".join(groups[k] for k in h[1:])+"\n")
+              with open("targets.tsv","w") as f:
+                  f.write("symbol\tgene_id\n")
+                  for k,v in target_ids.items():f.write(k+"\t"+v+"\n")
+              r.update(technical_status="TECHNICAL_PASS_EXPLICIT_NODAL_AND_TARGET_CONTRACT",scientific_status="HOLD_EFFECT_AND_EXTERNAL_CONFIRMATION",limits="Author Group categories verified; no patient-level identifiers exported. HGNC current approved mapping, not original release. No clinical adjusted effect yet.")
+          except Exception as e:r.update(error_type=type(e).__name__,error=str(e)[:160] if isinstance(e,ValueError) else "source or schema error")
+          (out/"summary.json").write_text(json.dumps(r,indent=2)+"\n");print(json.dumps(r,indent=2))
+          if not r["technical_status"].startswith("TECHNICAL_PASS"):raise SystemExit(1)
+          PY
+      - name: Run fixed edgeR quasi-likelihood contrast
+        run: |
+          sudo apt-get update && sudo apt-get install -y r-base r-bioc-edger || exit 1
+          Rscript - <<'RS'
+          suppressPackageStartupMessages(library(edgeR))
+          x <- read.delim("counts.tsv",row.names=1,check.names=FALSE)
+          g <- factor(readLines("groups.txt"),levels=c("negative","positive"))
+          target <- read.delim("targets.tsv")
+          stopifnot(ncol(x)==33,identical(as.integer(table(g)),c(24L,9L)),all(target$gene_id %in% rownames(x)),!anyDuplicated(rownames(x)))
+          design <- model.matrix(~g)
+          y <- DGEList(counts=x,group=g)
+          keep <- filterByExpr(y,design)
+          y <- calcNormFactors(y[keep,,keep.lib.sizes=FALSE],method="TMM")
+          y <- estimateDisp(y,design,robust=TRUE)
+          fit <- glmQLFit(y,design,robust=TRUE)
+          tt <- topTags(glmQLFTest(fit,coef=2),n=Inf,sort.by="none")$table
+          z <- data.frame(symbol=target$symbol,gene_id=target$gene_id,retained=target$gene_id %in% rownames(tt),tt[match(target$gene_id,rownames(tt)),,drop=FALSE],row.names=NULL)
+          write.table(z,"evidence/target_results.tsv",sep="\t",row.names=FALSE,quote=FALSE)
+          cat("edgeR version",as.character(packageVersion("edgeR")),"retained genes",sum(keep),"\n")
+          print(z,row.names=FALSE)
+          stopifnot(z$retained[z$symbol=="SPP1"])
+          RS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-gse289930-nodal-expression-v2
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error

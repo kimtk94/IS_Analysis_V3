@@ -1,0 +1,92 @@
+name: Oral GSE198315 raw read feasibility
+on:
+  push:
+    branches: [research/oral-explicit-subject-crosswalk-20261201]
+    paths: ['.github/workflows/oral-gse198315-raw-read-feasibility.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  manifest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Exact GEO-SRA-ENA paired sample source audit
+        run: |
+          python - <<'PY'
+          import collections,csv,gzip,hashlib,io,json,pathlib,re,urllib.parse,urllib.request
+          out=pathlib.Path("evidence");out.mkdir()
+          r={"technical_status":"HOLD","scientific_status":"HOLD_RAW_COUNTS_AND_AUTHOR_LABELS","sources":{}}
+          def req(ok,msg):
+              if not ok:raise ValueError(msg)
+          def get(url,cap,label):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={"Accept-Encoding":"identity","User-Agent":"public-study-source-audit/1.0"}),timeout=90) as f:
+                  req(f.status==200,"HTTP status"); b=f.read(cap+1)
+              req(0<len(b)<=cap,"source cap")
+              r["sources"][label]={"url":url,"bytes":len(b),"sha256":hashlib.sha256(b).hexdigest()}
+              return b
+          try:
+              root="https://ftp.ncbi.nlm.nih.gov/geo/series/GSE198nnn/GSE198315/"
+              z=get(root+"soft/GSE198315_family.soft.gz",8*1024*1024,"GEO_family_SOFT")
+              records={};cur=None
+              for line in gzip.decompress(z).decode("utf-8-sig").splitlines():
+                  if line.startswith("^SAMPLE = "):
+                      cur=line.split(" = ",1)[1];req(cur not in records,"duplicate GSM");records[cur]=collections.defaultdict(list)
+                  elif line.startswith("^"):cur=None
+                  elif cur and line.startswith("!Sample_") and " = " in line:
+                      k,v=line.split(" = ",1);records[cur][k].append(v)
+              req(len(records)==36,"expected 36 GSM")
+              bydonor=collections.defaultdict(lambda:collections.defaultdict(list))
+              gsm_to_exp={}
+              for gsm,row in records.items():
+                  chars=collections.defaultdict(set)
+                  for s in row["!Sample_characteristics_ch1"]:
+                      k,sep,v=s.partition(":")
+                      if sep:chars[re.sub(r"[^a-z0-9]","",k.lower())].add(v.strip())
+                  req(len(chars["patientid"])==len(chars["tissue"])==1,"exact donor and tissue")
+                  exp={e for v in row["!Sample_relation"] if "SRA" in v for e in re.findall(r"\b[SED]RX\d+\b",v)}
+                  req(len(exp)==1,"exact SRA experiment per GSM")
+                  gsm_to_exp[gsm]=next(iter(exp))
+                  bydonor[next(iter(chars["patientid"]))][next(iter(chars["tissue"]))].append(gsm)
+              req(len(bydonor)==10 and len(set(gsm_to_exp.values()))==36,"unique GSM experiments")
+              primary="Tumor core of OSCC"; node="Lymph node metastasis of OSCC"
+              pairs=[(v[primary][0],v[node][0]) for v in bydonor.values() if len(v[primary])==len(v[node])==1]
+              req(bool(pairs),"exact primary-node pairs")
+              fields="run_accession,experiment_accession,study_accession,library_layout,library_strategy,fastq_ftp,fastq_md5,fastq_bytes,read_count,base_count"
+              url="https://www.ebi.ac.uk/ena/portal/api/filereport?"+urllib.parse.urlencode({"accession":"PRJNA814536","result":"read_run","fields":fields,"format":"tsv","download":"true"})
+              t=get(url,2*1024*1024,"ENA_run_manifest").decode()
+              rows=list(csv.DictReader(io.StringIO(t),delimiter="\t"))
+              req(len(rows)>0 and len({x["run_accession"] for x in rows})==len(rows),"unique run accessions")
+              exp_index=collections.defaultdict(list)
+              for x in rows:exp_index[x["experiment_accession"]].append(x)
+              req(set(gsm_to_exp.values())<=set(exp_index),"all GEO experiments in ENA")
+              expected_runs={v["run_accession"] for e in gsm_to_exp.values() for v in exp_index[e]}
+              def audit(gsm):
+                  rs=exp_index[gsm_to_exp[gsm]];n=0;f=0;read=0
+                  for x in rs:
+                      req(x["library_layout"]=="PAIRED" and x["library_strategy"]=="RNA-Seq","RNA-seq paired layout")
+                      p=x["fastq_ftp"].split(";");h=x["fastq_md5"].split(";");b=x["fastq_bytes"].split(";")
+                      req(len(p)==len(h)==len(b)==2,"paired FASTQ manifest roles")
+                      req(all(re.fullmatch(r"[0-9a-f]{32}",v) for v in h),"MD5 syntax")
+                      req(all(v.isdigit() and int(v)>0 for v in b),"byte syntax")
+                      req(all(v.startswith("ftp.sra.ebi.ac.uk/") for v in p),"official archive host")
+                      req({re.search(r"_([12])\.fastq\.gz$",v).group(1) for v in p if re.search(r"_([12])\.fastq\.gz$",v)}=={"1","2"},"R1/R2 roles")
+                      n+=sum(map(int,b));f+=len(p);read+=int(x["read_count"])
+                  return {"bytes":n,"fastq_files":f,"runs":len(rs),"reads":read}
+              pairs=sorted(pairs)
+              summaries=[{"pair_index":i+1,"primary":audit(a),"lymph_node":audit(b)} for i,(a,b) in enumerate(pairs)]
+              all_gsm=[audit(g) for g in gsm_to_exp]
+              r.update(geo_GSM=36,donors=10,exact_primary_node_pairs=len(pairs),matched_experiments=36,ENA_runs_in_cohort=len(expected_runs),cohort_declared_fastq_bytes=sum(x["bytes"] for x in all_gsm),pair_declared_fastq_bytes=sum(s["primary"]["bytes"]+s["lymph_node"]["bytes"] for s in summaries),pairs=summaries,technical_status="TECHNICAL_PASS_DECLARED_RAW_READ_MANIFEST",limits="Metadata and declared checksums only; no FASTQ transfer, checksum readback, count reconstruction, author labels or biological effect. Pair indices only; all metastatic patients, tissue contrast not metastasis risk.")
+          except Exception as e:
+              r.update(error_type=type(e).__name__,error=str(e)[:160] if isinstance(e,ValueError) else "source or schema error")
+          (out/"summary.json").write_text(json.dumps(r,indent=2)+"\n")
+          print(json.dumps(r,indent=2))
+          if not r["technical_status"].startswith("TECHNICAL_PASS"):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-gse198315-raw-read-feasibility
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error

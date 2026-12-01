@@ -1,0 +1,199 @@
+name: Oral author-label pseudobulk feasibility
+on:
+  push:
+    branches: [research/oral-explicit-subject-crosswalk-20261201]
+    paths: ['.github/workflows/oral-gse234933-author-pseudobulk.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  pseudobulk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: oral-shared-universe-model-v2
+          run-id: 46435086736
+          github-token: ${{ github.token }}
+          path: frozen
+      - name: Re-derive nine exact source links and extract pinned matrices
+        run: |
+          python - <<'PY'
+          import collections,csv,gzip,hashlib,io,json,pathlib,re,tarfile,urllib.request
+          out=pathlib.Path("oral-archive-audit");out.mkdir()
+          tmp=pathlib.Path("oral-archive-local");tmp.mkdir()
+          root="https://ftp.ncbi.nlm.nih.gov/geo/series/GSE234nnn/GSE234933/suppl/"
+          r={"technical_status":"HOLD","scientific_status":"HOLD_DONOR_DISJOINTNESS_AND_EXTERNAL_TRANSFER","limits":"Series-level public count archive, not FASTQ. Exact sample token only, no guessed patient suffix mapping. Nine exact subject-code linked primary annotation samples, no expression-based selection. Only aggregate results uploaded."}
+          def annotation(kind,digest,cap):
+              with urllib.request.urlopen(root+"GSE234933_MGH_HNSCC_"+kind+"_annotation.txt.gz",timeout=90) as f:b=f.read(cap+1)
+              assert len(b)<=cap and hashlib.sha256(b).hexdigest()==digest,"annotation digest"
+              with gzip.GzipFile(fileobj=io.BytesIO(b)) as g: raw=g.read(100_000_001)
+              assert len(raw)<=100_000_000
+              return list(csv.DictReader(io.StringIO(raw.decode("utf-8-sig")),delimiter="\t"))
+          def token(name):
+              m=re.fullmatch(r"(?:GSE234933_)?(.+)_gex_raw_counts\.rds",pathlib.PurePosixPath(name).name)
+              return m.group(1) if m else None
+          assert token("data/HN1_gex_raw_counts.rds")=="HN1"
+          assert token("HN1_totalseq_raw_counts.rds") is None
+          try:
+              sr=annotation("sample","53e3c6daa8092c875a166a54b374019bbbfd3cf382f3b12c1cbfa183e99c964a",128*1024)
+              cr=annotation("cell","b292d020d1388973785427ad50ed7cea7a77c0843b0753c4f2639788b3e307f9",8*1024*1024)
+              assert len(sr)==52 and len(cr)==187399
+              allkeys={x["Sample"] for x in sr}
+              elig={x["Sample"] for x in sr if x["Original anatomic site"]=="Oral cavity" and x["HPV-Status"]=="Negative" and x["Anatomic location of scRNA-seq specimen"]=="Primary"}
+              assert len(elig)==11
+              # Re-derive the exact nine from pinned SOFT and original annotation; no suffix guesses.
+              with urllib.request.urlopen(root.replace("suppl/","soft/")+"GSE234933_family.soft.gz",timeout=90) as f:z=f.read(16*1024*1024+1)
+              assert hashlib.sha256(z).hexdigest()=="83664fe60240cadc5b4b43a692d78bb64a425b5a0a8b63a5b283e5bbd7d31e68"
+              records={};cur=None
+              for line in gzip.decompress(z).decode().splitlines():
+                  if line.startswith("^SAMPLE = "):
+                      cur=line.split(" = ",1)[1];assert cur not in records;records[cur]=collections.defaultdict(list)
+                  elif line.startswith("^"):cur=None
+                  elif cur and line.startswith("!Sample_") and " = " in line:
+                      k,v=line.split(" = ",1);records[cur][k].append(v)
+              assert len(records)==52
+              index={}
+              for gsm,row in records.items():
+                  title=re.search(r"\bpatient (HN[0-9]+)\b",row["!Sample_title"][0],re.I)
+                  chars=collections.defaultdict(set)
+                  for s in row["!Sample_characteristics_ch1"]:
+                      k,sep,v=s.partition(":")
+                      if sep:chars[re.sub(r"[^a-z0-9]","",k.lower())].add(v.strip())
+                  assert title and chars["subject"]=={"patient "+title.group(1)}
+                  donor=title.group(1);assert donor not in index;index[donor]=chars
+              selected=sorted(k for k in elig if re.fullmatch(r"HN[0-9]+",k) and k in index and all(index[k][f]=={v} for f,v in [("originalanatomicsite","Oral cavity"),("hpvstatus","Negative"),("anatomiclocationofscrnaseqspecimen","Primary")]))
+              assert len(selected)==9
+              elig=set(selected)
+              url=root+"GSE234933_MGH_HNSCC_gex_raw_counts.tar.gz"
+              r["archive_url"]=url
+              cap=1400*1024*1024;h=hashlib.sha256();n=0
+              local=tmp/"gex.tar.gz"
+              with urllib.request.urlopen(url,timeout=120) as f,local.open("wb") as o:
+                  assert f.status==200
+                  if f.headers.get("Content-Length"):assert int(f.headers["Content-Length"])<=cap,"archive size cap"
+                  while True:
+                      b=f.read(2*1024*1024)
+                      if not b:break
+                      n+=len(b);assert n<=cap,"archive size cap"
+                      h.update(b);o.write(b)
+              r.update(archive_bytes=n,archive_sha256=h.hexdigest())
+              assert n==1090860145 and h.hexdigest()=="07350517bef9b5d7e1606f78abf072329630cfc1cb49e1a3c73442abf467bcf6","archive identity"
+              counts=collections.Counter();total=0;expanded=0;regular=0;manifest=[]
+              with tarfile.open(local,"r|gz") as tar:
+                  for member in tar:
+                      total+=1;assert total<=300,"member cap"
+                      if not member.isfile():continue
+                      regular+=1;expanded+=member.size
+                      assert expanded<=4*1024**3,"expanded cap"
+                      k=token(member.name)
+                      if k is None:continue
+                      counts[k]+=1
+                      if k not in elig:continue
+                      assert counts[k]==1 and 0<member.size<=300*1024**2,"member size/duplicate"
+                      idx=selected.index(k)+1
+                      f=tar.extractfile(member);hh=hashlib.sha256();written=0
+                      with (tmp/f"{idx:02d}.rds").open("wb") as o:
+                          while True:
+                              b=f.read(1024*1024)
+                              if not b:break
+                              written+=len(b);assert written<=member.size
+                              hh.update(b);o.write(b)
+                      assert written==member.size
+                      
+                      keys=[x["sample_barcode"] for x in cr if x["sample"]==k]
+                      assert keys and len(keys)==len(set(keys))
+                      (tmp/f"{idx:02d}.keys").write_text("\n".join(keys)+"\n")
+                      labels=[x["major_state"] for x in cr if x["sample"]==k]
+                      assert len(labels)==len(keys) and all("\n" not in x and "\t" not in x for x in labels)
+                      (tmp/f"{idx:02d}.labels").write_text("\n".join(labels)+"\n")
+                      manifest.append({"index":idx,"bytes":written,"sha256":hh.hexdigest(),"annotated_cells":len(keys)})
+              assert len(counts)==52 and set(counts)==allkeys and all(v==1 for v in counts.values()),"archive member bijection"
+              assert len(manifest)==9 and sum(x["annotated_cells"] for x in manifest)<45638,"eligible annotation coverage"
+              r.update(tar_members=total,regular_members=regular,gex_members=sum(counts.values()),eligible_exact_sample_matches=9,manifest=sorted(manifest,key=lambda x:x["index"]))
+              r["technical_status"]="TECHNICAL_PASS_PINNED_COHORT_EXTRACTION"
+          except Exception as e:
+              r["error_type"]=type(e).__name__
+              r["error"]=str(e)[:160] if isinstance(e,AssertionError) else "source/archive processing failure"
+          (out/"archive.json").write_text(json.dumps(r,indent=2)+"\n");print(json.dumps(r,indent=2))
+          if not r["technical_status"].startswith("TECHNICAL_PASS"):raise SystemExit(1)
+          PY
+      - name: Audit author major-lineage raw-count pseudobulk
+        shell: bash
+        run: |
+          if ! command -v Rscript >/dev/null || ! Rscript -e 'quit(status=if(requireNamespace("Matrix",quietly=TRUE)&&requireNamespace("jsonlite",quietly=TRUE)) 0 else 1)'; then
+            sudo apt-get update && sudo apt-get install -y r-base r-cran-matrix r-cran-jsonlite || exit 1
+          fi
+          printf '%s  %s\n' 39a4fac6c109e212cee0a4abb31aa566cc0a315ccd5587c6e0a2f23751197c90 frozen/frozen_model.json | sha256sum -c || exit 1
+          Rscript - <<'RS'
+          suppressPackageStartupMessages(library(Matrix))
+          suppressPackageStartupMessages(library(jsonlite))
+          m <- fromJSON("frozen/frozen_model.json")
+          stopifnot(length(m$full_qc_universe)==16822,length(m$normalization_universe)==16820)
+          # Author broad lineages only; no model-predicted labels or endpoint-defined minor states.
+          lev <- c("B_cells","Dendritic_cells","Endothelial_cells","Fibroblasts","Macrophages","Mast_cells","Monocytes","NormalEpith","T_cells","Tumor","Neutrophils","unresolved")
+          target <- c("SPP1","CXCR4")
+          acc <- list(); pb <- list(); genes <- NULL; total_annotated <- 0; total_qc <- 0
+          audit <- list()
+          # Unit test: aggregate by labels and conserve per-gene sums.
+          toy <- Matrix(matrix(c(1,0,2,3,4,0),nrow=2),sparse=TRUE)
+          test <- cbind(rowSums(toy[,c(1,3),drop=FALSE]),rowSums(toy[,2,drop=FALSE]))
+          stopifnot(all(rowSums(test)==rowSums(toy)))
+          for(i in 1:9){
+            prefix <- sprintf("oral-archive-local/%02d",i)
+            x <- readRDS(paste0(prefix,".rds"))
+            stopifnot(inherits(x,"sparseMatrix"),nrow(x)==33514,!anyDuplicated(rownames(x)),!anyDuplicated(colnames(x)),all(m$full_qc_universe %in% rownames(x)),all(target %in% rownames(x)))
+            if(is.null(genes)) genes <- rownames(x)
+            stopifnot(identical(rownames(x),genes))
+            keys <- readLines(paste0(prefix,".keys")); lab <- readLines(paste0(prefix,".labels"))
+            idx <- match(keys,colnames(x));stopifnot(!anyNA(idx),!anyDuplicated(idx),length(lab)==length(idx))
+            lab[lab %in% c("NA","")] <- "unresolved"
+            stopifnot(all(lab %in% lev))
+            x <- x[,idx,drop=FALSE]
+            stopifnot(all(is.finite(x@x)),all(x@x>=0),all(x@x==floor(x@x)))
+            # Exact prior benchmark QC; raw-count aggregation uses full original gene universe.
+            qx <- x[m$full_qc_universe,,drop=FALSE]
+            tot <- colSums(qx);det <- colSums(qx>0);mt <- colSums(qx[startsWith(rownames(qx),"MT-"),,drop=FALSE])
+            qc <- det>=m$qc_min_detected & tot>=m$qc_min_total & mt/pmax(tot,1)<m$qc_max_mt_fraction_exclusive
+            # Secondary descriptive sensitivity: exclude endpoints from all QC contributions.
+            q0 <- qx[!rownames(qx) %in% target,,drop=FALSE]
+            tot0 <- colSums(q0);det0 <- colSums(q0>0)
+            qc0 <- det0>=m$qc_min_detected & tot0>=m$qc_min_total & mt/pmax(tot0,1)<m$qc_max_mt_fraction_exclusive
+            total_annotated <- total_annotated+length(keys);total_qc <- total_qc+sum(qc)
+            agg <- matrix(0,nrow=length(genes),ncol=length(lev),dimnames=list(genes,lev))
+            for(k in lev){
+              sel <- which(qc & lab==k);n <- length(sel)
+              if(n>0) agg[,k] <- rowSums(x[,sel,drop=FALSE])
+              detected <- if(n>0) rowSums(x[target,sel,drop=FALSE]>0) else setNames(c(0,0),target)
+              lib <- sum(agg[,k])
+              acc[[length(acc)+1]] <- data.frame(specimen_index=i,lineage=k,n_cells=n,library_size=lib,detected_genes=sum(agg[,k]>0),SPP1_count=agg["SPP1",k],CXCR4_count=agg["CXCR4",k],SPP1_detected_cells=unname(detected["SPP1"]),CXCR4_detected_cells=unname(detected["CXCR4"]))
+            }
+            stopifnot(all(rowSums(agg)==rowSums(x[,qc,drop=FALSE])),sum(agg)==sum(colSums(x[,qc,drop=FALSE])),all(is.finite(agg)),all(agg>=0),all(agg==floor(agg)))
+            colnames(agg) <- sprintf("S%02d__%s",i,lev);pb[[i]] <- agg
+            audit[[i]] <- data.frame(specimen_index=i,annotated=length(keys),qc=sum(qc),endpoint_excluded_qc=sum(qc0),qc_membership_changes=sum(qc!=qc0),raw_count_conservation=TRUE)
+            rm(x,qx,q0,agg);gc()
+          }
+          d <- do.call(rbind,acc);a <- do.call(rbind,audit);z <- do.call(cbind,pb)
+          stopifnot(total_annotated==40035,total_qc==37741,sum(d$n_cells)==total_qc,nrow(d)==108,nrow(z)==33514,ncol(z)==108,all(colSums(z)==d$library_size))
+          support <- do.call(rbind,lapply(lev,function(k){
+             s <- d[d$lineage==k,];u <- s$n_cells>=20
+             data.frame(lineage=k,specimens_nonzero=sum(s$n_cells>0),specimens_ge10=sum(s$n_cells>=10),specimens_ge20=sum(u),specimens_ge50=sum(s$n_cells>=50),specimens_ge100=sum(s$n_cells>=100),cells=sum(s$n_cells),SPP1_positive_ge20=sum(u & s$SPP1_count>0),CXCR4_positive_ge20=sum(u & s$CXCR4_count>0))
+          }))
+          write.table(d,"oral-archive-audit/lineage_support_by_specimen.tsv",sep="\t",row.names=FALSE,quote=FALSE)
+          write.table(support,"oral-archive-audit/lineage_support.tsv",sep="\t",row.names=FALSE,quote=FALSE)
+          write.table(a,"oral-archive-audit/qc_sensitivity.tsv",sep="\t",row.names=FALSE,quote=FALSE)
+          con <- gzfile("oral-archive-audit/pseudobulk_counts.tsv.gz","wt")
+          write.table(data.frame(gene=genes,z,check.names=FALSE),con,sep="\t",row.names=FALSE,quote=FALSE);close(con)
+          summary <- list(technical_status="TECHNICAL_PASS_AUTHOR_LABEL_PSEUDOBULK_FEASIBILITY",scientific_status="HOLD_NO_METASTASIS_CONTRAST_AND_ANNOTATION_INDEPENDENCE",source_linked_specimens=9,annotated=total_annotated,qc=total_qc,genes=length(genes),specimen_lineage_columns=ncol(z),nonempty_columns=sum(d$n_cells>0),raw_count_conservation=all(a$raw_count_conservation),endpoint_excluded_qc_membership_changes=sum(a$qc_membership_changes),limits="Primary-only source-linked specimens; no metastasis contrast or statistical testing. Broad author labels are not certified endpoint-independent. Cell-count cutoffs 10/20/50/100 are descriptive feasibility thresholds, not power claims. All genes aggregated as integer raw counts; unresolved and zero-cell groups kept for audit, not inference. No cell identifiers or source donor codes exported.")
+          write_json(summary,"oral-archive-audit/pseudobulk_summary.json",pretty=TRUE,auto_unbox=TRUE)
+          print(toJSON(summary,pretty=TRUE,auto_unbox=TRUE));print(support,row.names=FALSE);print(a,row.names=FALSE)
+          RS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-author-label-pseudobulk-feasibility
+          path: oral-archive-audit/
+          retention-days: 30
+          if-no-files-found: error

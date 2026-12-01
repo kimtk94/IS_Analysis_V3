@@ -1,0 +1,90 @@
+name: Oral GSE289930 clinical field and gene identifier audit
+on:
+  push:
+    branches: [research/oral-explicit-subject-crosswalk-20261201]
+    paths: ['.github/workflows/oral-gse289930-clinical-field-audit.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - run: python -m pip install openpyxl==3.1.5
+      - name: Read exact clinical headers and aggregate outcome categories
+        run: |
+          python -u - <<'PY'
+          import collections,csv,gzip,hashlib,io,json,pathlib,re,urllib.request,zipfile
+          import openpyxl
+          out=pathlib.Path("evidence");out.mkdir()
+          r={"technical_status":"HOLD","scientific_status":"HOLD_NODAL_AND_GENE_ANNOTATION","sources":{}}
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          def get(url,cap,label,digest=None):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={"Accept-Encoding":"identity","User-Agent":"public-study-source-audit/1.0"}),timeout=60) as f:
+                  need(f.status==200,"HTTP status");b=f.read(cap+1)
+              h=hashlib.sha256(b).hexdigest();need(0<len(b)<=cap and (not digest or h==digest),"source contract")
+              r["sources"][label]={"bytes":len(b),"sha256":h}
+              return b
+          try:
+              root="https://ftp.ncbi.nlm.nih.gov/geo/series/GSE289nnn/GSE289930/"
+              b=get(root+"suppl/GSE289930_gene_count_matrix.csv.gz",8000000,"matrix","86f5ec2020f5c4d8a6748191eef944beca36162b8acdac3809645333f742ad24")
+              reader=csv.reader(io.StringIO(gzip.decompress(b).decode("utf-8-sig")));h=next(reader)
+              need(h[0]=="gene_id" and len(h)==34 and len(set(h[1:]))==33 and all(re.fullmatch(r"QM[0-9]+",x) for x in h[1:]),"matrix header")
+              known=set(h[1:]);gene_shapes=collections.Counter();ids=set()
+              for row in reader:
+                  need(len(row)==34 and row[0] not in ids,"matrix features");ids.add(row[0])
+                  g=row[0]
+                  k="Ensembl_gene_versioned" if re.fullmatch(r"ENSG[0-9]+\.[0-9]+",g) else "Ensembl_gene_unversioned" if re.fullmatch(r"ENSG[0-9]+",g) else "other"
+                  gene_shapes[k]+=1
+              need(len(ids)==58243,"fixed feature count")
+              r["gene_identifier_types"]=dict(gene_shapes)
+              s=get("https://www.ebi.ac.uk/europepmc/webservices/rest/PMC11879901/supplementaryFiles",100*1024*1024,"article_supplements")
+              with zipfile.ZipFile(io.BytesIO(s)) as z:
+                  ms=[m for m in z.infolist() if pathlib.PurePosixPath(m.filename).name=="CTM2-15-e70261-s001.xlsx"]
+                  need(len(ms)==1 and ms[0].file_size<40000000,"unique workbook")
+                  w=z.read(ms[0])
+              need(hashlib.sha256(w).hexdigest()=="2987b7e3c496aca43e38671d0d597866c914ccb6da12765d9a86efa9cbd520e6","workbook digest")
+              wb=openpyxl.load_workbook(io.BytesIO(w),read_only=True,data_only=True)
+              ws=wb["Clinical Information"];need(ws.max_row==49 and ws.max_column==26,"clinical dimensions")
+              rows=list(ws.iter_rows(values_only=True))
+              hit=[row for row in rows if row[1] in known]
+              need(len(hit)==33 and {row[1] for row in hit}==known,"exact clinical bijection")
+              first=next(i for i,row in enumerate(rows) if row[1] in known)
+              # Only rows before the first explicitly QM-coded record, and only text header cells.
+              # Do not export patient rows, demographics, identifiers or clinical free-text.
+              headers=[]
+              for c in range(26):
+                  vals=[]
+                  for row in rows[:first]:
+                      v=row[c]
+                      if isinstance(v,str) and len(v)<=120 and not re.search(r"\bQM[0-9]+\b",v):
+                          vals.append(v.strip())
+                  headers.append({"column":c+1,"headers":vals})
+              r["clinical_headers"]=headers
+              candidates=[]
+              for item in headers:
+                  c=item["column"]-1
+                  phrase=" ".join(item["headers"])
+                  if not re.search(r"(?i)\b(?:p\s*n|p\s*ln|n\s*stage|node|nodal|lnm|lymphatic|lymph\s*node|metastasis)\b|lymphnode",phrase):continue
+                  # Only fixed categorical vocabulary; other values aggregate as unresolved.
+                  cats=collections.Counter()
+                  for row in hit:
+                      v=str(row[c] or "").strip()
+                      if re.fullmatch(r"(?i)(?:p?N[0-3][abc]?|p?LN[+\-−]|positive|negative|yes|no|present|absent|[+\-−]|[0-3]|true|false|metastatic|non.metastatic|M[01]|MX|NX)",v):cats[v]+=1
+                      else:cats["unresolved_or_missing"]+=1
+                  candidates.append({"column":c+1,"header":phrase,"category_counts":dict(cats)})
+              r["nodal_header_candidates"]=candidates
+              r.update(technical_status="TECHNICAL_PASS_CLINICAL_HEADER_AND_ID_SCHEMA",clinical_exact_matches=33,limits="Header and categorical counts only. No individual data exported; no outcome mapping from numbers or overall counts. Header meaning and categories require source confirmation before testing; no gene mapping or expression effect performed.")
+          except Exception as e:r.update(error_type=type(e).__name__,error=str(e)[:160] if isinstance(e,ValueError) else "source or schema error")
+          (out/"summary.json").write_text(json.dumps(r,indent=2)+"\n");print(json.dumps(r,indent=2))
+          if not r["technical_status"].startswith("TECHNICAL_PASS"):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-gse289930-clinical-field-audit
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
