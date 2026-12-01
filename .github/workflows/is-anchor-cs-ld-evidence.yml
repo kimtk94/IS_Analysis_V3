@@ -1,0 +1,86 @@
+name: IS anchor credible set LD evidence
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-anchor-cs-ld-evidence.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-anchor-cs-ld-evidence-20261201'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install numpy==2.2.6
+      - name: Read frozen GWAS and credible set LD evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import csv,io,zipfile,json,hashlib,subprocess,numpy as np
+          from pathlib import Path
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def pin(aid,h,cap):
+              b=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{aid}/zip'],timeout=120)
+              assert len(b)<=cap and sha(b)==h
+              z=zipfile.ZipFile(io.BytesIO(b));assert z.testzip() is None
+              return z
+          def read(z,n):return list(csv.DictReader(io.StringIO(z.read(n).decode()),delimiter='\t'))
+          out={'status':'HOLD','formal_coloc':'HOLD','family':192,'evaluable':158}
+          try:
+              with pin(15442219036,'bdca185a8ae8e955b6de331e7674daf93347894608e520e32c5e34eb5ae5bbfa',1000000) as z:
+                  assert sha(z.read('credible-set-coverage.tsv'))==json.loads(z.read('audit.json'))['coverage_sha256'];c=read(z,'credible-set-coverage.tsv')
+              with pin(15437253593,'4cca8489e90ae46dc893e16cd001712a6ac3553e9e49c47bffb25cf24196e5a0',2000000) as z:
+                  assert sha(z.read('qtl_las_coverage.tsv'))==json.loads(z.read('audit.json'))['grid_sha256'];g=read(z,'qtl_las_coverage.tsv')
+              with pin(15437993887,'a04ad21dc5df5f3d01f98a6de6f2740e3bffc4aa1c249fdaf631d30af6d52211',60000000) as z:
+                  a=json.loads(z.read('regional-audit.json'))
+                  assert sha(z.read('variant-order.tsv'))==a['order_sha256'] and sha(z.read('expanded-reference-ld.npz'))==a['matrix_sha256']
+                  o=read(z,'variant-order.tsv')
+                  with np.load(io.BytesIO(z.read('expanded-reference-ld.npz')),allow_pickle=False) as m:
+                      m={k:m[k] for k in m.files}
+              ix={r['variant']:i for i,r in enumerate(o)};rs={r['rsid']:r['variant'] for r in o}
+              assert len(c)==55 and len(ix)==2671 and len(g)==24236 and sum(r['common_LD']=='True' for r in c)==45
+              assert set(m)=={'EAS','EUR'} and all(x.shape==(2671,2671) for x in m.values())
+              rows=[];summary=[]
+              for e in sorted(set(r['event'] for r in c)):
+                  for pop in ('EAS','EUR'):
+                      gr={r['variant']:r for r in g if r['event']==e and r['study']==pop+'_LAS' and r['status']=='MATCHED_COORD_ALLELE'}
+                      for a in ('rs2767060','rs994544'):
+                          aa=[]
+                          for r in c:
+                              if r['event']!=e:continue
+                              v=r['variant'];present=r['common_LD']=='True'
+                              rec={'event':e,'ancestry':pop,'anchor':a,'variant':v,'rsids':r['rsids'],'source_pip':float(r['pip']),'status':'MATCHED' if present else 'HOLD','signed_r':'','r2':'','gwas_beta':'','gwas_se':'','gwas_p':''}
+                              if present:
+                                  assert v in ix and v in gr
+                                  corr=float(m[pop][ix[rs[a]],ix[v]]);assert abs(corr)<=1+1e-10
+                                  rec.update(signed_r=corr,r2=corr*corr,gwas_beta=float(gr[v]['gwas_beta_qtl_ALT']),gwas_se=float(gr[v]['gwas_se']),gwas_p=float(gr[v]['gwas_p']));aa.append(rec)
+                              rows.append(rec)
+                          best=max(aa,key=lambda x:x['r2']);minp=min(aa,key=lambda x:x['gwas_p'])
+                          summary.append({'event':e,'ancestry':pop,'anchor':a,'anchor_gwas_p':float(gr[rs[a]]['gwas_p']),'n':len(aa),'max_r2':best['r2'],'max_r2_variant':best['rsids'],'pip_weighted_mean_r2':sum(x['r2']*x['source_pip'] for x in aa)/sum(x['source_pip'] for x in aa),'min_gwas_p':minp['gwas_p'],'min_p_variant':minp['rsids'],'n_r2_ge_0_8':sum(x['r2']>=.8 for x in aa)})
+              assert len(rows)==220 and len(summary)==8 and sum(r['status']=='MATCHED' for r in rows)==180
+              for name,data in [('anchor-cs-ld.tsv',rows),('summary.tsv',summary)]:
+                  with open(name,'w',newline='') as f:
+                      w=csv.DictWriter(f,fieldnames=list(data[0]),delimiter='\t');w.writeheader();w.writerows(data)
+                  out[name+'_sha256']=sha(Path(name).read_bytes())
+              out.update(status='ANCHOR_CS_LD_READBACK_COMPLETE',summary=summary,matched=180,missing=40)
+          except Exception as e:
+              out['reason']=type(e).__name__+': '+str(e)[:300]
+          out['limits']='Descriptive external reference LD and existing GWAS P-values only; missing CS variants retained as HOLD; no new tests, causal exclusion, formal coloc, or independent replication.'
+          Path('audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          if out['status']!='ANCHOR_CS_LD_READBACK_COMPLETE':raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: is-anchor-cs-ld-evidence
+          path: |
+            audit.json
+            anchor-cs-ld.tsv
+            summary.tsv
+          if-no-files-found: error
