@@ -1,0 +1,111 @@
+name: IS shared-effect tagging sensitivity
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-shared-effect-tagging.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-shared-effect-tagging-20261201'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install numpy==2.2.6
+      - name: Reproduce local conditional single-effect diagnostic
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import csv,hashlib,io,json,math,subprocess,zipfile
+          from pathlib import Path
+          import numpy as np
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def pin(aid,digest,cap):
+              b=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{aid}/zip'],timeout=120)
+              assert len(b)<=cap and sha(b)==digest
+              z=zipfile.ZipFile(io.BytesIO(b));assert z.testzip() is None
+              return z
+          def table(b):return list(csv.DictReader(io.StringIO(b.decode()),delimiter='\t'))
+          A='rs2767060'; B='rs994544'; C='rs2767061'; pops=('EAS','EUR'); releases=('phase3','30x')
+          out={'status':'HOLD','scientific_validation':'HOLD','family':192,'evaluable':158}
+          try:
+              with pin(14998202102,'6553d594e883a5edc57a8533ff8e6b37432b3df8d6227e7838d22afd90874226',2_000_000) as z:
+                  g=json.loads(z.read('las-region.json'))
+              gw={x['rsid']:x for x in g['rows']};assert g['exact_matched']==len(gw)==1099
+              mats={};orders={}
+              specs=[('phase3',15319398363,'32e50f457f14c8bf8f799c06938d31c56bc0ce2f0378a9d0a41b91452e1d10af','signed-ld-audit.json','signed-dosage-ld.npz','matrix_file_sha256','GRCh38_pos',1094),('30x',15360021173,'445f956298faed0ba2a3267b12e876ea64152f0a815201134b7d1fa771cb9b83','regional-audit.json','reference30x-ld.npz','matrix_sha256','pos38',1087)]
+              for rel,aid,dig,af,mf,mkey,pkey,n in specs:
+                  with pin(aid,dig,30_000_000) as z:
+                      au=json.loads(z.read(af));o=z.read('variant-order.tsv');m=z.read(mf)
+                  assert sha(o)==au['order_sha256'] and sha(m)==au[mkey]
+                  rows=table(o);ids=[r['rsid'] for r in rows];assert len(ids)==len(set(ids))==n
+                  for r in rows:
+                      v=gw[r['rsid']]
+                      assert int(r[pkey])==int(v['pos']) and (r['effect_allele'],r['other_allele'])==(v['effect_allele'],v['other_allele'])
+                  orders[rel]=ids
+                  with np.load(io.BytesIO(m),allow_pickle=False) as ld:mats[rel]={p:ld[p] for p in pops}
+                  for R in mats[rel].values():
+                      assert R.shape==(n,n) and np.isfinite(R).all() and np.allclose(R,R.T,atol=1e-9,rtol=0) and np.allclose(np.diag(R),1,atol=1e-9,rtol=0) and np.max(abs(R))<=1+1e-9
+              common=orders['30x'];assert set(common)<=set(orders['phase3']) and A in common and B in common and C not in common and C in orders['phase3']
+              indexes={rel:{s:i for i,s in enumerate(orders[rel])} for rel in releases}
+              def var(pop,rs):
+                  p=float(gw[rs][pop+'_eaf']);assert 0<p<1;return 2*p*(1-p)
+              def get(pop,rs,key):
+                  v=float(gw[rs][pop+'_'+key]);assert math.isfinite(v);return v
+              targets=[('EUR',A),('EAS',B),('EUR',B)]
+              def calc(rel,c):
+                  ix=indexes[rel]
+                  def loading(pop,tag):
+                      r=float(mats[rel][pop][ix[tag],ix[c]])
+                      return r*math.sqrt(var(pop,c)/var(pop,tag)),r
+                  a,ar=loading('EAS',A)
+                  rec={'release':rel,'candidate':c,'calibration_signed_r':ar,'calibration_loading':a,'status':'HOLD_WEAK_CALIBRATION' if abs(ar)<0.1 else 'DESCRIPTIVE','gamma':None,'predictions':[]}
+                  if abs(ar)<0.1:return rec
+                  y=get('EAS',A,'beta');s=get('EAS',A,'se');rec['gamma']=y/a
+                  for pop,tag in targets:
+                      load,r=loading(pop,tag);k=load/a;pred=y*k;obs=get(pop,tag,'beta');se=get(pop,tag,'se');assert se>0 and s>0
+                      maxsd=se+abs(k)*s;gap=obs-pred
+                      rec['predictions'].append(dict(ancestry=pop,tag=tag,signed_r=r,loading=load,multiplier=k,predicted_beta=pred,observed_beta=obs,observed_se=se,gap=gap,gap_over_max_se=gap/maxsd,within_descriptive_band=abs(gap)<=1.96*maxsd))
+                  return rec
+              sweep=[calc(rel,c) for rel in releases for c in common];assert len(sweep)==2174
+              fixed=[calc(rel,c) for rel in releases for c in (A,B)];proxy=calc('phase3',C)
+              summary={};eligible={};within={}
+              for rel in releases:
+                  rows=[r for r in sweep if r['release']==rel];e=[r for r in rows if r['status']=='DESCRIPTIVE'];assert len(rows)==1087
+                  eligible[rel]={r['candidate'] for r in e};within[rel]={r['candidate'] for r in e if all(p['within_descriptive_band'] for p in r['predictions'])}
+                  summary[rel]={'candidates':len(rows),'eligible_calibration':len(e),'weak_calibration_hold':len(rows)-len(e),'eur_anchor_band_count':sum(r['predictions'][0]['within_descriptive_band'] for r in e),'all_three_bands_count':len(within[rel])}
+              cross={'eligible_both':len(eligible['phase3']&eligible['30x']),'all_three_bands_both':len(within['phase3']&within['30x'])}
+              out.update(summary=summary,cross_release=cross,fixed=fixed,phase3_only_proxy=proxy)
+              # Same archive and model as local run; numerical parity, not independent replication.
+              assert [summary[r]['eligible_calibration'] for r in releases]==[253,253]
+              assert [summary[r]['eur_anchor_band_count'] for r in releases]==[71,69]
+              assert [summary[r]['all_three_bands_count'] for r in releases]==[7,5]
+              assert cross=={'eligible_both':252,'all_three_bands_both':5}
+              assert math.isclose(proxy['predictions'][0]['predicted_beta'],0.34812474165626983,abs_tol=1e-10)
+              fields=['release','candidate','calibration_signed_r','calibration_loading','status','gamma','ancestry','tag','signed_r','loading','multiplier','predicted_beta','observed_beta','observed_se','gap','gap_over_max_se','within_descriptive_band']
+              with open('tagging-sensitivity.tsv','w',newline='') as f:
+                  w=csv.DictWriter(f,fieldnames=fields,delimiter='\t');w.writeheader()
+                  for rec in sweep:
+                      base={k:v for k,v in rec.items() if k!='predictions'}
+                      for p in rec['predictions'] or [{}]:w.writerow({**base,**p})
+              out.update(status='DESCRIPTIVE_SHARED_EFFECT_TAGGING_COMPLETE',local_parity=True,tsv_sha256=sha(Path('tagging-sensitivity.tsv').read_bytes()))
+          except Exception as e:
+              out['error']={'type':type(e).__name__,'message':str(e)[:150]}
+          out['limits']=['Retrospective diagnostic: one shared per-allele causal effect, linear marginal approximation, GWAS summary EAF plus external reference signed LD. No exact logistic identity.','Absolute calibration r below 0.1 retained as HOLD; 1.96 times maximal SE bound is descriptive and not a calibrated test, CI or simultaneous band. LD uncertainty and ascertainment unmodeled.','No causal ranking, fine mapping, new P value, PP.H4, conditional association, replicated evidence, or proportion of causal heterogeneity explained.']
+          Path('audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          if out['status']=='HOLD':raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: is-shared-effect-tagging
+          path: |
+            audit.json
+            tagging-sensitivity.tsv
+          if-no-files-found: error
