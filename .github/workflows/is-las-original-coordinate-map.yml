@@ -1,0 +1,77 @@
+name: IS original LAS frozen coordinate map
+on:
+  push:
+    branches: [research/is-manuscript-v13-evidence-20261202]
+    paths: ['.github/workflows/is-las-original-coordinate-map.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  map:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Resolve frozen aliases to assembly-specific SPDI
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import json,hashlib,io,zipfile,subprocess,pathlib,urllib.request,time,re,collections
+          p=pathlib.Path("coordinate_map");p.mkdir()
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          b=subprocess.check_output(["gh","api","repos/kimtk94/IS_Analysis_V3/actions/artifacts/15547140813/zip"],timeout=45)
+          assert len(b)==2983 and sha(b)=="4ab5820b399e5028f2f633d400fcff80d5f6db2af840cbe6639c8439a7a8b4fe"
+          with zipfile.ZipFile(io.BytesIO(b)) as z:
+              assert z.testzip() is None
+              m=json.loads(z.read("manifest.json"));assert all(sha(z.read(k))==v for k,v in m.items())
+              records=json.loads(z.read("raw_candidates.json"))
+          assert len(records)==38
+          variants=collections.defaultdict(set)
+          for x in records:variants[x["variant"]].update(x["rsids"])
+          anchors={"rs60401382","rs2672592","rs2767060","rs994544"}
+          ids=sorted({r for v in variants.values() for r in v if re.fullmatch(r"rs[0-9]+",r)}|anchors)
+          assert len(ids)==27
+          result={}
+          for rs in ids:
+              try:
+                  url="https://api.ncbi.nlm.nih.gov/variation/v0/refsnp/"+rs[2:]
+                  with urllib.request.urlopen(urllib.request.Request(url,headers={"Accept":"application/json","User-Agent":"IS-coordinate-map/1.0"}),timeout=12) as r:
+                      b=r.read(4000001);assert r.status==200 and len(b)<=4000000
+                  d=json.loads(b);assert str(d["refsnp_id"])==rs[2:]
+                  a={}
+                  for x in d["primary_snapshot_data"]["placements_with_allele"]:
+                      seq=x.get("seq_id")
+                      if seq not in ("NC_000010.10","NC_000010.11"):continue
+                      assert seq not in a
+                      a[seq]={"opposite":x["placement_annot"].get("is_aln_opposite_orientation"),"alleles":[v["allele"]["spdi"] for v in x["alleles"]]}
+                  result[rs]={"sha256":sha(b),"placements":a}
+              except Exception as e:result[rs]={"status":"HOLD","error":type(e).__name__+": "+str(e)[:150]}
+              time.sleep(1)
+          rows=[]
+          for v,aliases in sorted(variants.items()):
+              chrom,pos,ref,alt=v.split("_");pos=int(pos)
+              row={"variant":v,"aliases":sorted(aliases),"status":"HOLD","candidate37":[]}
+              if len(ref)==len(alt)==1:
+                  for rs in sorted(aliases):
+                      a=result.get(rs,{}).get("placements",{})
+                      g=a.get("NC_000010.11",{});h=a.get("NC_000010.10",{})
+                      hit=[x for x in g.get("alleles",[]) if x["position"]+1==pos and x["deleted_sequence"]==ref and x["inserted_sequence"]==alt]
+                      if len(hit)!=1 or g.get("opposite") is not False or h.get("opposite") is not False:continue
+                      # Same substitution identity only, not merely shared rsID.
+                      for x in h.get("alleles",[]):
+                          if x["deleted_sequence"]==ref and x["inserted_sequence"]==alt:
+                              row["candidate37"].append({"rsid":rs,"pos37":x["position"]+1,"ref":ref,"alt":alt})
+                  uniq={(x["pos37"],x["ref"],x["alt"]) for x in row["candidate37"]}
+                  if len(uniq)==1:row["status"]="EXACT_SNV_CANDIDATE"
+              else:row["reason"]="Indel SPDI normalization/reference alignment needed; no inferred mapping."
+              rows.append(row)
+          audit={"scientific_status":"HOLD","frozen_rsids":len(ids),"unique_variant_strings":len(rows),"reference_lookup_with_both_assemblies":sum(set(x.get("placements",{}))=={"NC_000010.10","NC_000010.11"} for x in result.values()),"exact_snv_candidates":sum(x["status"]=="EXACT_SNV_CANDIDATE" for x in rows),"rows":rows,"scope":"Reference coordinates only; no GWAS effect orientation, indel equivalence, restored membership or H4."}
+          (p/"reference.json").write_text(json.dumps(result,indent=2))
+          (p/"audit.json").write_text(json.dumps(audit,indent=2))
+          (p/"manifest.json").write_text(json.dumps({f.name:sha(f.read_bytes()) for f in p.iterdir()}))
+          print(json.dumps(audit,indent=2))
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-las-original-coordinate-map
+          path: coordinate_map/
+          if-no-files-found: error
