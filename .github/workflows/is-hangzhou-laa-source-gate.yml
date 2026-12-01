@@ -1,0 +1,69 @@
+name: IS Hangzhou LAA public metadata gate
+on:
+  push:
+    branches: [research/is-hangzhou-laa-source-gate-20261201]
+    paths: [.github/workflows/is-hangzhou-laa-source-gate.yml]
+permissions:
+  contents: read
+jobs:
+  metadata:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Read exact public project and aggregate sequencing metadata
+        shell: bash {0}
+        run: |
+          python - <<'PY'
+          import csv, io, json, hashlib, pathlib, urllib.request, urllib.parse, urllib.error, xml.etree.ElementTree as ET
+          from collections import Counter
+          out=pathlib.Path("hangzhou-metadata");out.mkdir()
+          accession="PRJEB48922"
+          result={"accession":accession,"publication":"10.3389/fgene.2021.783074","scientific_status":"HOLD","individual_records_exported":False,"raw_sequence_downloaded":False}
+          def get(url,limit):
+              try:
+                  req=urllib.request.Request(url,headers={"User-Agent":"IS-public-metadata/1.0"})
+                  with urllib.request.urlopen(req,timeout=25) as r:
+                      b=r.read(limit+1)
+                      if len(b)>limit:raise ValueError("byte cap")
+                      return b,{"http":r.status,"bytes":len(b),"sha256":hashlib.sha256(b).hexdigest()}
+              except urllib.error.HTTPError as e:
+                  return None,{"http":e.code,"status":"HOLD_HTTP"}
+              except Exception as e:
+                  return None,{"error":type(e).__name__,"status":"HOLD_REQUEST"}
+          b,ev=get("https://www.ebi.ac.uk/ena/browser/api/xml/"+accession,200000)
+          result["project"]=ev
+          if b is not None:
+              try:
+                  root=ET.fromstring(b)
+                  hits=[x for x in root.iter() if x.tag.rsplit("}",1)[-1] in ("PROJECT","STUDY") and x.attrib.get("accession")==accession]
+                  ev["exact_record_count"]=len(hits)
+                  ev["title"]=[(x.text or "")[:400] for h in hits for x in h.iter() if x.tag.rsplit("}",1)[-1] in ("TITLE","STUDY_TITLE")][:3]
+                  ev["status"]="EXACT_RECORD" if len(hits)==1 else "HOLD_IDENTITY"
+              except ET.ParseError:ev["status"]="HOLD_XML"
+          params={"accession":accession,"result":"read_run","fields":"study_accession,run_accession,library_strategy,library_source,library_selection,instrument_platform","format":"tsv","limit":"5000"}
+          b,ev=get("https://www.ebi.ac.uk/ena/portal/api/filereport?"+urllib.parse.urlencode(params),2000000)
+          result["run_inventory"]=ev
+          if b is not None:
+              try:
+                  f=csv.DictReader(io.StringIO(b.decode("utf-8")),delimiter="\t")
+                  expected=set(params["fields"].split(","))
+                  if not expected.issubset(f.fieldnames or []):raise ValueError("header")
+                  rows=list(f)
+                  if any(None in row or not row.get("run_accession") for row in rows):raise ValueError("row")
+                  ev["rows"]=len(rows)
+                  ev["unique_run_count"]=len({row["run_accession"] for row in rows})
+                  ev["study_accession_counts"]=dict(Counter(row["study_accession"] for row in rows))
+                  for col in ("library_strategy","library_source","library_selection","instrument_platform"):
+                      ev[col+"_counts"]=dict(Counter(row[col] for row in rows))
+                  ev["status"]="HOLD_PAGE_CAP" if len(rows)>=5000 else "NO_RETURNED_RUNS" if not rows else "AGGREGATE_INVENTORY"
+              except (UnicodeError,ValueError,csv.Error):ev["status"]="HOLD_SCHEMA"
+          result["limitations"]=["No study-level record or run inventory certifies phenotype, sample overlap, allele identity or target-specific genotype coverage.","No returned record is not proof of permanent absence.","Published targeted rs1878406 genotyping is not evidence of rs2767060 data.","No raw sequence, sample identifiers, individual genotype or phenotype records retained."]
+          (out/"audit.json").write_text(json.dumps(result,indent=2)+"\n")
+          print(json.dumps(result,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-hangzhou-laa-metadata
+          path: hangzhou-metadata/
+          if-no-files-found: error
+          retention-days: 90
