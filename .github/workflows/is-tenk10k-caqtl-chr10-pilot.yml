@@ -1,0 +1,91 @@
+name: IS TenK10K CD14 chr10 caQTL pilot
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/is-tenk10k-caqtl-chr10-pilot.yml'
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Screen bounded public aggregate sources
+        shell: bash
+        run: |
+          python - <<'PY'
+          import csv, hashlib, io, json, math, pathlib, urllib.request
+          out=pathlib.Path("results"); out.mkdir()
+          base="https://huggingface.co/datasets/anglixue/TenK10K_multiome/"
+          targets=["rs2767060","rs994544","rs2129981"]
+          def get(url, cap):
+              req=urllib.request.Request(url,headers={"User-Agent":"IS-aggregate-research/1.0","Accept":"application/json" if "ensembl.org" in url or "/api/" in url else "*/*"})
+              with urllib.request.urlopen(req,timeout=45) as r:
+                  b=r.read(cap+1)
+                  if len(b)>cap: raise ValueError("byte cap exceeded")
+                  return b,{"bytes":len(b),"sha256":hashlib.sha256(b).hexdigest(),"etag":r.headers.get("ETag"),"status":r.status}
+          # Resolve publisher's current immutable revision before retrieving data.
+          audit={"scientific_status":"HOLD","formal_coloc":"HOLD","source":"10.1038/s41586-026-11173-4","ancestry":"predominantly European, not EAS","targets":{},"files":[]}
+          matches=[]
+          try:
+              b,m=get("https://huggingface.co/api/datasets/anglixue/TenK10K_multiome",4*1024*1024)
+              rev=json.loads(b)["sha"]
+              assert len(rev)==40 and all(x in "0123456789abcdef" for x in rev)
+              audit["revision"]=rev; audit["metadata"]=m
+          except Exception as e:
+              audit["revision_error"]=type(e).__name__
+              rev=None
+          for rs in targets:
+              try:
+                  b,m=get("https://rest.ensembl.org/variation/human/"+rs+"?content-type=application/json",1024*1024)
+                  data=json.loads(b)
+                  assert data["name"]==rs
+                  a=[x for x in data["mappings"] if x["assembly_name"]=="GRCh38" and x["seq_region_name"]=="10" and x["start"]==x["end"] and x["strand"]==1]
+                  keys=set()
+                  for x in a:
+                      alleles=x["allele_string"].split("/")
+                      if len(alleles)==2 and all(y in "ACGT" and len(y)==1 for y in alleles):
+                          keys.add("10:"+str(x["start"])+":"+":".join(alleles))
+                  audit["targets"][rs]={"keys":sorted(keys),"source":m,"status":"MAPPED" if len(keys)==1 else "HOLD"}
+              except Exception as e:
+                  audit["targets"][rs]={"status":"HOLD","error":type(e).__name__}
+          for kind in ("independent","sig"):
+              f="caQTL_common_TensorQTL/CD14_Mono/TenK10K."+kind+"_cis_qtl_pairs.chr10.csv"
+              entry={"file":f,"selection":"selected pairs, not full nominal coverage","status":"HOLD"}
+              try:
+                  assert rev is not None
+                  b,m=get(base+"resolve/"+rev+"/"+f,16*1024*1024)
+                  entry.update(m)
+                  s=b.decode("utf-8-sig")
+                  dialect=csv.Sniffer().sniff(s[:16384],delimiters=",\t")
+                  reader=csv.DictReader(io.StringIO(s),dialect=dialect)
+                  cols=reader.fieldnames or []
+                  assert {"phenotype_id","variant_id"}.issubset(cols),cols
+                  entry["columns"]=cols
+                  n=0; counts={rs:0 for rs in targets}
+                  for row in reader:
+                      n+=1
+                      v=row["variant_id"]
+                      for rs,d in audit["targets"].items():
+                          if d["status"]=="MAPPED" and v in d["keys"]:
+                              counts[rs]+=1
+                              matches.append({"source":kind,"rsid":rs,"row":row})
+                  assert n>0
+                  entry.update(status="SELECTED_SCREEN_EXECUTED",rows=n,exact_matches=counts)
+              except Exception as e:
+                  entry.update(error=type(e).__name__,detail=str(e)[:180])
+              audit["files"].append(entry)
+          audit["status"]="SELECTED_SCREEN_EXECUTED" if all(x["status"]=="SELECTED_SCREEN_EXECUTED" for x in audit["files"]) and all(x["status"]=="MAPPED" for x in audit["targets"].values()) else "PARTIAL_HOLD"
+          (out/"audit.json").write_text(json.dumps(audit,indent=2))
+          (out/"matches.json").write_text(json.dumps(matches,indent=2))
+          print(json.dumps(audit))
+          print("Exact selected-row matches:",len(matches))
+          if audit["status"]!="SELECTED_SCREEN_EXECUTED": raise SystemExit(1)
+          PY
+      - name: Preserve audit including failures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: is-tenk10k-cd14-chr10-selected
+          path: results/
+          if-no-files-found: error
