@@ -1,0 +1,83 @@
+name: IS manuscript v10 immutable evidence package
+on:
+  push:
+    branches: [research/is-manuscript-v10-hgdp-20261201]
+    paths: [.github/workflows/is-manuscript-v10-package-20261201.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Validate immutable sources and package v10
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import base64,hashlib,io,json,os,subprocess,zipfile
+          from pathlib import Path
+          repo=os.environ['GITHUB_REPOSITORY']
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def gh(ep):return subprocess.check_output(['gh','api',ep],timeout=90)
+          def zread(b):
+              z=zipfile.ZipFile(io.BytesIO(b))
+              assert z.testzip() is None and len(z.namelist())==len(set(z.namelist()))
+              return z
+          def manifest(z):
+              m=json.loads(z.read('manifest.json'))
+              assert set(z.namelist())=={x['path'] for x in m['members']}|{'manifest.json'}
+              for x in m['members']:
+                  q=z.read(x['path']);assert len(q)==x['bytes'] and sha(q)==x['sha256'],x['path']
+              return m
+          pins=[('v9',15487622255,10014947,'c23383a56093785ae033ae888061a45a0c88260f2d65f8d10263b6ef18df6a1c'),('hgdp',15491856916,1898,'58b5ead3aecde9e20516e4228aae13f7283e3c22999e56dbf3b416cfc9aa95a7')]
+          out={};src=[];opened={}
+          for label,aid,n,d in pins:
+              q=gh(f'repos/{repo}/actions/artifacts/{aid}/zip')
+              assert len(q)==n and sha(q)==d,(label,len(q),sha(q))
+              opened[label]=zread(q);p=f'source_archives/{label}_{aid}.zip';out[p]=q
+              src.append(dict(path=p,artifact_id=aid,bytes=n,sha256=d))
+          v9b=opened['v9'].read('IS_manuscript_v9_review.zip')
+          assert len(v9b)==10012213 and sha(v9b)=='dbd56b05f3e5fa579546ed96f73c44f74482af5924ee71eaf24149596ad95ede'
+          v9=zread(v9b);m9=manifest(v9)
+          assert len(m9['members'])==9 and (m9['fixed'],m9['evaluable'],m9['hold'],m9['scientific_status'])==(192,158,34,'HOLD')
+          v8=zread(zread(v9.read('source_archives/v8_15473106419.zip')).read('IS_manuscript_v8_review.zip'))
+          assert len(manifest(v8)['members'])==41
+          d=json.loads(opened['hgdp'].read('comparison.json'))
+          assert d['scientific_status']=='HOLD' and len(d['af'])==16 and len(d['ld'])==24
+          assert sum(x['status']=='MATCHED' for x in d['af'])==12 and sum(x['status']=='COMPARABLE' for x in d['ld'])==13
+          p='docs/research/is_unified_review_manuscript_v10_20261201.md'
+          ref='5395c0e37f453da96511bc4c721ab85779238814';blob='6a5a2a17337bf9cdab14fbc614e710c23e750284'
+          r=json.loads(gh(f'repos/{repo}/contents/{p}?ref={ref}'));q=base64.b64decode(r['content'])
+          assert r['sha']==blob and hashlib.sha1(b'blob '+str(len(q)).encode()+b'\0'+q).hexdigest()==blob
+          new=q.decode();old=v9.read('manuscript_v9.md').decode()
+          table=lambda x:[s for s in x.splitlines() if s.startswith('|')]
+          assert len(table(old))==29 and table(new)[:29]==table(old)
+          s20=new.split('## Supplementary Table S20',1)[1]
+          af,ld=s20.split('S20B.',1)
+          def cells(s):return [x.strip().split('|')[1:-1] for x in s.splitlines() if x.startswith('| ') and not x.startswith('|---')]
+          def fmt(x):return 'NA' if x is None else f'{x:.6f}' if isinstance(x,(int,float)) else str(x)
+          akeys=['ancestry','reference','rsid','alt','hgdp_alt_frequency','reference_alt_frequency','delta_hgdp_minus_reference','status']
+          lkeys=['ancestry','reference','snp1','snp2','hgdp_dosage_r','reference_dosage_r','delta_hgdp_minus_reference','hgdp_phased_r','status']
+          for section,records,keys in [(af,d['af'],akeys),(ld,d['ld'],lkeys)]:
+              got=[[x.strip() for x in row] for row in cells(section)]
+              expected=[[fmt(x[k]) for k in keys] for x in records]
+              assert got==expected,(len(got),len(expected))
+          assert 'Scientific HOLD' in new
+          out['manuscript_v10.md']=q;out['S20_comparison.json']=opened['hgdp'].read('comparison.json')
+          out['README.txt']=b'Internal review only. Read manuscript_v10.md. The pinned nested v9 and v8 packages preserve prior evidence. S20 is descriptive external reference sensitivity, not independent LAS replication. Scientific HOLD.\n'
+          m=dict(status='TECHNICAL_PACKAGE_PASS',scientific_status='HOLD',fixed=192,evaluable=158,hold=34,formal_coloc='HOLD',independent_replication='HOLD',common_estimand='HOLD',selection_adjusted_inference='NOT_DONE',v9_verified_members=9,v8_verified_members=41,original_table_lines_preserved=29,af_rows=16,af_matched=12,ld_rows=24,ld_comparable=13,source_archives=src,document=dict(path=p,commit=ref,blob=blob),members=[dict(path=p,bytes=len(q),sha256=sha(q)) for p,q in sorted(out.items())])
+          out['manifest.json']=(json.dumps(m,indent=2)+'\n').encode()
+          path=Path('IS_manuscript_v10_review.zip')
+          with zipfile.ZipFile(path,'w',zipfile.ZIP_DEFLATED) as z:
+              for p,q in sorted(out.items()):z.writestr(p,q)
+          z=zread(path.read_bytes());assert manifest(z)==m
+          print(json.dumps(dict(files=len(out),v9_verified_members=9,v8_verified_members=41,original_table_lines_preserved=29,af_rows=16,ld_rows=24,package_sha256=sha(path.read_bytes()),package_bytes=path.stat().st_size,scientific_status='HOLD')))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-manuscript-v10-review
+          path: IS_manuscript_v10_review.zip
+          if-no-files-found: error
+          retention-days: 90
