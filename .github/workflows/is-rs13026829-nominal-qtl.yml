@@ -1,0 +1,92 @@
+name: IS rs13026829 nominal QTL lookup
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-rs13026829-nominal-qtl.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  lookup:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-rs13026829-nominal-qtl-20261202'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 040eee7a16e3a1079e4ab5e2bcbd74ac3bea9bc7
+          path: indexed
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install PyYAML==6.0.2
+      - name: Bounded exact site nominal summary lookup
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PYTHONPATH: indexed/scripts:indexed/scripts/is
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/15501898873/zip" > prior.zip
+          python -u - <<'PY'
+          import csv,hashlib,json,math,zipfile,time
+          from pathlib import Path
+          import fixed_subtype_indexed as idx
+          p=Path('prior.zip'); digest='d6296e2198d706a37e56a8ca6bb695ecc0947ed8295526b6769c623fbd6ed44b'
+          assert hashlib.sha256(p.read_bytes()).hexdigest()==digest
+          with zipfile.ZipFile(p) as z:
+              assert z.testzip() is None
+              old=json.loads(z.read('audit.json'))
+          assert old['gene']=='ENSG00000234929.1' and old['variant']=='chr2_2641325_C_T_b38'
+          assert len(old['rows']['expression'])==54
+          sources=[('QTS000015','QTD000171','GTEx Cortex'),('QTS000015','QTD000131','GTEx Aorta'),('QTS000025','QTD000434','ROSMAP DLPFC')]
+          out=Path('results');out.mkdir()
+          results=[]
+          for study,ds,tissue in sources:
+              url=f'https://ftp.ebi.ac.uk/pub/databases/spot/eQTL/sumstats/{study}/{ds}/{ds}.all.tsv.gz'
+              r=dict(study=study,dataset=ds,tissue=tissue,url=url,status='HOLD')
+              results.append(r)
+              try:
+                  ir,_=idx.get(url+'.tbi',12000000);tbi=idx.parse_index(ir)
+                  first,cr=idx.get(url,65536,(0,65535));total=int(cr.rsplit('/',1)[1])
+                  h=idx.parse_bgzf_range(first,0,0)['data_lines'].readline().lstrip('#').rstrip('\r\n').split('\t')
+                  assert set('variant chromosome position ref alt molecular_trait_id gene_id beta se pvalue maf an'.split())<=set(h)
+                  assert len(h)==len(set(h)) and h[tbi['seq']-1]=='chromosome' and h[tbi['begin']-1]=='position' and not tbi['format']&0x10000
+                  r.update(index_sha256=idx.sha(ir),header_sha256=idx.sha(first),remote_bytes=total,header=h)
+                  span=idx.indexed_span(tbi,'2',2641325,2641325,total)
+                  if span is None:
+                      r['status']='HOLD_NO_INDEX_SPAN';continue
+                  lo,hi,x,y=span
+                  assert hi-lo+1<=32000000
+                  rr,rc=idx.get(url,hi-lo+1,(lo,hi));r.update(range=rc,range_sha256=idx.sha(rr),range_bytes=len(rr))
+                  site=[];allele=[];gene=[];invalid=0
+                  for row in csv.reader(idx.parse_bgzf_range(rr,x,y)['data_lines'],delimiter='\t'):
+                      if len(row)!=len(h):invalid+=1;continue
+                      a=dict(zip(h,row))
+                      if a['chromosome'].removeprefix('chr')!='2' or a['position']!='2641325':continue
+                      site.append(a)
+                      if (a['ref'],a['alt'])!=('C','T') or a['variant'] not in ('chr2_2641325_C_T','2_2641325_C_T'):continue
+                      allele.append(a)
+                      if a['gene_id'].split('.')[0]=='ENSG00000234929' and a['molecular_trait_id'].split('.')[0]=='ENSG00000234929':gene.append(a)
+                  r.update(site_rows=len(site),allele_rows=len(allele),gene_rows=len(gene),malformed_range_rows=invalid,site_gene_ids=sorted({a['gene_id'] for a in allele}))
+                  unique={tuple(a[k] for k in ('variant','gene_id','molecular_trait_id','beta','se','pvalue','maf','an')):a for a in gene}
+                  r['unique_target_rows']=len(unique)
+                  if len(unique)!=1:
+                      r['status']='HOLD_TARGET_NOT_RETURNED' if not unique else 'HOLD_CONFLICTING_ROWS';continue
+                  a=next(iter(unique.values()))
+                  beta,se,pv,maf,an=map(float,[a[k] for k in ('beta','se','pvalue','maf','an')])
+                  assert all(map(math.isfinite,(beta,se,pv,maf,an))) and se>0 and 0<=pv<=1 and 0<maf<=.5 and an>=2 and an.is_integer()
+                  r.update(source_gene_id=a['gene_id'],source_trait_id=a['molecular_trait_id'],beta_alt=beta,se=se,p=pv,maf=maf,an=int(an),exact_version=(a['gene_id']==a['molecular_trait_id']=='ENSG00000234929.1'))
+                  r['status']='EXACT_VERSION_NOMINAL_ROW' if r['exact_version'] else 'HOLD_GENE_VERSION'
+              except Exception as e:
+                  r['reason']=str(e)[:250] or type(e).__name__
+              finally:
+                  time.sleep(5)
+          audit=dict(scientific_status='HOLD',source_artifact=15501898873,source_sha256=digest,targets=results,limits='Exact site only; missing target row does not establish absence of effect or gene testing; no full cis coverage, no independent stroke replication, no formal coloc or inferred N. Source gene version mismatch not silently promoted. Dataset metadata and paths from #308.')
+          (out/'audit.json').write_text(json.dumps(audit,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(audit,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-rs13026829-nominal-qtl
+          path: results/
+          if-no-files-found: error
