@@ -1,0 +1,89 @@
+name: Muscle fixed 24 exploratory Wald audit
+on:
+  push:
+    branches: [research/muscle-fixed24-wald-20261201]
+    paths: ['.github/workflows/muscle-fixed24-wald.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  wald:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Fixed-denominator exploratory ratios and same-outcome sensitivity
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import hashlib,json,math,os,pathlib,subprocess,zipfile
+          out={"technical_status":"HOLD","scientific_status":"HOLD_ANCESTRY_OVERLAP_LD_CAUSAL_ASSUMPTIONS","planned_primary":24,"planned_sensitivity":10,"rows":[]}
+          def need(x,msg):
+              if not x:raise ValueError(msg)
+          def load(aid,digest):
+              p=pathlib.Path(str(aid)+".zip")
+              subprocess.run(["curl","-fLsS","--max-time","90","--max-filesize","4000000","-H","Authorization: Bearer "+os.environ["GH_TOKEN"],"https://api.github.com/repos/"+os.environ["GITHUB_REPOSITORY"]+"/actions/artifacts/"+str(aid)+"/zip","-o",str(p)],check=True)
+              need(hashlib.sha256(p.read_bytes()).hexdigest()==digest,"artifact digest")
+              with zipfile.ZipFile(p) as z:
+                  entries=[x for x in z.infolist() if pathlib.Path(x.filename).name=="result.json" and x.file_size<4000000]
+                  need(len(entries)==1,"unique result")
+                  return json.loads(z.read(entries[0]))
+          def key(r):return (r["gencodeId"],r["variantId"])
+          def calc(bx,sx,by,sy):
+              need(all(math.isfinite(x) for x in [bx,sx,by,sy]) and sx>0 and sy>0 and bx!=0,"signed statistics")
+              F=(bx/sx)**2
+              need(F>=10,"strength proxy")
+              w=by/bx
+              s=sy/abs(bx)
+              d=math.hypot(s,by*sx/(bx*bx))
+              p=math.erfc(abs(w/s)/math.sqrt(2))
+              pd=math.erfc(abs(w/d)/math.sqrt(2))
+              need(math.isclose(p,math.erfc(abs(by/sy)/math.sqrt(2)),abs_tol=1e-12),"same-outcome first-order p identity")
+              return {"ratio":w,"se_first_order":s,"p_first_order":p,"se_delta_zero_cov":d,"p_delta_zero_cov":pd,"ci_delta":[w-1.95996398454*d,w+1.95996398454*d],"F_proxy":F}
+          try:
+              a=load(15498026781,"b0749959e5c147e7cbdb8d9a801a475660ed8ecfd5b1d2ec2ac9cf734753ef39")
+              f=load(15496677675,"248f53a3721800ad011311b287233af7dcdb9e7d9a56089989cdbdf02c501355")
+              need(a["technical_status"]=="TECHNICAL_PASS_FIXED24_OUTCOME_ALIGNMENT_AUDIT" and a["accession"]=="GCST90007526" and all(a["source_checks"].values()) and a["scanned_rows"]==9449636,"prior GWAS gate")
+              need(f["technical_status"]=="TECHNICAL_PASS_FIXED_FUSION_QUERY" and f["dataset"]=="QTD000085","prior exposure sensitivity")
+              need(len(a["rows"])==24 and len({key(r) for r in a["rows"]})==24,"fixed primary")
+              sens=[r for r in f["rows"] if r.get("same_direction") and r.get("passes_fixed_bonferroni_24")]
+              need(len(sens)==10 and len({key(r) for r in sens})==10,"fixed sensitivity")
+              lookup={key(r):r for r in sens}
+              for r in a["rows"]:
+                  x={"gencodeId":r["gencodeId"],"geneSymbol":r["geneSymbol"],"variantId":r["variantId"],"alignment_status":r["status"],"primary":None,"sensitivity":None}
+                  out["rows"].append(x)
+                  if r["status"]!="EXACT_ALLELE_HARMONISED":continue
+                  p=calc(r["exposure_beta_alt"],r["exposure_se"],r["outcome_beta_alt"],r["outcome_se"])
+                  p["p_bonferroni_fixed24"]=min(1,p["p_first_order"]*24)
+                  p["p_delta_bonferroni_fixed24"]=min(1,p["p_delta_zero_cov"]*24)
+                  x["primary"]=p
+                  if key(r) in lookup:
+                      z=lookup[key(r)]
+                      need(r["exposure_beta_alt"]*z["beta_alt"]>0,"same exposure orientation")
+                      q=calc(z["beta_alt"],z["se"],r["outcome_beta_alt"],r["outcome_se"])
+                      q["p_bonferroni_fixed10"]=min(1,q["p_first_order"]*10)
+                      q["p_delta_bonferroni_fixed10"]=min(1,q["p_delta_zero_cov"]*10)
+                      x["sensitivity"]=q
+              pr=[x["primary"] for x in out["rows"] if x["primary"] is not None]
+              se=[x["sensitivity"] for x in out["rows"] if x["sensitivity"] is not None]
+              need(len(pr)==23 and len(se)==10,"matched counts")
+              out.update(primary_evaluable=len(pr),primary_nominal=sum(x["p_first_order"]<.05 for x in pr),primary_bonferroni=sum(x["p_bonferroni_fixed24"]<.05 for x in pr),primary_delta_nominal=sum(x["p_delta_zero_cov"]<.05 for x in pr),sensitivity_evaluable=len(se),sensitivity_nominal=sum(x["p_first_order"]<.05 for x in se),sensitivity_bonferroni=sum(x["p_bonferroni_fixed10"]<.05 for x in se),sensitivity_delta_nominal=sum(x["p_delta_zero_cov"]<.05 for x in se))
+              out["technical_status"]="TECHNICAL_PASS_FIXED_EXPLORATORY_WALD"
+              out["limits"]="Original GWAS beta scale retained; not OR. First-order and zero-covariance delta-method approximations; sample overlap unverified. Same outcome reused in FUSION sensitivity, not independent MR replication. Fixed planned denominators 24 and 10; missing not null. One SNP per gene, no pooling across genes, no pleiotropy exclusion, ancestry qualification or coloc. Null evidence is not proof of no effect. No selection on outcome P."
+          except Exception as e:
+              out["reason"]=str(e)[:180] if isinstance(e,ValueError) else type(e).__name__
+          pathlib.Path("evidence").mkdir(exist_ok=True)
+          pathlib.Path("evidence/result.json").write_text(json.dumps(out,indent=2,allow_nan=False))
+          print(json.dumps(out,indent=2,allow_nan=False))
+          if not out["technical_status"].startswith("TECHNICAL_PASS"):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: muscle-fixed24-exploratory-wald
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
