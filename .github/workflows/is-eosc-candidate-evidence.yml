@@ -1,0 +1,77 @@
+name: IS EOSC candidate association evidence
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-eosc-candidate-evidence.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-eosc-candidate-evidence-20261201'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Preserve observed rows and qualify published source metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import csv,hashlib,io,json,math,re,subprocess,urllib.request,urllib.parse,xml.etree.ElementTree as ET,zipfile
+          from pathlib import Path
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def pin(aid,h):
+              b=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{aid}/zip'],timeout=90)
+              assert sha(b)==h
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  assert z.testzip() is None
+                  return json.loads(z.read('audit.json'))
+          p=pin(15445740953,'3d06e47987030aeeaef2e13749acff0d42af531f067a4a46beb49434862a0102')
+          assert p['status']=='HOLD_SOURCE' and p['sources']['EUR']['status']=='FULL_COORDINATE_CANDIDATE_SCAN' and p['sources']['TRANS_ANCESTRY']['gate']=='expanded cap'
+          rows=[]
+          for pop,src in p['sources'].items():
+              for row in src['rows']:
+                  f=row['fields'];ms=row['candidate_mappings'];assert len(ms)==1 and ms[0]['assembly']=='GRCh38'
+                  m=ms[0];b=math.log(float(f['OR']));z=float(f['z']);se=float(f['OR_se'])
+                  lo=math.log(float(f['OR_95L']));hi=math.log(float(f['OR_95U']))
+                  assert lo<b<hi and z!=0 and se>0
+                  ci_se=(hi-lo)/3.92;z_se=b/z
+                  allele_match={f['reference_allele'],f['other_allele']}==set(m['alleles'].split('/'))
+                  rows.append({'ancestry':pop,'rsid':m['rsid'],'candidate_assembly':m['assembly'],'position':m['pos'],'raw_identifier':f['rs_number'],'reported_ref':f['reference_allele'],'reported_other':f['other_allele'],'allele_pair_match':allele_match,'source_OR':f['OR'],'source_OR_se':se,'source_OR_95L':f['OR_95L'],'source_OR_95U':f['OR_95U'],'source_z':z,'source_p':f['p-value'],'log_OR_unoriented':b,'ci_implied_log_se_diagnostic':ci_se,'z_implied_log_se_diagnostic':z_se,'ci_z_se_absolute_gap':abs(ci_se-z_se),'source_se_matches_ci_within_1e-5':abs(se-ci_se)<1e-5,'source_scan':src['status'],'harmonization':'HOLD','independent_replication':'HOLD'})
+          assert len(rows)==6 and sum(r['allele_pair_match'] for r in rows)==5
+          assert all(r['ci_z_se_absolute_gap']<1e-5 for r in rows)
+          assert sum(r['source_se_matches_ci_within_1e-5'] for r in rows)==1
+          assert all(float(r['source_p'])>=.05 for r in rows)
+          with open('eosc-candidates.tsv','w',newline='') as f:
+              w=csv.DictWriter(f,fieldnames=list(rows[0]),delimiter='\t');w.writeheader();w.writerows(rows)
+          out={'status':'CANDIDATE_EVIDENCE_RECORDED','family':192,'evaluable':158,'independence':'UNKNOWN','source_build':'UNCONFIRMED','effect_allele_definition':'UNCONFIRMED','formal_replication':'HOLD','rows':rows,'tsv_sha256':sha(Path('eosc-candidates.tsv').read_bytes())}
+          a={}
+          try:
+              url='https://www.ebi.ac.uk/europepmc/webservices/rest/PMC9620803/fullTextXML'
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'IS-public-literature/1.0'}),timeout=45) as f:
+                  d=urllib.parse.urlsplit(f.geturl());assert f.status==200 and d.scheme=='https' and d.hostname=='www.ebi.ac.uk'
+                  raw=f.read(12_000_001)
+              assert len(raw)<=12_000_000
+              root=ET.fromstring(raw)
+              ids={x.get('pub-id-type'):''.join(x.itertext()).strip() for x in root.findall('.//article-id')}
+              assert ids.get('pmid')=='36240095' and ids.get('doi','').lower()=='10.1212/wnl.0000000000201006'
+              terms=['GRCh37','GRCh38','hg19','hg38','METAL','TOAST','BioBank Japan','SiGN','MEGASTROKE','GIGASTROKE','eTable 1','reference allele','effect allele','odds ratio']
+              paras=[' '.join(''.join(x.itertext()).split()) for x in root.findall('.//p')]
+              a={'status':'ARTICLE_XML_READ','source':url,'sha256':sha(raw),'ids':ids,'paragraph_term_counts':{t:sum(t.casefold() in x.casefold() for x in paras) for t in terms},'supplement_links':[v for e in root.findall('.//supplementary-material') for el in e.iter() for k,v in el.attrib.items() if k.endswith('}href')]}
+          except Exception as e:a={'status':'HOLD','error_type':type(e).__name__,'http_code':getattr(e,'code',None)}
+          out['article']=a
+          out['limits']='Observed candidate rows only. Trans-ancestry full scan incomplete. EUR rs994544 A/A conflicts with identifier. Source OR_se is not assumed log-scale SE; CI/Z-derived SE diagnostic only and never substituted. No effect orientation, independent replication, effect-difference test or new association; mixed ancestry is not EAS.'
+          Path('audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: is-eosc-candidate-evidence
+          path: |
+            audit.json
+            eosc-candidates.tsv
+          if-no-files-found: error
