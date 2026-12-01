@@ -14,7 +14,7 @@ jobs:
         shell: bash
         run: |
           python - <<'PY'
-          import csv, hashlib, io, json, math, pathlib, urllib.request
+          import csv, hashlib, io, json, math, pathlib, urllib.request, re
           out=pathlib.Path("results"); out.mkdir()
           base="https://huggingface.co/datasets/anglixue/TenK10K_multiome/"
           targets=["rs2767060","rs994544","rs2129981"]
@@ -24,29 +24,30 @@ jobs:
                   b=r.read(cap+1)
                   if len(b)>cap: raise ValueError("byte cap exceeded")
                   return b,{"bytes":len(b),"sha256":hashlib.sha256(b).hexdigest(),"etag":r.headers.get("ETag"),"status":r.status}
-          # Resolve publisher's current immutable revision before retrieving data.
-          audit={"scientific_status":"HOLD","formal_coloc":"HOLD","source":"10.1038/s41586-026-11173-4","ancestry":"predominantly European, not EAS","targets":{},"files":[]}
+          # Reuse exact prior source revision and bytes; new work is identifier validation.
+          rev="1f5ba7b13d0fa8e92b44169234781dd53d01b4d1"
+          pins={"independent":"2c0b0e843686b2eaf877e027fadaed365c87000bf1b4e3558c844ec52d21e7c0","sig":"efafa3b37d27a09ef676694233d2af3192e963c4a818cffb6322357109b2e6cb"}
+          audit={"scientific_status":"HOLD","formal_coloc":"HOLD","source":"10.1038/s41586-026-11173-4","ancestry":"predominantly European, not EAS","revision":rev,"prior_artifact":15523270161,"targets":{},"files":[]}
           matches=[]
-          try:
-              b,m=get("https://huggingface.co/api/datasets/anglixue/TenK10K_multiome",4*1024*1024)
-              rev=json.loads(b)["sha"]
-              assert len(rev)==40 and all(x in "0123456789abcdef" for x in rev)
-              audit["revision"]=rev; audit["metadata"]=m
-          except Exception as e:
-              audit["revision_error"]=type(e).__name__
-              rev=None
+          def normalize(v):
+              m=re.fullmatch(r"(?:chr)?(10):([1-9][0-9]*):([ACGT]):([ACGT])",v)
+              if not m or m[3]==m[4]: return None
+              return ":".join(m.groups())
+          assert normalize("chr10:35833363:C:T")=="10:35833363:C:T"
+          assert normalize("10:35833363:T:C")!="10:35833363:C:T"
+          assert normalize("chr10_35833363_C_T") is None
           for rs in targets:
               try:
                   b,m=get("https://rest.ensembl.org/variation/human/"+rs+"?content-type=application/json",1024*1024)
                   data=json.loads(b)
                   assert data["name"]==rs
-                  a=[x for x in data["mappings"] if x["assembly_name"]=="GRCh38" and x["seq_region_name"]=="10" and x["start"]==x["end"] and x["strand"]==1]
+                  a=[x for x in data["mappings"] if x["assembly_name"]=="GRCh38" and x["start"]==x["end"] and x["strand"]==1]
                   keys=set()
                   for x in a:
                       alleles=x["allele_string"].split("/")
                       if len(alleles)==2 and all(y in "ACGT" and len(y)==1 for y in alleles):
-                          keys.add("10:"+str(x["start"])+":"+":".join(alleles))
-                  audit["targets"][rs]={"keys":sorted(keys),"source":m,"status":"MAPPED" if len(keys)==1 else "HOLD"}
+                          keys.add(x["seq_region_name"]+":"+str(x["start"])+":"+":".join(alleles))
+                  audit["targets"][rs]={"keys":sorted(keys),"source":m,"status":("MAPPED" if next(iter(keys)).startswith("10:") else "OUT_OF_SCOPE_CHR10") if len(keys)==1 else "HOLD"}
               except Exception as e:
                   audit["targets"][rs]={"status":"HOLD","error":type(e).__name__}
           for kind in ("independent","sig"):
@@ -56,26 +57,38 @@ jobs:
                   assert rev is not None
                   b,m=get(base+"resolve/"+rev+"/"+f,16*1024*1024)
                   entry.update(m)
+                  assert m["sha256"]==pins[kind], "source digest mismatch"
                   s=b.decode("utf-8-sig")
                   dialect=csv.Sniffer().sniff(s[:16384],delimiters=",\t")
                   reader=csv.DictReader(io.StringIO(s),dialect=dialect)
                   cols=reader.fieldnames or []
                   assert {"phenotype_id","variant_id"}.issubset(cols),cols
                   entry["columns"]=cols
-                  n=0; counts={rs:0 for rs in targets}
+                  n=0; parsed=0; examples=[]; counts={rs:0 for rs in targets if audit["targets"][rs]["status"]=="MAPPED"}; reversed_counts={rs:0 for rs in counts}; positions={rs:0 for rs in counts}
                   for row in reader:
                       n+=1
-                      v=row["variant_id"]
-                      for rs,d in audit["targets"].items():
-                          if d["status"]=="MAPPED" and v in d["keys"]:
+                      raw=row["variant_id"]
+                      if len(examples)<5 and raw not in examples: examples.append(raw)
+                      v=normalize(raw)
+                      if v is None: continue
+                      parsed+=1
+                      for rs in counts:
+                          k=audit["targets"][rs]["keys"][0]
+                          if v.split(":")[:2]==k.split(":")[:2]:
+                              positions[rs]+=1
+                          if v==k:
                               counts[rs]+=1
                               matches.append({"source":kind,"rsid":rs,"row":row})
+                          elif v==":".join(k.split(":")[:2]+k.split(":")[2:][::-1]):
+                              reversed_counts[rs]+=1
                   assert n>0
-                  entry.update(status="SELECTED_SCREEN_EXECUTED",rows=n,exact_matches=counts)
+                  entry.update(rows=n,parsed=parsed,variant_examples=examples,position_only=positions,reversed_alleles=reversed_counts,exact_matches=counts)
+                  assert parsed==n, "unverified variant identifier schema"
+                  entry["status"]="SELECTED_SCREEN_EXECUTED"
               except Exception as e:
                   entry.update(error=type(e).__name__,detail=str(e)[:180])
               audit["files"].append(entry)
-          audit["status"]="SELECTED_SCREEN_EXECUTED" if all(x["status"]=="SELECTED_SCREEN_EXECUTED" for x in audit["files"]) and all(x["status"]=="MAPPED" for x in audit["targets"].values()) else "PARTIAL_HOLD"
+          audit["status"]="SELECTED_SCREEN_EXECUTED" if all(x["status"]=="SELECTED_SCREEN_EXECUTED" for x in audit["files"]) and all(audit["targets"][rs]["status"]=="MAPPED" for rs in ("rs2767060","rs994544")) and audit["targets"]["rs2129981"]["status"] in ("MAPPED","OUT_OF_SCOPE_CHR10") else "PARTIAL_HOLD"
           (out/"audit.json").write_text(json.dumps(audit,indent=2))
           (out/"matches.json").write_text(json.dumps(matches,indent=2))
           print(json.dumps(audit))
@@ -86,6 +99,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: is-tenk10k-cd14-chr10-selected
+          name: is-tenk10k-cd14-chr10-schema-audit
           path: results/
           if-no-files-found: error
