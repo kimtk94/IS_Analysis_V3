@@ -1,0 +1,58 @@
+name: IS regional LAS frequency and precision decomposition
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-regional-las-precision-decomposition.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  decomposition:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-regional-las-precision-decomposition-20261201'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Decompose observed regional SE ratios and signed Z differences
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/14998202102/zip" > source.zip
+          mkdir -p results
+          python - <<'PY'
+          import csv,hashlib,json,math,statistics,zipfile
+          from pathlib import Path
+          source=Path('source.zip');out=Path('results')
+          expected='6553d594e883a5edc57a8533ff8e6b37432b3df8d6227e7838d22afd90874226'
+          assert hashlib.sha256(source.read_bytes()).hexdigest()==expected
+          with zipfile.ZipFile(source) as z:
+              assert z.testzip() is None
+              data=json.loads(z.read('las-region.json'))
+          assert data['exact_matched']==len(data['rows'])==len({r['rsid'] for r in data['rows']})==1099
+          rows=[]
+          for r in data['rows']:
+              b1,b2=r['EAS_beta'],r['EUR_beta'];s1,s2=r['EAS_se'],r['EUR_se'];f1,f2=r['EAS_eaf'],r['EUR_eaf']
+              assert all(map(math.isfinite,[b1,b2,s1,s2,f1,f2])) and s1>0 and s2>0 and 0<f1<1 and 0<f2<1
+              h1,h2=2*f1*(1-f1),2*f2*(1-f2)
+              ratio=s1/s2;freq=math.sqrt(h2/h1);remainder=ratio/freq
+              z1,z2=b1/s1,b2/s2
+              effect=.5*(b1-b2)*(1/s1+1/s2);precision=.5*(b1+b2)*(1/s1-1/s2)
+              error=abs(z1-z2-effect-precision)
+              assert error<1e-12 and abs(math.log(ratio)-math.log(freq)-math.log(remainder))<1e-12
+              rows.append(dict(rsid=r['rsid'],pos=r['pos'],effect_allele=r['effect_allele'],other_allele=r['other_allele'],EAS_beta=b1,EUR_beta=b2,EAS_se=s1,EUR_se=s2,EAS_eaf=f1,EUR_eaf=f2,se_ratio=ratio,frequency_factor=freq,residual_precision_factor=remainder,EAS_z=z1,EUR_z=z2,z_gap=z1-z2,effect_component=effect,precision_component=precision,EAS_beta_at_EUR_se=b1/s2,EUR_beta_at_EAS_se=b2/s1,closure_error=error))
+          anchors=['rs2767060','rs2767061','rs994544']
+          summary={k:{'median':statistics.median(r[k] for r in rows),'min':min(r[k] for r in rows),'max':max(r[k] for r in rows),'above_one':sum(r[k]>1 for r in rows)} for k in ['se_ratio','frequency_factor','residual_precision_factor']}
+          assert [summary[k]['above_one'] for k in summary]==[962,404,1097]
+          assert math.isclose(next(r['se_ratio'] for r in rows if r['rsid']=='rs2767060'),2.28956228956229,abs_tol=1e-12)
+          with (out/'IS_regional_las_precision_decomposition.tsv').open('w',newline='') as f:
+              w=csv.DictWriter(f,fieldnames=list(rows[0]),delimiter='\t');w.writeheader();w.writerows(rows)
+          audit=dict(status='DESCRIPTIVE_DECOMPOSITION_COMPLETE',scientific_status='HOLD',source_artifact=14998202102,source_sha256=expected,regional_n=1099,summary=summary,anchors=[next(r for r in rows if r['rsid']==a) for a in anchors],max_closure_error=max(r['closure_error'] for r in rows),limitations='Exact algebra of reported coefficients, SE and HWE heterozygosity proxy only. Residual precision factor is not effective N, INFO or causal attribution. Hypothetical SE exchanges are not new association tests. LD-correlated variants; no sampling inference or independent replication. Fixed192/158 unchanged.')
+          (out/'IS_regional_las_precision_audit.json').write_text(json.dumps(audit,indent=2)+'\n');print(json.dumps(audit,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-regional-las-precision-decomposition
+          path: results/
+          if-no-files-found: error
