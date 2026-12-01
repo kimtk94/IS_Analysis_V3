@@ -1,0 +1,163 @@
+name: Oral cross-cohort composition-expression replication
+on:
+  push:
+    branches: [research/oral-explicit-subject-crosswalk-20261201]
+    paths: ['.github/workflows/oral-cross-cohort-composition.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy==2.2.6
+      - uses: actions/download-artifact@v4
+        with:
+          name: oral-shared-universe-model-v2
+          run-id: 46435086736
+          github-token: ${{ github.token }}
+          path: frozen
+      - uses: actions/download-artifact@v4
+        with:
+          name: oral-author-label-pseudobulk-feasibility
+          run-id: 46541098476
+          github-token: ${{ github.token }}
+          path: external
+      - name: Stream reference counts and compare matched gene denominators
+        run: |
+          python -u - <<'PY'
+          import collections,csv,gzip,hashlib,json,math,pathlib,re,statistics,urllib.request,warnings
+          import numpy as np
+          out=pathlib.Path("evidence");out.mkdir()
+          r={"technical_status":"HOLD","scientific_status":"HOLD_METASTASIS_AND_INDEPENDENT_CONFIRMATION","sources":{}}
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          def download(name,cap,digest):
+              url="https://ftp.ncbi.nlm.nih.gov/geo/series/GSE181nnn/GSE181919/suppl/"+name
+              p=pathlib.Path(name);h=hashlib.sha256();n=0
+              with urllib.request.urlopen(urllib.request.Request(url,headers={"Accept-Encoding":"identity"}),timeout=90) as f,p.open("wb") as w:
+                  need(f.status==200,"HTTP status")
+                  while True:
+                      b=f.read(1048576)
+                      if not b:break
+                      n+=len(b);need(n<=cap,"compressed cap");h.update(b);w.write(b)
+              need(h.hexdigest()==digest,"source digest")
+              r["sources"][name]={"bytes":n,"sha256":h.hexdigest()}
+              return p
+          def unwrap(k):
+              return k[1:-1] if len(k)>=2 and k[0]==k[-1] and k[0] in ("'",'"') else k
+          def matrix_key(k):
+              return re.sub(r"^([ACGT]{16})[.]([0-9]+)$",r"\1-\2",unwrap(k))
+          def metric(index,counts):
+              # counts: all, macrophages, T cells; n, denominator, endpoint counts.
+              a,m,t=(counts[k] for k in ("all","mac","t"))
+              if min(a[1],m[1],t[1])<=0:return None
+              return {"index":index,"mac_n":int(m[0]),"t_n":int(t[0]),"mac_pct":100*m[0]/a[0],"mac_spp1_cpm":1e6*m[2]/m[1],"mac_cxcr4_cpm":1e6*m[3]/m[1],"t_cxcr4_cpm":1e6*t[3]/t[1],"bulk_spp1_cpm":1e6*a[2]/a[1]}
+          def ranks(x):
+              return [sum(y<v for y in x)+(sum(y==v for y in x)+1)/2 for v in x]
+          def rho(d,a,b):
+              x=ranks([z[a] for z in d]);y=ranks([z[b] for z in d])
+              return statistics.correlation(x,y) if len(set(x))>1 and len(set(y))>1 else None
+          pairs=[("mac_pct","mac_spp1_cpm"),("mac_pct","bulk_spp1_cpm"),("mac_spp1_cpm","bulk_spp1_cpm"),("mac_spp1_cpm","mac_cxcr4_cpm"),("mac_spp1_cpm","t_cxcr4_cpm")]
+          try:
+              raw=pathlib.Path("frozen/frozen_model.json").read_bytes()
+              need(hashlib.sha256(raw).hexdigest()=="39a4fac6c109e212cee0a4abb31aa566cc0a315ccd5587c6e0a2f23751197c90","model hash")
+              model=json.loads(raw);shared=set(model["full_qc_universe"]);denom_genes=set(model["normalization_universe"])
+              need(len(shared)==16822 and denom_genes==shared-{"SPP1","CXCR4"},"shared universe")
+              m=download("GSE181919_Barcode_metadata.txt.gz",2000000,"a505edb89f7561266890afac7d3c4819a4bbb1058e6299a2fc49bcee86811ead")
+              with gzip.open(m,"rt",encoding="utf-8-sig") as f:rows=list(csv.reader(f,delimiter="\t"))
+              fields=["patient.id","sample.id","Gender","Age","tissue.type","subsite","hpv","cell.type"]
+              need(rows[0]==fields and len(rows)==54240 and all(len(x)==9 for x in rows[1:]),"metadata shape")
+              md={unwrap(x[0]):dict(zip(fields,x[1:])) for x in rows[1:]}
+              need(len(md)==54239,"unique metadata keys")
+              selected={k for k,v in md.items() if (v["subsite"],v["tissue.type"],v["hpv"])==("OC","CA","HPV-")}
+              need(len({md[k]["patient.id"] for k in selected})==len({md[k]["sample.id"] for k in selected})==10,"fixed primary scope")
+              p=download("GSE181919_UMI_counts.txt.gz",200000000,"cc5e83a48afa4ec48f2b2f64d449354124cb54976c7a9755f96a759543e5c6d6")
+              with gzip.open(p,"rb") as f:
+                  raw=f.readline(10000001);need(len(raw)<=10000000,"header cap")
+                  header=next(csv.reader([raw.decode("utf-8-sig").rstrip("\r\n")],delimiter="\t"))
+                  if len(header)==54240:header=header[1:]
+                  header=[matrix_key(k) for k in header]
+                  need(len(header)==len(set(header))==54239 and set(header)==set(md),"exact barcode bijection")
+                  ix=np.array([i for i,k in enumerate(header) if k in selected]);keys=[header[i] for i in ix];n=len(ix)
+                  total=np.zeros(n);det=np.zeros(n,dtype=int);mt=np.zeros(n);denom=np.zeros(n);full_denom=np.zeros(n);endpoints={};seen=set();expanded=0
+                  for raw in f:
+                      expanded+=len(raw);need(expanded<=12000000000 and len(raw)<=10000000,"expanded cap")
+                      if not raw.strip():continue
+                      a,sep,b=raw.rstrip(b"\r\n").partition(b"\t")
+                      need(sep and b.count(b"\t")==54238,"matrix row width")
+                      g=unwrap(a.decode());need(g not in seen,"unique genes");seen.add(g)
+                      with warnings.catch_warnings():
+                          warnings.simplefilter("error");x=np.fromstring(b.decode("ascii"),sep="\t",dtype=float)
+                      need(x.size==54239 and np.isfinite(x).all() and (x>=0).all() and (x==np.floor(x)).all(),"integer counts")
+                      y=x[ix]
+                      if g not in ("SPP1","CXCR4"):full_denom+=y
+                      if g not in shared:continue
+                      total+=y;det+=y>0
+                      if g.upper().startswith("MT-"):mt+=y
+                      if g in denom_genes:denom+=y
+                      else:endpoints[g]=y
+              need(len(seen)==20000 and shared<=seen and set(endpoints)=={"SPP1","CXCR4"},"gene coverage")
+              qc=(det>=200)&(total>=500)&(mt/np.maximum(total,1)<0.1)
+              donor=np.array([md[k]["patient.id"] for k in keys]);lab=np.array([md[k]["cell.type"] for k in keys])
+              result={}
+              for mode,dv in (("common",denom),("native",full_denom)):
+                  data=[]
+                  for i,d in enumerate(sorted(set(donor)),1):
+                      a=qc&(donor==d);m=a&(lab=="Macrophages");t=a&(lab=="T.cells")
+                      z=metric(i,{k:[int(v.sum()),float(dv[v].sum()),float(endpoints["SPP1"][v].sum()),float(endpoints["CXCR4"][v].sum())] for k,v in (("all",a),("mac",m),("t",t))})
+                      if z is not None:data.append(z)
+                  result["GSE181919_"+mode]=data
+              # External specimen summaries; rederive both native and common denominators from pseudobulk counts.
+              e=list(csv.DictReader(open("external/lineage_support_by_specimen.tsv"),delimiter="\t"))
+              need(len(e)==108 and sum(int(z["n_cells"]) for z in e)==37741,"external fixed support")
+              cols={f'S{int(z["specimen_index"]):02d}__{z["lineage"]}':z for z in e};common=collections.Counter();full=collections.Counter();ep={};eg=set()
+              with gzip.open("external/pseudobulk_counts.tsv.gz","rt") as f:
+                  rd=csv.DictReader(f,delimiter="\t");need(set(rd.fieldnames[1:])==set(cols),"column contract")
+                  for row in rd:
+                      g=row["gene"];need(g not in eg,"external gene uniqueness");eg.add(g)
+                      for c in cols:
+                          v=int(row[c]);need(v>=0,"integer domain");full[c]+=v
+                          if g in denom_genes:common[c]+=v
+                      if g in ("SPP1","CXCR4"):ep[g]={c:int(row[c]) for c in cols}
+              need(len(eg)==33514 and shared<=eg and set(ep)=={"SPP1","CXCR4"},"external features")
+              for c,z in cols.items():
+                  need(full[c]==int(z["library_size"]) and all(ep[g][c]==int(z[g+"_count"]) for g in ep),"external reconciliation")
+              for mode in ("common","native"):
+                  data=[]
+                  for i in range(1,10):
+                      cs=[c for c,z in cols.items() if int(z["specimen_index"])==i]
+                      def counts(cs):
+                          return [sum(int(cols[c]["n_cells"]) for c in cs),sum(common[c] if mode=="common" else full[c]-ep["SPP1"][c]-ep["CXCR4"][c] for c in cs),sum(ep["SPP1"][c] for c in cs),sum(ep["CXCR4"][c] for c in cs)]
+                      z=metric(i,{"all":counts(cs),"mac":counts([f"S{i:02d}__Macrophages"]),"t":counts([f"S{i:02d}__T_cells"])})
+                      if z is not None:data.append(z)
+                  result["GSE234933_"+mode]=data
+              corr=[]
+              for cohort,data in result.items():
+                  for cut in (20,50,100):
+                      d=[z for z in data if min(z["mac_n"],z["t_n"])>=cut]
+                      for a,b in pairs:
+                          v=rho(d,a,b) if len(d)>=4 else None
+                          loo=[rho(d[:i]+d[i+1:],a,b) for i in range(len(d))] if len(d)>=5 else []
+                          loo=[z for z in loo if z is not None]
+                          corr.append({"cohort":cohort,"cutoff":cut,"n":len(d),"x":a,"y":b,"rho":v,"loo_min":min(loo) if loo else None,"loo_max":max(loo) if loo else None})
+              r.update(technical_status="TECHNICAL_PASS_CROSS_COHORT_DESCRIPTIVE",reference_selected_cells=n,reference_qc_cells=int(qc.sum()),reference_donors=10,external_specimens=9,shared_gene_count=len(shared),correlations=corr,limits="Primary tumors only. Reference cohort used in prior model development, not untouched confirmatory cohort. Author labels may be endpoint-dependent. Native and common denominator comparisons descriptive; no p-values, causal claims, metastasis inference, or participant identity matching.")
+              for name,data in result.items():
+                  with (out/(name+".tsv")).open("w") as f:
+                      w=csv.DictWriter(f,fieldnames=list(data[0]),delimiter="\t");w.writeheader();w.writerows(data)
+          except Exception as e:r.update(error_type=type(e).__name__,error=str(e)[:180] if isinstance(e,ValueError) else "source or processing error")
+          (out/"summary.json").write_text(json.dumps(r,indent=2,allow_nan=False)+"\n");print(json.dumps(r,indent=2,allow_nan=False))
+          if not r["technical_status"].startswith("TECHNICAL_PASS"):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-cross-cohort-composition
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
