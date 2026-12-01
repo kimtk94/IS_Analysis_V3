@@ -1,0 +1,93 @@
+name: IS coronary caQTL public source inventory
+on:
+  push:
+    branches: [research/is-g0014-caqtl-source-20261201]
+    paths: [.github/workflows/is-g0014-caqtl-source-20261201.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Qualify official article supplement and GEO inventory
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import base64,hashlib,io,json,os,re,subprocess,zipfile
+          from html.parser import HTMLParser
+          from pathlib import Path
+          from urllib.parse import urljoin,urlsplit
+          from urllib.request import Request,urlopen
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def gh(ep):return subprocess.check_output(['gh','api',ep],timeout=40)
+          repo=os.environ['GITHUB_REPOSITORY']
+          zraw=gh(f'repos/{repo}/actions/artifacts/15495507430/zip')
+          assert sha(zraw)=='5486ae18d59a61195c100353d73440da7eacbdcbd37bd3c96a5535d7188778f6'
+          with zipfile.ZipFile(io.BytesIO(zraw)) as z:
+              assert z.testzip() is None
+              targets=json.loads(z.read('hichip_pilot.json'))['targets']
+          assert len(targets)==6 and targets['rs2767060']==35833363
+          ref='61adae47295f52dae03975243365cba16c057da1'
+          code=[]
+          for path,blob in [('README.md','cfc03dace89a3cd7a963157bd09401d356a3d1c9'),('docs/DATA.md','fa6a6e457de4b1ce6e902b4bc0a0d9894b93a1ed'),('02_qtl_discovery/README.md','a6f315010ee05a5ec57323d01fbe994bc230b734')]:
+              j=json.loads(gh(f'repos/jamrute/CAD-scV2E2G/contents/{path}?ref={ref}'));b=base64.b64decode(j['content'])
+              assert j['sha']==blob and hashlib.sha1(b'blob '+str(len(b)).encode()+b'\0'+b).hexdigest()==blob
+              code.append(dict(path=path,blob=blob,sha256=sha(b),bytes=len(b)))
+          class Links(HTMLParser):
+              def __init__(self):
+                  super().__init__();self.links=[];self.active=None
+              def handle_starttag(self,tag,attrs):
+                  if tag=='a':
+                      self.active=[dict(attrs).get('href',''),'']
+              def handle_data(self,s):
+                  if self.active is not None:self.active[1]+=s
+              def handle_endtag(self,tag):
+                  if tag=='a' and self.active is not None:
+                      self.links.append(self.active);self.active=None
+          sources=[
+              ('publisher','https://www.nature.com/articles/s41586-026-11275-z',{'www.nature.com','nature.com'}),
+              ('geo','https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE328800',{'www.ncbi.nlm.nih.gov'}),
+              ('geo_supplement_inventory','https://ftp.ncbi.nlm.nih.gov/geo/series/GSE328nnn/GSE328800/suppl/',{'ftp.ncbi.nlm.nih.gov'})]
+          reports=[]
+          for label,url,hosts in sources:
+              r=dict(source=label,url=url,status='HOLD')
+              try:
+                  with urlopen(Request(url,headers={'Accept':'text/html','Accept-Encoding':'identity','User-Agent':'IS-public-aggregate-source-inventory/1.0'}),timeout=35) as f:
+                      assert f.status==200 and urlsplit(f.geturl()).scheme=='https' and urlsplit(f.geturl()).hostname in hosts
+                      raw=f.read(4*1024*1024+1);final=f.geturl()
+                  assert 0<len(raw)<=4*1024*1024
+                  s=raw.decode('utf-8',errors='replace');p=Links();p.feed(s)
+                  r.update(http_status=200,bytes=len(raw),sha256=sha(raw),final_url=final)
+                  # Access challenges do not count as an empty inventory.
+                  assert not re.search(r'<title[^>]*>[^<]*(access denied|just a moment|checking your browser|captcha)',s,re.I)
+                  if label=='publisher':
+                      assert 's41586-026-11275-z' in s and ('Supplementary' in s or 'supplementary' in s)
+                      hits=[]
+                      for href,txt in p.links:
+                          u=urljoin(final,href);h=urlsplit(u)
+                          if h.scheme=='https' and h.hostname in {'static-content.springer-cdn.net','www.nature.com','media.springernature.com','link.springer.com'} and re.search(r'\.(zip|xlsx|xls|tsv|csv|gz)(?:$|\?)',u,re.I):
+                              hits.append(dict(url=u,label=' '.join(txt.split())[:160]))
+                      r['links']=list({x['url']:x for x in hits}.values())
+                  elif label=='geo':
+                      assert 'GSE328800' in s and 'Supplementary' in s
+                      r['links']=[dict(url=urljoin(final,h),label=' '.join(t.split())[:160]) for h,t in p.links if re.search(r'GSE328800.*(?:suppl|file=)',h,re.I)]
+                  else:
+                      assert 'GSE328800' in s
+                      r['links']=[dict(url=urljoin(final,h),label=' '.join(t.split())[:160]) for h,t in p.links if h and not h.startswith(('?','/','../','#')) and not h.endswith('/') and urlsplit(urljoin(final,h)).hostname=='ftp.ncbi.nlm.nih.gov']
+                  r['status']='INVENTORY_PARSED'
+              except Exception as e:
+                  r.update(error_type=type(e).__name__,error=str(e)[:180])
+              reports.append(r)
+          result=dict(status='PUBLIC_SOURCE_INVENTORY',scientific_status='HOLD',targets=targets,source_commit=ref,code=code,sources=reports,expected_tables={'scE2G':'3-14','pseudobulk_caQTL':'15-26','dynamic_caQTL':'29-30'},controlled_genotypes='phs004118.v1.p1; not accessed',limits=['Metadata and explicitly linked filenames only; no supplement archive download, no individual records, no guessed URLs.','Final publication reports 11269 associations at 10% FDR and 712 dynamic caQTLs at 5% FDR; not full tested SNP universe.','Missing target in a significant-results table cannot establish tested-null status.','RASQUAL pi is centered at 0.5 and must not be interpreted as GWAS log OR.','No causal gene, association, replication or formal coloc.'])
+          Path('caqtl_source_inventory.json').write_text(json.dumps(result,indent=2)+'\n')
+          print(json.dumps(result))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-g0014-caqtl-source
+          path: caqtl_source_inventory.json
+          if-no-files-found: error
+          retention-days: 90
