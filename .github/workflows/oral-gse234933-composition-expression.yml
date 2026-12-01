@@ -1,0 +1,88 @@
+name: Oral primary specimen composition and expression
+on:
+  push:
+    branches: [research/oral-explicit-subject-crosswalk-20261201]
+    paths: ['.github/workflows/oral-gse234933-composition-expression.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  descriptive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: oral-author-label-pseudobulk-feasibility
+          run-id: 46541098476
+          github-token: ${{ github.token }}
+          path: input
+      - name: Analyze fixed specimen-level endpoint-excluded CPM
+        run: |
+          python - <<'PY'
+          import csv,gzip,json,pathlib,math,statistics,collections
+          root=pathlib.Path("input"); out=pathlib.Path("evidence");out.mkdir()
+          def req(ok,msg):
+              if not ok:raise ValueError(msg)
+          rows=list(csv.DictReader((root/"lineage_support_by_specimen.tsv").open(),delimiter="\t"))
+          nums=["specimen_index","n_cells","library_size","SPP1_count","CXCR4_count","SPP1_detected_cells","CXCR4_detected_cells"]
+          for r in rows:
+              for k in nums:r[k]=int(r[k])
+          req(len(rows)==108 and len({(r["specimen_index"],r["lineage"]) for r in rows})==108,"unique columns")
+          req(sum(r["n_cells"] for r in rows)==37741,"QC total")
+          by=collections.defaultdict(dict)
+          for r in rows:by[r["specimen_index"]][r["lineage"]]=r
+          req(set(by)==set(range(1,10)),"fixed specimens")
+          # Independent matrix-to-summary reconciliation of all gene sums and endpoint counts.
+          sums=collections.Counter(); endpoints={}; gene_count=0; genes=set()
+          with gzip.open(root/"pseudobulk_counts.tsv.gz","rt") as f:
+              rd=csv.DictReader(f,delimiter="\t"); cols=rd.fieldnames[1:]
+              req(len(cols)==108 and len(set(cols))==108,"matrix columns")
+              for r in rd:
+                  g=r["gene"];req(g not in genes,"unique gene");genes.add(g);gene_count+=1
+                  for c in cols:
+                      n=int(r[c]);req(n>=0,"integer counts");sums[c]+=n
+                  if g in ("SPP1","CXCR4"):endpoints[g]={c:int(r[c]) for c in cols}
+          req(gene_count==33514 and set(endpoints)=={"SPP1","CXCR4"},"gene and endpoint coverage")
+          for i,v in by.items():
+              for k,r in v.items():
+                  c=f"S{i:02d}__{k}"
+                  req(sums[c]==r["library_size"] and all(endpoints[g][c]==r[g+"_count"] for g in endpoints),"summary counts match matrix")
+          def denom(r):return r["library_size"]-r["SPP1_count"]-r["CXCR4_count"]
+          def cpm(r,g):return 1e6*r[g+"_count"]/denom(r)
+          data=[]
+          for i,v in sorted(by.items()):
+              m=v["Macrophages"];t=v["T_cells"]
+              total={k:sum(r[k] for r in v.values()) for k in ("n_cells","library_size","SPP1_count","CXCR4_count")}
+              req(min(denom(m),denom(t),denom(total))>0,"positive denominator")
+              a={"index":i,"mac_n":m["n_cells"],"t_n":t["n_cells"],"mac_pct":100*m["n_cells"]/total["n_cells"],"mac_lib_pct":100*denom(m)/denom(total),"mac_spp1_cpm":cpm(m,"SPP1"),"mac_cxcr4_cpm":cpm(m,"CXCR4"),"t_cxcr4_cpm":cpm(t,"CXCR4"),"bulk_spp1_cpm":cpm(total,"SPP1"),"mac_spp1_share":100*m["SPP1_count"]/total["SPP1_count"]}
+              a["mac_spp1_bulk_component"]=a["mac_lib_pct"]/100*a["mac_spp1_cpm"]
+              a["other_spp1_bulk_component"]=1e6*(total["SPP1_count"]-m["SPP1_count"])/denom(total)
+              req(math.isclose(a["bulk_spp1_cpm"],a["mac_spp1_bulk_component"]+a["other_spp1_bulk_component"],abs_tol=1e-9),"exact arithmetic decomposition")
+              data.append(a)
+          def ranks(xs):
+              return [sum(y<x for y in xs)+(sum(y==x for y in xs)+1)/2 for x in xs]
+          def rho(d,a,b):
+              x=ranks([r[a] for r in d]);y=ranks([r[b] for r in d]);return statistics.correlation(x,y)
+          req(abs(rho([{"a":1,"b":3},{"a":2,"b":2},{"a":3,"b":1}],"a","b")+1)<1e-12,"rank fixture")
+          pairs=[("mac_pct","mac_spp1_cpm"),("mac_pct","bulk_spp1_cpm"),("mac_spp1_cpm","bulk_spp1_cpm"),("mac_spp1_cpm","mac_cxcr4_cpm"),("mac_spp1_cpm","t_cxcr4_cpm")]
+          results=[]
+          for cutoff in (20,50,100):
+              d=[r for r in data if min(r["mac_n"],r["t_n"])>=cutoff]
+              req(len(d)==8,"fixed support")
+              for a,b in pairs:
+                  v=rho(d,a,b);loo=[rho(d[:i]+d[i+1:],a,b) for i in range(len(d))]
+                  results.append({"cutoff":cutoff,"n":len(d),"x":a,"y":b,"rho":v,"loo_min":min(loo),"loo_max":max(loo)})
+          summary={"technical_status":"TECHNICAL_PASS_DESCRIPTIVE_SPECIMEN_ANALYSIS","scientific_status":"HOLD_METASTASIS_AND_INDEPENDENT_REPLICATION","n":8,"all_specimens":9,"matrix_reconciled":True,"correlations":results,"limits":"Primary-only descriptive analysis, no hypothesis test or causal interpretation. CPM-like denominator excludes SPP1 and CXCR4. Bulk association is part-whole coupled. Author broad labels not independently certified. Cutoffs yield identical specimens, not independent sensitivity. No target tuning."}
+          for name,arr in [("specimen_metrics",data),("correlations",results)]:
+              with (out/(name+".tsv")).open("w") as f:
+                  w=csv.DictWriter(f,fieldnames=list(arr[0]),delimiter="\t");w.writeheader();w.writerows(arr)
+          (out/"summary.json").write_text(json.dumps(summary,indent=2)+"\n");print(json.dumps(summary,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: oral-primary-composition-expression
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
