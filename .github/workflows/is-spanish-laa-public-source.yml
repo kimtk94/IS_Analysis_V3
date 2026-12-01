@@ -1,0 +1,117 @@
+name: IS Spanish public LAA archive
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-spanish-laa-public-source.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-spanish-laa-public-source-20261201'
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Inventory public Spanish archive and scan unambiguous LAA member
+        run: |
+          python - <<'PY'
+          import csv,gzip,hashlib,io,json,re,time,urllib.request,urllib.parse,zipfile
+          from pathlib import Path
+          allowed={'api.kpndataregistry.org','dig-data-registry.s3.amazonaws.com'}
+          class Redirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,req,fp,code,msg,headers,newurl):
+                  p=urllib.parse.urlsplit(newurl)
+                  if p.scheme!='https' or p.hostname not in allowed or p.username or p.password:raise ValueError('redirect gate')
+                  return super().redirect_request(req,fp,code,msg,headers,newurl)
+          op=urllib.request.build_opener(Redirect())
+          def get(url,headers):
+              p=urllib.parse.urlsplit(url)
+              assert p.scheme=='https' and p.hostname in allowed
+              f=op.open(urllib.request.Request(url,headers=headers),timeout=45)
+              p=urllib.parse.urlsplit(f.geturl());assert p.scheme=='https' and p.hostname in allowed
+              return f
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          out={'status':'HOLD','family':192,'evaluable':158,'ancestry':'EUR','independence':'NOT_ESTABLISHED','formal_replication':'HOLD','readme':{},'archive':{}}
+          try:
+              with get('https://api.kpndataregistry.org/api/d/3HYUr3',{}) as f:
+                  raw=f.read(1_000_001)
+              assert len(raw)<=1_000_000
+              txt=raw.decode('utf-8-sig')
+              out['readme']={'bytes':len(raw),'sha256':sha(raw),'text':txt[:16000]}
+          except Exception as e:out['readme']={'status':'HOLD','type':type(e).__name__,'http_code':getattr(e,'code',None)}
+          class RemoteZip(io.RawIOBase):
+              def __init__(self,url):
+                  self.url=url;self.pos=0;self.total=0;self.calls=0;self.start=time.monotonic()
+                  with get(url,{'Range':'bytes=0-0'}) as f:
+                      m=re.fullmatch(r'bytes 0-0/([0-9]+)',f.headers.get('Content-Range',''))
+                      assert f.status==206 and m
+                      self.size=int(m.group(1));assert len(f.read(2))==1
+                      self.url=f.geturl()
+              def readable(self):return True
+              def seekable(self):return True
+              def tell(self):return self.pos
+              def seek(self,n,w=0):
+                  self.pos=n if w==0 else self.pos+n if w==1 else self.size+n
+                  assert 0<=self.pos<=self.size
+                  return self.pos
+              def read(self,n=-1):
+                  n=self.size-self.pos if n<0 else min(n,self.size-self.pos)
+                  if n==0:return b''
+                  if n>16_777_216 or self.total+n>400_000_000 or self.calls>=1600 or time.monotonic()-self.start>720:raise ValueError('bounded range budget')
+                  a=self.pos;b=a+n-1
+                  with get(self.url,{'Range':f'bytes={a}-{b}'}) as f:
+                      assert f.status==206 and f.headers.get('Content-Range')==f'bytes {a}-{b}/{self.size}'
+                      data=f.read(n+1)
+                  assert len(data)==n
+                  self.pos+=n;self.total+=n;self.calls+=1
+                  return data
+          r=None
+          try:
+              r=RemoteZip('https://api.kpndataregistry.org/api/d/6mK4o2')
+              with zipfile.ZipFile(r) as z:
+                  infos=z.infolist();assert len(infos)<=500
+                  out['archive']['members']=[{'name':i.filename,'compressed':i.compress_size,'expanded':i.file_size,'crc32':i.CRC} for i in infos]
+                  out['archive']['bytes']=r.size
+                  candidates=[i for i in infos if not i.is_dir() and re.search(r'(^|[^A-Za-z0-9])(LAA|LAS)([^A-Za-z0-9]|$)',i.filename,re.I) and re.search(r'\.(txt|tsv|csv|out|gz)$',i.filename,re.I)]
+                  out['archive']['laa_candidates']=[i.filename for i in candidates]
+                  # Do not choose among multiple sex strata or infer a combined cohort.
+                  if len(candidates)==1:
+                      i=candidates[0];assert i.compress_size<350_000_000 and i.file_size<1_500_000_000
+                      targetids={'rs2767060','rs2767061','rs994544'}
+                      pos={'35832984','35833363','36110736','36121912','36122291','36399664'}
+                      rows=[];n=0;total=0;h=hashlib.sha256()
+                      with z.open(i) as member:
+                          source=gzip.GzipFile(fileobj=member) if i.filename.lower().endswith('.gz') else member
+                          header=source.readline(65537);assert len(header)<=65536
+                          cols=re.split(r'[\t, ]+',header.decode('utf-8-sig').strip())
+                          assert len(cols)>=4
+                          for line in source:
+                              n+=1;total+=len(line)
+                              if len(line)>65536 or total>4_000_000_000 or n>40_000_000:raise ValueError('expanded cap')
+                              if n%100000==0 and time.monotonic()-r.start>720:raise TimeoutError('scan cap')
+                              h.update(line)
+                              if not any(t.encode() in line for t in targetids|pos):continue
+                              vals=re.split(r'[\t, ]+',line.decode('utf-8').strip())
+                              tokens=set(vals)|set(re.split(r'[:_\-\t, ]+',line.decode('utf-8').strip()))
+                              if tokens&(targetids|pos):
+                                  assert len(rows)<200
+                                  rows.append({'matching_tokens':sorted(tokens&(targetids|pos)),'raw_fields':vals})
+                          out['archive']['scan']={'status':'COMPLETE_MEMBER_SCAN','member':i.filename,'header':cols,'rows':n,'expanded_bytes':total,'body_sha256':h.hexdigest(),'candidate_rows':rows}
+                  else:out['archive']['scan']={'status':'HOLD_MEMBER_SELECTION'}
+              out['status']='SPANISH_ARCHIVE_INVENTORY_COMPLETE'
+          except Exception as e:out['archive']['error']={'type':type(e).__name__,'http_code':getattr(e,'code',None)}
+          finally:
+              if r:out['archive']['range_bytes']=r.total;out['archive']['range_calls']=r.calls
+          out['limits']='Spanish EUR external comparison only. Published study reports substantial overlap with earlier team dataset and excludes subjects in its replication GIGASTROKE analysis; current discovery nonoverlap is not established. Raw lexical target matches are candidates only. No guessed sex stratum, build, allele orientation, new association, access bypass or independent EAS replication. Signed URL queries not stored.'
+          Path('audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps({**out,'readme':{k:v for k,v in out['readme'].items() if k!='text'}},indent=2,allow_nan=False))
+          if out['status']=='HOLD':raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: is-spanish-laa-public-source
+          path: audit.json
+          if-no-files-found: error
