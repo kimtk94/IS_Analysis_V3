@@ -1,0 +1,90 @@
+name: IS manuscript Figure 3 molecular evidence
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-figure3-molecular-evidence.yml']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  render:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-figure3-molecular-evidence-20261201'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install numpy==2.2.6 matplotlib==3.10.3
+      - name: Reproduce molecular evidence figure
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p results
+          python - <<'PY'
+          import csv,hashlib,io,json,zipfile,subprocess
+          from pathlib import Path
+          from collections import Counter
+          import numpy as np
+          import matplotlib
+          matplotlib.use('Agg')
+          import matplotlib.pyplot as plt
+          pins={15442219036:'bdca185a8ae8e955b6de331e7674daf93347894608e520e32c5e34eb5ae5bbfa',15443672805:'9d466d6989cf7e6f83716630b23a217c71082c2784fe715a486408f68123b559',15443408746:'db499ba9ad181b374fcab60ce48a48ca02def3e095ec4b9e8cb341df5369ab1d',15443599949:'fa6fd94942002b207842b8c0f93ee76a82273c6d23da8821936ceb15c568f082',15451576496:'2e11c28c2e1bfab8ad6df602b5139b6c2991d43a2fcdcf91220c8b496d39b3bd',15452386124:'cfe6f66a327709be984797932d358a79025538d657e087c2ff7df844999d5097'}
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def read(i):
+              b=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{i}/zip'],timeout=60)
+              assert len(b)<1000000 and sha(b)==pins[i]
+              z=zipfile.ZipFile(io.BytesIO(b));assert z.testzip() is None;return z
+          zs={i:read(i) for i in pins}; audits={i:json.loads(z.read('audit.json')) for i,z in zs.items()}
+          def table(i,n,key=None):
+              b=zs[i].read(n)
+              if key:assert sha(b)==audits[i][key]
+              return list(csv.DictReader(io.StringIO(b.decode()),delimiter='\t'))
+          cs=audits[15442219036]['rows'];assert [(r['unique_cs'],r['common_LD_cs']) for r in cs]==[(44,36),(11,9)]
+          table(15442219036,'credible-set-coverage.tsv','coverage_sha256');table(15442219036,'lbf-column-coverage.tsv','lbf_sha256')
+          ld=table(15443672805,'anchor-cs-ld.tsv','anchor-cs-ld.tsv_sha256');obs=[r for r in ld if r['status']=='MATCHED'];assert len(ld)==220 and len(obs)==180
+          fzd=table(15443408746,'fzd8-lead-evidence.tsv','tsv_sha256');assert len(fzd)==8 and all(r['status']=='OBSERVED_REFERENCE_LD' for r in fzd)
+          recon=table(15451576496,'reconstruction.tsv');assert len(recon)==20 and sum(r['exact_set_match']=='True' for r in recon)==2
+          sheets={s['title']:s['exact_assay_rows'] for s in audits[15443599949]['sheets']};assert len(sheets)==31 and [k for k,v in sheets.items() if v]==['ST3','ST5','ST7']
+          fm={}
+          for pop,n in [('EUR',17),('EAS',18)]:
+              rows=[r for r in table(15452386124,f'Suppl.Table.{n}.tsv') if r['col_4'].isdigit() and r['col_5'].isdigit()]
+              fm[pop]=dict(total=len(rows),LAS=sum(r['col_1']=='LAS' for r in rows),chr10_LAS=sum(r['col_1']=='LAS' and r['col_4']=='10' for r in rows))
+          assert fm=={'EUR':{'total':1510,'LAS':25,'chr10_LAS':0},'EAS':{'total':364,'LAS':0,'chr10_LAS':0}}
+          labels=['CCNY-AS1 candidate\nclu_48285_-','CCNY\nclu_22991_+'];events=[r['event'] for r in cs]
+          fig,axs=plt.subplots(2,2,figsize=(12,8.5),layout='constrained');fig.suptitle('Molecular evidence for chromosome 10 LAS anchors',fontsize=15)
+          a=axs[0,0];x=np.arange(2);w=.33
+          v=[r['common_LD_cs']/r['unique_cs']*100 for r in cs];p=[r['within_cs_pip_sum_fraction']*100 for r in cs]
+          a.bar(x-w/2,v,w,label='Variant retention');a.bar(x+w/2,p,w,label='Marginal PIP-sum retention')
+          a.set(xticks=x,xticklabels=labels,ylim=(0,110),ylabel='Retained (%)',title='A  Coronary sQTL credible-set coverage');a.legend(fontsize=8,loc='lower right')
+          for i,r in enumerate(cs):
+              a.text(i-w/2,v[i]+2,f"{r['common_LD_cs']}/{r['unique_cs']}",ha='center',fontsize=9);a.text(i+w/2,p[i]+2,f'{p[i]:.1f}%',ha='center',fontsize=9)
+          a=axs[0,1];pairs=[('EAS','rs2767060'),('EAS','rs994544'),('EUR','rs2767060'),('EUR','rs994544')]
+          for j,event in enumerate(events):
+              vals=[max(float(r['r2']) for r in obs if r['event']==event and (r['ancestry'],r['anchor'])==pair) for pair in pairs];a.bar(np.arange(4)+(j-.5)*.34,vals,.32,label=labels[j].split('\n')[0])
+          a.set(xticks=range(4),xticklabels=[p+'\n'+s for p,s in pairs],ylabel='Maximum observed reference r²',title='B  Anchor–credible-set LD (180/220 observed)');a.legend(fontsize=8);a.tick_params(axis='x',labelsize=8)
+          a=axs[1,0];leads=['rs315576','rs141966476']
+          for i,pop in enumerate(['EAS','EUR']):
+              vals=[float(next(r for r in fzd if r['lead']==s and r['ancestry']==pop)['lead_las_p']) for s in leads];a.scatter(np.arange(2)+(i-.5)*.16,-np.log10(vals),label=pop,s=60)
+          a.axhline(-np.log10(.05),ls='--',color='0.5');a.set(xticks=range(2),xticklabels=leads,ylim=(0,1.5),ylabel='−log10(reported LAS P)',title='C  FZD8 subset-selected eQTL leads');a.legend(fontsize=8)
+          a=axs[1,1];a.axis('off');a.set_title('D  Evidence and unresolved gates',loc='left')
+          lines=[('QTL LBF1','44/44 and 11/11 exact set match'),('FZD8 pQTL','Assay present; significant-list hits absent'),('GWAS published LAS CS','EUR: 25 ABO variants; EAS: 0'),('Chr10 LAS CS','0 published entries in both ancestries'),('Formal colocalization','HOLD — no qualified posterior')]
+          for i,(k,v) in enumerate(lines):
+              a.text(.02,.9-i*.18,k,weight='bold',transform=a.transAxes,fontsize=10);a.text(.02,.83-i*.18,v,transform=a.transAxes,fontsize=9)
+          for a in axs.flat[:3]:a.spines[['top','right']].set_visible(False)
+          out=Path('results');fig.savefig(out/'IS_Figure3_molecular_evidence.png',dpi=300);fig.savefig(out/'IS_Figure3_molecular_evidence.svg');plt.close(fig)
+          summary=[]
+          for r,label in zip(cs,labels):
+              summary.append(dict(candidate=label.split('\n')[0],evidence='Coronary sQTL',event=r['event'],observed=r['common_LD_cs'],total=r['unique_cs'],pip_sum_fraction=r['within_cs_pip_sum_fraction'],top_pip_retained=r['top_retained'],max_observed_r2=max(float(v['r2']) for v in obs if v['event']==r['event']),status='DESCRIPTIVE_ONLY'))
+          summary.append(dict(candidate='FZD8',evidence='Arterial subset-selected eQTL leads',event='QTD000136;QTD000141',observed=8,total=8,pip_sum_fraction='',top_pip_retained='',max_observed_r2=max(float(r['r2']) for r in fzd),status='DESCRIPTIVE_ONLY'))
+          with (out/'IS_Figure3_evidence.tsv').open('w',newline='') as f:
+              writer=csv.DictWriter(f,fieldnames=list(summary[0]),delimiter='\t');writer.writeheader();writer.writerows(summary)
+          result=dict(status='DESCRIPTIVE_FIGURE_COMPLETE',scientific_status='HOLD',source_sha256=pins,credible_sets=summary[:2],anchor_ld_observed=len(obs),anchor_ld_missing=len(ld)-len(obs),max_anchor_r2=max(float(r['r2']) for r in obs),fzd8_min_lead_LAS_p=min(float(r['lead_las_p']) for r in fzd),fzd8_max_lead_r2=max(float(r['r2']) for r in fzd),fzd8_assay=audits[15443599949]['assay'],fzd8_exact_assay_tables=[k for k,v in sheets.items() if v],reconstruction_exact_matches=2,published_finemap=fm,limits='Marginal PIP-sum fraction is not signal mass; missing variants remain unresolved. No new association, posterior, causal exclusion or independent replication.')
+          (out/'IS_Figure3_audit.json').write_text(json.dumps(result,indent=2)+'\n')
+          print(json.dumps(result,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-manuscript-figure3-molecular-evidence
+          path: results/
+          if-no-files-found: error
