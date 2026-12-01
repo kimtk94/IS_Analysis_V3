@@ -1,0 +1,105 @@
+name: IS scoped LAS cohort supplement audit
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-las-scoped-supplement.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-las-scoped-supplement-20261201'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Inspect pinned scoped source evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import json,io,zipfile,hashlib,re,subprocess,urllib.request,xml.etree.ElementTree as ET
+          from pathlib import Path
+          out=Path('audit');out.mkdir()
+          sha=lambda b:hashlib.sha256(b).hexdigest()
+          report=dict(scientific_status='HOLD',common_estimand='HOLD',alias_promoted=False)
+          raw=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/15468816077/zip'],timeout=90)
+          assert sha(raw)=='565376aef3b9bdc26d54782982f3af8386b3050d28bb1972db0ae15ea0ab585c'
+          with zipfile.ZipFile(io.BytesIO(raw)) as z:
+              assert z.testzip() is None
+              old=json.loads(z.read('audit.json'))
+          assert old['workbook_status']=='PINNED_READ'
+          c=old['candidate_rows']
+          assert len(c)==13
+          source='https://static-content.springer.com/esm/art%3A10.1038%2Fs41586-022-05165-3/MediaObjects/41586_2022_5165_MOESM1_ESM.docx'
+          try:
+              with urllib.request.urlopen(source,timeout=45) as r:b=r.read(430000)
+              assert len(b)==429899 and sha(b)=='ca2f67323c6ac54c40c150d9027aedeaddd99b35528d98c95cd3b9c98196ad66'
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  assert z.testzip() is None
+                  ns={'w':'http://schemas.openxmlformats.org/wordprocessingml/2006/main'}
+                  root=ET.fromstring(z.read('word/document.xml'))
+                  ps=[''.join(t.text or '' for t in p.findall('.//w:t',ns)) for p in root.findall('.//w:p',ns)]
+              assert len(ps)==1321
+              assert 'biobank japan' in ps[87].lower() or 'bbj' in ps[87].lower()
+              assert 'metastroke' in ps[26].lower()
+              # Exact fixed neighboring paragraphs; scoped source facts only, no export of long text.
+              # Source bytes retained in official public source, not duplicated in artifact.
+              patterns={
+                  'BBJ_1':r'\b(?:BBJ|BIOBANK_JAPAN)[ _-]*1\b',
+                  'BBJ_1r':r'\b(?:BBJ|BIOBANK_JAPAN)[ _-]*1r\b',
+                  'BBJ_2':r'\b(?:BBJ|BIOBANK_JAPAN)[ _-]*2\b',
+                  'PGS':r'\b(?:PGS|PRS|polygenic)\b',
+                  'LAS':r'\bLAS\b|large[- ]artery|atherothrombotic',
+                  'TOAST':r'\bTOAST\b',
+                  'control':r'\bcontrols?\b',
+                  'logistic':r'\blogistic\b',
+                  'cox':r'\bcox\b',
+                  'REGENIE':r'\bREGENIE\b',
+                  'Firth':r'\bFirth\b',
+                  'age':r'\bage\b',
+                  'sex':r'\bsex\b',
+                  'PC':r'\bPC[0-9]*\b|principal components?',
+                  'ASGC':r'\bASGC\b','BRAINS':r'\bBRAINS\b','GEOS':r'\bGEOS\b','HPS':r'\bHPS\b',
+                  'ISGS':r'\bISGS\b','SWISS':r'\bSWISS\b','MGH':r'\bMGH\b','GASROS':r'\bGASROS\b',
+                  'MILANO':r'\bMILANO\b','WTCCC2':r'\bWTCCC2\b','VISP':r'\bVISP\b','WHI':r'\bWHI\b',
+              }
+              def numbers(p):return [int(x.replace(',','')) for x in re.findall(r'(?<![\w.])\d{1,3}(?:,\d{3})+(?![\w.])|(?<![\w.,])\d{3,6}(?![\w.,])',p)]
+              # Fixed source scopes are not assumed to be complete sections.
+              for label,indices in [('METASTROKE',range(26,32)),('BBJ',range(87,94))]:
+                  rr=[]
+                  for i in indices:
+                      p=ps[i]
+                      rr.append(dict(index=i,sha256=sha(p.encode()),chars=len(p),terms=[k for k,v in patterns.items() if re.search(v,p,re.I)],numbers=numbers(p)))
+                  report[label]=rr
+              # Verify exact count tokens in context using sentence boundaries, record only structured facts.
+              # Regex matching explicitly connects quantity and phenotype within a clause, rather than
+              # interpreting every number in a paragraph as a cohort count.
+              checks=[]
+              for label,inds,counts in [('BBJ',range(87,94),[17651,758,4915,1331,159610]),('METASTROKE',range(26,32),[10307,1859,1349,1817,19326])]:
+                  for n in counts:
+                      token=rf'(?<![\d,])(?:{n}|{n:,})(?![\d,])'
+                      for i in inds:
+                          for sentence in re.split(r'(?<=[.!?])\s+|;',ps[i]):
+                              if re.search(token,sentence):
+                                  checks.append(dict(group=label,index=i,count=n,clause_sha256=sha(sentence.encode()),terms=[k for k,v in patterns.items() if re.search(v,sentence,re.I)],numbers=numbers(sentence)))
+              report['count_clause_checks']=checks
+              report['candidate_table2']=[dict(row=x['row'],ancestry=x['ancestry'],study=x['study'],regression=x['fields'].get('Regression (cox/logistic)'),covariates=x['fields'].get('Covariates')) for x in c]
+              report['source']=dict(url=source,sha256=sha(b),bytes=len(b),paragraphs=len(ps))
+              report['status']='SCOPED_SOURCE_READ'
+              # No automatic cohort identity promotion based on lexical checks.
+              # Minimal source excerpts (at most 25 words total) are not necessary for machine audit.
+          except Exception as e:
+              report['status']='HOLD_SOURCE';report['error']=type(e).__name__+': '+str(e)[:250]
+          (out/'audit.json').write_text(json.dumps(report,indent=2,ensure_ascii=False))
+          print(json.dumps(report,ensure_ascii=False))
+          if report['status']!='SCOPED_SOURCE_READ':raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-las-scoped-supplement
+          path: audit/
+          if-no-files-found: error
