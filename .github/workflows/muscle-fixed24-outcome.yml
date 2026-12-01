@@ -1,0 +1,119 @@
+name: Muscle fixed 24 outcome source identity and alignment
+on:
+  push:
+    branches: [research/muscle-fixed24-outcome-20261201]
+    paths: ['.github/workflows/muscle-fixed24-outcome.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify fixed exposure artifact and outcome before exact allele join
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import csv,gzip,hashlib,json,math,os,pathlib,re,subprocess,time,urllib.request,urllib.parse,zipfile,collections
+          out={"technical_status":"HOLD","scientific_status":"HOLD_ANCESTRY_AND_CAUSAL_VALIDITY","accession":"GCST90007526"}
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          def number(x):
+              y=float(x)
+              need(math.isfinite(y),"nonfinite statistic")
+              return y
+          try:
+              p=pathlib.Path("exposure.zip")
+              subprocess.run(["curl","-fLsS","--max-time","90","--max-filesize","4000000","-H","Authorization: Bearer "+os.environ["GH_TOKEN"],"https://api.github.com/repos/"+os.environ["GITHUB_REPOSITORY"]+"/actions/artifacts/15496442561/zip","-o",str(p)],check=True)
+              need(hashlib.sha256(p.read_bytes()).hexdigest()=="41798e947e91a84468f112147e522c27918a8fa0d2a783867f5692a71f10b985","exposure artifact digest")
+              with zipfile.ZipFile(p) as z:
+                  entries=[x for x in z.infolist() if pathlib.Path(x.filename).name=="result.json" and x.file_size<4000000]
+                  need(len(entries)==1,"unique result")
+                  prior=json.loads(z.read(entries[0]))
+              need(prior["technical_status"]=="TECHNICAL_PASS_FIXED29_REPORTED_SE_AUDIT","exposure prior status")
+              rows=[r for r in prior["rows"] if r.get("preliminary_strength_pass")]
+              need(len(rows)==24 and len({r["gencodeId"] for r in rows})==24,"fixed denominator")
+              targets=collections.defaultdict(list)
+              for r in rows:
+                  m=re.fullmatch(r"chr([0-9]+)_([0-9]+)_([ACGT])_([ACGT])_b38",r["variantId"])
+                  need(m is not None,"fixed nonpal SNV")
+                  chrom,pos,ref,alt=m.groups()
+                  need(ref!=alt and {ref,alt} not in ({"A","T"},{"C","G"}) and r["wald_f_proxy"]>=10,"strength and allele")
+                  targets[(chrom,int(pos))].append((r,ref,alt))
+              out["fixed_targets"]=len(rows)
+              base="https://ftp.ebi.ac.uk/pub/databases/gwas/summary_statistics/GCST90007001-GCST90008000/GCST90007526/harmonised/"
+              file="33510174-GCST90007526-EFO_0006941.h.tsv.gz"
+              expected={"bytes":316368717,"md5":"62d6ae7ced007aa20d16e44d169eea74","sha256":"e7f9d55f902eb221fe46c3b13c04a12613007a897a860f81a0cfff7b362d17cc"}
+              def request(name):
+                  u=base+name
+                  f=urllib.request.urlopen(urllib.request.Request(u,headers={"Accept-Encoding":"identity"}),timeout=90)
+                  need(f.status==200 and f.geturl().startswith(base),"official source identity")
+                  return f
+              with request(file+"-meta.yaml") as f:
+                  meta=f.read(1000001)
+              need(len(meta)<=1000000,"metadata bound")
+              out["metadata_sha256"]=hashlib.sha256(meta).hexdigest()
+              need(re.search(rb"(?m)^\s*genome_assembly:\s*GRCh38\s*$",meta) is not None,"GRCh38")
+              need(expected["md5"].encode() in meta and file.encode() in meta,"provider filename and MD5")
+              p=pathlib.Path("outcome.gz")
+              sha=hashlib.sha256();md5=hashlib.md5();size=0;start=time.monotonic()
+              with request(file) as f,p.open("wb") as w:
+                  out["http_content_length"]=f.headers.get("Content-Length")
+                  out["http_etag"]=f.headers.get("ETag")
+                  out["http_last_modified"]=f.headers.get("Last-Modified")
+                  for block in iter(lambda:f.read(1048576),b""):
+                      size+=len(block);need(size<=350000000 and time.monotonic()-start<1200,"bounded transfer")
+                      sha.update(block);md5.update(block);w.write(block)
+              actual={"bytes":size,"md5":md5.hexdigest(),"sha256":sha.hexdigest()}
+              out["expected_source"]=expected;out["actual_source"]=actual
+              out["source_checks"]={k:actual[k]==v for k,v in expected.items()}
+              need(all(out["source_checks"].values()),"source identity mismatch; inspect separate checks")
+              hits=collections.defaultdict(list);n=0
+              with gzip.open(p,"rt",encoding="utf-8-sig",newline="") as f:
+                  r=csv.DictReader(f,delimiter="\t")
+                  required=set("hm_variant_id hm_rsid hm_chrom hm_pos hm_effect_allele hm_other_allele hm_beta hm_code beta standard_error p_value".split())
+                  need(required<=set(r.fieldnames) and len(set(r.fieldnames))==len(r.fieldnames),"harmonised schema")
+                  for d in r:
+                      n+=1;need(n<=9449636,"row bound")
+                      try:key=(d["hm_chrom"],int(d["hm_pos"]))
+                      except (ValueError,TypeError):continue
+                      if key in targets:
+                          need(len(hits[key])<100,"position duplicate bound")
+                          hits[key].append({k:d[k] for k in required})
+              need(n==9449636,"full CRC and row parity")
+              out["scanned_rows"]=n;out["rows"]=[]
+              for key,items in targets.items():
+                  for x,ref,alt in items:
+                      a={"gencodeId":x["gencodeId"],"geneSymbol":x["geneSymbol"],"variantId":x["variantId"],"exposure_beta_alt":x["beta_alt"],"exposure_se":x["se"],"status":"HOLD"};out["rows"].append(a)
+                      matches=[d for d in hits[key] if {d["hm_effect_allele"],d["hm_other_allele"]}=={ref,alt}]
+                      if len(matches)!=1:a.update(status="HOLD_EXACT_ALLELE_COUNT",matches=len(matches));continue
+                      d=matches[0]
+                      try:
+                          b=number(d["hm_beta"]);orig=number(d["beta"]);s=number(d["standard_error"]);pv=number(d["p_value"])
+                          need(s>0 and 0<=pv<=1 and math.isclose(abs(b),abs(orig),rel_tol=1e-7,abs_tol=1e-10),"effect magnitude and SE")
+                      except (ValueError,TypeError):a["status"]="HOLD_SIGNED_EFFECT";continue
+                      sign=1 if d["hm_effect_allele"]==alt else -1
+                      a.update(status="EXACT_ALLELE_HARMONISED",outcome_beta_alt=sign*b,outcome_se=s,outcome_p=pv,hm_variant_id=d["hm_variant_id"],hm_rsid=d["hm_rsid"],hm_code=d["hm_code"],orientation=sign)
+              need(len(out["rows"])==24,"fixed row accounting")
+              out["status_counts"]=dict(collections.Counter(a["status"] for a in out["rows"]))
+              out["technical_status"]="TECHNICAL_PASS_FIXED24_OUTCOME_ALIGNMENT_AUDIT"
+              out["limits"]="Exact GRCh38 coordinate and allele join, not rsID alone. Source identity required with all three checks; no fallback acceptance. No MR, ancestry certification, LD across genes, independent causal replication or colocalization. Missing rows not null. Low grip strength is not resistance training response."
+          except Exception as e:
+              out["reason"]=str(e)[:180] if isinstance(e,ValueError) else type(e).__name__
+          pathlib.Path("evidence").mkdir(exist_ok=True)
+          pathlib.Path("evidence/result.json").write_text(json.dumps(out,indent=2,allow_nan=False))
+          print(json.dumps(out,indent=2,allow_nan=False))
+          if not out["technical_status"].startswith("TECHNICAL_PASS"):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: muscle-fixed24-outcome-alignment
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
