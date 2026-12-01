@@ -1,0 +1,91 @@
+name: IS manuscript v11 immutable evidence package
+on:
+  push:
+    branches: [research/is-manuscript-v11-rs480-20261202]
+    paths: ['.github/workflows/is-manuscript-v11-package-20261202.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify immutable manuscript and supplement and package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import base64,csv,hashlib,io,json,os,re,subprocess,zipfile
+          from pathlib import Path
+          from collections import Counter
+          repo=os.environ['GITHUB_REPOSITORY']
+          assert repo=='kimtk94/IS_Analysis_V3'
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def gh(ep):return subprocess.check_output(['gh','api',f'repos/{repo}/{ep}'],timeout=90)
+          def zread(b):
+           z=zipfile.ZipFile(io.BytesIO(b))
+           assert z.testzip() is None and len(z.namelist())==len(set(z.namelist()))
+           return z
+          def pin(aid,n,d,member,inner_n,inner_d):
+           b=gh(f'actions/artifacts/{aid}/zip');assert len(b)==n and sha(b)==d
+           c=zread(b).read(member);assert len(c)==inner_n and sha(c)==inner_d
+           return c
+          def manifest(z):
+           m=json.loads(z.read('manifest.json'))
+           assert set(z.namelist())=={x['path'] for x in m['members']}|{'manifest.json'}
+           for x in m['members']:
+            q=z.read(x['path']);assert len(q)==x['bytes'] and sha(q)==x['sha256'],x['path']
+           return m
+          v10=pin(15491384270,10040558,'780b1294b758ae602964d19052c9193f6c5390342866d4da7f2c9ca70ac508d9','IS_manuscript_v10_review.zip',10037580,'82697a7cc1ff6efcac8424656d2abf6dcadecd68e86b891ba569d17399321255')
+          s21=pin(15507462838,11639,'9949da8379a7c9bcea733bcdb3418d9f665e124640522e024faf55cb5de6c5df','rs480_supplement.zip',11994,'83f98a49168b303bb8487d5137d2ad89a8b7e71fb8dbbe8f6efc4d4630540dbb')
+          z10=zread(v10);m10=manifest(z10)
+          assert len(m10['members'])==5 and (m10['fixed'],m10['evaluable'],m10['hold'],m10['scientific_status'])==(192,158,34,'HOLD')
+          z21=zread(s21);m21=json.loads(z21.read('manifest.json'))
+          assert len(m21)==8 and set(z21.namelist())==set(m21)|{'manifest.json'}
+          assert all(sha(z21.read(n))==h for n,h in m21.items())
+          a=json.loads(z21.read('audit.json'))
+          assert (a['scientific_status'],a['gwas_cells'],a['gwas_matched'],a['tagging_evaluable'],a['between_evaluable'],a['qtl_cells'],a['qtl_nominal_rows'],a['original_qtl_run'])==('HOLD',12,10,8,4,24,3,'FAILURE')
+          def tsv(n):return list(csv.DictReader(io.StringIO(z21.read(n).decode()),delimiter='\t'))
+          g,w,b,q=[tsv(n) for n in ['S21A_gwas.tsv','S21B_tagging_within.tsv','S21C_tagging_between.tsv','S21D_arterial_qtl.tsv']]
+          assert [len(x) for x in (g,w,b,q)]==[12,10,5,24]
+          assert Counter(x['status'] for x in q)=={'RETURNED_NOMINAL_ROWS':3,'HOLD_NOT_RETURNED':12,'HOLD_SOURCE':5,'HOLD_PALINDROMIC':4}
+          assert len([x for x in g if x['status']=='MATCHED'])==10
+          ref='2420451de763ba4ce91751f3b8f0c046fd0eb917'
+          p='docs/research/is_unified_review_manuscript_v11_20261202.md'
+          blob='7e57c14097d50c266582be0a8944ef43cc9306c9'
+          r=json.loads(gh(f'contents/{p}?ref={ref}'));raw=base64.b64decode(r['content'])
+          assert r['sha']==blob and hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest()==blob
+          old=z10.read('manuscript_v10.md').decode();new=raw.decode()
+          s1=r'### Exploratory rs480 regional sensitivity \(Supplementary S21\)\n[\s\S]*?(?=### Molecular evidence\n)'
+          s2=r'\*\*Supplementary Figure S21 \(provisional\)\.\*\*[\s\S]*?(?=## Supplementary material\n)'
+          assert len(re.findall(s1,new))==len(re.findall(s2,new))==1
+          restored=re.sub(s2,'',re.sub(s1,'',new)).replace('**Internal review draft v11 — 2026-12-02. Scientific HOLD; not submission-ready.**','**Internal review draft v10 — 2026-12-01. Scientific HOLD; not submission-ready.**')
+          assert restored==old
+          tables=lambda s:[l for l in s.splitlines() if l.strip().startswith('|')]
+          assert len(tables(old))==73 and tables(new)==tables(old)
+          assert not re.search(r'\bS21[A-D]?\b',old)
+          assert '0.831679' in new and 'it did not pass the fixed family threshold' in new
+          assert all(x in new for x in ['-0.1806 (SE 0.0362)','-0.0157 (SE 0.0216)','0.0728601 (P=0.249599)','-0.0232997 (P=0.784186)','-0.0184684 (P=0.708446)','The source QTL run failed overall'])
+          assert 'Scientific HOLD' in new
+          out={'manuscript_v11.md':raw,'source_archives/IS_manuscript_v10_review.zip':v10,'source_archives/rs480_supplement.zip':s21}
+          for n in sorted(m21):
+           if n.startswith('S21') or n=='Figure_S21.svg':out['supplement/'+n]=z21.read(n)
+          out['README.txt']=b'Internal review only. v11 preserves v10 and adds provisional S21. Original fixed 192/158/34 unchanged. S21 is retrospective aggregate replay; source QTL run failed overall, missing cells preserved. No independent replication or formal coloc. No causal or submission-ready claim. Abstract and discussion remain v10; final editorial integration, figure visual review and investigator review pending. Separate brief-report branch and molecular addendum are not incorporated here.\n'
+          m=dict(status='TECHNICAL_PACKAGE_PASS',scientific_status='HOLD',fixed=192,evaluable=158,hold=34,formal_coloc='HOLD',independent_replication='HOLD',common_estimand='HOLD',selection_adjusted_inference='NOT_DONE',v10_verified_members=5,s21_verified_members=8,original_table_lines_preserved=73,reverse_exact=True,s21_gwas_cells=12,s21_within_cells=10,s21_between_cells=5,s21_qtl_cells=24,source_qtl_run='FAILURE',source_artifacts=[15491384270,15507462838],document=dict(path=p,commit=ref,blob=blob),members=[dict(path=p,bytes=len(q),sha256=sha(q)) for p,q in sorted(out.items())])
+          out['manifest.json']=(json.dumps(m,indent=2)+'\n').encode()
+          path=Path('IS_manuscript_v11_review.zip')
+          with zipfile.ZipFile(path,'w',zipfile.ZIP_DEFLATED) as z:
+           for p,q in sorted(out.items()):z.writestr(p,q)
+          assert manifest(zread(path.read_bytes()))==m
+          print(json.dumps(dict(status=m['status'],scientific_status='HOLD',files=len(out),package_bytes=path.stat().st_size,package_sha256=sha(path.read_bytes()),v10_verified_members=5,s21_verified_members=8,original_table_lines=73,reverse_exact=True)))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-manuscript-v11-review
+          path: IS_manuscript_v11_review.zip
+          if-no-files-found: error
+          retention-days: 90
