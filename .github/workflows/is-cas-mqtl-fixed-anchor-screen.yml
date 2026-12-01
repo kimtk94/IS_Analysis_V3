@@ -9,71 +9,50 @@ jobs:
   screen:
     if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-cas-mqtl-fixed-anchor-screen-20261202'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 5
     steps:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: Read public aggregate CAS mQTL source once, bounded
+      - name: Probe documented public HTTPS byte-range support after truncated response
         shell: python
         run: |
-          import csv, hashlib, json, pathlib, urllib.request, urllib.parse, collections
-          targets={'rs2767060','rs994544','rs2129981'}
+          import hashlib,json,pathlib,urllib.request,urllib.parse,csv,io,re
           source='https://download.cncb.ac.cn/OMIX/OMIX004116/OMIX004116-01.csv'
-          out=pathlib.Path('results');out.mkdir(exist_ok=True)
-          raw=pathlib.Path('cas.csv')
-          a=dict(source=source,accession='OMIX004116',reported_n=1060,reported_tested_associations=20917614,status='HOLD',scientific_status='HOLD',formal_coloc='HOLD',targets=sorted(targets),rows=0,hits={s:0 for s in sorted(targets)},matched_rows=[],limits='Selected NSPT replication universe, not full cis summary statistics; exact literal rsID screen only; no allele orientation, no ancestry-specific GWAS association, no formal coloc or causal inference.')
-          cap=2_000_000_000
-          try:
-              h=hashlib.sha256();size=0
-              with urllib.request.urlopen(source,timeout=60) as r:
-                  u=urllib.parse.urlsplit(r.geturl())
-                  if u.scheme!='https' or u.hostname!='download.cncb.ac.cn':
-                      raise ValueError('unexpected redirect host or scheme')
-                  a['http_status']=r.status
-                  if r.status!=200:raise ValueError('not HTTP200')
-                  clen=r.headers.get('Content-Length')
-                  a['content_length']=int(clen) if clen and clen.isdigit() else None
-                  if a['content_length'] and a['content_length']>cap:raise ValueError('size cap')
-                  a['content_type']=r.headers.get('Content-Type','')
-                  if 'text/html' in a['content_type'].lower():raise ValueError('HTML response')
-                  with raw.open('wb') as f:
-                      while chunk:=r.read(1024*1024):
-                          size+=len(chunk)
-                          if size>cap:raise ValueError('byte cap')
-                          h.update(chunk);f.write(chunk)
-              a.update(bytes=size,sha256=h.hexdigest())
-              if a['content_length'] is not None and size!=a['content_length']:raise ValueError('length mismatch')
-              if size<1000:raise ValueError('too small')
-              csv.field_size_limit(1_000_000)
-              with raw.open(encoding='utf-8-sig',newline='') as f:
-                  r=csv.reader(f,strict=True);head=next(r);a['header']=head
-                  if len(head)<3 or len(head)>100 or len(set(head))!=len(head):raise ValueError('invalid header')
-                  norm=lambda s:''.join(c for c in s.lower() if c.isalnum())
-                  ids=[i for i,s in enumerate(head) if norm(s) in {'snp','snpid','rsid','rsids','variant','variantid','marker','markername'}]
-                  a['id_columns']=[head[i] for i in ids]
-                  if len(ids)!=1:raise ValueError('no unique documented-style SNP column; inspect header before interpreting')
-                  j=ids[0]
-                  for row in r:
-                      a['rows']+=1
-                      if a['rows']>23_000_000:raise ValueError('row cap')
-                      if len(row)!=len(head):raise ValueError('row width mismatch')
-                      if row[j] in targets:
-                          a['hits'][row[j]]+=1
-                          if len(a['matched_rows'])>=10000:raise ValueError('match cap')
-                          a['matched_rows'].append(dict(zip(head,row)))
-              a['reported_count_match']=a['rows']==a['reported_tested_associations']
-              a['status']='EXACT_TOKEN_SCREEN_COMPLETE' if a['reported_count_match'] else 'HOLD_REPORTED_COUNT_MISMATCH'
-          except Exception as e:
-              a['error']=type(e).__name__+': '+str(e)[:400]
-          finally:
-              if raw.exists():raw.unlink()
-              (out/'audit.json').write_text(json.dumps(a,indent=2))
-              print(json.dumps({k:v for k,v in a.items() if k!='matched_rows'},indent=2))
-          if a['status']!='EXACT_TOKEN_SCREEN_COMPLETE':raise SystemExit(1)
+          total=1625452709
+          a={'status':'HOLD','scientific_status':'HOLD','prior_artifact':15533112873,'source':source,'expected_total':total,'ranges':[],'limits':'Transport qualification only; no full download, no SNP absence, no formal coloc. No repeated full GET.'}
+          for start in (0,1048576):
+              end=start+65535
+              row={'start':start,'end':end,'status':'HOLD'}
+              a['ranges'].append(row)
+              try:
+                  req=urllib.request.Request(source,headers={'Range':f'bytes={start}-{end}','Accept-Encoding':'identity'})
+                  with urllib.request.urlopen(req,timeout=35) as r:
+                      u=urllib.parse.urlsplit(r.geturl())
+                      if u.scheme!='https' or u.hostname!='download.cncb.ac.cn':raise ValueError('unexpected redirect')
+                      row.update(http_status=r.status,content_range=r.headers.get('Content-Range'),content_length=r.headers.get('Content-Length'),etag=r.headers.get('ETag'),last_modified=r.headers.get('Last-Modified'),encoding=r.headers.get('Content-Encoding'))
+                      if r.status!=206:raise ValueError('range not honored')
+                      if row['content_range']!=f'bytes {start}-{end}/{total}':raise ValueError('range mismatch')
+                      if row['encoding'] not in (None,'identity'):raise ValueError('unexpected encoding')
+                      b=r.read(65537)
+                      row.update(bytes=len(b),sha256=hashlib.sha256(b).hexdigest())
+                      if len(b)!=65536:raise ValueError('partial body')
+                      if start==0:
+                          h=next(csv.reader(io.StringIO(b.split(b'\n',1)[0].decode('utf-8-sig'))))
+                          if len(h)<3 or len(h)>100 or len(set(h))!=len(h):raise ValueError('invalid CSV header')
+                          row['header']=h
+                      row['status']='RANGE_PASS'
+              except Exception as e:row['error']=type(e).__name__+': '+str(e)[:300]
+          rows=a['ranges']
+          if all(x['status']=='RANGE_PASS' for x in rows):
+              a['status']='RANGE_TRANSPORT_PASS'
+              a['stable_strong_etag']=bool(rows[0]['etag'] and not rows[0]['etag'].startswith('W/') and rows[0]['etag']==rows[1]['etag'])
+          out=pathlib.Path('results');out.mkdir(exist_ok=True);(out/'audit.json').write_text(json.dumps(a,indent=2))
+          print(json.dumps(a,indent=2))
+          if a['status']!='RANGE_TRANSPORT_PASS':raise SystemExit(1)
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: is-cas-mqtl-fixed-anchor-screen
+          name: is-cas-mqtl-range-qualification
           path: results/audit.json
           if-no-files-found: error
