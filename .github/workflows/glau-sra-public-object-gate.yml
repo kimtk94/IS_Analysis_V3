@@ -1,0 +1,84 @@
+name: Glaucoma public NCBI SRA normalized object availability
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/glau-sra-public-object-gate.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Inspect fixed public SRA objects without full transfer
+        run: |
+          python - <<'PY'
+          import urllib.request, urllib.error, urllib.parse, xml.etree.ElementTree as ET
+          import hashlib, json, pathlib, re
+          runs=["SRR14535078","SRR14535085","SRR14535088"]
+          base="https://sra-pub-run-odp.s3.amazonaws.com/"
+          report={"project":"PRJNA729873","runs":{},"scientific_status":"HOLD_UNIFORM_16_RUN_QUANTIFICATION","source_policy":"https://www.ncbi.nlm.nih.gov/sra/docs/sra-aws-download/","limits":"Anonymous public normalized SRA objects only. No credential, alternate access to restricted data, full download, ENA checksum equivalence, donor effect, or quantification."}
+          class GateError(Exception): pass
+          def require(x,msg):
+              if not x: raise GateError(msg)
+          def checked(req):
+              resp=urllib.request.urlopen(req,timeout=20)
+              require(urllib.parse.urlsplit(resp.geturl()).hostname=="sra-pub-run-odp.s3.amazonaws.com","UNEXPECTED_HOST")
+              return resp
+          for run in runs:
+              item={"status":"HOLD"}
+              report["runs"][run]=item
+              try:
+                  key="sra/"+run+"/"+run
+                  q=urllib.parse.urlencode({"list-type":"2","prefix":key,"max-keys":"10"})
+                  with checked(urllib.request.Request(base+"?"+q)) as res:
+                      raw=res.read(65537)
+                      require(len(raw)<=65536,"LIST_CAP")
+                  item["listing_sha256"]=hashlib.sha256(raw).hexdigest()
+                  doc=ET.fromstring(raw)
+                  ns={"s":"http://s3.amazonaws.com/doc/2006-03-01/"}
+                  require(doc.findtext("s:IsTruncated",namespaces=ns)=="false","TRUNCATED_LIST")
+                  hits=[x for x in doc.findall("s:Contents",ns) if x.findtext("s:Key",namespaces=ns)==key]
+                  require(len(hits)==1,"EXACT_PUBLIC_OBJECT_NOT_LISTED")
+                  size=int(hits[0].findtext("s:Size",namespaces=ns))
+                  require(size>65536,"OBJECT_SIZE")
+                  item["declared_bytes"]=size
+                  url=base+key
+                  with checked(urllib.request.Request(url,method="HEAD")) as res:
+                      require(res.status==200 and int(res.headers.get("Content-Length","-1"))==size,"HEAD_CONTRACT")
+                      etag=res.headers.get("ETag")
+                      item["head_status"]=res.status
+                      item["etag"]=etag
+                  # One bounded range, abort before body on unexpected status/range.
+                  with checked(urllib.request.Request(url,headers={"Range":"bytes=0-65535"})) as res:
+                      require(res.status==206 and res.headers.get("Content-Range")==f"bytes 0-65535/{size}","RANGE_CONTRACT")
+                      require(res.headers.get("ETag")==etag and etag is not None,"ETAG_DRIFT")
+                      b=res.read(65537)
+                      require(len(b)==65536,"PREFIX_LENGTH")
+                  item["prefix_sha256"]=hashlib.sha256(b).hexdigest()
+                  item["prefix_bytes"]=len(b)
+                  item["status"]="TECHNICAL_PASS_PUBLIC_OBJECT_PREFIX"
+              except urllib.error.HTTPError as e:
+                  item["http_status"]=e.code
+                  item["reason"]="HTTP_ERROR_NO_RETRY"
+              except GateError as e:
+                  item["reason"]=str(e)
+              except Exception as e:
+                  item["reason"]=type(e).__name__
+          report["accessible_prefixes"]=sum(x["status"].startswith("TECHNICAL_PASS") for x in report["runs"].values())
+          report["technical_status"]="TECHNICAL_PASS_THREE_PUBLIC_PREFIXES" if report["accessible_prefixes"]==3 else "HOLD_PUBLIC_OBJECT_ACCESS"
+          pathlib.Path("evidence").mkdir(exist_ok=True)
+          pathlib.Path("evidence/result.json").write_text(json.dumps(report,indent=2)+"\n")
+          print(json.dumps(report,indent=2))
+          if report["accessible_prefixes"]!=3: raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-sra-public-object-gate
+          path: evidence/result.json
+          retention-days: 30
+          if-no-files-found: error
