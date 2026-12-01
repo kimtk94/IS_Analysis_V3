@@ -1,0 +1,101 @@
+name: Muscle fixed 29 gene independent eQTL inventory
+on:
+  push:
+    branches: [research/muscle-independent-eqtl29-20261201]
+    paths: ['.github/workflows/muscle-independent-eqtl29.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  inventory:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Fixed independent GTEx v8 signal inventory
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import collections,hashlib,json,math,os,re,subprocess,urllib.request,urllib.parse,zipfile
+          from pathlib import Path
+          out={"technical_status":"HOLD","scientific_status":"HOLD_INSTRUMENT_STRENGTH_AND_ANCESTRY","sources":{}}
+          def need(ok,msg):
+              if not ok: raise ValueError(msg)
+          def number(x):
+              y=float(x);need(math.isfinite(y),"finite numeric field");return y
+          try:
+              p=Path("egene.zip")
+              subprocess.run(["curl","-fLsS","--max-time","90","--max-filesize","4000000","-H","Authorization: Bearer "+os.environ["GH_TOKEN"],"https://api.github.com/repos/"+os.environ["GITHUB_REPOSITORY"]+"/actions/artifacts/15494478296/zip","-o",str(p)],check=True)
+              need(hashlib.sha256(p.read_bytes()).hexdigest()=="199b1359c5e7c73ee0633a134a65f7e23a41ba4868c9da5db288920f694d8009","fixed eGene artifact digest")
+              with zipfile.ZipFile(p) as z:
+                  entries=[x for x in z.infolist() if Path(x.filename).name=="result.json" and x.file_size<4000000]
+                  need(len(entries)==1,"unique result member")
+                  prev=json.loads(z.read(entries[0]))
+              need(prev["technical_status"]=="TECHNICAL_PASS_FIXED_EGENE_SOURCE" and prev["dataset"]=="gtex_v8" and prev["tissue"]=="Muscle_Skeletal","prior contract")
+              genes={x["gencodeId"]:x for x in prev["qualified_genes"]}
+              need(len(genes)==29 and all(float(x["qValue"])<=.05 for x in genes.values()),"fixed eGene scope")
+              common=[("datasetId","gtex_v8"),("tissueSiteDetailId","Muscle_Skeletal"),("page",0),("itemsPerPage",100000)]
+              def api(endpoint,extra):
+                  url="https://gtexportal.org/api/v2/association/"+endpoint+"?"+urllib.parse.urlencode(common+extra)
+                  with urllib.request.urlopen(urllib.request.Request(url,headers={"Accept":"application/json","Accept-Encoding":"identity"}),timeout=120) as f:
+                      need(f.status==200 and urllib.parse.urlparse(f.geturl()).hostname=="gtexportal.org","official API")
+                      raw=f.read(40000001)
+                  need(0<len(raw)<=40000000,"bounded response")
+                  obj=json.loads(raw);rows=obj["data"];paging=obj.get("paging_info",obj.get("pagingInfo"))
+                  need(isinstance(rows,list) and int(paging["totalNumberOfItems"])==len(rows) and int(paging["numberOfPages"])==1 and int(paging["page"])==0,"complete page "+endpoint)
+                  out["sources"][endpoint]={"sha256":hashlib.sha256(raw).hexdigest(),"bytes":len(raw),"paging":paging}
+                  return rows
+              raw=api("independentEqtl",[("gencodeId",g) for g in sorted(genes)])
+              grouped=collections.defaultdict(list);seen=set()
+              for r in raw:
+                  g=r["gencodeId"];v=r["variantId"]
+                  need(g in genes and r["datasetId"]=="gtex_v8" and r["tissueSiteDetailId"]=="Muscle_Skeletal","source identity")
+                  m=re.fullmatch(r"chr([0-9]+|X|Y)_([0-9]+)_([ACGT]+)_([ACGT]+)_b38",v)
+                  need(m is not None,"b38 variant identity")
+                  chrom,pos,ref,alt=m.groups()
+                  need(r["chromosome"]=="chr"+chrom and int(r["pos"])==int(pos) and ref!=alt,"coordinate/allele identity")
+                  rank=int(r["rank"]);pv=number(r["pValue"]);maf=number(r["maf"]);nes=number(r["nes"]);dist=int(r["tssDistance"])
+                  need(rank>=1 and 0<=pv<=1 and 0<=maf<=.5 and abs(dist)<=1000000,"independent signal domain")
+                  need((g,rank) not in seen,"duplicate rank");seen.add((g,rank))
+                  grouped[g].append({"gencodeId":g,"geneSymbol":genes[g]["geneSymbol"],"variantId":v,"snpId":r.get("snpId"),"rank":rank,"conditional_p":pv,"conditional_nes":nes,"maf":maf,"tssDistance":dist,"ref":ref,"alt":alt})
+              need(len(raw)>0 and len(raw)<=10000,"independent result bounds")
+              for g,rs in grouped.items():
+                  need(sorted(x["rank"] for x in rs)==list(range(1,len(rs)+1)),"rank continuity")
+              primary=[x for g in sorted(grouped) for x in grouped[g] if x["rank"]==1]
+              variants=sorted({x["variantId"] for x in primary})
+              marg=api("singleTissueEqtl",[("gencodeId",g) for g in sorted(genes)]+[("variantId",v) for v in variants])
+              lookup={}
+              for r in marg:
+                  need(r["gencodeId"] in genes and r["variantId"] in variants and r["datasetId"]=="gtex_v8" and r["tissueSiteDetailId"]=="Muscle_Skeletal","marginal source identity")
+                  k=(r["gencodeId"],r["variantId"])
+                  need(k not in lookup,"duplicate marginal key")
+                  pv=number(r["pValue"]);b=number(r["nes"]);need(0<=pv<=1,"marginal p")
+                  lookup[k]={"marginal_p":pv,"marginal_nes":b}
+                  if r.get("error") is not None:
+                      se=number(r["error"]);need(se>0,"positive reported error")
+                      lookup[k]["reported_error"]=se
+              for x in primary:
+                  match=lookup.get((x["gencodeId"],x["variantId"]))
+                  x["marginal"]=match
+                  x["nominal_threshold"]=genes[x["gencodeId"]]["pValueThreshold"]
+                  x["nonpalindromic_snv"]=len(x["ref"])==len(x["alt"])==1 and {x["ref"],x["alt"]} not in ({"A","T"},{"C","G"})
+              out.update({"fixed_genes":29,"genes_with_independent_signal":len(grouped),"unreturned_genes":sorted(set(genes)-set(grouped)),"independent_signals":len(raw),"rank1_count":len(primary),"rank1_exact_marginal_matches":sum(x["marginal"] is not None for x in primary),"rank1_nonpalindromic_snv":sum(x["nonpalindromic_snv"] for x in primary),"rank1_reported_error":sum(x["marginal"] is not None and "reported_error" in x["marginal"] for x in primary),"rank1":primary,"all_independent_signals":[x for g in sorted(grouped) for x in sorted(grouped[g],key=lambda y:y["rank"])]})
+              out["technical_status"]="TECHNICAL_PASS_FIXED_INDEPENDENT_SIGNAL_INVENTORY"
+              out["limits"]="Rank1 chosen by source before outcome. Conditional rank is not LD independence across genes. No SE reconstruction, no F qualification, no MR, no ancestry certification, no causal inference. Missing marginal join or SE remains HOLD. Full cis statistics still required for coloc."
+          except Exception as e:
+              out["reason"]=str(e)[:180] if isinstance(e,ValueError) else type(e).__name__
+          Path("evidence").mkdir(exist_ok=True)
+          Path("evidence/result.json").write_text(json.dumps(out,indent=2,allow_nan=False))
+          print(json.dumps({k:v for k,v in out.items() if k!="all_independent_signals"},indent=2,allow_nan=False))
+          if not out["technical_status"].startswith("TECHNICAL_PASS"): raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: muscle-fixed29-independent-signals
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
