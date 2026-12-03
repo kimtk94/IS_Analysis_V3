@@ -1,0 +1,103 @@
+name: Glaucoma Ensembl113 missing eleven source audit
+on:
+  push:
+    branches: [research/glau-uniform16-gene-matrix-20261203]
+    paths: ['.github/workflows/glau-missing11-reference-audit.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        source: [gtf, ncrna]
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify frozen missing set and release-specific source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE: ${{ matrix.source }}
+        run: |
+          python -u - <<'PY'
+          import csv,gzip,hashlib,io,json,os,pathlib,re,subprocess,zipfile,collections
+          work=pathlib.Path(os.environ['RUNNER_TEMP'])
+          out=pathlib.Path('evidence');out.mkdir()
+          src=os.environ['SOURCE']
+          def sha(p):
+              with p.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+          def get(url,p,cap,auth=False):
+              cmd=['curl','-fLsS','--connect-timeout','20','--max-time','180','--max-filesize',str(cap)]
+              if auth:cmd+=['-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'-H','Accept: application/vnd.github+json']
+              subprocess.run(cmd+[url,'-o',str(p)],check=True)
+              if not 0<p.stat().st_size<=cap:raise ValueError('Transfer bounds')
+          def artifact(aid,pin):
+              p=work/f'{aid}.zip'
+              get('https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/'+str(aid)+'/zip',p,10000000,True)
+              if sha(p)!=pin:raise ValueError('Pinned archive hash')
+              z=zipfile.ZipFile(p)
+              if z.testzip():raise ValueError('Archive CRC')
+              return z
+          with artifact(14912728421,'5ad39d6fb293130492e66c713ff7d155d03d752f31cac84c98f78c42671bd606') as z:
+              panel={r['gene_id']:r['donor_symbol'] for r in csv.DictReader(io.TextIOWrapper(z.open('strong_241.tsv')),delimiter='\t')}
+          with artifact(15699104016,'2e9a9ab6539c2f1f342f0e0e282ccdd15718c188f5d4e95c5a25bf1ff76b137a') as z:
+              with gzip.GzipFile(fileobj=z.open('tx2gene.tsv.gz')) as h:
+                  cdna={r['gene_id'] for r in csv.DictReader(io.TextIOWrapper(h),delimiter='\t')}
+          missing=set(panel)-cdna
+          expected={'ENSG00000130600','ENSG00000233117','ENSG00000233705','ENSG00000246430','ENSG00000247081','ENSG00000248890','ENSG00000249307','ENSG00000250056','ENSG00000264672','ENSG00000267397','ENSG00000268894'}
+          if len(panel)!=241 or len(cdna)!=41130 or missing!=expected:raise ValueError('Frozen missing-set mismatch')
+          urls={'gtf':'https://ftp.ensembl.org/pub/release-113/gtf/homo_sapiens/Homo_sapiens.GRCh38.113.gtf.gz','ncrna':'https://ftp.ensembl.org/pub/release-113/fasta/homo_sapiens/ncrna/Homo_sapiens.GRCh38.ncrna.fa.gz'}
+          p=work/'source.gz';get(urls[src],p,120000000)
+          records={g:{'symbol_frozen':panel[g],'gene_rows':0,'transcripts':set(),'symbols':set(),'biotypes':set()} for g in sorted(missing)}
+          n=0;all_tx=set();all_genes=set()
+          with gzip.open(p,'rt',encoding='utf8') as h:
+              for line in h:
+                  if src=='gtf':
+                      if line.startswith('#'):continue
+                      a=line.rstrip('\n').split('\t')
+                      if len(a)!=9:raise ValueError('GTF width')
+                      if a[2] not in ('gene','transcript'):continue
+                      attrs=dict(re.findall(r'(\w+) "([^"]*)";',a[8]))
+                      g=attrs.get('gene_id');t=attrs.get('transcript_id')
+                      if not g:raise ValueError('Missing gene ID')
+                      g=g.split('.')[0];sym=attrs.get('gene_name');bio=attrs.get('gene_biotype')
+                      if a[2]=='transcript' and not t:raise ValueError('Missing transcript ID')
+                      if a[2]=='gene':all_genes.add(g)
+                  else:
+                      if not line.startswith('>'):continue
+                      t=line[1:].split()[0]
+                      m=re.search(r'\bgene:(ENSG\d+(?:\.\d+)?)(?:\s|$)',line)
+                      if not m:raise ValueError('No gene in ncRNA header')
+                      g=m.group(1).split('.')[0]
+                      s=re.search(r'\bgene_symbol:(\S+)',line);b=re.search(r'\bgene_biotype:(\S+)',line)
+                      sym=s.group(1) if s else None;bio=b.group(1) if b else None
+                      all_genes.add(g)
+                  n+=1
+                  if t:
+                      if t in all_tx:raise ValueError('Duplicate source transcript')
+                      all_tx.add(t)
+                  if g not in records:continue
+                  r=records[g]
+                  if src=='gtf' and a[2]=='gene':r['gene_rows']+=1
+                  if t:r['transcripts'].add(t)
+                  if sym:r['symbols'].add(sym)
+                  if bio:r['biotypes'].add(bio)
+          if n<1000 or not all_tx:raise ValueError('Incomplete source')
+          results={}
+          for g,r in records.items():
+              results[g]={'symbol_frozen':r['symbol_frozen'],'source_gene_present':g in all_genes,'gene_rows':r['gene_rows'],'n_transcripts':len(r['transcripts']),'symbols':sorted(r['symbols']),'biotypes':sorted(r['biotypes'])}
+          result={'technical_status':'TECHNICAL_PASS_RELEASE_SOURCE_AUDIT','scientific_status':'HOLD_MISSING11_EXPRESSION','source':src,'source_url':urls[src],'bytes':p.stat().st_size,'sha256':sha(p),'hash_independently_prepinned':False,'source_genes':len(all_genes),'source_transcripts':len(all_tx),'missing_genes_found':sum(r['source_gene_present'] for r in results.values()),'fixed_missing_genes':11,'results':results,'limitations':'Annotation/FASTA presence only; no expression, no mixed reference or targeted-only requantification, no gene absence claim for unavailable source. Source release path fixed; first retrieval digest not independently pinned.'}
+          (out/'source_audit.json').write_text(json.dumps(result,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(result))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: glau-missing11-${{ matrix.source }}-audit
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 90
