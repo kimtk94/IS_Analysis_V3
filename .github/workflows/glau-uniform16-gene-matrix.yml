@@ -1,0 +1,174 @@
+name: Glaucoma fixed uniform16 gene matrix and paired design
+on:
+  push:
+    branches: [research/glau-uniform16-gene-matrix-20261203]
+    paths: ['.github/workflows/glau-uniform16-gene-matrix.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  gene-matrix:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Exact reference mapping and gene-level aggregation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import csv,gzip,hashlib,io,json,math,os,pathlib,re,subprocess,zipfile,collections
+          out=pathlib.Path('evidence');out.mkdir()
+          work=pathlib.Path(os.environ['RUNNER_TEMP'])
+          ref=work/'Homo_sapiens.GRCh38.cdna.all.fa.gz'
+          refsha='34f848e2dd9c2a4e30d6ff2c7918a3e06c51fe1716c1e955e71e0c36ce28d5ad'
+          indexsha='e69cabc41b41bba2a8c2b391ceba8bd4e8d11c62bf1c33cad4b7c66b97d0a952'
+          pins=[
+            (77,15651868767,'064c3a030e8ca91153ceefae69f15db014a3c9eb2194816498f7a426c4817dcc'),
+            (78,15595640416,'3cdabcd14c559798c73691b38dea3a494d7df05423b38563e43b34403d2a6118'),
+            (79,15657280771,'ec23f84fdb76c0be894f566c7d38aaa2d51502857a62260033d37d6add5f8f77'),
+            (80,15643812695,'f7579b0ce98cd0f98dfb554b511a40cc445aefddeaf7ae3ebbef9b98fe55fafd'),
+            (81,15656071595,'59226c40e9c377cd6e1f2917e3953366c4c942593fe197c69c45341b5631d7eb'),
+            (82,15647802110,'939a244e32b28e1f633e4ef6a7e105217434b7df38dfbc425a9bd1a170536827'),
+            (83,15653927681,'faa71709b0829cc6b509666f90c969b53e66bdb55bb2a97a4b1dac1a4a4df9e7'),
+            (84,15646512894,'6f00d4bbadbbf0e833168ed211bc9b455dfae3d2ac86b8c7237e602100527ee2'),
+            (85,15593459905,'e556474685ed4ee913e8d3422d73aac0185171c5d8c9b5875b970b326e8f1c16'),
+            (86,15649465133,'32e3dbbe507a3a82bfa486b1f0cdae15605d2205fa742f3d83422afa42e70244'),
+            (87,15658380777,'75f9e337d88e38ffc915a77f4be8eb521bbc675b161bdb503d8c667307a82ad5'),
+            (88,15591162177,'201f29a4461cb34546ac40f3727ddabb8a9ea2bae1302d16564fe1afbbfe45c8'),
+            (89,15650985434,'22ccad8d3af8f31a0f950a6dd5ae54738de878b25f474709302928855aec9010'),
+            (90,15644669572,'7ff9b61a9bfae8191c9b52ae795bb1cac03cda711d3587b1ec8b5e8a0a67e3e1'),
+            (91,15651101928,'78bae433db6352a5c2d2ee390137264b6ef787cdd28ae32b0ffeff8e7564899b'),
+            (92,15642778990,'dd4b36177721f571c61b3cad362a06c114c74e3bae7e9f31f8944612a59c6816')]
+          def sha(p):
+              with p.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+          def download(url,p,cap,auth=False):
+              cmd=['curl','-fLsS','--connect-timeout','20','--max-time','240','--max-filesize',str(cap)]
+              if auth:cmd+=['-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'-H','Accept: application/vnd.github+json']
+              subprocess.run(cmd+[url,'-o',str(p)],check=True)
+              if not 0<p.stat().st_size<=cap:raise ValueError('Transfer size')
+          download('https://ftp.ensembl.org/pub/release-113/fasta/homo_sapiens/cdna/'+ref.name,ref,100000000)
+          if ref.stat().st_size!=79685174 or sha(ref)!=refsha:raise ValueError('Reference identity')
+          mapping={};lengths={};symbols=collections.defaultdict(set);tid=None
+          with gzip.open(ref,'rt') as h:
+              for line in h:
+                  if line.startswith('>'):
+                      tid=line[1:].split()[0];g=re.search(r'\bgene:(ENSG\d+(?:\.\d+)?)(?:\s|$)',line)
+                      sym=re.search(r'\bgene_symbol:(\S+)',line)
+                      if not re.fullmatch(r'ENST\d+\.\d+',tid) or not g or tid in mapping:raise ValueError('Reference header contract')
+                      gid=g.group(1);mapping[tid]=gid;lengths[tid]=0
+                      if sym:symbols[gid].add(sym.group(1))
+                  else:
+                      if tid is None:raise ValueError('Sequence before header')
+                      lengths[tid]+=len(line.strip())
+          if len(mapping)!=207133 or min(lengths.values())<=0:raise ValueError('Reference target count')
+          genes=sorted(set(mapping.values()))
+          stable=collections.Counter(g.split('.')[0] for g in genes)
+          if max(stable.values())!=1:raise ValueError('Ambiguous stable gene identifier')
+          samples=['SRR145350'+str(i) for i,_,_ in pins]
+          counts={g:[0.0]*16 for g in genes};tpm={g:[0.0]*16 for g in genes}
+          qc=[];ordered=None
+          for col,(n,aid,digest) in enumerate(pins):
+              p=work/f'{aid}.zip';download('https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/'+str(aid)+'/zip',p,5000000,True)
+              if sha(p)!=digest:raise ValueError('Archive checksum')
+              with zipfile.ZipFile(p) as z:
+                  if z.testzip() is not None:raise ValueError('Archive CRC')
+                  j=json.loads(z.read('result.json'))
+                  if j['run']!=samples[col] or j['project']!='PRJNA729873' or j['reference']['sha256']!=refsha or j['index']['sha256']!=indexsha or j['quantification']['kallisto_version']!='0.48.0':raise ValueError('Quant identity')
+                  seen=[];ss=set();ct=0.;tt=0.
+                  with z.open('abundance.tsv') as h:
+                      rd=csv.DictReader(io.TextIOWrapper(h),delimiter='\t')
+                      if rd.fieldnames!=['target_id','length','eff_length','est_counts','tpm']:raise ValueError('Abundance schema')
+                      for r in rd:
+                          t=r['target_id']
+                          if t not in mapping or t in ss or int(r['length'])!=lengths[t]:raise ValueError('Target mapping or length')
+                          ss.add(t);seen.append(t);a,b,c=map(float,[r['est_counts'],r['tpm'],r['eff_length']])
+                          if not all(math.isfinite(x) and x>=0 for x in [a,b,c]):raise ValueError('Numeric domain')
+                          g=mapping[t];counts[g][col]+=a;tpm[g][col]+=b;ct+=a;tt+=b
+                  if ss!=set(mapping) or (ordered is not None and ordered!=seen):raise ValueError('Target universe/order')
+                  ordered=seen
+                  if abs(tt-1000000)>2 or abs(ct-j['quantification']['estimated_count_sum'])>max(1,ct*1e-8):raise ValueError('Count conservation')
+                  if not math.isclose(sum(counts[g][col] for g in genes),ct,rel_tol=1e-10) or not math.isclose(sum(tpm[g][col] for g in genes),tt,rel_tol=1e-10):raise ValueError('Aggregation conservation')
+                  qc.append({'run':samples[col],'artifact':aid,'sha256':digest,'targets':len(ss),'count_sum':ct,'tpm_sum':tt})
+              p.unlink()
+              print('PASS',samples[col],flush=True)
+          def table(name,header,rows):
+              with gzip.open(out/name,'wt',newline='') as h:
+                  w=csv.writer(h,delimiter='\t');w.writerow(header);w.writerows(rows)
+              with gzip.open(out/name,'rt') as h:
+                  rr=csv.reader(h,delimiter='\t')
+                  if next(rr)!=header:raise ValueError('Readback header')
+                  n=0
+                  for row in rr:
+                      if len(row)!=len(header):raise ValueError('Readback width')
+                      n+=1
+              return n
+          nmap=table('tx2gene.tsv.gz',['transcript_id','gene_id_versioned','gene_id'],((t,mapping[t],mapping[t].split('.')[0]) for t in ordered))
+          for name,values in [('gene_est_counts.tsv.gz',counts),('gene_tpm.tsv.gz',tpm)]:
+              n=table(name,['gene_id']+samples,([g.split('.')[0]]+values[g] for g in genes))
+              if n!=len(genes):raise ValueError('Gene rows')
+          result={'technical_status':'TECHNICAL_PASS_UNIFORM16_GENE_AGGREGATION','scientific_status':'HOLD_PAIRED_ANALYSIS','reference_sha256':refsha,'index_sha256':indexsha,'samples':len(samples),'mapped_transcripts':nmap,'genes':len(genes),'genes_with_multiple_symbol_labels':sum(len(v)>1 for v in symbols.values()),'qc':qc,'limits':'Direct transcript sum, estimated counts not integer raw counts; no tximport offsets or differential expression, no pairing inference. Exact reference/version, stable gene ID only after unique check.'}
+          result['outputs']={p.name:{'bytes':p.stat().st_size,'sha256':sha(p)} for p in out.iterdir()}
+          (out/'result.json').write_text(json.dumps(result,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(result))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: glau-uniform16-gene-matrix
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 90
+  paired-design:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify prior immutable ENA projection and exact paired arms
+        run: |
+          python -u - <<'PY'
+          import csv,hashlib,json,pathlib,re,collections,subprocess,urllib.parse
+          out=pathlib.Path('evidence');out.mkdir()
+          fields=('run_accession','secondary_study_accession','study_accession','experiment_accession','sample_accession','sample_alias','library_name','experiment_title')
+          url='https://www.ebi.ac.uk/ena/portal/api/filereport?'+urllib.parse.urlencode({'accession':'PRJNA729873','result':'read_run','fields':','.join(fields),'format':'tsv'})
+          p=out/'source.tmp'
+          subprocess.run(['curl','-fLsS','--connect-timeout','15','--max-time','90','--max-filesize','100000',url,'-o',str(p)],check=True)
+          with p.open(newline='',encoding='utf8') as h:rows=sorted(csv.DictReader(h,delimiter='\t'),key=lambda r:r['run_accession'])
+          payload=''.join('\t'.join(r[k] for k in fields)+'\n' for r in rows)
+          digest=hashlib.sha256(payload.encode()).hexdigest()
+          p.unlink()
+          if digest!='c60a84d47f003e5050f466dd05eb80131279192a11ff9a3efd03c4f1657ac20a':raise ValueError('Prior reviewed ENA projection mismatch')
+          if len(rows)!=16 or set(r['run_accession'] for r in rows)!={'SRR145350'+str(i) for i in range(77,93)}:raise ValueError('Run set')
+          if len({r['experiment_accession'] for r in rows})!=16 or len({r['sample_accession'] for r in rows})!=16:raise ValueError('Nonunique source experiment/sample')
+          design=collections.defaultdict(dict)
+          for r in rows:
+              m=re.fullmatch(r'(\d{2}-\d{2})(DEX|ETH)',r['sample_alias'])
+              if not m or r['secondary_study_accession']!='SRP319815' or r['study_accession']!='PRJNA729873':raise ValueError('Reviewed alias/project')
+              pair,arm=m.groups()
+              if arm in design[pair]:raise ValueError('Duplicate arm')
+              design[pair][arm]=r
+          if len(design)!=8 or any(set(v)!={'DEX','ETH'} for v in design.values()):raise ValueError('Pair coverage')
+          def group(title):
+              t=title.lower().replace('_',' ').replace('-',' ')
+              if re.search(r'\bnon\s*respond(?:er|ers|ing)\b',t):return 'nonresponder'
+              if re.search(r'\brespond(?:er|ers|ing)\b',t):return 'responder'
+              return 'unresolved'
+          group_counts=collections.Counter();public=[]
+          for i,(_,v) in enumerate(sorted(design.items()),1):
+              a,b=v['DEX'],v['ETH'];ga,gb=group(a['experiment_title']),group(b['experiment_title'])
+              g=ga if ga==gb else 'unresolved'
+              group_counts[g]+=1
+              public.append({'pair_id':f'P{i:02}','dex_run':a['run_accession'],'eth_run':b['run_accession'],'response_group':g})
+          result={'technical_status':'TECHNICAL_PASS_EXACT_SOURCE_PAIRING','scientific_status':'HOLD_GENE_LEVEL_PAIRED_ANALYSIS','ena_projection_sha256':digest,'runs':16,'pairs':8,'response_groups':dict(group_counts),'public_run_pairs':public,'limits':'Exact previously reviewed source aliases, not certified independent clinical identities. No source donor identifiers exported; responder groups only if both source titles explicitly agree.'}
+          (out/'pair_design.json').write_text(json.dumps(result,indent=2)+'\n')
+          print(json.dumps({k:v for k,v in result.items() if k!='public_run_pairs'}))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: glau-uniform16-pair-design
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 90
