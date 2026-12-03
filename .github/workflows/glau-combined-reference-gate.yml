@@ -1,0 +1,136 @@
+name: Glaucoma combined Ensembl113 reference eligibility
+on:
+  push:
+    branches: [research/glau-uniform16-gene-matrix-20261203]
+    paths: ['.github/workflows/glau-combined-reference-gate.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  reference-gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Exact pinned source comparison and conditional index construction
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import collections,csv,gzip,hashlib,io,json,os,pathlib,re,subprocess,zipfile
+          work=pathlib.Path(os.environ['RUNNER_TEMP'])
+          out=pathlib.Path('evidence');out.mkdir()
+          base='https://ftp.ensembl.org/pub/release-113/'
+          sources={
+            'cdna':('fasta/homo_sapiens/cdna/Homo_sapiens.GRCh38.cdna.all.fa.gz',79685174,'34f848e2dd9c2a4e30d6ff2c7918a3e06c51fe1716c1e955e71e0c36ce28d5ad',207133),
+            'ncrna':('fasta/homo_sapiens/ncrna/Homo_sapiens.GRCh38.ncrna.fa.gz',40965413,'3a5e436d438d17af848492011c361848b59aab85f169fbe631d540fa07aa57b5',203776),
+            'gtf':('gtf/homo_sapiens/Homo_sapiens.GRCh38.113.gtf.gz',64141785,'62f1709b40e083ce9d4cdc64a86b5ffec2c5d5371434bb7095c74dc89079c466',387944)}
+          def sha(p):
+              with p.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+          def fetch(url,p,cap,auth=False):
+              cmd=['curl','-fLsS','--connect-timeout','20','--max-time','240','--max-filesize',str(cap)]
+              if auth:cmd+=['-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'-H','Accept: application/vnd.github+json']
+              subprocess.run(cmd+[url,'-o',str(p)],check=True)
+              if not 0<p.stat().st_size<=cap:raise ValueError('Transfer size')
+          paths={}
+          for k,(loc,size,pin,n) in sources.items():
+              p=work/(k+'.gz');fetch(base+loc,p,120000000)
+              if p.stat().st_size!=size or sha(p)!=pin:raise ValueError('Source drift: '+k)
+              paths[k]=p
+          p=work/'panel.zip'
+          fetch('https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/14912728421/zip',p,1000000,True)
+          if sha(p)!='5ad39d6fb293130492e66c713ff7d155d03d752f31cac84c98f78c42671bd606':raise ValueError('Panel checksum')
+          with zipfile.ZipFile(p) as z:
+              if z.testzip():raise ValueError('Panel CRC')
+              names=[n for n in z.namelist() if n.rsplit('/',1)[-1]=='strong_241.tsv']
+              if len(names)!=1:raise ValueError('Panel table')
+              rows=list(csv.DictReader(io.TextIOWrapper(z.open(names[0])),delimiter='\t'))
+              panel={r['gene_id'] for r in rows}
+          if len(rows)!=241 or len(panel)!=241:raise ValueError('Panel size')
+          ann={}
+          with gzip.open(paths['gtf'],'rt') as h:
+              for l in h:
+                  if l.startswith('#'):continue
+                  a=l.rstrip('\n').split('\t')
+                  if len(a)!=9:raise ValueError('GTF width')
+                  if a[2]!='transcript':continue
+                  d=dict(re.findall(r'(\w+) "([^"]*)";',a[8]))
+                  t=d['transcript_id'].split('.')[0];g=d['gene_id'].split('.')[0]
+                  v=d.get('transcript_version')
+                  if t in ann:raise ValueError('Duplicate GTF transcript')
+                  ann[t]=(g,v)
+          if len(ann)!=sources['gtf'][3]:raise ValueError('GTF count')
+          def records(path):
+              header=None;seq=[]
+              with gzip.open(path,'rt',encoding='ascii') as h:
+                  for l in h:
+                      if l.startswith('>'):
+                          if header is not None:yield header,''.join(seq).upper()
+                          header=l[1:].strip();seq=[]
+                      else:
+                          if header is None:raise ValueError('Sequence before header')
+                          seq.append(l.strip())
+              if header is not None:yield header,''.join(seq).upper()
+          merged={};stable={};overlap=0;conflicts=[];version_conflicts=[];ann_missing=[];ann_gene=[];ann_version=[];ann_version_unreported=0
+          by_source={};gene_source={};alphabet=set();seq_counts=collections.Counter()
+          combined=work/'combined.fa'
+          with combined.open('w',encoding='ascii',newline='\n') as w:
+              for source in ('cdna','ncrna'):
+                  seen=set();genes=set()
+                  for header,seq in records(paths[source]):
+                      t=header.split()[0];m=re.fullmatch(r'(ENST\d+)\.(\d+)',t)
+                      g=re.search(r'\bgene:(ENSG\d+(?:\.\d+)?)(?:\s|$)',header)
+                      if not m or not g or t in seen or not seq or not re.fullmatch('[ACGTRYSWKMBDHVN]+',seq):raise ValueError('FASTA contract '+source)
+                      seen.add(t);g=g.group(1).split('.')[0];genes.add(g);alphabet.update(seq)
+                      key,version=m.groups();sd=hashlib.sha256(seq.encode('ascii')).hexdigest();value=(g,len(seq),sd)
+                      if key in stable and stable[key]!=t:version_conflicts.append((stable[key],t))
+                      stable[key]=t
+                      if t in merged:
+                          overlap+=1
+                          if merged[t][:3]!=value:conflicts.append(t)
+                          continue
+                      merged[t]=(*value,source);seq_counts[sd]+=1
+                      if key not in ann:ann_missing.append(t)
+                      else:
+                          ag,av=ann[key]
+                          if ag!=g:ann_gene.append(t)
+                          if av is None:ann_version_unreported+=1
+                          elif av!=version:ann_version.append(t)
+                      w.write('>'+t+'\n')
+                      for i in range(0,len(seq),60):w.write(seq[i:i+60]+'\n')
+                  if len(seen)!=sources[source][3]:raise ValueError('Source record count')
+                  by_source[source]=len(seen);gene_source[source]=genes
+          union_genes={v[0] for v in merged.values()}
+          missing=sorted(panel-union_genes)
+          original_missing=panel-gene_source['cdna']
+          result={'source_sha256':{k:sha(p) for k,p in paths.items()},'source_counts':by_source,'shared_versioned_ids':overlap,'shared_id_conflicts':len(conflicts),'stable_id_version_conflicts':len(version_conflicts),'unique_versioned_transcripts':len(merged),'unique_genes':len(union_genes),'distinct_sequence_hashes':len(seq_counts),'identical_sequence_distinct_id_groups':sum(v>1 for v in seq_counts.values()),'gtf_transcripts':len(ann),'gtf_missing_ids':len(ann_missing),'gtf_gene_conflicts':len(ann_gene),'gtf_version_conflicts':len(ann_version),'gtf_version_unreported':ann_version_unreported,'gtf_only_stable_ids':len(set(ann)-set(stable)),'original_panel_missing':len(original_missing),'union_panel_coverage':241-len(missing),'missing_panel_ids':missing,'rescued_panel_transcripts':sum(v[0] in original_missing for v in merged.values()),'alphabet':''.join(sorted(alphabet)),'combined_fasta_bytes':combined.stat().st_size,'combined_fasta_sha256':sha(combined),'examples':{'conflicting_ids':conflicts[:10],'version_conflicts':version_conflicts[:10],'gtf_missing':ann_missing[:10],'gtf_gene_conflicts':ann_gene[:10],'gtf_version_conflicts':ann_version[:10]},'scientific_status':'HOLD_UNIFORM_REQUANTIFICATION','limitations':'Identical sequence with distinct transcript IDs retained. Only exact duplicate IDs with equal sequence and gene may be collapsed. GTF-only transcripts not added. Source digest match to previous retrieval, not publisher checksum. No expression or raw read analysis.'}
+          eligible=not any([conflicts,version_conflicts,ann_missing,ann_gene,ann_version,ann_version_unreported,missing]) and len(original_missing)==11 and len(merged)==sum(by_source.values())-overlap
+          result['technical_status']='TECHNICAL_PASS_COMBINED_REFERENCE' if eligible else 'HOLD_REFERENCE_CONFLICT'
+          result['index_status']='NOT_BUILT'
+          def save():
+              (out/'reference_audit.json').write_text(json.dumps(result,indent=2,allow_nan=False)+'\n')
+              print(json.dumps(result),flush=True)
+          save()
+          if not eligible:raise ValueError('Reference eligibility gate held; see audit')
+          with gzip.open(out/'tx2gene.tsv.gz','wt',newline='') as h:
+              w=csv.writer(h,delimiter='\t');w.writerow(['transcript_id','gene_id','length','sequence_sha256','first_source'])
+              for t,(g,n,d,s) in merged.items():w.writerow([t,g,n,d,s])
+          subprocess.run(['sudo','apt-get','update','-qq'],check=True,timeout=600)
+          subprocess.run(['sudo','apt-get','install','-y','--no-install-recommends','kallisto=0.48.0+dfsg-4build1'],check=True,timeout=600)
+          package=subprocess.check_output(['dpkg-query','-W','-f=${Version}','kallisto'],text=True).strip()
+          if package!='0.48.0+dfsg-4build1':raise ValueError('Package drift')
+          idx=work/'combined.idx'
+          subprocess.run(['kallisto','index','-i',str(idx),str(combined)],check=True,timeout=900)
+          if idx.stat().st_size<=0:raise ValueError('Empty index')
+          result.update(index_status='TECHNICAL_PASS_INDEX_BUILD',index_sha256=sha(idx),index_bytes=idx.stat().st_size,kallisto_package=package,mapping_sha256=sha(out/'tx2gene.tsv.gz'))
+          save()
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-combined-reference-gate
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 90
