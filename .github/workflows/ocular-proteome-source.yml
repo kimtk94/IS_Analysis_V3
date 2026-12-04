@@ -1,0 +1,68 @@
+name: Ocular public proteome source inventory
+on:
+  push:
+    branches: [research/ocular-proteome-source-20261204]
+    paths: ['.github/workflows/ocular-proteome-source.yml']
+permissions:
+  contents: read
+jobs:
+  inventory:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Inspect public repository metadata and article supplements
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import concurrent.futures, hashlib, io, json, pathlib, urllib.request, xml.etree.ElementTree as ET, zipfile
+          out=pathlib.Path("evidence");out.mkdir()
+          def get(url,cap):
+              req=urllib.request.Request(url,headers={"User-Agent":"public-research-audit/1.0","Accept-Encoding":"identity"})
+              with urllib.request.urlopen(req,timeout=60) as f:b=f.read(cap+1)
+              if len(b)>cap:raise ValueError("size cap")
+              return b
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def audit(item):
+              name,url,cap=item
+              r={"source":url,"status":"HOLD"}
+              try:
+                  b=get(url,cap);r.update(bytes=len(b),sha256=sha(b))
+                  if name=="doi":
+                      a=json.loads(b)["data"]["attributes"]
+                      if a["doi"].lower()!="10.25345/c5w08wj0j":raise ValueError("DOI mismatch")
+                      r["metadata"]={k:a.get(k) for k in ("doi","titles","url","relatedIdentifiers","rightsList")}
+                  elif name=="index":
+                      a=json.loads(b)
+                      (out/"public_file_index.json").write_text(json.dumps(a,indent=2))
+                      r["note"]="Public file list only, not quantification or sample mapping."
+                  else:
+                      with zipfile.ZipFile(io.BytesIO(b)) as z:
+                          infos=z.infolist()
+                          if len(infos)>300 or sum(i.file_size for i in infos)>120000000:raise ValueError("archive cap")
+                          r["members"]=[{"name":i.filename,"bytes":i.file_size} for i in infos]
+                          for i in infos:
+                              if not i.filename.lower().endswith(".xlsx") or i.file_size>15000000:continue
+                              raw=z.read(i)
+                              with zipfile.ZipFile(io.BytesIO(raw)) as w:
+                                  if sum(j.file_size for j in w.infolist())>60000000:continue
+                                  root=ET.fromstring(w.read("xl/workbook.xml"))
+                                  r.setdefault("workbooks",[]).append({"name":i.filename,"sha256":sha(raw),"sheets":[e.get("name") for e in root.iter() if e.tag.endswith("}sheet")]})
+                  r["status"]="SOURCE_INVENTORY_PASS"
+              except Exception as e:r.update(error_type=type(e).__name__,error=str(e)[:180])
+              return name,r
+          items=[("doi","https://api.datacite.org/dois/10.25345/C5W08WJ0J",1000000),("index","https://massiveproxy.gnps2.org/ftpfilelog/datasets/MSV000088981/files",4000000),("supplement","https://www.ebi.ac.uk/europepmc/webservices/rest/PMC9087352/supplementaryFiles",40000000)]
+          with concurrent.futures.ThreadPoolExecutor(max_workers=3) as p: sources=dict(p.map(audit,items))
+          report={"accession":"MSV000088981","sources":sources,"scientific_status":"HOLD","limits":"No raw mass spectra downloaded, no quantitative matrix certification, no inferred strain identity, no independent replication."}
+          (out/"result.json").write_text(json.dumps(report,indent=2)+"\n")
+          print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ocular-proteome-source
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
