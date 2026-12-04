@@ -1,0 +1,49 @@
+name: Glaucoma C H DEX barcode discrepancy diagnosis
+on:
+  push:
+    branches: [research/glau-gse313736-demux-preflight-20261204]
+    paths: ['.github/workflows/glau-gse313736-ch-barcode-diagnosis.yml']
+permissions:
+  contents: read
+jobs:
+  diagnose:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - name: Exact join diagnostics only
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import csv,gzip,io,json,hashlib,urllib.request,urllib.parse,collections,pathlib
+          out=pathlib.Path('evidence');out.mkdir()
+          sources={
+              'C':('GSM9373287','pool_dexC','e9fa6b5835be9b0b3bde6c85b2445624e3abdbc71c8b965c25d63dee500322fe','0a634d2499b6cc139fef99ce0f110717f446e775b0b9f5d989bd68ed4e58ede2'),
+              'H':('GSM9373292','pool_dexH','90479a05891afea864182658c0635353bae3e7824e61794f83e853e562cbc1ff','e3c97113e0989cab69cbec493c671a1344b92a40c385c9d94506bfb3123f741c')}
+          report={'status':'DIAGNOSTIC_ONLY','scientific_status':'HOLD','pools':{},'limits':'Exact barcode joins only. Suffix stripped overlap is diagnostic only, not a mapping or permission to join. No barcode strings or donor identifiers exported.'}
+          def read(url,pin):
+              with urllib.request.urlopen(url,timeout=45) as f:
+                  if f.status!=200 or urllib.parse.urlsplit(f.geturl()).hostname!='ftp.ncbi.nlm.nih.gov':raise ValueError('HTTP/host')
+                  b=f.read(12_000_001)
+              if len(b)>12_000_000 or hashlib.sha256(b).hexdigest()!=pin:raise ValueError('size or digest')
+              return gzip.decompress(b).decode()
+          for pool,(gsm,stem,bhash,dhash) in sources.items():
+              r={};report['pools'][pool]=r
+              try:
+                  base=f'https://ftp.ncbi.nlm.nih.gov/geo/samples/GSM9373nnn/{gsm}/suppl/{gsm}_{stem}_'
+                  b=read(base+'barcodes.tsv.gz',bhash).splitlines()
+                  d=list(csv.DictReader(io.StringIO(read(base+'dmx.best.gz',dhash)),delimiter='\t'))
+                  a=set(b); keys=[x['BARCODE'] for x in d];k=set(keys);both=a&k
+                  strip=lambda x:x.rsplit('-',1)[0]
+                  sa={strip(x) for x in a};sk={strip(x) for x in k}
+                  r.update(filtered=len(b),filtered_unique=len(a),demux_rows=len(d),demux_unique=len(k),exact_overlap=len(both),exact_fraction=len(both)/len(a),unmatched_filtered=len(a-k),suffix_stripped_overlap=len(sa&sk),suffix_stripped_filtered_unique=len(sa),suffix_stripped_demux_unique=len(sk),matched_droplet_types=dict(collections.Counter(x['DROPLET.TYPE'] for x in d if x['BARCODE'] in both)),source_sha256=[bhash,dhash])
+                  r['status']='DIAGNOSTIC_PASS'
+              except Exception as e:r['status']='HOLD';r['reason']=type(e).__name__+': '+str(e)[:100]
+          (out/'result.json').write_text(json.dumps(report,indent=2)+'\n')
+          print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-gse313736-ch-barcode-diagnosis
+          path: evidence/result.json
+          retention-days: 30
