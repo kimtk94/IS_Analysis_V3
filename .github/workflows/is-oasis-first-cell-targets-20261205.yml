@@ -1,0 +1,93 @@
+name: IS OASIS first published cell full target QTL scan
+on:
+  push:
+    branches: [research/is-maeea-eqtl-source-20261130]
+    paths: ['.github/workflows/is-oasis-first-cell-targets-20261205.yml']
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Stream first complete nominal member and extract frozen genes
+        shell: bash
+        run: |
+          mkdir -p evidence
+          python - <<'PY'
+          import urllib.request as u, urllib.parse as p, zlib, io, tarfile, gzip, hashlib, json, collections, math
+          from pathlib import Path
+          out=Path('evidence')
+          url='https://ddbj.nig.ac.jp/public/ddbj_database/gea/experiment/E-GEAD-1000/E-GEAD-1054/E-GEAD-1054.processed.zip'
+          total=39271327981
+          start=75
+          cap=1100*1024**2
+          end=start+cap-1
+          targets={b'ENSG00000108100',b'ENSG00000271335',b'ENSG00000177283'}
+          expected='B_Activated_PC15_MAF0.05.cis_nominal.txt.gz'
+          size=970351338
+          report={'status':'HOLD','source_artifact':15868733168,'outer_full_md5_verified':False,'member_gzip_crc_verified':False,'range_bytes':0,'range_cap':cap,'rows':0,'targets':{},'errors':[]}
+          sha=hashlib.sha256()
+          class Inflater(io.RawIOBase):
+              def __init__(self,r):self.r=r;self.z=zlib.decompressobj(-15);self.b=bytearray()
+              def readable(self):return True
+              def readinto(self,buf):
+                  while not self.b:
+                      raw=self.r.read(256*1024)
+                      if not raw: return 0
+                      report['range_bytes']+=len(raw)
+                      if report['range_bytes']>cap:raise ValueError('range budget exceeded')
+                      self.b.extend(self.z.decompress(raw))
+                  n=min(len(buf),len(self.b));buf[:n]=self.b[:n];del self.b[:n];return n
+          class HashReader(io.RawIOBase):
+              def __init__(self,f):self.f=f;self.n=0
+              def readable(self):return True
+              def readinto(self,buf):
+                  b=self.f.read(len(buf));n=len(b);buf[:n]=b;sha.update(b);self.n+=n;return n
+          counts=collections.Counter(); non_sig=collections.Counter()
+          try:
+              req=u.Request(url,headers={'Range':f'bytes={start}-{end}','Accept-Encoding':'identity'})
+              with u.urlopen(req,timeout=90) as r:
+                  q=p.urlsplit(r.geturl())
+                  if q.scheme!='https' or q.hostname!='ddbj.nig.ac.jp':raise ValueError('unexpected official host')
+                  if r.status!=206 or r.headers.get('Content-Range')!=f'bytes {start}-{end}/{total}':raise ValueError('range not certified')
+                  with tarfile.open(fileobj=io.BufferedReader(Inflater(r)),mode='r|') as tar:
+                      m=tar.next()
+                      if m is None or m.name!=expected or m.size!=size or not m.isfile():raise ValueError('first member identity changed')
+                      h=HashReader(tar.extractfile(m))
+                      with gzip.GzipFile(fileobj=io.BufferedReader(h),mode='rb') as g, gzip.open(out/'frozen_targets.tsv.gz','wb') as dest:
+                          header=g.readline()
+                          cols=header.rstrip(b'\r\n').split(b'\t')
+                          if cols!=[b'phenotype_id',b'gene',b'variant_id',b'tss_distance',b'pval_nominal',b'slope',b'slope_se',b'af',b'ma_samples',b'ma_count']:raise ValueError('schema mismatch')
+                          dest.write(header)
+                          for line in g:
+                              report['rows']+=1
+                              gene=line.split(b'\t',1)[0].split(b'.',1)[0]
+                              if gene not in targets:continue
+                              counts[gene.decode()]+=1
+                              fields=line.rstrip(b'\r\n').split(b'\t')
+                              if len(fields)!=len(cols):raise ValueError('ragged target row')
+                              pv=float(fields[4]);beta=float(fields[5]);se=float(fields[6]);af=float(fields[7])
+                              if not all(map(math.isfinite,[pv,beta,se,af])) or not (0<=pv<=1 and se>0 and 0<af<1):raise ValueError('invalid target statistics')
+                              non_sig[gene.decode()]+=int(pv>.05)
+                              dest.write(line)
+                      if h.n!=size:raise ValueError('member byte count mismatch')
+                      report['member_sha256']=sha.hexdigest()
+                      report['member_bytes']=h.n
+                      report['member_gzip_crc_verified']=True
+              report['targets']={k.decode():{'rows':counts[k.decode()],'p_gt_0.05':non_sig[k.decode()]} for k in sorted(targets)}
+              report['status']='FIRST_MEMBER_COMPLETE'
+          except Exception as e:
+              report['errors'].append(repr(e))
+          finally:
+              (out/'report.json').write_text(json.dumps(report,indent=2))
+              print(json.dumps(report,indent=2))
+          if report['status']!='FIRST_MEMBER_COMPLETE':raise SystemExit(1)
+          PY
+      - name: Preserve target data and limitations
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: is-oasis-first-cell-frozen-targets
+          path: evidence/
+          retention-days: 30
