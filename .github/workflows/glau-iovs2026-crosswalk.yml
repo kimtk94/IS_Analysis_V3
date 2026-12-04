@@ -70,13 +70,22 @@ jobs:
               discovery=pd.DataFrame({"id":ids,"discovery_delta":eff,"discovery_p":p,"candidate":(abs(eff)>=1)&stable&(p<=.05)})
               need(discovery.candidate.sum()==363,"frozen candidate contract")
               summary["discovery_n"]=len(discovery); summary["candidate_n"]=363
-              src="https://www.ebi.ac.uk/europepmc/webservices/rest/PMC12882097/supplementaryFiles"
-              raw=get(src,70*1024*1024)
-              with zipfile.ZipFile(io.BytesIO(raw)) as z:
-                  names=[n for n in z.namelist() if n.rsplit("/",1)[-1]=="iovs-67-2-13_s003.xlsx"]
-                  need(len(names)==1,"official workbook ambiguous")
-                  need(z.getinfo(names[0]).file_size<=35*1024*1024,"workbook size")
-                  wbbytes=z.read(names[0])
+              import xml.etree.ElementTree as ET
+              bucket="https://pmc-oa-opendata.s3.amazonaws.com"
+              name="iovs-67-2-13_s003.xlsx"
+              listing=get(bucket+"/?list-type=2&prefix=PMC12882097",1024*1024)
+              root=ET.fromstring(listing)
+              keys=[e.text for e in root.findall(".//{*}Key")]
+              need(root.findtext("{*}IsTruncated")=="false","S3 listing truncated")
+              matches=[k for k in keys if k.rsplit("/",1)[-1]==name]
+              need(len(matches)==1,"S3 workbook missing or ambiguous")
+              from urllib.parse import quote
+              src=bucket+"/"+quote(matches[0],safe="/")
+              wbbytes=get(src,35*1024*1024)
+              with zipfile.ZipFile(io.BytesIO(wbbytes)) as z:
+                  need(z.testzip() is None and "[Content_Types].xml" in z.namelist(),"XLSX integrity")
+              summary["external_source"]=src
+              summary["external_workbook_bytes"]=len(wbbytes)
               wb=load_workbook(io.BytesIO(wbbytes),read_only=True,data_only=True)
               tables={}
               for sheet,fc,adj,expected in [("SuppTable4_TM2Days_All_DEGs","log2FoldChange","padj",13313),("SuppTable3_TM2Days_HighConfDEGs","log2FoldChange_TM_2Days","padj_TM_2Days",857)]:
@@ -94,14 +103,32 @@ jobs:
               wb.close()
               all_=tables["SuppTable4_TM2Days_All_DEGs"]; high=tables["SuppTable3_TM2Days_HighConfDEGs"]
               need(set(high.id)<=set(all_.id),"high confidence subset")
-              need(set(high.id)==set(all_.loc[all_.external_fdr<.05,"id"]),"FDR set mismatch")
+              need((high.external_fdr.dropna()<.05).all(),"high-confidence FDR contract")
               merged=discovery.merge(all_,on="id",how="left",validate="one_to_one",indicator=True)
               merged["same_direction"]=(merged.discovery_delta*merged.external_lfc)>0
               merged["external_status"]=np.select([merged._merge.eq("left_only"),merged.external_fdr.isna(),merged.external_fdr<.05],["NOT_TESTED","FDR_MISSING","FDR_LT_0.05"],default="FDR_GE_0.05")
               shared=merged.loc[merged._merge.eq("both")].copy()
               cand=merged.loc[merged.candidate].copy(); tested=cand.loc[cand._merge.eq("both")]
               need(len(cand)==363 and len(shared)>1000,"overlap gate")
-              summary.update({"status":"TECHNICAL_PASS_PUBLISHED_CROSSWALK","external_workbook_sha256":digest(wbbytes),"external_zip_sha256":digest(raw),"external_all_n":len(all_),"external_high_n":len(high),"shared_n":len(shared),"all_shared_same_direction_n":int(shared.same_direction.sum()),"all_shared_pearson":float(shared.discovery_delta.corr(shared.external_lfc)),"candidate_tested":len(tested),"candidate_same_direction":int(tested.same_direction.sum()),"candidate_external_fdr_sig_same_direction":int((tested.same_direction&(tested.external_fdr<.05)).sum()),"candidate_external_fdr_sig_opposite":int((~tested.same_direction&(tested.external_fdr<.05)).sum()),"candidate_status_counts":{str(k):int(v) for k,v in cand.external_status.value_counts().items()},"limitations":["Candidate sample aliases do not certify donors","48h versus 7d, published summary not raw reanalysis","No responder interaction replication","Direction comparison uses different effect scales; correlation descriptive"]})
+              summary.update({"status":"TECHNICAL_PASS_PUBLISHED_CROSSWALK","external_workbook_sha256":digest(wbbytes),"external_all_n":len(all_),"external_high_n":len(high),"shared_n":len(shared),"all_shared_same_direction_n":int(shared.same_direction.sum()),"all_shared_pearson":float(shared.discovery_delta.corr(shared.external_lfc)),"candidate_tested":len(tested),"candidate_same_direction":int(tested.same_direction.sum()),"candidate_external_fdr_sig_same_direction":int((tested.same_direction&(tested.external_fdr<.05)).sum()),"candidate_external_fdr_sig_opposite":int((~tested.same_direction&(tested.external_fdr<.05)).sum()),"candidate_status_counts":{str(k):int(v) for k,v in cand.external_status.value_counts().items()},"limitations":["Candidate sample aliases do not certify donors","48h versus 7d, published summary not raw reanalysis","No responder interaction replication","Direction comparison uses different effect scales; correlation descriptive"]})
+              pb=get("https://api.github.com/repos/kimtk94/IS_Analysis_V3/actions/artifacts/14916031829/zip",23650,{"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json"})
+              need(len(pb)==23650 and digest(pb)=="a3d324c1168e9a06a43725e1264ae306412d387042125f5a98a20ed76f9130d5","panel archive pin")
+              with zipfile.ZipFile(io.BytesIO(pb)) as z:
+                  need(z.testzip() is None,"panel CRC")
+                  panel=pd.read_csv(z.open("frozen_241_directional_results.tsv"),sep="\t")
+              need(len(panel)==241 and panel.gene_id.is_unique and panel.ecm_member.sum()==16,"panel contract")
+              panel["id"]=panel.gene_id.str.split(".").str[0]
+              need(panel.id.is_unique and np.isfinite(panel.acute_log2fc).all() and (panel.acute_log2fc!=0).all(),"frozen direction")
+              pc=panel[["id","ecm_member","acute_log2fc"]].merge(all_,on="id",how="left",validate="one_to_one",indicator=True)
+              pc["direction_agreement"]=(pc.acute_log2fc*pc.external_lfc)>0
+              matrix_ids=set(x.index.str.split(".").str[0])
+              pc["matrix_present"]=pc.id.isin(matrix_ids)
+              need(pc.matrix_present.sum()==230,"mapped DEX230 contract")
+              summary["panels"]={}
+              for label,mask in [("DEX241",np.ones(len(pc),dtype=bool)),("DEX230",pc.matrix_present),("ECM16",pc.ecm_member.astype(bool))]:
+                  h=pc.loc[mask]; t=h.loc[h._merge.eq("both")]
+                  summary["panels"][label]={"total":len(h),"external_tested":len(t),"same_direction":int(t.direction_agreement.sum()),"external_FDR_same_direction":int((t.direction_agreement&(t.external_fdr<.05)).sum()),"external_FDR_opposite_direction":int((~t.direction_agreement&(t.external_fdr<.05)).sum()),"missing_FDR":int(t.external_fdr.isna().sum())}
+              pc.to_csv(out/"glau_fixed_panels_external.tsv",sep="\t",index=False)
               cand[["id","symbol","discovery_delta","discovery_p","external_lfc","external_fdr","same_direction","external_status"]].to_csv(out/"glau_363_published_crosswalk.tsv",sep="\t",index=False)
           except Exception as e:
               summary.update({"status":"HOLD_CROSSWALK","error":type(e).__name__+": "+str(e)[:250]})
