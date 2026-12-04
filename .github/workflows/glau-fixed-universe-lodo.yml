@@ -1,0 +1,126 @@
+name: Glaucoma frozen universe alias-conditional LODO
+on:
+  push:
+    branches: [research/glau-fixed-universe-lodo-20261204]
+    paths: ['.github/workflows/glau-fixed-universe-lodo.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  lodo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pandas==2.2.3 requests==2.32.4
+      - name: Validate immutable source artifacts and freeze analysis universe
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p evidence
+          python - <<'PY'
+          import hashlib,io,json,os,zipfile,gzip,requests,pandas as pd
+          from pathlib import Path
+          def need(ok,msg):
+              if not ok: raise ValueError(msg)
+          def art(i,n,h):
+              url=f"https://api.github.com/repos/kimtk94/IS_Analysis_V3/actions/artifacts/{i}/zip"
+              with requests.get(url,headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json"},stream=True,timeout=(15,60)) as r:
+                  r.raise_for_status()
+                  b=bytearray()
+                  for c in r.iter_content(1048576):
+                      b.extend(c);need(len(b)<=n,"byte cap")
+              need(len(b)==n and hashlib.sha256(b).hexdigest()==h,"archive pin")
+              z=zipfile.ZipFile(io.BytesIO(b));need(z.testzip() is None,"CRC")
+              return z
+          with art(15804921082,13904513,"f7d9cd42ba62cfcff0036f5995ff33f576fcb49e3fb60bd8c34dc324755be0a0") as z:
+              m=pd.read_csv(z.open("ena_public_sample_metadata.tsv"),sep="\t")
+              Path("counts.tsv").write_bytes(z.read("gene_lengthscaled_counts.tsv"))
+          with art(15819865143,810985,"3999d3cbec87f9ac8351e4f6800c343ae792c89bfbb1acaaad52f3c9462652f2") as z:
+              q=pd.read_csv(z.open("paired_ql.tsv"),sep="\t")
+              gate=json.loads(z.read("source_gate.json"))
+          need(gate["status"]=="PASS_EXPLORATORY_INPUT_GATE" and gate["donor_certification"]=="HOLD_EXACT_16_SOURCE_LINKAGE","scope")
+          need(len(m)==16 and m.run_accession.is_unique and m.sample_alias.is_unique and m.sample_accession.is_unique and m.sample_alias.eq(m.library_name).all(),"metadata")
+          m["pair"]=m.sample_alias.str.extract(r"^(\d{2}-\d{2})(DEX|ETH)$")[0]
+          m["treatment"]=m.sample_alias.str.extract(r"(DEX|ETH)$")[0]
+          m["responder"]=m.experiment_title.map({"NextSeq 500 sequencing: GC-Responder":"R","NextSeq 500 sequencing: GC-nonResponder":"NR"})
+          need(not m[["pair","treatment","responder"]].isna().any().any() and m.groupby("pair").size().eq(2).all() and m.groupby("pair").responder.nunique().eq(1).all() and m.groupby("pair").treatment.nunique().eq(2).all() and m.groupby("responder").pair.nunique().to_dict()=={"R":4,"NR":4},"pair contract")
+          need(len(q)==17420 and q.gene_id.is_unique and (q.DEX_FDR<.05).sum()==1438 and (q.interaction_FDR<.05).sum()==0,"frozen universe")
+          m[["run_accession","pair","treatment","responder"]].to_csv("metadata.tsv",sep="\t",index=False)
+          q.to_csv("reference.tsv",sep="\t",index=False)
+          wanted={"GO:0031012","GO:0005201","GO:0030198","REAC:R-HSA-1474244"}
+          panels=[]
+          with art(15818532688,5682902,"d9681c7d525615cee925301e2aa1b0444a8f5eb1a7113ca593632222f1a17a80") as z:
+              for line in gzip.decompress(z.read("analyzed_gene_sets.gmt.gz")).decode().splitlines():
+                  term,name,*genes=line.split("\t")
+                  if term in wanted: panels.extend((term,g) for g in genes)
+          p=pd.DataFrame(panels,columns=["term","gene"])
+          need(set(p.term)==wanted and not p.duplicated().any(),"fixed ECM terms")
+          p.to_csv("panels.tsv",sep="\t",index=False)
+          Path("evidence/input_scope.json").write_text(json.dumps({"status":"PASS_FROZEN_INPUTS","scientific_status":"HOLD_ALIAS_CONDITIONAL","genes":len(q),"pairs":8,"artifacts":[15804921082,15819865143,15818532688]},indent=2))
+          PY
+      - run: sudo apt-get update -qq
+      - run: sudo apt-get install -y --no-install-recommends r-base-core r-bioc-edger r-cran-statmod
+      - name: Fixed universe full and eight donor-deletion QL fits
+        run: |
+          Rscript - <<'RS'
+          suppressPackageStartupMessages(library(edgeR))
+          m <- read.delim("metadata.tsv",check.names=FALSE)
+          q <- read.delim("reference.tsv",check.names=FALSE)
+          p <- read.delim("panels.tsv")
+          x <- read.delim("counts.tsv",row.names=1,check.names=FALSE)
+          stopifnot(nrow(x)==41130,ncol(x)==16,setequal(colnames(x),m$run_accession),all(q$gene_id %in% rownames(x)))
+          x <- as.matrix(x[q$gene_id,m$run_accession])
+          stopifnot(all(is.finite(x)),all(x>=0))
+          fitone <- function(ix) {
+            mm <- m[ix,]
+            mm$pair <- factor(mm$pair)
+            mm$dex <- as.numeric(mm$treatment=="DEX")
+            mm$interaction <- mm$dex*as.numeric(mm$responder=="R")
+            des <- model.matrix(~0+pair+dex+interaction,mm)
+            stopifnot(qr(des)$rank==ncol(des))
+            y <- calcNormFactors(DGEList(counts=x[,ix,drop=FALSE]),method="TMM")
+            y <- estimateDisp(y,des,robust=TRUE)
+            f <- glmQLFit(y,des,robust=TRUE)
+            c1 <- c(rep(0,ncol(des)-2),1,.5)
+            c2 <- c(rep(0,ncol(des)-1),1)
+            a <- topTags(glmQLFTest(f,contrast=c1),n=Inf,sort.by="none")$table
+            b <- topTags(glmQLFTest(f,contrast=c2),n=Inf,sort.by="none")$table
+            stopifnot(identical(rownames(a),q$gene_id),identical(rownames(b),q$gene_id))
+            list(a=a,b=b,df=nrow(des)-ncol(des))
+          }
+          full <- fitone(seq_len(nrow(m)))
+          err <- max(abs(full$a$logFC-q$DEX_logFC),abs(full$b$logFC-q$interaction_logFC))
+          stopifnot(is.finite(err),err<1e-5,sum(full$a$FDR<.05)==1438,sum(full$b$FDR<.05)==0)
+          pairs <- sort(unique(m$pair))
+          folds <- lapply(pairs,function(j)fitone(which(m$pair!=j)))
+          stopifnot(length(folds)==8,all(vapply(folds,function(f)f$df==5,logical(1))))
+          a <- do.call(cbind,lapply(folds,function(f)f$a$logFC))
+          b <- do.call(cbind,lapply(folds,function(f)f$b$logFC))
+          stopifnot(all(is.finite(a)),all(is.finite(b)))
+          same <- rowSums(sign(a)==sign(full$a$logFC))
+          sameb <- rowSums(sign(b)==sign(full$b$logFC))
+          sig <- q$DEX_FDR<.05
+          strong <- sig & abs(q$DEX_logFC)>=1
+          ids <- sub("\\..*$","",q$gene_id)
+          stopifnot(!anyDuplicated(ids))
+          masks <- list(all_tested=rep(TRUE,nrow(q)),DEX_FDR05=sig,DEX_FDR05_ABS1=strong,DEX_UP=sig&q$DEX_logFC>0,DEX_DOWN=sig&q$DEX_logFC<0)
+          for(term in unique(p$term)) masks[[term]] <- ids %in% p$gene[p$term==term]
+          summary <- do.call(rbind,lapply(names(masks),function(n){
+            k <- masks[[n]];stopifnot(any(k))
+            data.frame(panel=n,n=sum(k),all8_same_direction=sum(same[k]==8),interaction_all8_same_direction=sum(sameb[k]==8),median_full=median(full$a$logFC[k]),median_fold_min=min(apply(a[k,,drop=FALSE],2,median)),median_fold_max=max(apply(a[k,,drop=FALSE],2,median)),median_max_abs_deviation=median(apply(abs(a[k,,drop=FALSE]-full$a$logFC[k]),1,max)))
+          }))
+          write.table(summary,"evidence/lodo_panel_summary.tsv",sep="\t",row.names=FALSE,quote=FALSE)
+          write.table(data.frame(gene_id=q$gene_id,DEX_logFC=full$a$logFC,DEX_same_sign_folds=same,DEX_min=apply(a,1,min),DEX_max=apply(a,1,max),interaction_logFC=full$b$logFC,interaction_same_sign_folds=sameb,interaction_min=apply(b,1,min),interaction_max=apply(b,1,max)),"evidence/lodo_gene_summary.tsv",sep="\t",row.names=FALSE,quote=FALSE)
+          cat("TECHNICAL_PASS_ALIAS_CONDITIONAL_LODO\nedgeR ",as.character(packageVersion("edgeR")),"; max full reproduction error ",err,"; 8 folds; residual df 5 each\n",sep="")
+          print(summary,row.names=FALSE)
+          cat("Scientific HOLD: alias linkage not certified; selected panels descriptive; no independent replication or new significance claim.\n")
+          RS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-fixed-universe-lodo
+          path: evidence/
+          retention-days: 30
