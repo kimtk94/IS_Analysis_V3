@@ -1,0 +1,113 @@
+name: Glaucoma full-universe ECM effect and vehicle expression matching
+on:
+  push:
+    branches: [research/glau-ecm-full-universe-match-20261204]
+    paths: ['.github/workflows/glau-ecm-full-universe-match.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  match:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install fixed dependencies
+        shell: bash {0}
+        run: python -m pip install pandas==2.2.3 numpy==2.2.6 scipy==1.15.3 requests==2.32.4 openpyxl==3.1.5
+      - name: Full source and fixed matching
+        shell: bash {0}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import hashlib,io,json,zipfile,subprocess
+          from pathlib import Path
+          import numpy as np,pandas as pd,requests
+          from openpyxl import load_workbook
+          from scipy.optimize import linear_sum_assignment
+          out=Path('evidence');out.mkdir(exist_ok=True)
+          report={'status':'HOLD','scientific_status':'HOLD_ALIAS_PAIRING_AND_INDEPENDENCE'}
+          def need(x,m):
+              if not x:raise ValueError(m)
+          pins={15819865143:'3999d3cbec87f9ac8351e4f6800c343ae792c89bfbb1acaaad52f3c9462652f2',15821218234:'669f1096732f001b9b18cae77a0826d560be0d548920dc9ec399faa2d515603a',15804921082:'f7d9cd42ba62cfcff0036f5995ff33f576fcb49e3fb60bd8c34dc324755be0a0'}
+          def art(i):
+              b=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{i}/zip'],timeout=90)
+              need(hashlib.sha256(b).hexdigest()==pins[i],'artifact SHA256 mismatch '+str(i))
+              z=zipfile.ZipFile(io.BytesIO(b));need(z.testzip() is None,'CRC');return z
+          def tsv(z,n):return pd.read_csv(z.open(n),sep='\t')
+          try:
+              with art(15819865143) as z:q=tsv(z,'paired_ql.tsv')
+              with art(15821218234) as z:b=tsv(z,'ecm_external_members.tsv')
+              with art(15804921082) as z:
+                  m=tsv(z,'gene_lengthscaled_counts.tsv')
+                  qc=tsv(z,'gene_matrix_qc.tsv').set_index('run')
+                  meta=tsv(z,'ena_public_sample_metadata.tsv').set_index('run_accession')
+              q['id']=q.gene_id.str.split('.').str[0]
+              need(len(q)==17420 and q.id.is_unique and np.isfinite(q.DEX_logFC).all(),'QL universe')
+              need(len(m)==41130 and m.gene_id.is_unique and len(m.columns)==17,'matrix')
+              need(b.groupby('panel').id.nunique().to_dict()=={'GO:0005201':143,'GO:0030198':261,'GO:0031012':277,'REAC:R-HSA-1474244':252},'panel sizes')
+              need(b.id.nunique()==543 and set(b.id)<=set(q.id),'fixed union')
+              cols=m.columns[1:];c=m[cols].to_numpy()
+              need(meta.index.is_unique and set(meta.index)==set(cols) and meta.library_name.str.endswith(('ETH','DEX')).all(),'labels')
+              veh=meta.loc[cols,'library_name'].str.endswith('ETH').to_numpy()
+              need(veh.sum()==8 and np.isfinite(c).all() and (c>=0).all() and np.allclose(c.sum(axis=0),qc.loc[cols,'library_size'],rtol=1e-6),'matrix QC')
+              norm=(qc.loc[cols,'library_size']*qc.loc[cols,'TMM_factor']).to_numpy()
+              m['vehicle_logCPM']=np.log2((c[:,veh]/norm[veh]*1e6).mean(axis=1)+1)
+              m['all_logCPM']=np.log2((c/norm*1e6).mean(axis=1)+1)
+              raw=bytearray();url='https://pmc-oa-opendata.s3.amazonaws.com/PMC12882097.1/iovs-67-2-13_s003.xlsx'
+              with requests.get(url,stream=True,timeout=(15,60)) as r:
+                  r.raise_for_status()
+                  for chunk in r.iter_content(1048576):
+                      raw.extend(chunk);need(len(raw)<=16686303,'byte cap')
+              need(len(raw)==16686303 and hashlib.sha256(raw).hexdigest()=='3c30e93461812d05f42a1978b8e446235709f2283e11f620c212beb26478698d','publisher pin')
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:need(z.testzip() is None,'workbook CRC')
+              wb=load_workbook(io.BytesIO(raw),read_only=True,data_only=True)
+              it=wb['SuppTable4_TM2Days_All_DEGs'].iter_rows(values_only=True)
+              h=[str(v).strip() if v is not None else '' for v in next(it)]
+              need(all(h.count(k)==1 for k in ['ID','log2FoldChange','padj']),'workbook headers')
+              rows=[]
+              for r in it:
+                  if r[h.index('ID')]:rows.append([str(r[h.index('ID')]).strip().split('.')[0],float(r[h.index('log2FoldChange')]),pd.to_numeric(r[h.index('padj')],errors='coerce')])
+              wb.close()
+              e=pd.DataFrame(rows,columns=['id','external_lfc','external_fdr'])
+              need(len(e)==13313 and e.id.is_unique and e.id.str.fullmatch(r'ENSG\d+').all() and np.isfinite(e.external_lfc).all() and e.external_fdr.dropna().between(0,1).all(),'external schema')
+              x=q.merge(e,on='id',validate='one_to_one').merge(m[['gene_id','vehicle_logCPM','all_logCPM']],on='gene_id',validate='one_to_one')
+              need(len(x)==12013 and int(x.external_fdr.isna().sum())==65,'shared source parity')
+              x['agree']=x.DEX_logFC*x.external_lfc>0
+              x['sig_agree']=x.agree & (x.external_fdr<.05)
+              need(int(x.agree.sum())==6217 and int(x.sig_agree.sum())==622,'prior output parity')
+              x['ecm']=x.id.isin(b.id);x['abs_lfc']=abs(x.DEX_logFC);x['sign']=np.sign(x.DEX_logFC)
+              def summ(s):
+                  return dict(n=len(s),agree=int(s.agree.sum()),sig_agree=int(s.sig_agree.sum()),missing_fdr=int(s.external_fdr.isna().sum()),agree_rate=float(s.agree.mean()),sig_agree_rate_all=float(s.sig_agree.mean()))
+              a=x[x.ecm].sort_values('id').reset_index(drop=True);t=x[~x.ecm].sort_values('id').reset_index(drop=True)
+              results=[]; pairs=[]
+              for expr in ['vehicle_logCPM','all_logCPM']:
+                  for fc,cp in [(.25,.5),(.5,1.)]:
+                      d=np.abs(a.abs_lfc.to_numpy()[:,None]-t.abs_lfc.to_numpy())
+                      g=np.abs(a[expr].to_numpy()[:,None]-t[expr].to_numpy())
+                      valid=(d<=fc)&(g<=cp)&(a.sign.to_numpy()[:,None]==t.sign.to_numpy())
+                      cost=np.where(valid,d/fc+g/cp,1e6)
+                      i,j=linear_sum_assignment(np.column_stack([cost,np.full((len(a),len(a)),1000.)]))
+                      ok=j<len(t);i,j=i[ok],j[ok];need(len(i)>0 and valid[i,j].all(),'matching')
+                      s=a.iloc[i];u=t.iloc[j]
+                      results.append(dict(expression=expr,calipers=[fc,cp],ecm=summ(s),control=summ(u),coverage=len(i)/len(a),mean_abs_lfc_distance=float(d[i,j].mean()),mean_expression_distance=float(g[i,j].mean())))
+                      for ii,jj in zip(i,j):pairs.append(dict(expression=expr,fc=fc,cp=cp,ecm_id=a.iloc[ii].id,control_id=t.iloc[jj].id))
+              report.update(status='TECHNICAL_PASS_FULL_UNIVERSE_MATCH',pins=pins,external_sha256=hashlib.sha256(raw).hexdigest(),shared=len(x),unmatched=dict(ecm=summ(a),control=summ(t)),matched=results,limits=['conditional alias pairing and published external summary; not independent replication','discovery-selected four ECM sets; exploratory matching; no gene-independence p-values','vehicle labels only; TMM factors calculated from all 16; no donor inference','48h versus 7d; missing FDR retained in denominator'])
+              pd.DataFrame(pairs).to_csv(out/'matched_gene_ids.tsv',sep='\t',index=False)
+          except Exception as exc:
+              report['reason']=str(exc)
+              raise
+          finally:
+              (out/'summary.json').write_text(json.dumps(report,indent=2))
+              print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-ecm-full-universe-match
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
