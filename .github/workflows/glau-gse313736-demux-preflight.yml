@@ -1,0 +1,68 @@
+name: Glaucoma GSE313736 donor demultiplex preflight
+on:
+  push:
+    branches: [research/glau-gse313736-demux-preflight-20261204]
+    paths: ['.github/workflows/glau-gse313736-demux-preflight.yml']
+permissions:
+  contents: read
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Read public pool G metadata only
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import urllib.request, urllib.parse, hashlib, gzip, pathlib, json, csv, io, collections
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'study':'GSE313736','pool':'G','scientific_status':'HOLD','technical_status':'HOLD','samples':{},'limits':'Source/schema only, no matrix transfer, no donor identities exported, no DE; exposure metadata conflict 48h vs 3 days unresolved.'}
+          def read(url):
+              with urllib.request.urlopen(url,timeout=35) as f:
+                  if urllib.parse.urlsplit(f.geturl()).hostname!='ftp.ncbi.nlm.nih.gov': raise ValueError('unexpected host')
+                  b=f.read(12_000_001)
+              if len(b)>12_000_000: raise ValueError('compressed size cap')
+              raw=gzip.decompress(b)
+              if len(raw)>150_000_000: raise ValueError('decoded size cap')
+              return raw.decode('utf-8'),{'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+          try:
+              for gsm,stem,arm in [('GSM9373282','pool_G','vehicle'),('GSM9373291','pool_dexG','DEX')]:
+                  base=f'https://ftp.ncbi.nlm.nih.gov/geo/samples/GSM9373nnn/{gsm}/suppl/{gsm}_{stem}_'
+                  row={'arm':arm,'files':{}};report['samples'][gsm]=row
+                  for name in ['barcodes.tsv.gz','features.tsv.gz','dmx.best.gz']:
+                      raw,info=read(base+name)
+                      row['files'][name]=info
+                      if name=='barcodes.tsv.gz':
+                          barcodes=raw.splitlines();row['barcode_count']=len(barcodes);row['barcode_unique']=len(set(barcodes))
+                      elif name=='features.tsv.gz':
+                          features=[line.split('\t') for line in raw.splitlines()]
+                          row['feature_count']=len(features);row['unique_feature_ids']=len({x[0] for x in features})
+                          row['feature_id_order_sha256']=hashlib.sha256('\n'.join(x[0] for x in features).encode()).hexdigest()
+                      else:
+                          rd=csv.DictReader(io.StringIO(raw),delimiter='\t')
+                          row['demux_columns']=rd.fieldnames
+                          key=next((k for k in ['BARCODE','Barcode','barcode'] if k in (rd.fieldnames or [])),None)
+                          if not key: raise ValueError('unknown demux barcode field')
+                          rows=list(rd);keys=[x[key] for x in rows]
+                          row['demux_rows']=len(rows);row['demux_barcode_unique']=len(set(keys))
+                          row['barcode_exact_overlap']=len(set(barcodes)&set(keys))
+                          if 'BEST' in (rd.fieldnames or []):
+                              row['best_class_counts']=dict(collections.Counter('SNG' if x['BEST'].startswith('SNG') else 'DBL' if x['BEST'].startswith('DBL') else 'OTHER' for x in rows))
+                  if row['barcode_count']!=row['barcode_unique'] or row['demux_rows']!=row['demux_barcode_unique']: raise ValueError('duplicate barcode')
+                  if row['barcode_exact_overlap']==0: raise ValueError('no exact barcode overlap')
+              a,b=report['samples'].values()
+              report['feature_identity_match']=a['feature_id_order_sha256']==b['feature_id_order_sha256']
+              if not report['feature_identity_match']: raise ValueError('feature identity mismatch')
+              report['technical_status']='TECHNICAL_PASS_PUBLIC_POOL_G_METADATA_PREFLIGHT'
+          except Exception as e:
+              report['hold_reason']=type(e).__name__+': '+str(e)[:200]
+          finally:
+              (out/'result.json').write_text(json.dumps(report,indent=2)+'\n')
+              print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-gse313736-demux-preflight
+          path: evidence/result.json
+          retention-days: 30
