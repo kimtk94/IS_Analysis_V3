@@ -1,0 +1,122 @@
+name: Glaucoma GSE313736 pool G pseudobulk pilot
+on:
+  push:
+    branches: [research/glau-gse313736-demux-preflight-20261204]
+    paths: ['.github/workflows/glau-gse313736-pool-g-pseudobulk.yml']
+permissions:
+  contents: read
+jobs:
+  pilot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install bounded scientific dependencies
+        run: python -m pip install numpy==2.2.6 scipy==1.15.3
+      - name: Pool G source and aggregate pilot
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import urllib.request, urllib.parse, hashlib, gzip, pathlib, json, csv, io, collections, math
+          import numpy as np
+          from scipy.io import mmread
+          out=pathlib.Path('evidence');out.mkdir()
+          panel={"ENSG00000060718":1,"ENSG00000099953":-1,"ENSG00000106819":-1,"ENSG00000116962":1,"ENSG00000125845":-1,"ENSG00000138829":1,"ENSG00000139329":-1,"ENSG00000143127":1,"ENSG00000144810":1,"ENSG00000145681":-1,"ENSG00000157766":-1,"ENSG00000162692":-1,"ENSG00000171812":1,"ENSG00000187955":-1,"ENSG00000197467":-1,"ENSG00000198947":1}
+          pins={
+          'GSM9373282':('pool_G','vehicle',['a279f10f8b0c54b1d441e2ddf197e676932590b74abd6589d60b3fbda7131bd0','198bf3d4495b0aa8dc5012d2bb98a52c24a0b86dbf41ec0ef5022ad8508eca72','4961217aa606b2c998502f52e5806559a37ab6b551a61ec1a7776c8996734d4c']),
+          'GSM9373291':('pool_dexG','DEX',['3238aed5bc35af39d4f71130dc01d4b2640603df028eede71b0fa68d804af1a0','f75a58cdd6c6a3f3a509fd474df352a26fe5ec0f2bfe3216652f712b0955f8f7','f802379b24e8a311d56e8f1846574f8cf53c86bf154e833919bbfe7a98036f7e'])}
+          report={'study':'GSE313736','pool':'G','technical_status':'HOLD','scientific_status':'HOLD','criteria':{'droplet_type':'SNG','singlet_posterior_min':0.9,'detected_genes_min':200,'UMI_min':500,'mitochondrial_fraction_max':0.2,'cells_per_label_arm_min':50},'samples':{},'limits':'Pilot thresholds set before matrix results; exact public demux labels only, cross-arm donor identity not independently certified; all-cell pseudobulk, composition confounding, exposure conflict unresolved, no hypothesis test, no raw donor labels or barcodes exported.'}
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          def download(url,path,cap,pin=None):
+              h=hashlib.sha256();n=0
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept-Encoding':'identity'}),timeout=90) as f,path.open('wb') as w:
+                  need(f.status==200 and urllib.parse.urlsplit(f.geturl()).hostname=='ftp.ncbi.nlm.nih.gov','HTTP/host')
+                  expected=int(f.headers.get('Content-Length','0'))
+                  need(0<=expected<=cap,'HTTP length cap')
+                  for b in iter(lambda:f.read(1048576),b''):
+                      n+=len(b);need(n<=cap,'transfer cap');h.update(b);w.write(b)
+              need(n>0 and (not expected or expected==n),'transfer length')
+              if pin:need(h.hexdigest()==pin,'metadata digest drift')
+              return {'bytes':n,'sha256':h.hexdigest(),'pre_pinned':bool(pin)}
+          try:
+              metas={}
+              for gsm,(stem,arm,hashes) in pins.items():
+                  base=f'https://ftp.ncbi.nlm.nih.gov/geo/samples/GSM9373nnn/{gsm}/suppl/{gsm}_{stem}_'
+                  r={'arm':arm,'files':{}};report['samples'][gsm]=r
+                  for name,pin in zip(['barcodes.tsv.gz','features.tsv.gz','dmx.best.gz'],hashes):
+                      p=pathlib.Path(gsm+'_'+name);r['files'][name]=download(base+name,p,12_000_000,pin)
+                  with gzip.open(gsm+'_barcodes.tsv.gz','rt') as f:bc=f.read().splitlines()
+                  with gzip.open(gsm+'_features.tsv.gz','rt') as f:feat=[l.rstrip('\n').split('\t') for l in f]
+                  with gzip.open(gsm+'_dmx.best.gz','rt') as f:rows={x['BARCODE']:x for x in csv.DictReader(f,delimiter='\t')}
+                  need(len(bc)==len(set(bc)) and set(bc)<=rows.keys(),'barcode contract')
+                  labels=[];types=collections.Counter()
+                  for b in bc:
+                      x=rows[b]; t=x['DROPLET.TYPE'];types[t if t in ('SNG','DBL','AMB') else 'OTHER']+=1
+                      label=x['SNG.BEST.GUESS']
+                      p=float(x['SNG.POSTERIOR'])
+                      labels.append(label if t=='SNG' and math.isfinite(p) and p>=0.9 and label not in ('','NA','.','-1') else None)
+                  r['filtered_barcodes']=len(bc);r['droplet_types']=dict(types);r['high_confidence_singlets']=sum(x is not None for x in labels)
+                  r['n_labels_before_cell_qc']=len(set(labels)-{None})
+                  metas[arm]=(gsm,base,bc,feat,labels)
+              v,d=metas['vehicle'],metas['DEX']
+              need([x[0] for x in v[3]]==[x[0] for x in d[3]],'feature order')
+              ids=[x[0].split('.')[0] for x in v[3]]
+              need(len(ids)==len(set(ids)),'ambiguous stable IDs')
+              need(all(g in ids for g in panel),'panel coverage')
+              report['panel_mapped']=len(panel)
+              both=(set(v[4])&set(d[4]))-{None};report['common_exact_labels_before_cell_qc']=len(both)
+              need(bool(both),'no shared exact labels')
+              agg={}
+              for arm,(gsm,base,bc,feat,labels) in metas.items():
+                  r=report['samples'][gsm];p=pathlib.Path(gsm+'_matrix.mtx.gz')
+                  r['files']['matrix.mtx.gz']=download(base+'matrix.mtx.gz',p,480_000_000)
+                  with gzip.open(p,'rb') as f:
+                      header=f.readline().decode().strip()
+                      need(header.lower()=='%%matrixmarket matrix coordinate integer general','matrix integer schema')
+                      line=f.readline()
+                      while line.startswith(b'%'):line=f.readline()
+                      nr,nc,nnz=map(int,line.split())
+                  need((nr,nc)==(len(feat),len(bc)) and 0<nnz<=350_000_000,'matrix dimensions')
+                  with gzip.open(p,'rb') as f:mat=mmread(f).tocsc()
+                  need(mat.shape==(nr,nc) and mat.nnz==nnz and np.all(mat.data>0),'matrix nnz/positive contract')
+                  umi=np.asarray(mat.sum(axis=0)).ravel();genes=np.diff(mat.indptr)
+                  mt=[i for i,x in enumerate(feat) if len(x)>1 and x[1].upper().startswith('MT-')]
+                  need(bool(mt),'mitochondrial annotation')
+                  mtfrac=np.asarray(mat[mt,:].sum(axis=0)).ravel()/np.maximum(umi,1)
+                  good=(umi>=500)&(genes>=200)&(mtfrac<=0.2)
+                  r['cells_passing_expression_qc']=int(good.sum());r['nnz']=int(nnz);r['matrix_shape']=[nr,nc]
+                  r['singlets_passing_all_qc']=sum(bool(ok and label is not None) for ok,label in zip(good,labels))
+                  groups={}
+                  for label in both:
+                      jj=[i for i,(x,ok) in enumerate(zip(labels,good)) if x==label and ok]
+                      if len(jj)<50:continue
+                      counts=np.asarray(mat[:,jj].sum(axis=1)).ravel().astype(np.int64)
+                      need(counts.sum()==umi[jj].sum(),'aggregate accounting')
+                      groups[label]=(len(jj),counts)
+                  agg[arm]=groups;r['eligible_common_labels']=len(groups)
+                  del mat; p.unlink()
+              matched=sorted(agg['vehicle'].keys()&agg['DEX'].keys())
+              report['complete_label_pairs']=len(matched)
+              need(bool(matched),'no complete post-QC labels')
+              result=[]
+              for k,label in enumerate(matched,1):
+                  n0,c0=agg['vehicle'][label];n1,c1=agg['DEX'][label]
+                  effects={g:float(np.log2(c1[ids.index(g)]*1e6/c1.sum()+1)-np.log2(c0[ids.index(g)]*1e6/c0.sum()+1)) for g in panel}
+                  result.append({'block':f'G{k:02d}','vehicle_cells':n0,'DEX_cells':n1,'vehicle_umi':int(c0.sum()),'DEX_umi':int(c1.sum()),'ECM_signed_mean':float(np.mean([effects[g]*panel[g] for g in panel])),'gene_effects':effects})
+              report['blocks']=result
+              report['technical_status']='TECHNICAL_PASS_POOL_G_CONDITIONAL_PSEUDOBULK'
+          except Exception as e:
+              report['hold_reason']=type(e).__name__+': '+str(e)[:120] if not isinstance(e,KeyError) else 'KeyError: schema mismatch'
+          finally:
+              (out/'result.json').write_text(json.dumps(report,indent=2)+'\n')
+              print(json.dumps({k:v for k,v in report.items() if k!='blocks'},indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-gse313736-pool-g-pseudobulk
+          path: evidence/result.json
+          retention-days: 30
