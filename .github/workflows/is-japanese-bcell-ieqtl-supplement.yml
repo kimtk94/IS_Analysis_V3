@@ -1,0 +1,67 @@
+name: IS Japanese B cell published isoform supplement audit
+on:
+  push:
+    branches: [research/is-aida-lead-junction-source-20261204]
+    paths: ['.github/workflows/is-japanese-bcell-ieqtl-supplement.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    if: github.repository == 'kimtk94/IS_Analysis_V3' && github.ref == 'refs/heads/research/is-aida-lead-junction-source-20261204'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - run: python -m pip install openpyxl==3.1.5
+      - name: Bounded publisher workbook scan
+        shell: python
+        run: |
+          import urllib.request,hashlib,json,zipfile,io,re,collections,time
+          from pathlib import Path
+          import openpyxl
+          p=Path('evidence');p.mkdir()
+          url='https://media.springernature.com/original/springer-static/esm/art%3A10.1186%2Fs13059-025-03583-w/MediaObjects/13059_2025_3583_MOESM2_ESM.xlsx'
+          d={'url':url,'doi':'10.1186/s13059-025-03583-w','status':'HOLD','scope':'Public published workbook aggregate inventory; no participant-level values exported. Exact token hits do not establish allele, junction, ieQTL replication or independent LAS association.'}
+          gene=re.compile(r'(?<![A-Za-z0-9_-])(?:CCNY|CCNY-AS1|FZD8|ENSG00000108100)(?![A-Za-z0-9_-])',re.I)
+          rs=re.compile(r'(?<![A-Za-z0-9])(?:rs682454|rs2804845|rs1626249|rs1953597|rs680636|rs11010319|rs2804848|rs2767060|rs994544)(?![0-9])',re.I)
+          iso=re.compile(r'(?<![A-Za-z0-9])(?:ENST00000944714|ENST00000983689|ENST00001011978|ENST00001011980|ENST00000374704|NM_145012)(?![0-9])')
+          coords={'35859041','35501535','35525964','35525999','35530124'}
+          try:
+              start=time.monotonic(); chunks=[]; n=0
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'IS-public-research-audit/1.0'}),timeout=35) as r:
+                  d.update(http=r.status,final_url=r.url)
+                  while True:
+                      assert time.monotonic()-start<120,'wall clock cap'
+                      b=r.read(1024*1024)
+                      if not b:break
+                      n+=len(b);assert n<=64*1024*1024,'compressed cap';chunks.append(b)
+              b=b''.join(chunks);d.update(bytes=len(b),sha256=hashlib.sha256(b).hexdigest())
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  assert sum(x.file_size for x in z.infolist())<=700*1024*1024,'expanded cap'
+                  assert z.testzip() is None,'CRC'
+              wb=openpyxl.load_workbook(io.BytesIO(b),read_only=True,data_only=True)
+              sheets=[]
+              for ws in wb:
+                  count=0; hits=collections.Counter(); selected=[]
+                  for i,row in enumerate(ws.iter_rows(values_only=True),1):
+                      count+=1;assert count<=2000000,'row cap'
+                      # Inspect identifiers only. Never emit subject IDs or per-donor expression.
+                      vals=[str(v) for v in row if v is not None and isinstance(v,(str,int))]
+                      g=sorted({m.group(0) for v in vals for m in gene.finditer(v)})
+                      r=sorted({m.group(0) for v in vals for m in rs.finditer(v)})
+                      t=sorted({m.group(0) for v in vals for m in iso.finditer(v)})
+                      c=sorted({v for v in vals if v in coords})
+                      if g or r or t or c:
+                          hits.update(g+r+t+c)
+                          assert len(selected)<5000,'selected cap'
+                          selected.append({'row':i,'gene_tokens':g,'rs_tokens':r,'isoform_tokens':t,'coordinate_tokens':c})
+                  sheets.append({'name':ws.title,'rows':count,'counts':dict(hits),'selected':selected})
+              d.update(status='READBACK',sheets=sheets)
+          except Exception as e:d['error']=type(e).__name__+': '+str(e)
+          (p/'report.json').write_text(json.dumps(d,indent=2)+'\n')
+          print(json.dumps({k:v for k,v in d.items() if k!='sheets'},indent=2))
+          print(json.dumps([{k:v for k,v in s.items() if k!='selected'} for s in d.get('sheets',[])],indent=2))
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: is-japanese-bcell-ieqtl-supplement
+          path: evidence/
+          if-no-files-found: error
