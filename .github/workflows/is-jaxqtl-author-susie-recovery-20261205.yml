@@ -1,0 +1,74 @@
+name: IS jaxQTL published SuSiE exact target recovery
+on:
+  push:
+    branches: [research/is-aida-sqtl-source-screen-20261202]
+    paths: ['.github/workflows/is-jaxqtl-author-susie-recovery-20261205.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  recover:
+    if: github.ref == 'refs/heads/research/is-aida-sqtl-source-screen-20261202'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Retrieve and validate exact public archive
+        shell: bash {0}
+        run: |
+          mkdir -p evidence
+          python - <<'PY'
+          import csv,gzip,hashlib,json,os,pathlib,tarfile,urllib.request,time
+          root=pathlib.Path('evidence')
+          src='https://zenodo.org/api/records/14968281/files/susie_finemap.tar.gz/content'
+          size=601330331
+          md5='db62afd77a6795a8e6aa17d9598eebc7'
+          targets={'ENSG00000108100','ENSG00000271335','ENSG00000177283'}
+          archive=pathlib.Path('susie_finemap.tar.gz')
+          report={'source':src,'expected_bytes':size,'expected_md5':md5,'state':'HOLD','members':0,'targets':[]}
+          try:
+              h=hashlib.md5(); s=hashlib.sha256(); n=0; start=time.monotonic()
+              with urllib.request.urlopen(src,timeout=30) as r, archive.open('xb') as f:
+                  report['http_status']=r.status
+                  while True:
+                      if time.monotonic()-start>540: raise TimeoutError('bounded transfer deadline')
+                      b=r.read(2**20)
+                      if not b: break
+                      n+=len(b); report['received_bytes']=n
+                      if n>size: raise ValueError('source exceeds expected size')
+                      f.write(b); h.update(b); s.update(b)
+              report.update(actual_bytes=n,actual_md5=h.hexdigest(),actual_sha256=s.hexdigest())
+              if n!=size or h.hexdigest()!=md5: raise ValueError('publisher integrity mismatch')
+              seen=set()
+              with tarfile.open(archive,'r|gz') as t:
+                  for m in t:
+                      if not m.isfile(): continue
+                      report['members']+=1
+                      name=pathlib.PurePosixPath(m.name).name
+                      if name.split('.')[0] not in targets: continue
+                      if name in seen: raise ValueError('duplicate target basename')
+                      seen.add(name)
+                      if m.size>20*1024*1024: raise ValueError('unexpected target member size')
+                      b=t.extractfile(m).read()
+                      if len(b)!=m.size: raise ValueError('incomplete target member')
+                      raw=gzip.decompress(b) if name.endswith('.gz') else b
+                      if len(raw)>50*1024*1024: raise ValueError('unexpected decoded target member size')
+                      rows=list(csv.DictReader(raw.decode('utf-8').splitlines(),delimiter='\t'))
+                      (root/name).write_bytes(b)
+                      report['targets'].append({'name':name,'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest(),'rows':len(rows),'columns':list(rows[0]) if rows else []})
+              report['state']='SOURCE_VERIFIED'
+              report['limits']='Publisher archive extraction only; no formal colocalization or LAS replication. Empty target output is not biological absence.'
+          except Exception as e:
+              report['error']=type(e).__name__+': '+str(e)
+          finally:
+              (root/'report.json').write_text(json.dumps(report,indent=2))
+              print(json.dumps(report,indent=2))
+          if report['state']!='SOURCE_VERIFIED': raise SystemExit(1)
+          PY
+      - name: Preserve bounded target evidence and diagnostic
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: is-jaxqtl-author-susie-target-evidence
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
