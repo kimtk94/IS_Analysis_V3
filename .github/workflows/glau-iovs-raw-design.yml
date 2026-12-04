@@ -1,0 +1,79 @@
+name: MASTER glaucoma IOVS public run design audit
+on:
+  push:
+    branches: [research/glau-iovs-raw-design-20261204]
+    paths: ['.github/workflows/glau-iovs-raw-design.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Audit public metadata attributes without inferred links
+        shell: bash {0}
+        run: |
+          python - <<'PY'
+          import csv, io, json, hashlib, urllib.request, urllib.parse, re, xml.etree.ElementTree as ET, pathlib, concurrent.futures, collections
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'status':'HOLD','scientific_status':'HOLD_DONOR_TIME_TREATMENT_AND_INDEPENDENCE','project':'PRJNA1243143','prior_runs':46}
+          def fetch(url,cap=2000000):
+              req=urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'})
+              with urllib.request.urlopen(req,timeout=25) as r:
+                  b=r.read(cap+1)
+              if len(b)>cap:raise ValueError('response cap')
+              return b
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          try:
+              fields='run_accession,sample_accession,secondary_sample_accession,experiment_accession,sample_alias,experiment_title,library_name,scientific_name,library_strategy,library_layout,fastq_bytes,fastq_md5'
+              url='https://www.ebi.ac.uk/ena/portal/api/filereport?'+urllib.parse.urlencode({'accession':'PRJNA1243143','result':'read_run','fields':fields,'format':'tsv','limit':0})
+              raw=fetch(url)
+              rows=list(csv.DictReader(io.StringIO(raw.decode()),delimiter='\t'))
+              if len(rows)!=46 or len({r['run_accession'] for r in rows})!=46:raise ValueError('46-run contract changed')
+              if any(r['scientific_name']!='Homo sapiens' or r['library_strategy']!='RNA-Seq' for r in rows):raise ValueError('source identity')
+              if any(not re.fullmatch(r'[SED]RR\d+',r['run_accession']) for r in rows):raise ValueError('run accession')
+              ids=sorted({r['sample_accession'] for r in rows})
+              if any(not re.fullmatch(r'(?:SAM[NED][A-Z]?\d+|[SED]RS\d+)',i) for i in ids):raise ValueError('sample accession')
+              report.update(manifest_sha256=sha(raw),runs=len(rows),unique_samples=len(ids),layout=dict(collections.Counter(r['library_layout'] for r in rows)))
+              sizes=[];valid=0
+              for r in rows:
+                  ss=r['fastq_bytes'].split(';');mm=r['fastq_md5'].split(';')
+                  if len(ss)==len(mm) and len(ss)==(2 if r['library_layout']=='PAIRED' else 1) and all(x.isdigit() and int(x)>0 for x in ss) and all(re.fullmatch(r'[a-f0-9]{32}',x) for x in mm):
+                      sizes.append(sum(map(int,ss)));valid+=1
+              report.update(fastq_manifest_valid_runs=valid,total_compressed_bytes=sum(sizes),max_run_bytes=max(sizes,default=0))
+              def sample(i):
+                  try:
+                      b=fetch('https://www.ebi.ac.uk/ena/browser/api/xml/'+i,500000)
+                      root=ET.fromstring(b)
+                      samples=root.findall('.//SAMPLE') if root.tag!='SAMPLE' else [root]
+                      if len(samples)!=1:raise ValueError('sample XML record count')
+                      s=samples[0]
+                      identity={s.attrib.get('accession'),*(n.text for n in s.findall('.//IDENTIFIERS/*') if n.text)}
+                      if i not in identity:raise ValueError('sample identity')
+                      attrs=collections.defaultdict(list)
+                      for a in s.findall('.//SAMPLE_ATTRIBUTE'):
+                          k=a.findtext('TAG');v=a.findtext('VALUE')
+                          if k and v:attrs[k].append(v)
+                      return {'sample_accession':i,'sha256':sha(b),'attributes':dict(attrs),'status':'READ'}
+                  except Exception as e:return {'sample_accession':i,'status':'HOLD','error':type(e).__name__}
+              with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool: rec=list(pool.map(sample,ids))
+              good=[r for r in rec if r['status']=='READ']
+              tags=collections.Counter(k for r in good for k in r['attributes'])
+              # Preserve aggregate coverage only; no demographic attributes or donor labels in artifacts.
+              exact={'donor':{'donor','donor id','donor_id','donor identifier'},'tissue':{'tissue','cell type','cell_type','cell line','cell_line'},'treatment':{'treatment','treatment condition','drug treatment','compound'},'duration':{'time point','timepoint','time_point','treatment duration','exposure duration','time'}}
+              coverage={k:sum(any(t.strip().lower() in v for t in r['attributes']) for r in good) for k,v in exact.items()}
+              joint=sum(all(any(t.strip().lower() in v for t in r['attributes']) for v in exact.values()) for r in good)
+              report.update(status='TECHNICAL_PASS_METADATA_AUDIT',xml_read=len(good),xml_hold=len(rec)-len(good),attribute_tag_counts=dict(tags),explicit_field_coverage=coverage,joint_explicit_fields=joint,xml_source_hashes=[{'sample_accession':r['sample_accession'],'sha256':r.get('sha256'),'status':r['status'],'error':r.get('error')} for r in rec])
+          except Exception as e:report.update(reason=type(e).__name__+': '+str(e)[:200])
+          finally:
+              report['limitations']=['tag coverage does not certify donor or treatment pairing','no alias parsing, no inferred time, no raw download or expression','published study already used for summary comparison; not untouched holdout','no participant attribute values exported']
+              (out/'summary.json').write_text(json.dumps(report,indent=2)+'\n')
+              print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-iovs-raw-design
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
