@@ -1,0 +1,130 @@
+name: Glaucoma source-supported paired QL sensitivity
+on:
+  push:
+    branches: [research/glau-iovs2026-crosswalk-20261204]
+    paths: ['.github/workflows/glau-source-supported-ql.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pypdf==5.9.0 requests==2.32.4 pandas==2.2.3
+      - name: Gate exact Table S4 labels and all metadata
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p evidence
+          python - <<'PY'
+          import os, io, re, csv, json, zipfile, hashlib, requests
+          from pathlib import Path
+          from pypdf import PdfReader
+          import pandas as pd
+          def need(x,m):
+              if not x: raise ValueError(m)
+          def get(url,n,h,headers=None):
+              with requests.get(url,headers=headers,timeout=(15,60),stream=True) as r:
+                  r.raise_for_status()
+                  b=bytearray()
+                  for c in r.iter_content(1048576):
+                      b.extend(c)
+                      need(len(b)<=n,"byte cap")
+              need(len(b)==n and hashlib.sha256(b).hexdigest()==h,"pin")
+              return bytes(b)
+          def art(i,n,h):
+              b=get(f"https://api.github.com/repos/kimtk94/IS_Analysis_V3/actions/artifacts/{i}/zip",n,h,{"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json"})
+              z=zipfile.ZipFile(io.BytesIO(b))
+              need(z.testzip() is None,"CRC")
+              return z
+          out={"status":"HOLD","scientific_status":"HOLD_VISUAL_REVIEW_AND_BIOLOGICAL_REPLICATION"}
+          go=False
+          try:
+              with art(15804921082,13904513,"f7d9cd42ba62cfcff0036f5995ff33f576fcb49e3fb60bd8c34dc324755be0a0") as z:
+                  m=pd.read_csv(z.open("ena_public_sample_metadata.tsv"),sep="\t")
+                  prior=json.loads(z.read("biosample_design_audit.json"))
+                  counts=z.read("gene_lengthscaled_counts.tsv")
+              with art(15817508453,999,"b4a79f3924fb5409ea7a89acd1f44b47435349941477f67ae36ae9804f0f0c05") as z:
+                  recovered=json.loads(z.read("summary.json"))["ncbi"]
+              need(recovered["requested"]==5 and recovered["read"]==5 and recovered["treatment_matches"]==5 and recovered["phenotype_matches"]==5,"NCBI recovery")
+              need(len(m)==16 and m.run_accession.is_unique and m.sample_accession.is_unique and m.sample_alias.is_unique and m.sample_alias.eq(m.library_name).all(),"metadata identity")
+              m["pair"]=m.sample_alias.str.extract(r"^(\d{2}-\d{2})(DEX|ETH)$")[0]
+              m["treatment"]=m.sample_alias.str.extract(r"(DEX|ETH)$")[0]
+              m["responder"]=m.experiment_title.map({"NextSeq 500 sequencing: GC-Responder":"R","NextSeq 500 sequencing: GC-nonResponder":"NR"})
+              need(not m[["pair","treatment","responder"]].isna().any().any() and m.groupby("pair").size().eq(2).all() and m.groupby("pair").responder.nunique().eq(1).all() and m.groupby("pair").treatment.nunique().eq(2).all() and m.groupby("responder").pair.nunique().to_dict()=={"R":4,"NR":4},"pair contract")
+              old=[r for r in prior if r["status"]=="PUBLIC_XML_READ"]
+              need(len(old)==11 and len({r["sample"] for r in old})==11,"prior XML")
+              for a in old:
+                  row=m.loc[m.sample_accession.eq(a["sample"])].iloc[0]
+                  d={k["tag"].lower():k["value"] for k in a["attributes"]}
+                  need(d.get("treatment")==row.treatment and d.get("isolate")==("GC-Responder" if row.responder=="R" else "GC-nonResponder"),"previous XML phenotype/treatment mismatch")
+              out["metadata"]={"previous_XML_exact_matches":11,"recovered_XML_exact_matches":5,"pairs":8,"R":4,"NR":4}
+              b=get("https://pmc-oa-opendata.s3.amazonaws.com/PMC9140469.1/genes-13-00882-s001.zip",3667745,"818e09df5d1594b56a400c59ad02c3d384f3da5269c2c97cb4ffbfe82c387523")
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  need(z.testzip() is None,"supplement CRC")
+                  names=[n for n in z.namelist() if n.endswith("Supplementary Table 27.4.22.pdf")]
+                  need(len(names)==1,"PDF name")
+                  pdf=z.read(names[0])
+              need(hashlib.sha256(pdf).hexdigest()=="099fe118d522b9c8902c61a7a3689da088aa0c494d8afff981d6e326d747a7cf","PDF pin")
+              page=PdfReader(io.BytesIO(pdf)).pages[6].extract_text(extraction_mode="layout")
+              need(bool(re.search(r"\bTable\s+S4\b",page,re.I)),"S4 heading")
+              tokens=re.findall(r"(?<![\d-])(\d{2}-\d{2})\s*(DEX|ETH)\b",page,re.I)
+              found=[a+b.upper() for a,b in tokens]
+              expected=set(m.sample_alias)
+              out["S4"]={"page":7,"treatment_tokens":len(found),"expected_unique_matched":len(set(found)&expected),"unexpected_tokens":len(set(found)-expected),"all_expected_once":len(found)==16 and set(found)==expected and len(set(found))==16}
+              need(out["S4"]["all_expected_once"],"S4 exact 16 label gate")
+              # Public sample labels support a paired design; do not assert independently authenticated identities.
+              m[["run_accession","pair","treatment","responder"]].to_csv("metadata.tsv",sep="\t",index=False)
+              Path("counts.tsv").write_bytes(counts)
+              out["status"]="PASS_SOURCE_LABEL_CONCORDANCE"
+              go=True
+          except Exception as e:
+              out["error"]=type(e).__name__+": "+str(e)[:180]
+          Path("evidence/source_gate.json").write_text(json.dumps(out,indent=2)+"\n")
+          print(json.dumps(out,indent=2))
+          with open(os.environ["GITHUB_OUTPUT"],"a") as f:f.write("go="+str(go).lower()+"\n")
+          PY
+      - if: steps.gate.outputs.go == 'true'
+        run: sudo apt-get update -qq
+      - if: steps.gate.outputs.go == 'true'
+        run: sudo apt-get install -y --no-install-recommends r-base-core r-bioc-edger r-cran-statmod
+      - name: Paired QL sensitivity only after source gate
+        if: steps.gate.outputs.go == 'true'
+        run: |
+          Rscript - <<'RS'
+          suppressPackageStartupMessages(library(edgeR))
+          m <- read.delim("metadata.tsv",check.names=FALSE)
+          x <- read.delim("counts.tsv",row.names=1,check.names=FALSE)
+          stopifnot(nrow(x)==41130,ncol(x)==16,setequal(colnames(x),m$run_accession),all(is.finite(as.matrix(x))),all(x>=0))
+          x <- x[,m$run_accession]
+          m$pair <- factor(m$pair)
+          m$dex <- as.numeric(m$treatment=="DEX")
+          m$interaction <- m$dex*as.numeric(m$responder=="R")
+          des <- model.matrix(~0+pair+dex+interaction,m)
+          stopifnot(nrow(des)==16,ncol(des)==10,qr(des)$rank==10)
+          y <- DGEList(counts=x)
+          keep <- filterByExpr(y,group=interaction(m$treatment,m$responder))
+          y <- calcNormFactors(y[keep,,keep.lib.sizes=FALSE],method="TMM")
+          y <- estimateDisp(y,des,robust=TRUE)
+          fit <- glmQLFit(y,des,robust=TRUE)
+          c1 <- rep(0,ncol(des)); c1[9:10] <- c(1,.5)
+          c2 <- rep(0,ncol(des)); c2[10] <- 1
+          a <- topTags(glmQLFTest(fit,contrast=c1),n=Inf,sort.by="none")$table
+          b <- topTags(glmQLFTest(fit,contrast=c2),n=Inf,sort.by="none")$table
+          stopifnot(identical(rownames(a),rownames(b)))
+          write.table(data.frame(gene_id=rownames(a),DEX_logFC=a$logFC,DEX_P=a$PValue,DEX_FDR=a$FDR,interaction_logFC=b$logFC,interaction_P=b$PValue,interaction_FDR=b$FDR),"evidence/paired_ql.tsv",sep="\t",quote=FALSE,row.names=FALSE)
+          report <- data.frame(metric=c("status","edgeR_version","genes","rank","nominal_residual_df","DEX_FDR05","interaction_FDR05","DEX_FDR05_abs1","interaction_FDR05_abs1"),value=c("EXPLORATORY_QL_SOURCE_LABEL_SUPPORTED",as.character(packageVersion("edgeR")),nrow(a),qr(des)$rank,nrow(des)-ncol(des),sum(a$FDR<.05),sum(b$FDR<.05),sum(a$FDR<.05 & abs(a$logFC)>=1),sum(b$FDR<.05 & abs(b$logFC)>=1)))
+          write.table(report,"evidence/ql_summary.tsv",sep="\t",quote=FALSE,row.names=FALSE)
+          print(report,row.names=FALSE)
+          RS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-source-supported-ql
+          path: evidence/
+          retention-days: 30
