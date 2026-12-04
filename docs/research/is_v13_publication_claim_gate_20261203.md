@@ -53,3 +53,18 @@ Conclusions: The selected reported coefficient contrast is exploratory and condi
 - [figure package](https://github.com/kimtk94/IS_Analysis_V3/pull/1047)
 
 Fixed192/158/34 and original association results preserved. No scientific promotion.
+
+
+## 2026-12-04 editorial addendum — S30–S32
+
+Original 12-claim ledger and its counts are retained as a dated snapshot, not recomputed task progress. Three additional descriptive observations, with explicit limits:
+
+| Added claim | Classification | Evidence or boundary |
+|---|---|---|
+| CCNY-region M3 residual gain is not confined to the 50 highest-gain nonanchors | Descriptive supported | 30x top-50 share of positive gains EAS 52.44%, EUR 26.53%; positive net gain after removal without refitting; correlated observations and saturated anchor fits |
+| HTRA1-region ancestry-specific reference LD expansion improves molecular coverage | Descriptive supported | EAS 1021, EUR 1121; 439 unilateral retained; ARMS2 strong QTL records 15/59 frozen to 43/59 EUR; not full cis or QTL donor LD |
+| HTRA1-region EUR high-LD Z discrepancy persists under reporting-precision scenarios | Descriptive supported | 280/286 originally flagged pairs remain D>5 with ±0.00005 beta/SE and 237/286 with ±0.0005; conditional assumptions, not calibrated testing or proof of a cause |
+
+No promotion of causal ancestry difference, molecular mediation, formal fine-mapping/colocalization or independent LAS replication. CCNY and HTRA1 are separate loci. The updated Brief Report incorporates S30–S32 in Methods, Results, Discussion and supplement plan while preserving its abstract and fixed association statements. Full Article confirmatory gate and exploratory Brief Report submission gate remain HOLD; investigator approval and reproducible supplementary package are outstanding.
+
+Evidence: [S30–S32 companion](https://github.com/kimtk94/IS_Analysis_V3/blob/424c97cb04a6902f2ce41a82d15a16f9300591ff/docs/research/is_unified_review_manuscript_v13_ld_qtl_addendum_20261204.md), [updated Brief Report](https://github.com/kimtk94/IS_Analysis_V3/blob/d5f891aea1f74efb175005e102d5031407f1bf67/docs/research/is_exploratory_brief_report_candidate_20261203.md). Reopen same-input diagnostics only with new source evidence; prioritize complete regional QTL inputs, qualified independent LAS estimates and supplement packaging. No external submission, main merge or Drive readback.
