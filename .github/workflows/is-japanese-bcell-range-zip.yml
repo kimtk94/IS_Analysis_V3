@@ -1,0 +1,113 @@
+name: IS targeted remote XLSX ZIP member qualification
+on:
+  push:
+    branches: [research/is-aida-lead-junction-source-20261204]
+    paths: ['.github/workflows/is-japanese-bcell-range-zip.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    if: github.repository == 'kimtk94/IS_Analysis_V3' && github.ref == 'refs/heads/research/is-aida-lead-junction-source-20261204'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Inventory and select bounded ZIP members
+        shell: python
+        run: |
+          import urllib.request,io,zipfile,hashlib,json,re,time,xml.etree.ElementTree as ET,posixpath
+          from pathlib import Path
+          url='https://media.springernature.com/original/springer-static/esm/art%3A10.1186%2Fs13059-025-03583-w/MediaObjects/13059_2025_3583_MOESM2_ESM.xlsx'
+          out=Path('evidence');out.mkdir()
+          d={'status':'HOLD','url':url,'requests':[],'budget_bytes':64*1024*1024,'scope':'Published aggregate QTL and isoform identifiers only. No donor-level values exported. No formal coloc or independent LAS replication.'}
+          start=time.monotonic()
+          def req(headers,cap,head=False):
+              assert time.monotonic()-start<240,'wall time cap'
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept-Encoding':'identity',**headers},method='HEAD' if head else 'GET'),timeout=25) as r:
+                  h={k.lower():v for k,v in r.headers.items()};status=r.status
+                  if not head: assert status==206,'Range not supported: '+str(status)
+                  b=b'' if head else r.read(cap+1)
+                  assert len(b)<=cap,'range cap'
+                  d['requests'].append({'status':status,'bytes':len(b),'range':headers.get('Range'),'sha256':hashlib.sha256(b).hexdigest(),'content_range':h.get('content-range'),'etag':h.get('etag')})
+                  return b,h
+          class Remote(io.RawIOBase):
+              def __init__(self,n,etag):self.n=n;self.p=0;self.etag=etag;self.total=0
+              def readable(self):return True
+              def seekable(self):return True
+              def tell(self):return self.p
+              def seek(self,off,whence=0):
+                  self.p=off if whence==0 else self.p+off if whence==1 else self.n+off
+                  if self.p<0:raise ValueError('negative seek')
+                  return self.p
+              def read(self,n=-1):
+                  n=min(self.n-self.p,n if n>=0 else self.n-self.p)
+                  if n<=0:return b''
+                  assert self.total+n<=d['budget_bytes'],'cumulative range budget'
+                  a=self.p;c=a+n-1
+                  b,h=req({'Range':f'bytes={a}-{c}','If-Match':self.etag},n)
+                  assert h.get('content-range')==f'bytes {a}-{c}/{self.n}' and len(b)==n and h.get('etag')==self.etag,'source identity or range mismatch'
+                  self.p+=n;self.total+=n
+                  return b
+          try:
+              _,h=req({},0,True)
+              d['headers']={k:h.get(k) for k in ('content-length','accept-ranges','etag','last-modified','content-type')}
+              n=int(h['content-length']);etag=h.get('etag')
+              assert n>0 and etag and not etag.startswith('W/'),'strong source identity missing'
+              f=Remote(n,etag)
+              with zipfile.ZipFile(f) as z:
+                  inv=[{'name':i.filename,'compressed':i.compress_size,'expanded':i.file_size,'crc32':format(i.CRC,'08x')} for i in z.infolist()]
+                  d['inventory']=inv
+                  ns={'m':'http://schemas.openxmlformats.org/spreadsheetml/2006/main','r':'http://schemas.openxmlformats.org/officeDocument/2006/relationships'}
+                  def read(name,cap):
+                      i=z.getinfo(name);assert i.file_size<=cap,'expanded member cap'
+                      b=z.read(name)
+                      d.setdefault('member_sha256',{})[name]=hashlib.sha256(b).hexdigest()
+                      return b
+                  w=ET.fromstring(read('xl/workbook.xml',1000000))
+                  rel=ET.fromstring(read('xl/_rels/workbook.xml.rels',1000000))
+                  targets={v.attrib['Id']:v.attrib['Target'] for v in rel}
+                  sheets={}
+                  for s in w.findall('m:sheets/m:sheet',ns):
+                      target=targets[s.attrib['{'+ns['r']+'}id']]
+                      sheets[s.attrib['name']]=target.lstrip('/') if target.startswith('/') else posixpath.normpath('xl/'+target)
+                  d['sheets']=sheets
+                  sel={k:v for k,v in sheets.items() if re.search(r'(?<![0-9])(?:S3|S4|S5|S19)(?![0-9])',k,re.I)}
+                  d['selected_sheets']=sel
+                  d['status']='INVENTORY_READBACK'
+                  # Only scan selected sheets when identity is unambiguous and total read fits previous cap.
+                  if not sel:raise ValueError('sheet names require manual mapping')
+                  ss=[]
+                  if 'xl/sharedStrings.xml' in z.namelist():
+                      root=ET.fromstring(read('xl/sharedStrings.xml',180*1024*1024))
+                      ss=[''.join(t.text or '' for t in si.iter('{'+ns['m']+'}t')) for si in root]
+                      d['shared_strings_count']=len(ss)
+                  rx=re.compile(r'(?<![A-Za-z0-9_-])(?:CCNY|CCNY-AS1|FZD8|ENSG00000108100|rs682454|rs2804845|rs1626249|rs1953597|rs680636|rs11010319|rs2804848|rs2767060|rs994544|ENST00000944714|ENST00000983689|ENST00001011978|ENST00001011980|ENST00000374704|NM_145012)(?![A-Za-z0-9_-])',re.I)
+                  d['scans']={}
+                  for k,v in sel.items():
+                      try:
+                          raw=read(v,300*1024*1024)
+                          rows=0;hits=[]
+                          for ev,r in ET.iterparse(io.BytesIO(raw),events=('end',)):
+                              if r.tag!='{'+ns['m']+'}row':continue
+                              rows+=1;tokens=set()
+                              for c in r:
+                                  typ=c.attrib.get('t');val=c.find('m:v',ns)
+                                  if typ=='s' and val is not None:txt=ss[int(val.text)]
+                                  elif typ=='inlineStr':txt=''.join(t.text or '' for t in c.iter('{'+ns['m']+'}t'))
+                                  elif typ=='str' and val is not None:txt=val.text or ''
+                                  else:continue
+                                  tokens.update(m.group(0) for m in rx.finditer(txt))
+                              if tokens:
+                                  assert len(hits)<5000,'hit cap'
+                                  hits.append({'row':r.attrib.get('r'),'tokens':sorted(tokens)})
+                              r.clear()
+                          d['scans'][k]={'status':'READBACK','rows':rows,'hits':hits}
+                      except Exception as e:d['scans'][k]={'status':'HOLD','error':str(e)}
+                  if all(s['status']=='READBACK' for s in d['scans'].values()):d['status']='SELECTED_SHEETS_READBACK'
+          except Exception as e:d['error']=type(e).__name__+': '+str(e)
+          (out/'report.json').write_text(json.dumps(d,indent=2)+'\n')
+          print(json.dumps({k:v for k,v in d.items() if k!='inventory'},indent=2))
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: is-japanese-bcell-range-zip
+          path: evidence/
+          if-no-files-found: error
