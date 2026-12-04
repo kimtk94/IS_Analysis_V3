@@ -1,0 +1,71 @@
+name: Glaucoma G H donor crosswalk qualification
+on:
+  push:
+    branches: [research/glau-gse313736-demux-preflight-20261204]
+    paths: ['.github/workflows/glau-gh-donor-crosswalk.yml']
+permissions:
+  contents: read
+jobs:
+  crosswalk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - name: Validate public pseudonymous donor mapping without exporting identifiers
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import urllib.request, urllib.parse, hashlib, gzip, csv, io, json, pathlib, math
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'technical_status':'HOLD','scientific_status':'HOLD','pools':{},'limits':'Public pseudonymous sample IDs only; exact matching, no clinical fields or labels exported; does not establish study-level independence from other cohorts or resolve exposure duration.'}
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          def read(url,pin):
+              with urllib.request.urlopen(url,timeout=45) as f:
+                  need(f.status==200 and urllib.parse.urlsplit(f.geturl()).hostname=='ftp.ncbi.nlm.nih.gov','HTTP host')
+                  b=f.read(12_000_001)
+              need(len(b)<=12_000_000 and hashlib.sha256(b).hexdigest()==pin,'source digest')
+              with gzip.GzipFile(fileobj=io.BytesIO(b)) as f: raw=f.read(100_000_001)
+              need(len(raw)<=100_000_000,'decoded size cap')
+              return raw.decode('utf-8-sig')
+          meta= 'https://ftp.ncbi.nlm.nih.gov/geo/series/GSE313nnn/GSE313736/suppl/GSE313736_HTMC_scRNA_donor_metadata.tsv.gz'
+          sources={
+            'G':[('GSM9373282','pool_G','a279f10f8b0c54b1d441e2ddf197e676932590b74abd6589d60b3fbda7131bd0','4961217aa606b2c998502f52e5806559a37ab6b551a61ec1a7776c8996734d4c'),('GSM9373291','pool_dexG','3238aed5bc35af39d4f71130dc01d4b2640603df028eede71b0fa68d804af1a0','f802379b24e8a311d56e8f1846574f8cf53c86bf154e833919bbfe7a98036f7e')],
+            'H':[('GSM9373283','pool_H','6f91a554e864891f78cb180383e12f95b824afabdee1e1d6760b69e5f782f152','32933b515cb4130fd4f1ecc0a7bb49bad14a993ac6df53fd912473701c442a63'),('GSM9373292','pool_dexH','90479a05891afea864182658c0635353bae3e7824e61794f83e853e562cbc1ff','e3c97113e0989cab69cbec493c671a1344b92a40c385c9d94506bfb3123f741c')]}
+          expected={'G':{'HTMC-'+str(i) for i in [36,43,44,46,58,61,62,66]},'H':{'HTMC-'+str(i) for i in [45,47,48,50,53,54,55]}}
+          try:
+              rows=list(csv.DictReader(io.StringIO(read(meta,'6fd187e1d69783fa6e47a6d95105f8d34f12015391fb79033923b04f527b4bff')),delimiter='\t'))
+              m={}
+              for r in rows:
+                  k=r['donor_id_demuxlet'];v=r['sampleid']
+                  if k and v:m.setdefault(k,set()).add(v)
+              report['metadata_rows']=len(rows);report['metadata_unique_demux_labels']=len(m)
+              report['metadata_ambiguous_labels']=sum(len(v)!=1 for v in m.values())
+              allsets={};passall=True
+              for pool,arms in sources.items():
+                  rp={};report['pools'][pool]=rp
+                  aset=[]
+                  for gsm,stem,bh,dh in arms:
+                      base=f'https://ftp.ncbi.nlm.nih.gov/geo/samples/GSM9373nnn/{gsm}/suppl/{gsm}_{stem}_'
+                      bc=set(read(base+'barcodes.tsv.gz',bh).splitlines())
+                      dr=list(csv.DictReader(io.StringIO(read(base+'dmx.best.gz',dh)),delimiter='\t'))
+                      need(len(dr)==len({x['BARCODE'] for x in dr}),'duplicate demux rows')
+                      labels={x['SNG.BEST.GUESS'] for x in dr if x['BARCODE'] in bc and x['DROPLET.TYPE']=='SNG' and math.isfinite(float(x['SNG.POSTERIOR'])) and float(x['SNG.POSTERIOR'])>=.9 and x['SNG.BEST.GUESS'] not in ('','NA','.','-1')}
+                      aset.append(labels)
+                  common=aset[0]&aset[1]
+                  mapped={next(iter(m[k])) for k in common if k in m and len(m[k])==1}
+                  rp.update(vehicle_label_count=len(aset[0]),DEX_label_count=len(aset[1]),common_labels=len(common),mapped_unique_sample_ids=len(mapped),unmapped_or_ambiguous_labels=sum(k not in m or len(m[k])!=1 for k in common),declared_pool_size=len(expected[pool]),exact_declared_matches=len(mapped&expected[pool]),exact_declared_set_match=mapped==expected[pool],equal_label_sets=aset[0]==aset[1])
+                  allsets[pool]=mapped
+                  passall &= rp['equal_label_sets'] and rp['exact_declared_set_match'] and len(common)==len(mapped)==len(expected[pool])
+              report['GH_mapped_sample_overlap']=len(allsets['G']&allsets['H'])
+              if passall and report['GH_mapped_sample_overlap']==0:report['technical_status']='TECHNICAL_PASS_PUBLIC_DONOR_CROSSWALK'
+              else:report['hold_reason']='Exact mapping or declared set match incomplete; no identifier normalization inferred.'
+          except Exception as e:report['hold_reason']=type(e).__name__+': schema or transfer failure'
+          (out/'result.json').write_text(json.dumps(report,indent=2)+'\n')
+          print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-gh-donor-crosswalk
+          path: evidence/result.json
+          retention-days: 30
