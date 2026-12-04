@@ -1,0 +1,94 @@
+name: Glaucoma frozen eight pair panel audit
+on:
+  push:
+    branches: [research/glau-iovs2026-crosswalk-20261204]
+    paths: ['.github/workflows/glau-frozen-eight-pair-panel.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  panel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install numpy==2.2.6 pandas==2.2.3 requests==2.32.4
+      - name: Verify pinned archives and replay fixed scores
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p evidence
+          python - <<'PY'
+          import io, os, hashlib, zipfile, json, math
+          import requests, numpy as np, pandas as pd
+          from pathlib import Path
+          def need(ok,msg):
+              if not ok: raise ValueError(msg)
+          def archive(i,n,h):
+              url=f"https://api.github.com/repos/kimtk94/IS_Analysis_V3/actions/artifacts/{i}/zip"
+              b=bytearray()
+              with requests.get(url,headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json"},stream=True,timeout=(20,90)) as r:
+                  r.raise_for_status()
+                  for c in r.iter_content(1048576):
+                      b.extend(c)
+                      need(len(b)<=n,"archive size cap")
+              need(len(b)==n and hashlib.sha256(b).hexdigest()==h,"archive digest")
+              z=zipfile.ZipFile(io.BytesIO(b))
+              need(z.testzip() is None,"archive CRC")
+              return z
+          out=Path("evidence/summary.json")
+          res={"status":"HOLD","scientific_status":"HOLD_ALIAS_PAIRING_AND_PRIOR_COHORT_EXPOSURE"}
+          try:
+              with archive(15804921082,13904513,"f7d9cd42ba62cfcff0036f5995ff33f576fcb49e3fb60bd8c34dc324755be0a0") as z:
+                  x=pd.read_csv(z.open("gene_lengthscaled_counts.tsv"),sep="\t").set_index("gene_id")
+                  m=pd.read_csv(z.open("ena_public_sample_metadata.tsv"),sep="\t")
+                  q=pd.read_csv(z.open("gene_matrix_qc.tsv"),sep="\t").set_index("run")
+              with archive(14916031829,23650,"a3d324c1168e9a06a43725e1264ae306412d387042125f5a98a20ed76f9130d5") as z:
+                  p=pd.read_csv(z.open("frozen_241_directional_results.tsv"),sep="\t").set_index("gene_id")
+              need(len(p)==241 and p.index.is_unique and p.ecm_member.sum()==16 and np.isfinite(p.acute_log2fc).all() and (p.acute_log2fc!=0).all(),"fixed panel")
+              x.index=x.index.str.split(".").str[0]
+              need(x.index.is_unique and x.shape==(41130,16) and np.isfinite(x).all().all() and (x>=0).all().all(),"matrix")
+              missing=p.loc[~p.index.isin(x.index)]
+              p=p.loc[p.index.isin(x.index)]
+              need(len(p)==230 and p.ecm_member.sum()==16,"mapping contract")
+              m["pair"]=m.sample_alias.str.extract(r"^(\d{2}-\d{2})(DEX|ETH)$")[0]
+              m["treatment"]=m.sample_alias.str.extract(r"(DEX|ETH)$")[0]
+              m["resp"]=m.experiment_title.map({"NextSeq 500 sequencing: GC-Responder":1,"NextSeq 500 sequencing: GC-nonResponder":0})
+              need(len(m)==16 and m.run_accession.is_unique and m.sample_accession.is_unique and m.sample_alias.eq(m.library_name).all() and not m[["pair","treatment","resp"]].isna().any().any() and m.groupby("pair").size().eq(2).all() and m.groupby("pair").resp.nunique().eq(1).all(),"alias metadata")
+              w=m.pivot(index="pair",columns="treatment",values="run_accession").sort_index()
+              need(w.shape==(8,2) and w.notna().all().all() and set(x.columns)==set(m.run_accession)==set(q.index),"sample bijection")
+              res.update({"panel_artifact":14916031829,"matrix_artifact":15804921082,"n_candidate_pairs":8,"missing_genes":missing.index.tolist(),"methods":{}})
+              expected=[[0.9604006358714849,1.0464201610400397],[0.9562234515762773,1.046473074278382]]
+              for j,(method,denom) in enumerate([("sum_estimated_counts",x.sum()),("TMM_effective_library",q.library_size*q.TMM_factor)]):
+                  need(np.isfinite(denom).all() and (denom>0).all(),"denominator")
+                  v=np.log2(x.div(denom,axis=1)*1e6+1).loc[p.index]
+                  d=(v[w.DEX].to_numpy()-v[w.ETH].to_numpy())*np.sign(p.acute_log2fc.to_numpy())[:,None]
+                  rows=[]
+                  for k,(name,sel) in enumerate([("DEX241_mapped230",np.ones(len(p),dtype=bool)),("ECM16",p.ecm_member.to_numpy(dtype=bool))]):
+                      s=d[sel].mean(axis=0)
+                      pos=int((s>0).sum()); neg=int((s<0).sum()); n=pos+neg
+                      prob=min(1,2*sum(math.comb(n,i) for i in range(min(pos,neg)+1))/2**n) if n else 1
+                      med=float(np.median(s)); lod=[float(np.median(np.delete(s,i))) for i in range(8)]
+                      need(pos==8 and neg==0 and abs(med-expected[j][k])<1e-8 and prob==0.0078125,"local replay parity")
+                      rows.append({"panel":name,"mapped":int(sel.sum()),"positive":pos,"negative":neg,"median":med,"p":prob,"lodo_min":min(lod),"lodo_max":max(lod)})
+                  order=sorted(range(2),key=lambda i:rows[i]["p"]); running=0
+                  for rank,i in enumerate(order):
+                      running=max(running,min(1.,rows[i]["p"]*(2-rank))); rows[i]["holm_p"]=running
+                  need(all(r["holm_p"]==0.015625 for r in rows),"Holm parity")
+                  res["methods"][method]=rows
+              res["status"]="TECHNICAL_PASS_FIXED_PANEL_REPLAY"
+              res["limitations"]=["Alias pairing unconfirmed","Length-scaled estimated counts","11 genes absent, mapped DEX230 sensitivity only","Same cohort extension not blind replication","No clinical inference"]
+          except Exception as e:
+              res.update({"status":"HOLD_PANEL_REPLAY","error":type(e).__name__+": "+str(e)[:250]})
+          out.write_text(json.dumps(res,indent=2)+"\n")
+          print(json.dumps(res,indent=2))
+          if res["status"]!="TECHNICAL_PASS_FIXED_PANEL_REPLAY": raise SystemExit(2)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-frozen-eight-pair-panel
+          path: evidence/
+          retention-days: 30
