@@ -68,3 +68,21 @@ Original 12-claim ledger and its counts are retained as a dated snapshot, not re
 No promotion of causal ancestry difference, molecular mediation, formal fine-mapping/colocalization or independent LAS replication. CCNY and HTRA1 are separate loci. The updated Brief Report incorporates S30–S32 in Methods, Results, Discussion and supplement plan while preserving its abstract and fixed association statements. Full Article confirmatory gate and exploratory Brief Report submission gate remain HOLD; investigator approval and reproducible supplementary package are outstanding.
 
 Evidence: [S30–S32 companion](https://github.com/kimtk94/IS_Analysis_V3/blob/424c97cb04a6902f2ce41a82d15a16f9300591ff/docs/research/is_unified_review_manuscript_v13_ld_qtl_addendum_20261204.md), [updated Brief Report](https://github.com/kimtk94/IS_Analysis_V3/blob/d5f891aea1f74efb175005e102d5031407f1bf67/docs/research/is_exploratory_brief_report_candidate_20261203.md). Reopen same-input diagnostics only with new source evidence; prioritize complete regional QTL inputs, qualified independent LAS estimates and supplement packaging. No external submission, main merge or Drive readback.
+
+
+## 2026-12-04 editorial addendum — S33–S35 and independent validation stop gate
+
+The original 12-claim ledger and the three S30–S32 observations are retained. The following six incremental claims are explicitly classified; not task completion counts.
+
+| Claim | Classification | Evidence boundary |
+|---|---|---|
+| CCNY/FZD8 condition-dependent patterns of source eQTL significance | Descriptive supported | 4559/4345 matched keys, CCNY 0/545 and FZD8 5/7 significant rows (control/IL-1β); correlated variants, not independent signals |
+| Fixed LAS anchors nominally associated with CCNY or FZD8 expression | Not supported in observed data | 0/12 nominal P<0.05, no global causal exclusion |
+| Strong LD between selected inflammatory CCNY eQTL rows and fixed LAS anchors | Not supported in observed data | 99 selected overlapping rows, maximum observed r² .01052659; 990/1188 cells, 198 missing |
+| Significant CCNY treatment differential splicing | Not supported in observed data | 0/5 reported rows pass both source thresholds; two clusters; not a genetic sQTL null |
+| Genotype-by-treatment interaction or causal mediation | HOLD | No paired interaction test, effect-allele/SE or full regional sQTL qualification |
+| Independent LAS replication from HAEC or Singapore targeted AIS panel | HOLD | Same HAEC lines; Singapore paper 911 AIS cases/393 controls, 29 selected SNPs, not qualified independent LAS estimate; already reviewed in PR #713 |
+
+Incremental classifications: descriptive 1, not supported in observed scope 3, HOLD 2. Cumulative dated editorial inventory: 21 claims/observations, descriptive 8, conditional 2, unsupported/not supported 6, HOLD 5. Do not infer project completion percentage from these counts. The Singapore study (DOI 10.1038/s41598-026-62350-4; 2026-07-15) was already inventoried in PR #713, so no duplicate extraction initiated. No new eligible LAS source identified in bounded literature search. GIGASTROKE itself acknowledges that its external biobank follow-up lacks suitable subtype analyses (DOI 10.1038/s41586-022-05165-3). These are bounded source qualifications, not proof that no independent dataset exists.
+
+Updated Brief Report incorporates S33–S35 in methods/results/discussion and figure plan, preserving original abstract. Evidence: [Brief Report](https://github.com/kimtk94/IS_Analysis_V3/blob/6d090b9532ca73c59a299d824109131840aaa2db/docs/research/is_exploratory_brief_report_candidate_20261203.md), [HAEC companion](https://github.com/kimtk94/IS_Analysis_V3/blob/98f006ec8c6152a286c18b11d163bfa61d7bb913/docs/research/is_unified_review_manuscript_v13_haec_addendum_20261204.md), [figure manifest](https://github.com/kimtk94/IS_Analysis_V3/blob/9b5352d938e39b816f8589c81dfd7584090fe370/docs/research/is_v13_haec_s33_s35_figure_manifest_20261204.md). No fresh statistical analysis, formal coloc, independent replication, journal approval, submission, main merge or verified Drive backup. Scientific HOLD.
