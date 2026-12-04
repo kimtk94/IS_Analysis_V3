@@ -1,0 +1,117 @@
+name: Glaucoma fixed 2026 TM published crosswalk
+on:
+  push:
+    branches: [research/glau-iovs2026-crosswalk-20261204]
+    paths: ['.github/workflows/glau-iovs2026-crosswalk.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  crosswalk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install numpy==2.2.6 pandas==2.2.3 openpyxl==3.1.5 requests==2.32.4
+      - name: Fixed artifact and independent published summary crosswalk
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p evidence
+          python - <<'PY'
+          import os, io, json, zipfile, hashlib, itertools
+          import numpy as np
+          import pandas as pd
+          import requests
+          from pathlib import Path
+          from openpyxl import load_workbook
+          out=Path("evidence")
+          def need(ok,msg):
+              if not ok: raise ValueError(msg)
+          def get(url,cap,headers=None):
+              with requests.get(url,headers=headers,timeout=(15,90),stream=True) as r:
+                  r.raise_for_status()
+                  data=bytearray()
+                  for chunk in r.iter_content(1024*1024):
+                      data.extend(chunk)
+                      need(len(data)<=cap,"download cap exceeded")
+                  return bytes(data)
+          def digest(b): return hashlib.sha256(b).hexdigest()
+          summary={"scientific_status":"HOLD_ALIAS_PAIRING_AND_COHORT_INDEPENDENCE","status":"HOLD","source_artifact_id":15804921082}
+          try:
+              b=get("https://api.github.com/repos/kimtk94/IS_Analysis_V3/actions/artifacts/15804921082/zip",15*1024*1024,{"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json"})
+              need(len(b)==13904513 and digest(b)=="f7d9cd42ba62cfcff0036f5995ff33f576fcb49e3fb60bd8c34dc324755be0a0","artifact pin mismatch")
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  need(z.testzip() is None,"artifact CRC")
+                  m=pd.read_csv(io.BytesIO(z.read("ena_public_sample_metadata.tsv")),sep="\t")
+                  q=pd.read_csv(io.BytesIO(z.read("gene_matrix_qc.tsv")),sep="\t").set_index("run")
+                  x=pd.read_csv(io.BytesIO(z.read("gene_lengthscaled_counts.tsv")),sep="\t").set_index("gene_id")
+              need(len(m)==16 and m.run_accession.is_unique and m.sample_accession.is_unique and m.experiment_accession.is_unique and m.sample_alias.eq(m.library_name).all(),"metadata")
+              m["pair"]=m.sample_alias.str.extract(r"^(\d{2}-\d{2})(?:DEX|ETH)$")[0]
+              m["treat"]=m.sample_alias.str.extract(r"(DEX|ETH)$")[0]
+              m["resp"]=m.experiment_title.map({"NextSeq 500 sequencing: GC-Responder":1,"NextSeq 500 sequencing: GC-nonResponder":0})
+              need(not m[["pair","treat","resp"]].isna().any().any() and m.groupby("pair").size().eq(2).all() and m.groupby("pair").resp.nunique().eq(1).all() and m.groupby("pair").treat.nunique().eq(2).all(),"alias mapping")
+              need(x.shape==(41130,16) and x.index.is_unique and set(x.columns)==set(q.index)==set(m.run_accession),"matrix identity")
+              cpm=x.div(q.library_size*q.TMM_factor,axis=1)*1e6
+              need(np.isfinite(cpm).all().all() and (cpm>=0).all().all(),"CPM validity")
+              v=np.log2(cpm.loc[(cpm>=1).sum(axis=1)>=4]+1)
+              need(len(v)==15457,"filter count")
+              w=m.pivot(index="pair",columns="treat",values="run_accession").sort_index()
+              D=v[w.DEX].to_numpy()-v[w.ETH].to_numpy()
+              eff=D.mean(axis=1)
+              S=np.array(list(itertools.product([-1,1],repeat=8)))/8
+              p=(np.abs(D@S.T)>=np.abs(eff[:,None])-1e-10).mean(axis=1)
+              lodo=np.stack([D[:,np.arange(8)!=i].mean(axis=1) for i in range(8)],axis=1)
+              stable=(np.sign(lodo)==np.sign(eff[:,None])).all(axis=1)
+              ids=v.index.str.split(".").str[0]
+              need(ids.is_unique and ids.str.fullmatch(r"ENSG\d+").all(),"version removal collision")
+              discovery=pd.DataFrame({"id":ids,"discovery_delta":eff,"discovery_p":p,"candidate":(abs(eff)>=1)&stable&(p<=.05)})
+              need(discovery.candidate.sum()==363,"frozen candidate contract")
+              summary["discovery_n"]=len(discovery); summary["candidate_n"]=363
+              src="https://www.ebi.ac.uk/europepmc/webservices/rest/PMC12882097/supplementaryFiles"
+              raw=get(src,70*1024*1024)
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  names=[n for n in z.namelist() if n.rsplit("/",1)[-1]=="iovs-67-2-13_s003.xlsx"]
+                  need(len(names)==1,"official workbook ambiguous")
+                  need(z.getinfo(names[0]).file_size<=35*1024*1024,"workbook size")
+                  wbbytes=z.read(names[0])
+              wb=load_workbook(io.BytesIO(wbbytes),read_only=True,data_only=True)
+              tables={}
+              for sheet,fc,adj,expected in [("SuppTable4_TM2Days_All_DEGs","log2FoldChange","padj",13313),("SuppTable3_TM2Days_HighConfDEGs","log2FoldChange_TM_2Days","padj_TM_2Days",857)]:
+                  it=wb[sheet].iter_rows(values_only=True)
+                  h=[str(v).strip() if v is not None else "" for v in next(it)]
+                  need(all(h.count(k)==1 for k in ["ID","symbol",fc,adj]),"header contract")
+                  rows=[]
+                  for r in it:
+                      if not r[h.index("ID")]: continue
+                      rows.append([str(r[h.index("ID")]).strip().split(".")[0],r[h.index("symbol")],float(r[h.index(fc)]),pd.to_numeric(r[h.index(adj)],errors="coerce")])
+                  t=pd.DataFrame(rows,columns=["id","symbol","external_lfc","external_fdr"])
+                  need(len(t)==expected and t.id.is_unique and t.id.str.fullmatch(r"ENSG\d+").all() and np.isfinite(t.external_lfc).all(),"table rows")
+                  need(t.external_fdr.dropna().between(0,1).all(),"invalid FDR")
+                  tables[sheet]=t
+              wb.close()
+              all_=tables["SuppTable4_TM2Days_All_DEGs"]; high=tables["SuppTable3_TM2Days_HighConfDEGs"]
+              need(set(high.id)<=set(all_.id),"high confidence subset")
+              need(set(high.id)==set(all_.loc[all_.external_fdr<.05,"id"]),"FDR set mismatch")
+              merged=discovery.merge(all_,on="id",how="left",validate="one_to_one",indicator=True)
+              merged["same_direction"]=(merged.discovery_delta*merged.external_lfc)>0
+              merged["external_status"]=np.select([merged._merge.eq("left_only"),merged.external_fdr.isna(),merged.external_fdr<.05],["NOT_TESTED","FDR_MISSING","FDR_LT_0.05"],default="FDR_GE_0.05")
+              shared=merged.loc[merged._merge.eq("both")].copy()
+              cand=merged.loc[merged.candidate].copy(); tested=cand.loc[cand._merge.eq("both")]
+              need(len(cand)==363 and len(shared)>1000,"overlap gate")
+              summary.update({"status":"TECHNICAL_PASS_PUBLISHED_CROSSWALK","external_workbook_sha256":digest(wbbytes),"external_zip_sha256":digest(raw),"external_all_n":len(all_),"external_high_n":len(high),"shared_n":len(shared),"all_shared_same_direction_n":int(shared.same_direction.sum()),"all_shared_pearson":float(shared.discovery_delta.corr(shared.external_lfc)),"candidate_tested":len(tested),"candidate_same_direction":int(tested.same_direction.sum()),"candidate_external_fdr_sig_same_direction":int((tested.same_direction&(tested.external_fdr<.05)).sum()),"candidate_external_fdr_sig_opposite":int((~tested.same_direction&(tested.external_fdr<.05)).sum()),"candidate_status_counts":{str(k):int(v) for k,v in cand.external_status.value_counts().items()},"limitations":["Candidate sample aliases do not certify donors","48h versus 7d, published summary not raw reanalysis","No responder interaction replication","Direction comparison uses different effect scales; correlation descriptive"]})
+              cand[["id","symbol","discovery_delta","discovery_p","external_lfc","external_fdr","same_direction","external_status"]].to_csv(out/"glau_363_published_crosswalk.tsv",sep="\t",index=False)
+          except Exception as e:
+              summary.update({"status":"HOLD_CROSSWALK","error":type(e).__name__+": "+str(e)[:250]})
+          (out/"summary.json").write_text(json.dumps(summary,indent=2)+"\n")
+          print(json.dumps(summary,indent=2))
+          if summary["status"]!="TECHNICAL_PASS_PUBLISHED_CROSSWALK": raise SystemExit(2)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-iovs2026-crosswalk
+          path: evidence/
+          retention-days: 30
