@@ -1,0 +1,92 @@
+name: Glaucoma public donor source completion
+on:
+  push:
+    branches: [research/glau-iovs2026-crosswalk-20261204]
+    paths: ['.github/workflows/glau-donor-source-completion.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Read only missing public XML and official supplement inventory
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p evidence
+          python - <<'PY'
+          import urllib.request as u, urllib.parse as p, xml.etree.ElementTree as E, hashlib, zipfile, io, csv, json, re, os
+          from pathlib import Path
+          from concurrent.futures import ThreadPoolExecutor
+          def need(x,m):
+              if not x: raise ValueError(m)
+          def get(url,cap,headers=None):
+              with u.urlopen(u.Request(url,headers=headers or {}),timeout=25) as r:
+                  b=r.read(cap+1)
+              need(len(b)<=cap,"byte cap")
+              return b
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          out={"status":"HOLD_EXPLICIT_DONOR_CERTIFICATION","scientific_status":"HOLD","source":{},"xml":{}}
+          try:
+              b=get("https://api.github.com/repos/kimtk94/IS_Analysis_V3/actions/artifacts/15804921082/zip",13904513,{"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json"})
+              need(len(b)==13904513 and sha(b)=="f7d9cd42ba62cfcff0036f5995ff33f576fcb49e3fb60bd8c34dc324755be0a0","matrix archive pin")
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  need(z.testzip() is None,"CRC")
+                  rows=list(csv.DictReader(io.StringIO(z.read("ena_public_sample_metadata.tsv").decode()),delimiter="\t"))
+                  prior=json.loads(z.read("biosample_design_audit.json"))
+              need(len(rows)==16 and len(prior)==16,"sample count")
+              prior_ok=[a for a in prior if a["status"]=="PUBLIC_XML_READ"]
+              missing=[a for a in prior if a["status"]=="HOLD_XML"]
+              need(len(prior_ok)==11 and len(missing)==5,"prior gate")
+              def one(a):
+                  try:
+                      raw=get("https://www.ebi.ac.uk/ena/browser/api/xml/"+p.quote(a["sample"],safe=""),250000)
+                      root=E.fromstring(raw)
+                      need(len(root.findall(".//SAMPLE"))==1 or root.tag=="SAMPLE","sample XML")
+                      attrs={str(t.findtext("TAG") or "").lower():str(t.findtext("VALUE") or "") for t in root.findall(".//SAMPLE_ATTRIBUTE")}
+                      row=next(r for r in rows if r["sample_accession"]==a["sample"])
+                      t=attrs.get("treatment","").upper()
+                      need(t in ("DEX","ETH") and row["sample_alias"].endswith(t),"treatment mismatch")
+                      explicit=any(k in attrs and bool(attrs[k].strip()) for k in ("donor id","donor_id","donor identifier","donor"))
+                      return {"status":"READ","sha256":sha(raw),"treatment_match":True,"explicit_donor_field":explicit}
+                  except Exception as e:
+                      return {"status":"HOLD","error_type":type(e).__name__}
+              with ThreadPoolExecutor(max_workers=2) as ex: results=list(ex.map(one,missing))
+              out["xml"]={"previous_read":11,"missing_requested":5,"new_reads":sum(x["status"]=="READ" for x in results),"explicit_donor_fields_new":sum(x.get("explicit_donor_field",False) for x in results),"aggregate_results":results}
+          except Exception as e:
+              out["xml"]={"error_type":type(e).__name__,"status":"HOLD"}
+          try:
+              bucket="https://pmc-oa-opendata.s3.amazonaws.com"
+              r=E.fromstring(get(bucket+"/?list-type=2&prefix=PMC9140469",1048576))
+              need(r.findtext("{*}IsTruncated")=="false","listing truncation")
+              objs=[{"key":v.findtext("{*}Key"),"bytes":int(v.findtext("{*}Size"))} for v in r.findall("{*}Contents")]
+              supp=[x for x in objs if re.search(r"(?i)(s00[1-9]|supp|moesm)",x["key"].rsplit("/",1)[-1])]
+              out["source"]["supplement_objects"]=supp
+              files=[]
+              for x in supp:
+                  if not x["key"].lower().endswith(".zip") or x["bytes"]>30*1024*1024:continue
+                  raw=get(bucket+"/"+p.quote(x["key"],safe="/"),30*1024*1024)
+                  need(len(raw)==x["bytes"],"source length")
+                  with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                      need(sum(i.file_size for i in z.infolist())<=150*1024*1024,"expanded cap")
+                      need(z.testzip() is None,"supplement CRC")
+                      files.append({"key":x["key"],"sha256":sha(raw),"members":[{"name":i.filename,"bytes":i.file_size} for i in z.infolist()]})
+              out["source"]["archive_inventory"]=files
+              out["source"]["status"]="SOURCE_INVENTORY_READ" if supp else "HOLD_NO_SUPPLEMENT"
+          except Exception as e:
+              out["source"].update({"status":"HOLD_SOURCE","error_type":type(e).__name__})
+          out["limits"]=["No raw donor attributes, sample labels or clinical values exported","Inventory is not Table S1 donor linkage certification","No DE or scientific promotion"]
+          Path("evidence/summary.json").write_text(json.dumps(out,indent=2)+"\n")
+          print(json.dumps(out,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-donor-source-completion
+          path: evidence/
+          retention-days: 30
