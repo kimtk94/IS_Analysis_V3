@@ -1,0 +1,118 @@
+name: IS OASIS CCNY complete cis-window LAS source overlap
+on:
+  push:
+    branches: [research/is-maeea-eqtl-source-20261130]
+    paths: ['.github/workflows/is-oasis-ccny-cis-las-20261205.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  extract:
+    strategy:
+      fail-fast: false
+      matrix:
+        ancestry: [EAS, EUR]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 81c9a0760c185f8c6f357a70e7c199f172df1015
+          path: indexed_helpers
+          persist-credentials: false
+      - name: Install pinned dependency
+        run: python -m pip install PyYAML==6.0.2
+      - name: Retrieve indexed cis-window and join fixed OASIS QTL
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ANCESTRY: ${{ matrix.ancestry }}
+        run: |
+          mkdir -p evidence
+          python - <<'PY'
+          import csv,hashlib,io,json,math,subprocess,sys,time,zipfile,gzip,os,collections,re
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          sys.path.insert(0,str(Path('indexed_helpers/scripts/is').resolve()))
+          import fixed_subtype_indexed as b
+          out=Path('evidence')
+          anc=os.environ['ANCESTRY'];start,end=34247025,36247025
+          pins={'gwas':(14987743346,'41fc1002cf10b3ac7ab94c7af945822b73dbdd4072b04e549a28eba156f09690'),'qtl':(15870115767,'622ddb2d8261c4a5699761a6beb94c65b2e3c3cc017b8f8c19ea653a8306da47')}
+          report={'status':'HOLD','ancestry':anc,'window_grch38':['10',start,end],'source_pins':pins,'formal_coloc':False,'errors':[]}
+          def sha(x):return hashlib.sha256(x).hexdigest()
+          def load(k):
+              aid,d=pins[k];raw=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/'+str(aid)+'/zip'],timeout=90)
+              assert len(raw)<20000000 and sha(raw)==d
+              z=zipfile.ZipFile(io.BytesIO(raw));assert sum(x.file_size for x in z.infolist())<30000000 and z.testzip() is None
+              return z
+          def key(pos,a,c):
+              a,c=a.upper(),c.upper()
+              if len(a)!=1 or len(c)!=1 or a not in 'ACGT' or c not in 'ACGT' or a==c or {a,c} in ({'A','T'},{'C','G'}):return None
+              return (int(pos),*sorted([a,c]))
+          try:
+              d=json.loads(load('gwas').read('contrasts.json'))
+              assert (d['family'],d['matched_cells'],d['matched_contrasts'])==(192,170,158)
+              s=d['studies'][anc+'_LAS'];acc={'EAS':'GCST90104547','EUR':'GCST90104542'}[anc]
+              url=s['source'];assert s['accession']==acc and url.startswith(b.BASE+acc+'/harmonised/') and urlsplit(url).hostname=='ftp.ebi.ac.uk'
+              meta,_=b.get(url+'-meta.yaml',200000);assert sha(meta)==s['metadata_sha256']
+              time.sleep(3)
+              idx,_=b.get(url+'.tbi',8000000);assert sha(idx)==s['index_sha256'];tbi=b.parse_index(idx)
+              time.sleep(3)
+              first,cr=b.get(url,65536,(0,65535));assert sha(first)==s['header_range_sha256']
+              total=int(cr.rsplit('/',1)[1]);assert total==s['source_total_bytes']
+              hdr=b.parse_bgzf_range(first,0,0)['data_lines'].readline().lstrip('#').rstrip('\r\n').split('\t')
+              f=b.source_fields(hdr,tbi);assert f==s['fields']
+              lo,hi,x,y=b.indexed_span(tbi,'10',start,end,total)
+              time.sleep(3)
+              raw,cr=b.get(url,hi-lo+1,(lo,hi))
+              report.update(source_url=url,range=cr,range_bytes=len(raw),range_sha256=sha(raw),header=hdr,metadata_sha256=sha(meta),index_sha256=sha(idx))
+              gw=collections.defaultdict(list);n=0;invalid=0
+              with gzip.open(out/'las_cis_all.tsv.gz','wt') as dest:
+                  w=csv.writer(dest,delimiter='\t',lineterminator='\n');w.writerow(hdr)
+                  for row in csv.reader(b.parse_bgzf_range(raw,x,y)['data_lines'],delimiter='\t'):
+                      if len(row)!=len(hdr):continue
+                      q=dict(zip(hdr,row))
+                      if q[f['chr']].removeprefix('chr')!='10':continue
+                      pos=int(q[f['pos']])
+                      if not start<=pos<=end:continue
+                      n+=1;w.writerow(row)
+                      k=key(pos,q[f['ea']],q[f['oa']])
+                      if k is None:continue
+                      try:
+                          vals=[float(q[f[z]]) for z in ('beta','se','p','eaf')]
+                          if not all(map(math.isfinite,vals)) or vals[1]<=0 or not 0<=vals[2]<=1 or not 0<vals[3]<1 or int(q[f['code']]) not in {10,11,12,13}:raise ValueError('invalid statistics')
+                          gw[k].append(q)
+                      except (ValueError,TypeError):invalid+=1
+              assert n>0
+              qz=load('qtl');qr=json.loads(qz.read('report.json'));assert qr['status']=='FIRST_MEMBER_COMPLETE' and qr['member_gzip_crc_verified'] is True
+              qrows=list(csv.DictReader(io.StringIO(gzip.decompress(qz.read('frozen_targets.tsv.gz')).decode()),delimiter='\t'))
+              assert len(qrows)==3372 and all(q['phenotype_id'].split('.')[0]=='ENSG00000108100' for q in qrows)
+              qgroups=collections.defaultdict(list);unparsed=[]
+              for q in qrows:
+                  m=re.fullmatch(r'(?:chr)?10[:_](\d+)[:_]([ACGT]+)[:_]([ACGT]+)(?:_b38)?',q['variant_id'])
+                  if not m:unparsed.append(q['variant_id']);continue
+                  k=key(*m.groups())
+                  if k is not None and start<=k[0]<=end:qgroups[k].append(q)
+              assert len(qgroups)>0,('variant schema',unparsed[:5])
+              joined=[]
+              for k,qs in sorted(qgroups.items()):
+                  gs=gw.get(k,[])
+                  if len(qs)!=1 or len(gs)!=1:continue
+                  q,g=qs[0],gs[0]
+                  joined.append(dict(q,las_rsid=g[f['rsid']],las_ea=g[f['ea']],las_oa=g[f['oa']],las_beta=g[f['beta']],las_se=g[f['se']],las_p=g[f['p']],las_eaf=g[f['eaf']],position_grch38=k[0]))
+              assert joined
+              with open(out/'ccny_overlap.tsv','w') as dest:
+                  w=csv.DictWriter(dest,fieldnames=list(joined[0]),delimiter='\t',lineterminator='\n');w.writeheader();w.writerows(joined)
+              anchors={r['las_rsid']:r for r in joined if r['las_rsid'] in {'rs2767060','rs2767061','rs994544','rs2804819'}}
+              report.update(status='CIS_WINDOW_EXTRACTED',gwas_rows=n,gwas_nonpal_unique=sum(len(v)==1 for v in gw.values()),gwas_duplicate_keys=sum(len(v)>1 for v in gw.values()),invalid_stats=invalid,qtl_rows=len(qrows),qtl_nonpal_unique=sum(len(v)==1 for v in qgroups.values()),qtl_unparsed=len(unparsed),overlap=len(joined),anchors=anchors,limits=['Same discovery GWAS; not replication','Indexed harmonised window only, not full publisher MD5','QTL allele direction and sample model require qualification','No H4, fine-mapping, MR or new association test'])
+          except Exception as e:report['errors'].append(repr(e))
+          finally:
+              (out/'report.json').write_text(json.dumps(report,indent=2,allow_nan=False))
+              print(json.dumps(report,indent=2,allow_nan=False))
+          if report['status']!='CIS_WINDOW_EXTRACTED':raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-oasis-ccny-cis-las-${{ matrix.ancestry }}
+          path: evidence/
+          retention-days: 30
