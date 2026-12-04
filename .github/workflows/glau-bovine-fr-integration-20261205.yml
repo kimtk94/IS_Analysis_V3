@@ -1,4 +1,4 @@
-name: MASTER glaucoma FR matrix integration gate
+name: MASTER glaucoma run-specific stranded matrix integration gate
 on:
   push:
     branches: [research/glau-bovine-fr-integration-20261205]
@@ -14,17 +14,22 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - name: Verify successful FR artifacts and pinned design
+      - name: Verify run-specific stranded artifacts and pinned design
         shell: bash {0}
         run: |
           python -u - <<'PY'
-          import pathlib,subprocess,json,zipfile,io,hashlib,csv,math
+          import pathlib,subprocess,json,zipfile,io,hashlib,csv,math,time
           out=pathlib.Path('evidence');out.mkdir()
           root='repos/kimtk94/IS_Analysis_V3/actions'
           def need(x,m):
               if not x:raise ValueError(m)
           def api(p):
-              return subprocess.check_output(['gh','api',root+p],timeout=90)
+              for i in range(3):
+                  q=subprocess.run(['gh','api',root+p],capture_output=True,timeout=90)
+                  if q.returncode==0:return q.stdout
+                  if not any(x in q.stderr for x in (b'HTTP 503',b'HTTP 502',b'HTTP 504',b'HTTP 429')):raise ValueError('API retrieval failed '+p)
+                  if i<2:time.sleep(5*(i+1))
+              raise ValueError('transient API retries exhausted '+p)
           def get(i,n,h):
               need(0<n<=5000000,'archive bound')
               b=api(f'/artifacts/{i}/zip')
@@ -32,7 +37,7 @@ jobs:
               z=zipfile.ZipFile(io.BytesIO(b));need(z.testzip() is None,'CRC')
               return z
           def rows(b):return list(csv.DictReader(io.StringIO(b.decode()),delimiter='\t'))
-          r={'technical_status':'HOLD','scientific_status':'HOLD','source_run':47368740671,'source_attempt_required':2,'accepted':[],'missing':[]}
+          r={'technical_status':'HOLD','scientific_status':'HOLD','source_run':47368740671,'source_attempt_required':2,'rf_recovery_run':47378587806,'accepted':[],'missing':[]}
           try:
               with get(15859108727,372005,'52d426864e531f2eb3b82adfadf057f04226b9b78e0022aae8e553d0a39a645e') as z:
                   p=json.loads(z.read('result.json'))
@@ -50,22 +55,27 @@ jobs:
               need(source['run_attempt']>=2,'source attempt')
               jobs=json.loads(api('/runs/47368740671/jobs?per_page=100'))['jobs']
               arts=json.loads(api('/runs/47368740671/artifacts?per_page=100'))['artifacts']
+              rf_jobs=json.loads(api('/runs/47378587806/jobs?per_page=100'))['jobs']
+              rf_arts=json.loads(api('/runs/47378587806/artifacts?per_page=100'))['artifacts']
               for run,meta in sorted(runs.items()):
-                  matching=[j for j in jobs if j['name'] in [f'pilot ({run})',f'remaining ({run})']]
+                  mode='rf' if run=='SRR5126230' else 'fr'
+                  matching=([j for j in rf_jobs if j['name']=='recover (SRR5126230)'] if mode=='rf' else [j for j in jobs if j['name'] in [f'pilot ({run})',f'remaining ({run})']])
+                  source_arts=rf_arts if mode=='rf' else arts
+                  artifact_name=f'glau-bovine-{run}-rf-recovery' if mode=='rf' else f'glau-bovine-{run}-fr'
                   if len(matching)!=1 or matching[0]['conclusion']!='success':
                       r['missing'].append(run);continue
-                  candidates=[a for a in arts if a['name']==f'glau-bovine-{run}-fr' and not a['expired'] and a['size_in_bytes']>10000]
+                  candidates=[a for a in source_arts if a['name']==artifact_name and not a['expired'] and a['size_in_bytes']>10000]
                   need(len(candidates)==1,'ambiguous or missing successful artifact '+run)
                   a=candidates[0];digest=a['digest'];need(digest.startswith('sha256:'),'digest type')
                   if run=='SRR5126229':
                       need(a['id']==15860279285 and digest=='sha256:12bb001a6a1b66e0e351869c6a5b04156fb99f81b09a9eb5391c964860831bec','pilot pin')
                   with get(a['id'],a['size_in_bytes'],digest[7:]) as z:
                       q=json.loads(z.read('result.json'));v=q['quantification'];s=q['strandedness']
-                      need(q['run']==run and q['project']=='PRJNA315985' and q['technical_status']=='TECHNICAL_PASS_FR_STRANDED_RUN','result identity')
+                      need(q['run']==run and q['project']=='PRJNA315985' and q['technical_status']==f'TECHNICAL_PASS_{mode.upper()}_STRANDED_RUN','result identity')
                       need(q['stages']['quantification']=='PASS' and q['stages']['strand_orientation']=='PASS','stage')
-                      need(s['fr_fraction_of_directional']>=.9 and s['fr_retention_vs_unstranded']>=.8,'strand gate')
+                      need(s[mode+'_fraction_of_directional']>=.9 and s[mode+'_retention_vs_unstranded']>=.8,'strand gate')
                       need(v['n_targets']==60362 and v['n_processed']==int(meta['expected_pairs']) and q['paired']['read_pairs']==int(meta['expected_pairs']),'pairs')
-                      need('--fr-stranded' in v['call'],'FR command')
+                      need(('--'+mode+'-stranded') in v['call'],'stranded command')
                       b=z.read('abundance.tsv');tab=rows(b)
                       need(len(tab)==60362 and {x['target_id'] for x in tab}==targets,'target identity')
                       for x in tab:
@@ -73,7 +83,7 @@ jobs:
                       need(abs(sum(float(x['tpm']) for x in tab)-1e6)<200,'TPM')
                       need(abs(sum(float(x['est_counts']) for x in tab)-v['n_pseudoaligned'])<100,'counts')
                       pathlib.Path(run+'.tsv').write_bytes(b)
-                      r['accepted'].append({'run':run,'artifact_id':a['id'],'digest':digest,'job_id':matching[0]['id'],'processed':v['n_processed'],'pseudoaligned':v['n_pseudoaligned']})
+                      r['accepted'].append({'run':run,'orientation':mode,'artifact_id':a['id'],'digest':digest,'job_id':matching[0]['id'],'processed':v['n_processed'],'pseudoaligned':v['n_pseudoaligned']})
               need(any(x['run']=='SRR5126229' for x in r['accepted']),'pilot required')
               r['technical_status']='INPUT_FULL_READY' if len(r['accepted'])==12 else 'INPUT_PARTIAL_READY'
           finally:
@@ -105,7 +115,7 @@ jobs:
           stopifnot(all(abs(colSums(a$counts)-expected)<100))
           e <- p[p$release116_status=="PASS" & p$release113_membership=="PASS",]
           stopifnot(nrow(e)==40,all(e$bovine_id %in% rownames(a$counts)))
-          qc <- data.frame(run=chosen,genes=nrow(a$counts),positive=colSums(a$counts>0),TPM_sum=colSums(a$abundance),count_sum=colSums(a$counts),scope=if(full)"FULL_FR_MATRIX" else "FR_PILOT_ONLY_NOT_FOR_DE")
+          qc <- data.frame(run=chosen,genes=nrow(a$counts),positive=colSums(a$counts>0),TPM_sum=colSums(a$abundance),count_sum=colSums(a$counts),scope=if(full)"FULL_RUN_SPECIFIC_STRANDED_MATRIX" else "FR_PILOT_ONLY_NOT_FOR_DE")
           write.table(qc,"evidence/aggregation_qc.tsv",sep="\t",row.names=FALSE,quote=FALSE)
           print(qc)
           if(full){
@@ -113,9 +123,9 @@ jobs:
             stopifnot(identical(X$run,d$run),identical(colnames(a$counts),d$run))
             mat <- as.matrix(X[,-1])
             stopifnot(qr(mat)$rank==8,nrow(mat)-qr(mat)$rank==4)
-            saveRDS(a,"evidence/bovine_fr_gene_tximport.rds")
-            write.table(data.frame(gene_id=rownames(a$counts),a$counts,check.names=FALSE),"evidence/bovine_fr_lengthscaled_counts.tsv",sep="\t",row.names=FALSE,quote=FALSE)
-            cat("TECHNICAL_PASS_FULL_FR_MATRIX; no DE fit in this workflow\n")
+            saveRDS(a,"evidence/bovine_stranded_gene_tximport.rds")
+            write.table(data.frame(gene_id=rownames(a$counts),a$counts,check.names=FALSE),"evidence/bovine_stranded_lengthscaled_counts.tsv",sep="\t",row.names=FALSE,quote=FALSE)
+            cat("TECHNICAL_PASS_FULL_STRANDED_MATRIX; no DE fit in this workflow\n")
           } else cat("TECHNICAL_PASS_FR_PILOT_AGGREGATION; full matrix HOLD\n")
           writeLines(capture.output(sessionInfo()),"evidence/sessionInfo.txt")
           RS
