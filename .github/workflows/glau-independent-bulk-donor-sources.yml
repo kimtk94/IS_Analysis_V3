@@ -1,0 +1,115 @@
+name: Glaucoma independent bulk supplement and donor source qualification
+on:
+  push:
+    branches: [research/glau-gse313736-demux-preflight-20261204]
+    paths: ['.github/workflows/glau-independent-bulk-donor-sources.yml']
+permissions:
+  contents: read
+jobs:
+  sources:
+    strategy:
+      fail-fast: false
+      matrix:
+        source: [bulk, donor]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install spreadsheet reader
+        if: matrix.source == 'bulk'
+        shell: bash {0}
+        run: python -m pip install openpyxl==3.1.5
+      - name: Bounded public source inventory
+        shell: bash {0}
+        env:
+          TARGET_SOURCE: ${{ matrix.source }}
+        run: |
+          python -u - <<'PY'
+          import os, pathlib, urllib.request, urllib.parse, hashlib, gzip, io, csv, collections, zipfile, json, xml.etree.ElementTree as ET, re
+          out=pathlib.Path('evidence');out.mkdir()
+          target=os.environ['TARGET_SOURCE']
+          report={'source':target,'technical_status':'HOLD','scientific_status':'HOLD','files':{},'limits':'Public source inventory only; no inferred pairing, no demographic fields or individual labels exported, no significance or replication claim.'}
+          def fetch(url,cap,hosts):
+              h=hashlib.sha256(); buf=io.BytesIO()
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept-Encoding':'identity'}),timeout=60) as f:
+                  if f.status!=200 or urllib.parse.urlsplit(f.geturl()).hostname not in hosts: raise ValueError('HTTP/host')
+                  for b in iter(lambda:f.read(1048576),b''):
+                      if buf.tell()+len(b)>cap:raise ValueError('download size cap')
+                      buf.write(b);h.update(b)
+              data=buf.getvalue()
+              if not data:raise ValueError('empty file')
+              return data,{'bytes':len(data),'sha256':h.hexdigest()}
+          def norm(s):return re.sub(r'[^a-z0-9]','',str(s).lower())
+          try:
+              if target=='bulk':
+                  from openpyxl import load_workbook
+                  host='www.ebi.ac.uk'
+                  base='https://www.ebi.ac.uk/europepmc/webservices/rest/PMC12882097/'
+                  xml,report['files']['fullTextXML']=fetch(base+'fullTextXML',4_000_000,{host})
+                  root=ET.fromstring(xml)
+                  inventory=[]
+                  for node in root.iter('supplementary-material'):
+                      label=' '.join(' '.join(x.itertext()) for x in node.findall('label'))
+                      desc=' '.join(' '.join(x.itertext()) for x in node.findall('caption'))
+                      names=[v for x in node.iter() for k,v in x.attrib.items() if k.endswith('}href')]
+                      inventory.append({'label':label,'caption':desc[:400],'files':names})
+                  report['supplement_inventory']=inventory
+                  zdata,report['files']['supplementaryFiles']=fetch(base+'supplementaryFiles',100_000_000,{host})
+                  with zipfile.ZipFile(io.BytesIO(zdata)) as z:
+                      if sum(i.file_size for i in z.infolist())>300_000_000:raise ValueError('archive expanded cap')
+                      if z.testzip() is not None:raise ValueError('CRC')
+                      report['archive_members']=[{'name':i.filename,'bytes':i.file_size} for i in z.infolist()]
+                      sheets=[]
+                      for i in z.infolist():
+                          if not i.filename.lower().endswith('.xlsx') or i.file_size>40_000_000:continue
+                          data=z.read(i)
+                          with zipfile.ZipFile(io.BytesIO(data)) as w:
+                              if sum(j.file_size for j in w.infolist())>200_000_000:continue
+                          wb=load_workbook(io.BytesIO(data),read_only=True,data_only=True)
+                          for sheet in wb:
+                              rows=[]
+                              for row in sheet.iter_rows(min_row=1,max_row=5,max_col=32,values_only=True):
+                                  rows.append([str(v)[:140] if v is not None else '' for v in row])
+                              sheets.append({'file':i.filename,'sheet':sheet.title,'rows':sheet.max_row,'columns':sheet.max_column,'first_rows':rows})
+                          wb.close()
+                      report['workbook_schema']=sheets
+                  report['technical_status']='TECHNICAL_PASS_SUPPLEMENT_ARCHIVE_INVENTORY'
+              else:
+                  base='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE313nnn/GSE313736/suppl/'
+                  name='GSE313736_HTMC_scRNA_donor_metadata.tsv.gz'
+                  raw,report['files'][name]=fetch(base+name,4_000_000,{'ftp.ncbi.nlm.nih.gov'})
+                  with gzip.GzipFile(fileobj=io.BytesIO(raw)) as f: data=f.read(12_000_001)
+                  if len(data)>12_000_000:raise ValueError('decoded cap')
+                  rd=csv.DictReader(io.StringIO(data.decode('utf-8-sig')),delimiter='\t'); rows=list(rd)
+                  report['donor_schema']={'columns':rd.fieldnames,'row_count':len(rows)}
+                  cols={norm(k):k for k in rd.fieldnames or []}
+                  donor=next((cols[k] for k in ('donorid','donor','individualid','individual','htmcid','htmc') if k in cols),None)
+                  pool=next((cols[k] for k in ('pool','poolid','poolname') if k in cols),None)
+                  if donor and pool:
+                      groups={p:{r[donor] for r in rows if r[pool].strip().upper() in (p,'POOL '+p,'POOL_'+p) and r[donor].strip()} for p in ('G','H')}
+                      report['public_pool_donor_counts']={p:len(v) for p,v in groups.items()}
+                      report['GH_overlap_count']=len(groups['G']&groups['H'])
+                  name='GSE313736_HTMC_scRNA_demultiplexing_and_cell_classification.txt.gz'
+                  raw,report['files'][name]=fetch(base+name,100_000_000,{'ftp.ncbi.nlm.nih.gov'})
+                  with gzip.GzipFile(fileobj=io.BytesIO(raw)) as f:
+                      rd=csv.DictReader(io.TextIOWrapper(f,encoding='utf-8-sig'),delimiter='\t')
+                      report['classification_schema']={'columns':rd.fieldnames}
+                      count=0
+                      for r in rd:
+                          count+=1
+                          if count>2_000_000:raise ValueError('row cap')
+                      report['classification_schema']['row_count']=count
+                  report['technical_status']='TECHNICAL_PASS_DONOR_CLASSIFICATION_SOURCE_SCHEMA'
+          except Exception as e:report['hold_reason']=type(e).__name__+': '+str(e)[:160]
+          finally:
+              (out/'result.json').write_text(json.dumps(report,indent=2)+'\n')
+              print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-independent-${{ matrix.source }}-source
+          path: evidence/result.json
+          retention-days: 30
