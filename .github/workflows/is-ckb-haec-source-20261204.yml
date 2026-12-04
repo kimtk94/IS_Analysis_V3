@@ -1,0 +1,61 @@
+name: IS CKB HAEC source qualification
+on:
+  push:
+    branches: [research/is-ckb-haec-source-20261204]
+    paths: ['.github/workflows/is-ckb-haec-source-20261204.yml']
+permissions:
+  contents: read
+jobs:
+  source:
+    if: github.repository == 'kimtk94/IS_Analysis_V3' && github.ref == 'refs/heads/research/is-ckb-haec-source-20261204'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Public metadata only
+        shell: python
+        run: |
+          import json, hashlib, urllib.request, urllib.parse, re
+          from pathlib import Path
+          from concurrent.futures import ThreadPoolExecutor
+          out=Path('is-source-audit'); out.mkdir()
+          base='https://www.ebi.ac.uk/gwas/rest/api/v2/studies'
+          terms=['CCNY','Cyclin Y','FZD8','Frizzled-8','Frizzled 8']
+          qs={'haec':'https://api.figshare.com/v2/articles/17303804/versions/1','ckb_control':base+'/GCST90718748'}
+          for i,t in enumerate(terms):
+              qs['ckb_'+str(i)]=base+'?'+urllib.parse.urlencode({'pubmed_id':'43078750','disease_trait':t})
+          def request(item):
+              name,url=item
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept':'application/json','User-Agent':'IS-public-research-audit/1.0'}),timeout=35) as r:
+                      b=r.read(8*1024*1024+1)
+                      assert len(b)<=8*1024*1024,'metadata cap exceeded'
+                      d=json.loads(b)
+                      row={'status':r.status,'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest(),'url':url,'final_url':r.url}
+                  (out/(name+'.json')).write_bytes(b)
+                  if name=='haec':
+                      row['article_id']=d.get('id'); row['version']=d.get('version')
+                      row['files']=[{k:f.get(k) for k in ('id','name','size','computed_md5','supplied_md5','downloadUrl')} for f in d.get('files',[])]
+                  else:
+                      row['root_type']=type(d).__name__
+                      row['root_keys']=list(d) if isinstance(d,dict) else []
+                      def records(x):
+                          if isinstance(x,dict):
+                              if any(k in x for k in ('accession_id','accessionId','study_accession')): yield x
+                              else:
+                                  for v in x.values(): yield from records(v)
+                          elif isinstance(x,list):
+                              for v in x: yield from records(v)
+                      row['studies']=list(records(d))
+                  return name,row
+              except Exception as e:
+                  return name,{'url':url,'error':type(e).__name__+': '+str(e),'status':'HOLD'}
+          with ThreadPoolExecutor(max_workers=4) as pool:
+              report=dict(pool.map(request,qs.items()))
+          report['scope']='Metadata qualification only; no full nominal QTL, allele, SE, ancestry or independent LAS replication certification. Empty search is not proof of absence.'
+          (out/'report.json').write_text(json.dumps(report,indent=2))
+          print(json.dumps({k:{'status':v.get('status'),'error':v.get('error'),'files':len(v.get('files',[])),'studies':len(v.get('studies',[]))} for k,v in report.items() if isinstance(v,dict)},indent=2))
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-ckb-haec-source-audit
+          path: is-source-audit/
+          if-no-files-found: error
