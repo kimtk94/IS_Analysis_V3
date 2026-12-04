@@ -1,0 +1,94 @@
+name: Glaucoma frozen ECM external published comparison
+on:
+  push:
+    branches: [research/glau-fixed-universe-lodo-20261204]
+    paths: ['.github/workflows/glau-fixed-ecm-external.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pandas==2.2.3 numpy==2.2.6 scipy==1.15.3 requests==2.32.4 openpyxl==3.1.5
+      - name: Compare all four fixed ECM memberships with published 48h TM estimates
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p evidence
+          python - <<'PY'
+          import io,os,hashlib,zipfile,gzip,json
+          from pathlib import Path
+          import requests,pandas as pd,numpy as np
+          from scipy.stats import spearmanr
+          from openpyxl import load_workbook
+          def need(x,m):
+              if not x: raise ValueError(m)
+          def get(url,n,h,headers=None):
+              with requests.get(url,headers=headers,stream=True,timeout=(15,60)) as r:
+                  r.raise_for_status(); b=bytearray()
+                  for c in r.iter_content(1048576):
+                      b.extend(c);need(len(b)<=n,"byte cap")
+              need(len(b)==n and hashlib.sha256(b).hexdigest()==h,"pin")
+              return bytes(b)
+          def art(i,n,h):
+              b=get(f"https://api.github.com/repos/kimtk94/IS_Analysis_V3/actions/artifacts/{i}/zip",n,h,{"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json"})
+              z=zipfile.ZipFile(io.BytesIO(b));need(z.testzip() is None,"CRC");return z
+          out=Path("evidence")
+          with art(15821397665,990229,"3e7f7761f994265ec78a4f366489fbbfc200a7ffce535d518b6334848b34cbc9") as z:
+              q=pd.read_csv(z.open("lodo_gene_summary.tsv"),sep="\t")
+          need(len(q)==17420 and q.gene_id.is_unique and q.DEX_same_sign_folds.between(0,8).all(),"LODO contract")
+          q["id"]=q.gene_id.str.split(".").str[0]
+          need(q.id.is_unique and q.id.str.fullmatch(r"ENSG\d+").all() and np.isfinite(q[["DEX_logFC","DEX_min","DEX_max"]]).all().all(),"gene IDs")
+          wanted={"GO:0005201":143,"GO:0030198":261,"GO:0031012":277,"REAC:R-HSA-1474244":252}
+          panels={}
+          with art(15818532688,5682902,"d9681c7d525615cee925301e2aa1b0444a8f5eb1a7113ca593632222f1a17a80") as z:
+              for line in gzip.decompress(z.read("analyzed_gene_sets.gmt.gz")).decode().splitlines():
+                  term,name,*genes=line.split("\t")
+                  if term in wanted:
+                      need(term not in panels,"duplicate term")
+                      panels[term]=set(genes)
+          need({k:len(v) for k,v in panels.items()}==wanted and all(v<=set(q.id) for v in panels.values()),"fixed panel sizes")
+          raw=get("https://pmc-oa-opendata.s3.amazonaws.com/PMC12882097.1/iovs-67-2-13_s003.xlsx",16686303,"3c30e93461812d05f42a1978b8e446235709f2283e11f620c212beb26478698d")
+          with zipfile.ZipFile(io.BytesIO(raw)) as z: need(z.testzip() is None,"workbook CRC")
+          wb=load_workbook(io.BytesIO(raw),read_only=True,data_only=True)
+          it=wb["SuppTable4_TM2Days_All_DEGs"].iter_rows(values_only=True)
+          h=[str(v).strip() if v is not None else "" for v in next(it)]
+          need(all(h.count(k)==1 for k in ["ID","log2FoldChange","padj"]),"workbook headers")
+          rows=[]
+          for r in it:
+              if r[h.index("ID")]:
+                  rows.append([str(r[h.index("ID")]).strip().split(".")[0],float(r[h.index("log2FoldChange")]),pd.to_numeric(r[h.index("padj")],errors="coerce")])
+          wb.close()
+          e=pd.DataFrame(rows,columns=["id","external_lfc","external_fdr"])
+          need(len(e)==13313 and e.id.is_unique and e.id.str.fullmatch(r"ENSG\d+").all() and np.isfinite(e.external_lfc).all() and e.external_fdr.dropna().between(0,1).all(),"external contract")
+          m=q.merge(e,on="id",how="left",validate="one_to_one",indicator=True)
+          m["same_direction"]=(m.DEX_logFC*m.external_lfc)>0
+          summaries=[];members=[]
+          for label,ids in [("ALL_TESTED",set(q.id)),*sorted(panels.items())]:
+              a=m[m.id.isin(ids)].copy()
+              b=a[a._merge.eq("both")].copy()
+              need(len(b)>10,"overlap")
+              sig=b.external_fdr.lt(.05)
+              stable=b.DEX_same_sign_folds.eq(8)
+              dn=b.DEX_logFC.lt(0)
+              summaries.append(dict(panel=label,total=len(a),matched=len(b),missing=len(a)-len(b),external_fdr_missing=int(b.external_fdr.isna().sum()),same_direction=int(b.same_direction.sum()),external_sig_same=int((sig&b.same_direction).sum()),external_sig_opposite=int((sig&~b.same_direction&(b.DEX_logFC*b.external_lfc<0)).sum()),stable_matched=int(stable.sum()),stable_same=int((stable&b.same_direction).sum()),discovery_negative=int(dn.sum()),both_negative=int((dn&b.external_lfc.lt(0)).sum()),median_discovery_matched=float(b.DEX_logFC.median()),median_external_matched=float(b.external_lfc.median()),spearman=float(spearmanr(b.DEX_logFC,b.external_lfc).statistic)))
+              if label!="ALL_TESTED":
+                  a.insert(0,"panel",label);members.append(a.drop(columns="_merge"))
+          tab=pd.DataFrame(summaries)
+          tab.to_csv(out/"ecm_external_summary.tsv",sep="\t",index=False)
+          pd.concat(members).to_csv(out/"ecm_external_members.tsv",sep="\t",index=False)
+          report={"status":"TECHNICAL_PASS_EXTERNAL_SUMMARY_COMPARISON","scientific_status":"HOLD_DONOR_AND_INDEPENDENCE","source_artifacts":[15821397665,15818532688],"external_workbook_sha256":hashlib.sha256(raw).hexdigest(),"limitations":["48h versus 7d; published summary comparison not raw reanalysis","Same external source used for previous candidate comparisons; not prospective replication","Gene sets fixed from discovery ORA but not independent of discovery selection","Overlapping correlated genes; descriptive statistics only, no independent gene p-values or causal inference","Donor independence not certified; responder interaction not replicated"],"results":summaries}
+          (out/"summary.json").write_text(json.dumps(report,indent=2)+"\n")
+          print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-fixed-ecm-external
+          path: evidence/
+          retention-days: 30
