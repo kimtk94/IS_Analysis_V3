@@ -1,0 +1,88 @@
+name: Ocular fixed76 rat orthology and sample audit
+on:
+  push:
+    branches: [research/ocular-optn-orthology-20261204]
+    paths: ['.github/workflows/ocular-optn-orthology.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify frozen human panel and query public orthology
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import concurrent.futures, csv, hashlib, json, pathlib, urllib.request, xml.etree.ElementTree as ET
+          out=pathlib.Path("evidence");out.mkdir()
+          p=pathlib.Path("research/ocular/frozen76_20261204.tsv")
+          assert hashlib.sha256(p.read_bytes()).hexdigest()=="951d8bc814a6a52263c599e2668aef97178e89e40e6859b702d035709494985e"
+          with p.open() as f: rows=list(csv.DictReader(f,delimiter="\t"))
+          assert len(rows)==76 and len({r["gene_id"] for r in rows})==76 and sum(r["ecm_member"]=="True" for r in rows)==6
+          def get(url,cap=2000000):
+              req=urllib.request.Request(url,headers={"Accept":"application/json","User-Agent":"public-research-audit/1.0"})
+              with urllib.request.urlopen(req,timeout=20) as f: b=f.read(cap+1)
+              if len(b)>cap:raise ValueError("size cap")
+              return b
+          def orth(r):
+              ans=dict(r)
+              try:
+                  b=get("https://rest.ensembl.org/homology/id/human/"+r["gene_id"]+"?target_species=rattus_norvegicus;type=orthologues;sequence=none;content-type=application/json")
+                  ans["sha256"]=hashlib.sha256(b).hexdigest()
+                  records=json.loads(b)["data"]
+                  assert len(records)==1 and records[0]["id"]==r["gene_id"],"source id mismatch"
+                  h=records[0]["homologies"]
+                  assert all(x["source"]["id"]==r["gene_id"] and x["target"]["species"]=="rattus_norvegicus" for x in h),"identity mismatch"
+                  ans["hits"]=[{"type":x["type"],"target_id":x["target"]["id"],"target_species":x["target"]["species"],"target_pct_id":x["target"].get("perc_id")} for x in h]
+                  ans["status"]="ONE_TO_ONE_CANDIDATE" if len(h)==1 and h[0]["type"]=="ortholog_one2one" else "NO_OR_AMBIGUOUS_ORTHOLOGY"
+              except Exception as e:ans.update(status="HOLD",error_type=type(e).__name__,error=str(e)[:180])
+              return ans
+          def sample(acc):
+              ans={"accession":acc}
+              try:
+                  url="https://www.ebi.ac.uk/ena/browser/api/xml/"+acc
+                  req=urllib.request.Request(url,headers={"Accept":"application/xml","User-Agent":"public-research-audit/1.0"})
+                  with urllib.request.urlopen(req,timeout=20) as f:b=f.read(2000001)
+                  assert len(b)<=2000000
+                  root=ET.fromstring(b)
+                  samples=root.findall(".//SAMPLE")
+                  if root.tag=="SAMPLE":samples=[root]
+                  assert len(samples)==1 and samples[0].get("accession")==acc,"sample mismatch"
+                  attrs=[]
+                  for a in samples[0].findall(".//SAMPLE_ATTRIBUTE"):
+                      tag=a.findtext("TAG") or ""
+                      if any(k in tag.lower() for k in ("animal","individual","donor","replicate","pool","treatment","strain","tissue","cell","organism","sex","age","passage","dose","duration")):
+                          attrs.append({"tag":tag,"value":a.findtext("VALUE")})
+                  ans.update(status="XML_PASS_NOT_INDEPENDENCE_CERTIFIED",sha256=hashlib.sha256(b).hexdigest(),attributes=attrs)
+              except Exception as e:ans.update(status="HOLD",error_type=type(e).__name__,error=str(e)[:180])
+              return ans
+          refs={}
+          for name,path in [("release","/info/data?content-type=application/json"),("rat_assembly","/info/assembly/rattus_norvegicus?content-type=application/json")]:
+              try:
+                  b=get("https://rest.ensembl.org"+path)
+                  d=json.loads(b)
+                  refs[name]={"sha256":hashlib.sha256(b).hexdigest(),"metadata":{k:d.get(k) for k in ("releases","assembly_name","assembly_accession") if k in d}}
+              except Exception as e:refs[name]={"status":"HOLD","error":str(e)[:180]}
+          with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+              ort=list(ex.map(orth,rows))
+              sam=list(ex.map(sample,["SAMN54972263","SAMN54972264","SAMN54972265","SAMN54972266","SAMN54972267","SAMN54972268"]))
+          from collections import Counter
+          ids=Counter(x["hits"][0]["target_id"] for x in ort if x["status"]=="ONE_TO_ONE_CANDIDATE")
+          for x in ort:
+              if x["status"]=="ONE_TO_ONE_CANDIDATE" and ids[x["hits"][0]["target_id"]]!=1:x["status"]="TARGET_COLLISION_HOLD"
+          report={"fixed_n":76,"panel_sha256":hashlib.sha256(p.read_bytes()).hexdigest(),"reference":refs,"orthology_counts":dict(Counter(x["status"] for x in ort)),"ecm_counts":dict(Counter(x["status"] for x in ort if x["ecm_member"]=="True")),"orthology":ort,"sample_xml":sam,"scientific_status":"HOLD","limits":"Current Ensembl one-to-one candidates require verification against the actual rat quantification reference. No symbol-only mapping, no sample independence inference, no DE or RNA transfer. Cross-species evidence is not human independent replication."}
+          (out/"result.json").write_text(json.dumps(report,indent=2)+"\n")
+          print(json.dumps({"orthology_counts":report["orthology_counts"],"ecm_counts":report["ecm_counts"],"sample_status":dict(Counter(x["status"] for x in sam)),"scientific_status":"HOLD"},indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ocular-optn-orthology
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
