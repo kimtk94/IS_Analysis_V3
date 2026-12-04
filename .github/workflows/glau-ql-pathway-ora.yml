@@ -1,0 +1,124 @@
+name: Glaucoma whole-transcriptome directional pathway ORA
+on:
+  push:
+    branches: [research/glau-iovs2026-crosswalk-20261204]
+    paths: ['.github/workflows/glau-ql-pathway-ora.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  pathway:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy==2.2.6 pandas==2.2.3 scipy==1.15.3 requests==2.32.4
+      - name: Fixed QL artifact and public ENSG pathway annotations
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p evidence
+          python - <<'PY'
+          import hashlib,io,json,os,re,zipfile
+          from pathlib import Path
+          import numpy as np,pandas as pd,requests
+          from scipy.stats import hypergeom
+          def need(x,m):
+              if not x: raise ValueError(m)
+          def get(url,cap,headers=None):
+              with requests.get(url,headers=headers,stream=True,timeout=(15,60)) as r:
+                  r.raise_for_status()
+                  b=bytearray()
+                  for c in r.iter_content(1048576):
+                      b.extend(c);need(len(b)<=cap,"byte cap")
+                  return bytes(b)
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def bh(p):
+              p=np.asarray(p,float);ix=np.argsort(p,kind="stable")
+              v=np.minimum(1,np.minimum.accumulate((p[ix]*len(p)/np.arange(1,len(p)+1))[::-1])[::-1])
+              res=np.empty(len(p));res[ix]=v
+              return res
+          out=Path("evidence")
+          summary={"status":"HOLD_PATHWAY","scientific_status":"HOLD_ALIAS_PAIRING_AND_INDEPENDENCE","source_artifact":15819865143}
+          try:
+              b=get("https://api.github.com/repos/kimtk94/IS_Analysis_V3/actions/artifacts/15819865143/zip",810985,{"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json"})
+              need(len(b)==810985 and sha(b)=="3999d3cbec87f9ac8351e4f6800c343ae792c89bfbb1acaaad52f3c9462652f2","QL ZIP pin")
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  need(z.testzip() is None,"CRC")
+                  q=pd.read_csv(z.open("paired_ql.tsv"),sep="\t")
+                  gate=json.loads(z.read("source_gate.json"))
+              need(gate["status"]=="PASS_EXPLORATORY_INPUT_GATE","input scope")
+              q["id"]=q.gene_id.str.split(".").str[0]
+              need(len(q)==17420 and q.id.is_unique and q.id.str.fullmatch(r"ENSG\d+").all(),"gene universe")
+              need(np.isfinite(q[["DEX_logFC","DEX_FDR","interaction_FDR"]]).all().all() and q.DEX_FDR.between(0,1).all(),"stats")
+              sig=q.DEX_FDR<.05
+              need(sig.sum()==1438 and (sig&(q.DEX_logFC.abs()>=1)).sum()==572 and (q.interaction_FDR<.05).sum()==0,"count contract")
+              src="https://biit.cs.ut.ee/gprofiler/static/gprofiler_full_hsapiens.ENSG.gmt"
+              raw=get(src,100*1024*1024)
+              sets={"GO":{},"REAC":{}}
+              invalid=0
+              for line in raw.decode("utf-8-sig").splitlines():
+                  r=line.split("\t")
+                  if len(r)<3:continue
+                  key=r[0].strip()
+                  family="GO" if re.fullmatch(r"GO:\d{7}",key) else "REAC" if re.fullmatch(r"(?:REAC:)?R-HSA-\d+",key) else None
+                  if family is None:continue
+                  genes=set(r[2:]);genes={g.strip() for g in genes if g.strip()}
+                  need(all(re.fullmatch(r"ENSG\d+",g) for g in genes),"non-ENSG annotation")
+                  need(key not in sets[family],"duplicate pathway")
+                  sets[family][key]=(r[1],genes)
+              need(len(sets["GO"])>=3000 and len(sets["REAC"])>=500,"annotation coverage")
+              summary.update({"gmt_source":src,"gmt_sha256":sha(raw),"gmt_bytes":len(raw),"tested_genes":len(q),"significant_genes":int(sig.sum()),"strong_genes":int((sig&(q.DEX_logFC.abs()>=1)).sum()),"directions":{},"domains":{}})
+              rows=[]
+              for fam,terms in sets.items():
+                  universe=set(q.id)&set().union(*(g for n,g in terms.values()))
+                  need(len(universe)>=5000,"small annotated universe")
+                  eligible={k:(n,g&universe) for k,(n,g) in terms.items() if 10<=len(g&universe)<=500}
+                  summary["domains"][fam]={"all_terms":len(terms),"eligible_terms":len(eligible),"background_n":len(universe),"unmapped_n":len(q)-len(universe)}
+                  for threshold in ["FDR05","FDR05_ABS1"]:
+                      for direction in ["UP","DOWN"]:
+                          mask=sig&(q.DEX_logFC.gt(0) if direction=="UP" else q.DEX_logFC.lt(0))
+                          if threshold=="FDR05_ABS1":mask=mask&(q.DEX_logFC.abs()>=1)
+                          selected=set(q.loc[mask,"id"])
+                          selected_mapped=selected&universe
+                          N=len(universe);n=len(selected_mapped)
+                          need(n>0,"empty selected")
+                          summary["directions"][fam+"_"+threshold+"_"+direction]={"selected_n":len(selected),"mapped_n":n}
+                          for tid,(name,g) in eligible.items():
+                              k=len(g&selected_mapped);K=len(g)
+                              pv=float(hypergeom.sf(k-1,N,K,n))
+                              rows.append({"family":fam,"threshold":threshold,"direction":direction,"id":tid,"name":name,"background_n":N,"selected_n":n,"term_n":K,"overlap_n":k,"fold_enrichment":k*N/(K*n),"p":pv,"overlap_ids":";".join(sorted(g&selected_mapped))})
+              tab=pd.DataFrame(rows)
+              need(len(tab)>10000 and np.isfinite(tab.p).all(),"test family")
+              tab["BH_global"]=bh(tab.p)
+              tab=tab.sort_values(["BH_global","p","id","threshold","direction"])
+              tab.to_csv(out/"all_ora.tsv.gz",sep="\t",index=False,compression="gzip")
+              top=tab.loc[tab.BH_global<.05].copy()
+              top.to_csv(out/"significant_ora.tsv",sep="\t",index=False)
+              summary["test_count"]=len(tab)
+              summary["significant_count"]=len(top)
+              summary["significant_by_family_direction_threshold"]={":".join(k):int(v) for k,v in top.groupby(["family","direction","threshold"]).size().items()}
+              summary["top_terms"]=top.drop(columns="overlap_ids").head(20).to_dict(orient="records")
+              summary["ECM_terms"]=tab.loc[tab.name.str.contains("extracellular matrix organization",case=False,regex=False)].drop(columns="overlap_ids").to_dict(orient="records")
+              summary["limitations"]=["Exploratory ORA of alias-conditional QL results","Annotation-restricted tested background per database","BH across all thresholds, directions and both databases including zero-overlap tests","Current GMT retrieved once and hashed, not pre-pinned","Gene correlation and selection limit hypergeometric inference; enrichment is not pathway activation or independent replication"]
+              summary["status"]="TECHNICAL_PASS_DIRECTIONAL_ORA"
+              # preserve exact analyzed annotation membership, excluding unrelated sources.
+              import gzip
+              with gzip.open(out/"analyzed_gene_sets.gmt.gz","wt") as f:
+                  for fam,terms in sets.items():
+                      for k,(n,g) in sorted(terms.items()):
+                          f.write("\t".join([k,n,*sorted(g&set(q.id))])+"\n")
+          except Exception as e:
+              summary.update({"status":"HOLD_PATHWAY","error":type(e).__name__+": "+str(e)[:250]})
+          (out/"summary.json").write_text(json.dumps(summary,indent=2)+"\n")
+          print(json.dumps(summary,indent=2))
+          if summary["status"]!="TECHNICAL_PASS_DIRECTIONAL_ORA":raise SystemExit(2)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-ql-directional-pathway
+          path: evidence/
+          retention-days: 30
