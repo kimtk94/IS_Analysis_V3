@@ -1,0 +1,67 @@
+name: IS HAEC splicing atlas public evidence
+on:
+  push:
+    branches: [research/is-ckb-haec-source-20261204]
+    paths: ['.github/workflows/is-haec-splicing-atlas-20261204.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    if: github.repository == 'kimtk94/IS_Analysis_V3' && github.ref == 'refs/heads/research/is-ckb-haec-source-20261204'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: python -m pip install openpyxl==3.1.5
+      - name: Bounded published supplement and public code inventory
+        shell: python
+        run: |
+          import urllib.request,hashlib,io,json,re,zipfile,time
+          from pathlib import Path
+          from concurrent.futures import ThreadPoolExecutor
+          import openpyxl
+          p=Path('atlas-audit');p.mkdir()
+          terms=re.compile(r'(?<![A-Za-z0-9_-])(?:CCNY-AS1|CCNY|FZD8|AL117336\.3|rs2767060|rs994544|rs2767061|rs875656|rs9418151|rs2129981|PROCR|rs867186)(?![A-Za-z0-9_-])',re.I)
+          sources={'supplement':'https://ars.els-cdn.com/content/image/1-s2.0-S0002929726000327-mmc2.xlsx','code':'https://api.github.com/repos/akgolebiewski/Golebiewski-Splicing/git/trees/main?recursive=1'}
+          def audit(item):
+              k,url=item;d={'url':url,'status':'HOLD'}
+              try:
+                  start=time.monotonic();chunks=[];n=0
+                  with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'IS-public-source-audit'}),timeout=25) as r:
+                      d['http']=r.status;d['final_url']=r.url
+                      while True:
+                          assert time.monotonic()-start<80,'wall clock cap'
+                          b=r.read(65536)
+                          if not b:break
+                          n+=len(b);assert n<=16*1024*1024,'source cap';chunks.append(b)
+                  b=b''.join(chunks);d.update(bytes=len(b),sha256=hashlib.sha256(b).hexdigest())
+                  if k=='code':
+                      j=json.loads(b);assert not j.get('truncated',True)
+                      d['tree_sha']=j['sha'];d['entries']=[{a:x.get(a) for a in ('path','type','size','sha')} for x in j['tree']]
+                  else:
+                      with zipfile.ZipFile(io.BytesIO(b)) as z:
+                          assert sum(i.file_size for i in z.infolist())<=200*1024*1024
+                          assert z.testzip() is None
+                      wb=openpyxl.load_workbook(io.BytesIO(b),read_only=True,data_only=True)
+                      sheets=[];hits=[]
+                      for ws in wb:
+                          first=[];count=0;matched=0
+                          for i,row in enumerate(ws.iter_rows(values_only=True),1):
+                              count+=1;assert count<=1000000
+                              vals=['' if v is None else str(v) for v in row]
+                              if i<=5:first.append(vals[:60])
+                              if any(terms.search(v) for v in vals):
+                                  matched+=1;assert len(hits)<5000
+                                  hits.append({'sheet':ws.title,'row':i,'values':vals[:100]})
+                          sheets.append({'name':ws.title,'rows':count,'header_preview':first,'matched_rows':matched})
+                      d.update(sheets=sheets,hits=hits)
+                  d['status']='PASS'
+              except Exception as e:d['error']=type(e).__name__+': '+str(e)
+              return k,d
+          with ThreadPoolExecutor(max_workers=2) as pool: report=dict(pool.map(audit,sources.items()))
+          report['scope']='DOI 10.1016/j.ajhg.2026.01.010 selected published tables and code inventory only. PROCR positive control, frozen genes/variants. Same HAEC donors, no independent replication, full nominal coverage, causal or formal coloc claim. No controlled genotype access.'
+          (p/'report.json').write_text(json.dumps(report,indent=2))
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-haec-splicing-atlas-audit
+          path: atlas-audit/
+          if-no-files-found: error
