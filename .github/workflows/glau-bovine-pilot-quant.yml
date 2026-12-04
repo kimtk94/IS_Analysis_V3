@@ -1,0 +1,121 @@
+name: MASTER glaucoma bovine fixed SRR5126229 transcript quantification
+on:
+  push:
+    branches: [research/glau-bovine-source-20261204]
+    paths: ['.github/workflows/glau-bovine-pilot-quant.yml']
+permissions:
+  contents: read
+jobs:
+  pilot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify fixed public FASTQ and reference then quantify
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import csv,gzip,hashlib,itertools,json,math,pathlib,re,shutil,subprocess,urllib.request,urllib.parse
+          out=pathlib.Path('evidence');out.mkdir()
+          work=pathlib.Path('pilot');work.mkdir()
+          report={'run':'SRR5126229','project':'PRJNA315985','technical_status':'HOLD','scientific_status':'HOLD','stages':{}}
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          def save():
+              (out/'result.json').write_text(json.dumps(report,indent=2,allow_nan=False)+'\n')
+          def stage(name):
+              report['stages'][name]='PASS';save()
+          def cmd(args,timeout):
+              subprocess.run(args,check=True,timeout=timeout)
+          def digest(p):
+              h=hashlib.sha256()
+              with p.open('rb') as f:
+                  for b in iter(lambda:f.read(1048576),b''):h.update(b)
+              return h.hexdigest()
+          def download(url,p,size,md5=None):
+              n=0;h=hashlib.md5();s=hashlib.sha256()
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept-Encoding':'identity'}),timeout=90) as f,p.open('wb') as w:
+                  need(f.status==200 and urllib.parse.urlsplit(f.geturl()).hostname==urllib.parse.urlsplit(url).hostname,'source identity')
+                  for b in iter(lambda:f.read(1048576),b''):
+                      n+=len(b);need(n<=size,'download cap');h.update(b);s.update(b);w.write(b)
+              need(n==size and (md5 is None or h.hexdigest()==md5),'download integrity '+p.name)
+              return {'bytes':n,'md5':h.hexdigest(),'sha256':s.hexdigest()}
+          def records(p):
+              with gzip.open(p,'rb') as f:
+                  while True:
+                      h=f.readline()
+                      if not h:break
+                      s,k,q=f.readline(),f.readline(),f.readline()
+                      need(h.startswith(b'@') and k.startswith(b'+') and s.endswith(b'\n') and q.endswith(b'\n'),'FASTQ record structure')
+                      s=s.rstrip(b'\r\n');q=q.rstrip(b'\r\n')
+                      need(len(s)>0 and len(s)==len(q),'sequence/quality length')
+                      key=re.sub(rb'/[12]$',b'',h[1:].split()[0])
+                      yield key,len(s)
+          try:
+              cmd(['sudo','apt-get','update','-qq'],600)
+              policy=subprocess.check_output(['apt-cache','policy','kallisto'],text=True)
+              need(re.search(r'Candidate:\s+0\.48\.0\+dfsg-4build1(?:\s|$)',policy),'pinned kallisto candidate unavailable')
+              cmd(['sudo','apt-get','install','-y','--no-install-recommends','kallisto=0.48.0+dfsg-4build1'],900)
+              report['kallisto']=subprocess.check_output(['kallisto','version'],text=True).strip()
+              need('0.48.0' in report['kallisto'],'kallisto version')
+              need(shutil.disk_usage(work).free>=15*1024**3,'disk gate');stage('environment')
+              ref=work/'Bos_taurus.ARS-UCD1.3.cdna.all.fa.gz'
+              report['reference']=download('https://ftp.ensembl.org/pub/release-113/fasta/bos_taurus/cdna/'+ref.name,ref,33575813)
+              chk=subprocess.check_output(['sum',str(ref)],text=True).split()
+              need([int(x) for x in chk[:2]]==[40718,32789],'Ensembl BSD checksum')
+              names=set()
+              with gzip.open(ref,'rb') as f:
+                  for l in f:
+                      if l.startswith(b'>'):
+                          k=l[1:].split()[0].decode();need(k not in names,'duplicate transcript');names.add(k)
+              need(len(names)>0,'empty reference')
+              report['reference'].update(release=113,assembly='ARS-UCD1.3',bsd_checksum=chk[:2],transcripts=len(names));stage('reference')
+              idx=work/'transcripts.idx'
+              cmd(['kallisto','index','-i',str(idx),str(ref)],1800)
+              report['index']={'bytes':idx.stat().st_size,'sha256':digest(idx)};stage('index')
+              root='https://ftp.sra.ebi.ac.uk/vol1/fastq/SRR512/009/SRR5126229/'
+              fixed=[('SRR5126229_1.fastq.gz',2327605068,'6798d726f7ef701e8e180363d6dfafa3'),('SRR5126229_2.fastq.gz',2302483979,'31ad6582a4740765cc40f214118fdbdb')]
+              report['fastq']={}
+              for name,size,md5 in fixed:
+                  report['fastq'][name]=download(root+name,work/name,size,md5);save()
+              stage('fastq_md5')
+              a,b=[work/x[0] for x in fixed]
+              n=ba=bb=0
+              for x,y in itertools.zip_longest(records(a),records(b)):
+                  need(x is not None and y is not None and x[0]==y[0],'paired read identity')
+                  n+=1;ba+=x[1];bb+=y[1]
+              need(n>0,'empty paired data')
+              report['paired']={'read_pairs':n,'r1_bases':ba,'r2_bases':bb};stage('fastq_pair_qc')
+              q=work/'quant'
+              cmd(['kallisto','quant','-i',str(idx),'-o',str(q),'-t','4','--plaintext',str(a),str(b)],3600)
+              info=json.loads((q/'run_info.json').read_text())
+              need(info['n_processed']==n and 0<info['n_pseudoaligned']<=n and info['n_targets']==len(names),'quantification accounting')
+              seen=set();tpm=0.;counts=0.;nonzero=0
+              with (q/'abundance.tsv').open() as f:
+                  rd=csv.DictReader(f,delimiter='\t')
+                  need(rd.fieldnames==['target_id','length','eff_length','est_counts','tpm'],'quant schema')
+                  for row in rd:
+                      k=row['target_id'];need(k in names and k not in seen,'target identity');seen.add(k)
+                      x,y=float(row['est_counts']),float(row['tpm'])
+                      need(math.isfinite(x) and math.isfinite(y) and min(x,y)>=0,'abundance values')
+                      tpm+=y;counts+=x;nonzero+=x>0
+              need(seen==names and abs(tpm-1000000)<=200,'TPM or target contract')
+              report['quantification']={**info,'tpm_sum':tpm,'estimated_count_sum':counts,'nonzero_targets':nonzero}
+              for name in ['abundance.tsv','run_info.json']:shutil.copyfile(q/name,out/name)
+              report['technical_status']='TECHNICAL_PASS_BOVINE_SINGLE_RUN';stage('quantification')
+          except Exception as e:
+              report['reason']=type(e).__name__+': '+str(e)[:300]
+              raise
+          finally:
+              report['limitations']=['single pilot only; no differential expression or donor inference','transcript estimates not integer raw counts','strandedness not established; provisional unstranded quantification','reference release 113 does not certify orthology release 116','no raw FASTQ export']
+              save();print(json.dumps(report,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-bovine-SRR5126229-pilot-quant
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
