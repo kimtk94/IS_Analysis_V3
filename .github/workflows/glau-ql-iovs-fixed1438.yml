@@ -1,0 +1,144 @@
+name: MASTER GLAU fixed QL IOVS published crosswalk
+on:
+  push:
+    branches: ['research/glau-ql-iovs-fixed1438-20261205']
+    paths: ['.github/workflows/glau-ql-iovs-fixed1438.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  crosswalk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install numpy==2.2.6 pandas==2.2.3 openpyxl==3.1.5 requests==2.32.4
+      - name: Fixed QL and published TM crosswalk
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import io,json,zipfile,hashlib,os,math,time,xml.etree.ElementTree as ET
+          from pathlib import Path
+          from urllib.parse import quote
+          import numpy as np
+          import pandas as pd
+          import requests
+          from openpyxl import load_workbook
+          
+          out=Path("evidence");out.mkdir()
+          summary={"status":"HOLD","scientific_status":"HOLD","discovery":"conditional PRJNA729873 paired QL","external":"Mehrotra et al. IOVS 2026, PRJNA1243143, human TM 48h","source_artifacts":[15819865143,14916031829],"limitations":["Donor alias pairing not independently certified","Published summary comparison, not raw cohort reanalysis","Different exposure duration, dose, models and gene universe","No responder-specific inference","No threshold tuning"]}
+          def need(ok,msg):
+              if not ok: raise ValueError(msg)
+          def get(url,cap,headers=None):
+              for i in range(3):
+                  try:
+                      with requests.get(url,headers=headers,timeout=(15,90),stream=True) as r:
+                          r.raise_for_status()
+                          b=bytearray()
+                          for chunk in r.iter_content(1024*1024):
+                              b.extend(chunk);need(len(b)<=cap,"transfer bound")
+                          return bytes(b)
+                  except (requests.Timeout,requests.ConnectionError) as e:
+                      if i==2:raise
+                      time.sleep(2**i)
+                  except requests.HTTPError as e:
+                      if i==2 or e.response.status_code not in (429,500,502,503,504):raise
+                      time.sleep(2**i)
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def artifact(i,n,h):
+              b=get(f"https://api.github.com/repos/kimtk94/IS_Analysis_V3/actions/artifacts/{i}/zip",n,{"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json"})
+              need(len(b)==n and sha(b)==h,"artifact identity "+str(i))
+              z=zipfile.ZipFile(io.BytesIO(b));need(z.testzip() is None,"artifact CRC");return z
+          def ids(s):
+              x=s.astype(str).str.strip().str.split(".").str[0]
+              need(x.is_unique and x.str.fullmatch(r"ENSG\d+").all(),"stable ID contract")
+              return x
+          def summarize(a):
+              t=a.loc[a["external_tested"] & a["ql_tested"]]
+              f=t.loc[t.external_fdr.notna()]
+              sign=t["same_direction"]
+              return {"total":len(a),"ql_tested":int(a.ql_tested.sum()),"external_tested":int(a.external_tested.sum()),"joint_tested":len(t),"joint_missing_external_fdr":int(t.external_fdr.isna().sum()),"same_direction":int(sign.sum()),"external_fdr_sig_same_direction":int(((f.external_fdr<.05)&f.same_direction).sum()),"external_fdr_sig_opposite_direction":int(((f.external_fdr<.05)&(f.DEX_logFC*f.external_lfc<0)).sum()),"both_fdr_sig_same_direction":int(((f.DEX_FDR<.05)&(f.external_fdr<.05)&f.same_direction).sum()),"both_fdr_sig_opposite_direction":int(((f.DEX_FDR<.05)&(f.external_fdr<.05)&(f.DEX_logFC*f.external_lfc<0)).sum()),"pearson":float(t.DEX_logFC.corr(t.external_lfc)) if len(t)>2 and t.DEX_logFC.std()>0 and t.external_lfc.std()>0 else None,"spearman":float(t.DEX_logFC.rank().corr(t.external_lfc.rank())) if len(t)>2 and t.DEX_logFC.std()>0 and t.external_lfc.std()>0 else None}
+          try:
+              with artifact(15819865143,810985,"3999d3cbec87f9ac8351e4f6800c343ae792c89bfbb1acaaad52f3c9462652f2") as z:
+                  q=pd.read_csv(z.open("paired_ql.tsv"),sep="\t")
+              need(len(q)==17420 and {"gene_id","DEX_logFC","DEX_FDR"}<=set(q.columns),"QL contract")
+              q["id"]=ids(q.gene_id)
+              need(np.isfinite(q.DEX_logFC).all() and q.DEX_FDR.between(0,1).all(),"QL statistics")
+              need(int((q.DEX_FDR<.05).sum())==1438,"fixed DEG count")
+              need(int(((q.DEX_FDR<.05)&(q.DEX_logFC.abs()>=1)).sum())==572,"fixed high effect count")
+              q=q[["id","DEX_logFC","DEX_FDR"]]
+              summary["ql_rows"]=len(q)
+              # Existing frozen panel source, no selection based on external results.
+              with artifact(14916031829,23650,"a3d324c1168e9a06a43725e1264ae306412d387042125f5a98a20ed76f9130d5") as z:
+                  p=pd.read_csv(z.open("frozen_241_directional_results.tsv"),sep="\t")
+              p["id"]=ids(p.gene_id)
+              need(len(p)==241 and p.ecm_member.isin([0,1,False,True]).all() and p.ecm_member.sum()==16,"frozen panel")
+              p=p[["id","ecm_member","acute_log2fc"]]
+              # Official PMC public object store, exact filename and unique match.
+              bucket="https://pmc-oa-opendata.s3.amazonaws.com"
+              listing=get(bucket+"/?list-type=2&prefix=PMC12882097",1024*1024)
+              root=ET.fromstring(listing)
+              need(root.findtext("{*}IsTruncated")=="false","listing truncated")
+              matches=[e.text for e in root.findall(".//{*}Key") if e.text.rsplit("/",1)[-1]=="iovs-67-2-13_s003.xlsx"]
+              need(len(matches)==1,"workbook missing or ambiguous")
+              url=bucket+"/"+quote(matches[0],safe="/")
+              b=get(url,35*1024*1024)
+              with zipfile.ZipFile(io.BytesIO(b)) as z:need(z.testzip() is None and "[Content_Types].xml" in z.namelist(),"XLSX integrity")
+              summary.update(workbook_url=url,workbook_bytes=len(b),workbook_sha256=sha(b))
+              # Retain official workbook and parsed statistics to avoid duplicate downloads.
+              (out/"iovs-67-2-13_s003.xlsx").write_bytes(b)
+              wb=load_workbook(io.BytesIO(b),read_only=True,data_only=True)
+              tables={}
+              for sheet,fc,adj,n in [("SuppTable4_TM2Days_All_DEGs","log2FoldChange","padj",13313),("SuppTable3_TM2Days_HighConfDEGs","log2FoldChange_TM_2Days","padj_TM_2Days",857)]:
+                  it=wb[sheet].iter_rows(values_only=True)
+                  h=[str(v).strip() if v is not None else "" for v in next(it)]
+                  need(all(h.count(k)==1 for k in ["ID","symbol",fc,adj]),"header")
+                  rows=[]
+                  for r in it:
+                      if not r[h.index("ID")]:continue
+                      adjv=r[h.index(adj)]
+                      rows.append([r[h.index("ID")],r[h.index("symbol")],float(r[h.index(fc)]),pd.to_numeric(adjv,errors="coerce")])
+                  t=pd.DataFrame(rows,columns=["id","symbol","external_lfc","external_fdr"])
+                  t["id"]=ids(t.id)
+                  need(len(t)==n and np.isfinite(t.external_lfc).all() and t.external_fdr.dropna().between(0,1).all(),"external statistics")
+                  tables[sheet]=t
+              wb.close()
+              ext=tables["SuppTable4_TM2Days_All_DEGs"];high=tables["SuppTable3_TM2Days_HighConfDEGs"]
+              need(set(high.id)<=set(ext.id),"high confidence subset")
+              summary["external_rows"]=len(ext);summary["external_high_confidence"]=len(high)
+              ext.to_csv(out/"external_tm48h.tsv",sep="\t",index=False)
+              d=q.merge(ext,on="id",how="outer",validate="one_to_one",indicator=True)
+              d["ql_tested"]=d._merge.ne("right_only")
+              d["external_tested"]=d._merge.ne("left_only")
+              d=d.drop(columns="_merge")
+              d["same_direction"]=d.DEX_logFC*d.external_lfc>0
+              d["external_high_confidence"]=d.id.isin(high.id)
+              d["discovery_DEG"]=d.DEX_FDR<.05
+              d["discovery_high_effect"]=d.discovery_DEG&(d.DEX_logFC.abs()>=1)
+              panels=p.merge(d,on="id",how="left",validate="one_to_one")
+              for c in ["ql_tested","external_tested","same_direction"]:panels[c]=panels[c].eq(True)
+              panels["frozen_acute_direction_agreement"]=panels.acute_log2fc*panels.external_lfc>0
+              summary["results"]={k:summarize(a) for k,a in [("all_ql",d[d.ql_tested]),("fixed1438",d[d.discovery_DEG]),("fixed572",d[d.discovery_high_effect]),("frozen241",panels),("ecm16",panels[panels.ecm_member.astype(bool)]),("external857",d[d.external_high_confidence])]}
+              summary["external_FKBP5"]=ext.loc[ext.symbol.eq("FKBP5"),["id","external_lfc","external_fdr"]].to_dict("records")
+              d.to_csv(out/"ql_external_full_union.tsv",sep="\t",index=False)
+              d[d.discovery_DEG].to_csv(out/"fixed1438_external.tsv",sep="\t",index=False)
+              panels.to_csv(out/"fixed241_ecm16_external.tsv",sep="\t",index=False)
+              summary["status"]="TECHNICAL_PASS_PUBLISHED_QL_CROSSWALK"
+          except Exception as e:
+              summary["error"]=type(e).__name__+": "+str(e)[:250]
+          finally:
+              (out/"summary.json").write_text(json.dumps(summary,indent=2,allow_nan=False)+"\n")
+              print(json.dumps(summary,indent=2,allow_nan=False))
+          if summary["status"]!="TECHNICAL_PASS_PUBLISHED_QL_CROSSWALK":raise SystemExit(2)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-ql-iovs-fixed1438
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
