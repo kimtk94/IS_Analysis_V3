@@ -1,0 +1,143 @@
+name: MASTER glaucoma certified G H ECM pseudobulk sensitivity
+on:
+  push:
+    branches: [research/glau-gse313736-demux-preflight-20261204]
+    paths: ['.github/workflows/glau-gh-certified-expression.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  expression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install fixed dependencies
+        shell: bash {0}
+        run: python -m pip install numpy==2.2.6 scipy==1.15.3 pandas==2.2.3
+      - name: Recount fixed donor subset across annotation thresholds
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import collections,csv,gzip,hashlib,io,json,math,pathlib,re,subprocess,tempfile,urllib.request,urllib.parse,zipfile
+          import numpy as np,pandas as pd
+          from scipy.io import mmread
+          from scipy.stats import spearmanr
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'technical_status':'HOLD','scientific_status':'HOLD','libraries':[],'comparisons':[]}
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def artifact(i,pin):
+              b=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{i}/zip'],timeout=90)
+              need(sha(b)==pin,'artifact pin')
+              z=zipfile.ZipFile(io.BytesIO(b));need(z.testzip() is None,'archive CRC');return z
+          def download(url,p,cap,pin=None):
+              h=hashlib.sha256();n=0
+              with urllib.request.urlopen(url,timeout=90) as r,p.open('wb') as w:
+                  need(r.status==200 and urllib.parse.urlsplit(r.geturl()).hostname=='ftp.ncbi.nlm.nih.gov','source identity')
+                  for b in iter(lambda:r.read(1048576),b''):
+                      n+=len(b);need(n<=cap,'transfer cap');h.update(b);w.write(b)
+              need(pin is None or h.hexdigest()==pin,'source digest')
+              return {'bytes':n,'sha256':h.hexdigest()}
+          def norm(x):return re.sub(r'-\d+$','',x.strip()).upper()
+          def save():
+              (out/'result.json').write_text(json.dumps(report,indent=2,allow_nan=False)+'\n')
+          try:
+              with artifact(15846848037,'3c25915bf044976ec68c1b304d7a194a1345af7ee4ed9e97146f541540ffc6e1') as z: prior=json.loads(z.read('composition.json'))
+              need([prior['pools'][p]['paired_certified_blocks'] for p in ('G','H')]==[7,6],'prior donor count')
+              with artifact(15819865143,'3999d3cbec87f9ac8351e4f6800c343ae792c89bfbb1acaaad52f3c9462652f2') as z:q=pd.read_csv(z.open('paired_ql.tsv'),sep='\t')
+              q['id']=q.gene_id.str.split('.').str[0];need(len(q)==17420 and q.id.is_unique,'discovery universe')
+              with artifact(15818532688,'d9681c7d525615cee925301e2aa1b0444a8f5eb1a7113ca593632222f1a17a80') as z:
+                  panel=set()
+                  for line in gzip.decompress(z.read('analyzed_gene_sets.gmt.gz')).decode().splitlines():
+                      term,_,*genes=line.split('\t')
+                      if term in {'GO:0005201','GO:0030198','GO:0031012','REAC:R-HSA-1474244'}:panel.update(genes)
+              need(len(panel)==543 and panel<=set(q.id),'fixed ECM union')
+              declared={'G':{'HTMC-'+str(i) for i in [36,43,44,46,58,61,62,66]},'H':{'HTMC-'+str(i) for i in [45,47,48,50,53,54,55]}}
+              sources=[('G','no-dex','GSM9373282','pool_G','a279f10f8b0c54b1d441e2ddf197e676932590b74abd6589d60b3fbda7131bd0'),('G','dex','GSM9373291','pool_dexG','3238aed5bc35af39d4f71130dc01d4b2640603df028eede71b0fa68d804af1a0'),('H','no-dex','GSM9373283','pool_H','6f91a554e864891f78cb180383e12f95b824afabdee1e1d6760b69e5f782f152'),('H','dex','GSM9373292','pool_dexH','90479a05891afea864182658c0635353bae3e7824e61794f83e853e562cbc1ff')]
+              with tempfile.TemporaryDirectory() as td:
+                  root=pathlib.Path(td);base='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE313nnn/GSE313736/suppl/'
+                  donor=root/'donor.gz';cell=root/'cell.gz'
+                  download(base+'GSE313736_HTMC_scRNA_donor_metadata.tsv.gz',donor,12000000,prior['sources']['GSE313736_HTMC_scRNA_donor_metadata.tsv.gz']['sha256'])
+                  download(base+'GSE313736_HTMC_scRNA_cell_metadata.tsv.gz',cell,20000000,prior['sources']['GSE313736_HTMC_scRNA_cell_metadata.tsv.gz']['sha256'])
+                  m=collections.defaultdict(set)
+                  with gzip.open(donor,'rt',encoding='utf-8-sig') as f:
+                      for r in csv.DictReader(f,delimiter='\t'):
+                          if r['donor_id_demuxlet'] and r['sampleid']:m[r['donor_id_demuxlet']].add(r['sampleid'])
+                  need(len(m)==59 and all(len(v)==1 for v in m.values()),'donor map')
+                  selected=collections.defaultdict(dict);donors=collections.defaultdict(set)
+                  with gzip.open(cell,'rt',encoding='utf-8-sig') as f:
+                      for r in csv.DictReader(f,delimiter='\t'):
+                          lib=r['library_id'].strip();arm=r['DEX Treatment'].strip().lower();d=r['donor_id_demuxlet'].strip()
+                          match=re.search(r'pool[-_](?:dex)?([A-I])(?:_|$)',lib)
+                          if not match or match.group(1) not in declared or arm not in ('dex','no-dex') or r['droplet_type']!='SNG':continue
+                          p=match.group(1)
+                          if d not in m or next(iter(m[d])) not in declared[p]:continue
+                          donors[(p,arm)].add(d)
+                          if r['celltypist_chen2025_fine']!='BeamA':continue
+                          score=float(r['celltypist_chen2025_fine_score'])
+                          if score<.5:continue
+                          k=norm(r['barcode']);need(k not in selected[(p,arm)],'duplicate selected barcode')
+                          selected[(p,arm)][k]=(d,score)
+                  for p,n in [('G',7),('H',6)]:need(donors[p,'dex']==donors[p,'no-dex'] and len(donors[p,'dex'])==n,'certified cohort drift')
+                  vectors={};feature_order=None
+                  for p,arm,gsm,stem,bpin in sources:
+                      prefix=f'https://ftp.ncbi.nlm.nih.gov/geo/samples/GSM9373nnn/{gsm}/suppl/{gsm}_{stem}_'
+                      bc=root/'barcodes.gz';ft=root/'features.gz';mx=root/'matrix.gz'
+                      evidence={'pool':p,'arm':arm,'gsm':gsm,'barcode':download(prefix+'barcodes.tsv.gz',bc,12000000,bpin),'features':download(prefix+'features.tsv.gz',ft,12000000),'matrix':download(prefix+'matrix.mtx.gz',mx,1200000000)}
+                      with gzip.open(bc,'rt') as f:bars=[norm(v) for v in f if v.strip()]
+                      with gzip.open(ft,'rt') as f:features=[v.split('\t')[0].split('.')[0] for v in f if v.strip()]
+                      need(len(bars)==len(set(bars)) and len(features)==len(set(features))==36601,'feature/barcode universe')
+                      if feature_order is None:feature_order=features
+                      need(features==feature_order,'feature order')
+                      with gzip.open(mx,'rb') as f:mat=mmread(f).tocsc()
+                      need(mat.shape==(len(features),len(bars)) and np.issubdtype(mat.dtype,np.integer) and (mat.data>=0).all(),'raw UMI matrix')
+                      idx=collections.defaultdict(list)
+                      for j,b in enumerate(bars):
+                          v=selected[p,arm].get(b)
+                          if v is not None:
+                              for t in (.5,.75,.9):
+                                  if v[1]>=t:idx[v[0],t].append(j)
+                      evidence['thresholds']=[]
+                      for t in (.5,.75,.9):
+                          n_expected=sum(v[1]>=t for v in selected[p,arm].values())
+                          n_joined=sum(len(idx[d,t]) for d in donors[p,arm])
+                          need(n_expected>0 and n_joined/n_expected>=.9,'barcode recall')
+                          for d in donors[p,arm]:
+                              cols=idx[d,t];need(len(cols)>=30,'paired expression min cells')
+                              counts=np.asarray(mat[:,cols].sum(axis=1)).ravel().astype(np.int64)
+                              lib=int(counts.sum());need(lib>0,'empty pseudobulk')
+                              vectors[p,arm,d,t]=np.log2((counts+.5)/(lib+.5*len(counts))*1e6)
+                          evidence['thresholds'].append({'score':t,'metadata_cells':n_expected,'joined_cells':n_joined,'recall':n_joined/n_expected})
+                      report['libraries'].append(evidence);save()
+                      del mat
+                      for f in (bc,ft,mx):f.unlink()
+                  lookup={g:i for i,g in enumerate(feature_order)}
+                  common=sorted(panel&set(lookup));need(len(common)>0,'no ECM overlap')
+                  ix=[lookup[g] for g in common];x=q.set_index('id').loc[common,'DEX_logFC'].to_numpy()
+                  for t in (.5,.75,.9):
+                      d=np.stack([vectors[p,'dex',k,t][ix]-vectors[p,'no-dex',k,t][ix] for p in ('G','H') for k in sorted(donors[p,'dex'])])
+                      need(d.shape==(13,len(common)),'paired delta matrix')
+                      y=d.mean(axis=0);rho=float(spearmanr(x,y).statistic)
+                      need(math.isfinite(rho),'undefined correlation')
+                      report['comparisons'].append({'threshold':t,'genes':len(common),'pairs':13,'rho':rho,'same_direction':int((x*y>0).sum()),'mean_effect_median':float(np.median(y))})
+                  report['panel_genes']=543;report['common_panel_genes']=len(common);report['technical_status']='TECHNICAL_PASS_CERTIFIED_SUBSET_DESCRIPTIVE'
+          except Exception as e:
+              report['reason']=type(e).__name__+': '+str(e)[:200]
+              raise
+          finally:
+              report['limitations']=['descriptive paired logCPM differences, not edgeR inferential DE','library preparation confounded with treatment','fixed discovery-selected ECM union; not independent holdout','metadata-certified subset of G/H, not whole cohort','no donor identifiers or per-donor counts exported']
+              save();print(json.dumps(report,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-gh-certified-expression
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
