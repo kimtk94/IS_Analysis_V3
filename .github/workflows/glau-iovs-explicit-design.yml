@@ -1,0 +1,93 @@
+name: Glaucoma IOVS explicit design value audit
+on:
+  push:
+    branches: [research/glau-iovs-explicit-design-20261204]
+    paths: ['.github/workflows/glau-iovs-explicit-design.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Read exact prior XML records and aggregate experimental design
+        shell: bash {0}
+        run: |
+          python - <<'PY'
+          import io,zipfile,subprocess,json,hashlib,urllib.request,xml.etree.ElementTree as ET,collections,concurrent.futures,pathlib,re
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'status':'HOLD','scientific_status':'HOLD_DONOR_AND_TIME_LINKAGE','source_artifact':15841990680}
+          def need(ok,msg):
+              if not ok: raise ValueError(msg)
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def fetch(i):
+              req=urllib.request.Request('https://www.ebi.ac.uk/ena/browser/api/xml/'+i,headers={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'})
+              with urllib.request.urlopen(req,timeout=25) as r:b=r.read(500001)
+              need(len(b)<=500000,'XML cap')
+              return b
+          try:
+              raw=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/15841990680/zip'],timeout=90)
+              need(len(raw)==2983 and sha(raw)=='3d5a7712925a273c9dc22762f9d2957f8141ce2633da7a06a0269e8d6ababcf6','prior ZIP pin')
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  need(z.testzip() is None,'CRC')
+                  prior=json.loads(z.read('summary.json'))
+              records=prior['xml_source_hashes']
+              need(len(records)==46 and len({r['sample_accession'] for r in records})==46 and all(r['status']=='READ' for r in records),'prior source contract')
+              wanted=['treatment','tissue','cell_type','cell_line','isolate','Biological_Replicate']
+              def check(rec):
+                  try:
+                      i=rec['sample_accession'];b=fetch(i)
+                      need(sha(b)==rec['sha256'],'XML source changed')
+                      root=ET.fromstring(b);s=[root] if root.tag=='SAMPLE' else root.findall('.//SAMPLE')
+                      need(len(s)==1,'sample count')
+                      attrs=collections.defaultdict(list)
+                      for a in s[0].findall('.//SAMPLE_ATTRIBUTE'):
+                          k=a.findtext('TAG');v=a.findtext('VALUE')
+                          if k in wanted and v:attrs[k].append(v.strip())
+                      need(all(len(attrs[k])==1 for k in wanted),'attribute uniqueness')
+                      return {'status':'READ','v':{k:attrs[k][0] for k in wanted}}
+                  except Exception as e:return {'status':'HOLD','error':type(e).__name__,'reason':str(e)[:100]}
+              with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool: rows=list(pool.map(check,records))
+              good=[r['v'] for r in rows if r['status']=='READ']
+              report.update(xml_pin_matches=len(good),errors=dict(collections.Counter(r.get('reason','') for r in rows if r['status']!='READ')))
+              need(len(good)==46,'all 46 exact XML pins required')
+              # Only report category tokens on explicit whitelist; never expose isolate or replicate values.
+              def classify(v):
+                  v=v.lower().strip()
+                  if v in {'tm','trabecular meshwork','trabecular meshwork cells','human trabecular meshwork','human trabecular meshwork cells'}:return 'TM'
+                  if v in {'sce','schlemm canal','schlemm\'s canal','schlemm\'s canal endothelial cells','schlemm canal endothelial cells','schlemm\'s canal endothelium'}:return 'SCE'
+                  return 'OTHER_OR_UNRESOLVED'
+              def arm(v):
+                  v=v.lower()
+                  dex=bool(re.search(r'\b(?:dex|dexamethasone)\b',v))
+                  veh=bool(re.search(r'\b(?:vehicle|ethanol|etoh|control|untreated)\b',v))
+                  return 'DEX' if dex and not veh else 'VEHICLE' if veh and not dex else 'UNRESOLVED'
+              def duration(v):
+                  found=re.findall(r'(?<!\d)(1|6|48)\s*(?:h|hr|hrs|hour|hours)\b',v.lower())
+                  return found[0]+'h' if len(set(found))==1 else 'UNRESOLVED'
+              group=collections.Counter()
+              for v in good:
+                  t=classify(v['cell_type']);s=classify(v['tissue'])
+                  label=t if t!='OTHER_OR_UNRESOLVED' else s
+                  if t!='OTHER_OR_UNRESOLVED' and s!='OTHER_OR_UNRESOLVED' and t!=s:label='CONFLICT'
+                  group[(label,arm(v['treatment']),duration(v['treatment']))]+=1
+              def profile(keys):
+                  blocks=collections.defaultdict(list)
+                  for v in good:blocks[tuple(v[k] for k in keys)].append(v)
+                  return {'distinct_exact_labels':len(blocks),'block_size_histogram':dict(collections.Counter(len(v) for v in blocks.values())),'blocks_with_both_arms':sum({arm(x['treatment']) for x in v}>={'DEX','VEHICLE'} for v in blocks.values())}
+              report.update(status='TECHNICAL_PASS_EXPLICIT_VALUE_AUDIT',design_counts=[dict(tissue=k[0],arm=k[1],duration=k[2],n=v) for k,v in sorted(group.items())],label_profiles={'+'.join(k):profile(k) for k in [['isolate'],['Biological_Replicate'],['cell_line'],['isolate','Biological_Replicate'],['cell_line','Biological_Replicate']]},limits=['exact source strings only; no sample alias parsing','block label reuse is not independent human donor certification','duration extracted only if explicitly present in treatment field','all label values excluded from artifact','not a new untouched cohort or expression analysis'])
+          except Exception as e:report['reason']=type(e).__name__+': '+str(e)[:200]
+          finally:
+              (out/'summary.json').write_text(json.dumps(report,indent=2)+'\n')
+              print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-iovs-explicit-design
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
