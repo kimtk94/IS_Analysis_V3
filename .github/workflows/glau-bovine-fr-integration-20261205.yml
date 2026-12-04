@@ -1,0 +1,128 @@
+name: MASTER glaucoma FR matrix integration gate
+on:
+  push:
+    branches: [research/glau-bovine-fr-integration-20261205]
+    paths: ['.github/workflows/glau-bovine-fr-integration-20261205.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  integrate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Verify successful FR artifacts and pinned design
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import pathlib,subprocess,json,zipfile,io,hashlib,csv,math
+          out=pathlib.Path('evidence');out.mkdir()
+          root='repos/kimtk94/IS_Analysis_V3/actions'
+          def need(x,m):
+              if not x:raise ValueError(m)
+          def api(p):
+              return subprocess.check_output(['gh','api',root+p],timeout=90)
+          def get(i,n,h):
+              need(0<n<=5000000,'archive bound')
+              b=api(f'/artifacts/{i}/zip')
+              need(len(b)==n and hashlib.sha256(b).hexdigest()==h,'artifact digest')
+              z=zipfile.ZipFile(io.BytesIO(b));need(z.testzip() is None,'CRC')
+              return z
+          def rows(b):return list(csv.DictReader(io.StringIO(b.decode()),delimiter='\t'))
+          r={'technical_status':'HOLD','scientific_status':'HOLD','source_run':47368740671,'source_attempt_required':2,'accepted':[],'missing':[]}
+          try:
+              with get(15859108727,372005,'52d426864e531f2eb3b82adfadf057f04226b9b78e0022aae8e553d0a39a645e') as z:
+                  p=json.loads(z.read('result.json'))
+                  need(p['technical_status']=='TECHNICAL_PASS_BOVINE_GENE_DESIGN_INPUT','design')
+                  for f in ('tx2gene.tsv','fixed50_membership.tsv','design.tsv','design_matrix.tsv'):
+                      b=z.read(f);need(hashlib.sha256(b).hexdigest()==p['sha256'][f],'member digest')
+                      pathlib.Path(f).write_bytes(b)
+              d=rows(pathlib.Path('design.tsv').read_bytes());t=rows(pathlib.Path('tx2gene.tsv').read_bytes())
+              targets={v['transcript_id'] for v in t}
+              need(len(d)==12 and len(t)==len(targets)==60362,'design size')
+              need(len({v['gene_id'] for v in t})==24368,'gene universe')
+              runs={v['run']:v for v in d}
+              need(set(runs)=={'SRR512'+str(i) for i in range(6228,6240)},'run universe')
+              source=json.loads(api('/runs/47368740671'))
+              need(source['run_attempt']>=2,'source attempt')
+              jobs=json.loads(api('/runs/47368740671/jobs?per_page=100'))['jobs']
+              arts=json.loads(api('/runs/47368740671/artifacts?per_page=100'))['artifacts']
+              for run,meta in sorted(runs.items()):
+                  matching=[j for j in jobs if j['name'] in [f'pilot ({run})',f'remaining ({run})']]
+                  if len(matching)!=1 or matching[0]['conclusion']!='success':
+                      r['missing'].append(run);continue
+                  candidates=[a for a in arts if a['name']==f'glau-bovine-{run}-fr' and not a['expired'] and a['size_in_bytes']>10000]
+                  need(len(candidates)==1,'ambiguous or missing successful artifact '+run)
+                  a=candidates[0];digest=a['digest'];need(digest.startswith('sha256:'),'digest type')
+                  if run=='SRR5126229':
+                      need(a['id']==15860279285 and digest=='sha256:12bb001a6a1b66e0e351869c6a5b04156fb99f81b09a9eb5391c964860831bec','pilot pin')
+                  with get(a['id'],a['size_in_bytes'],digest[7:]) as z:
+                      q=json.loads(z.read('result.json'));v=q['quantification'];s=q['strandedness']
+                      need(q['run']==run and q['project']=='PRJNA315985' and q['technical_status']=='TECHNICAL_PASS_FR_STRANDED_RUN','result identity')
+                      need(q['stages']['quantification']=='PASS' and q['stages']['strand_orientation']=='PASS','stage')
+                      need(s['fr_fraction_of_directional']>=.9 and s['fr_retention_vs_unstranded']>=.8,'strand gate')
+                      need(v['n_targets']==60362 and v['n_processed']==int(meta['expected_pairs']) and q['paired']['read_pairs']==int(meta['expected_pairs']),'pairs')
+                      need('--fr-stranded' in v['call'],'FR command')
+                      b=z.read('abundance.tsv');tab=rows(b)
+                      need(len(tab)==60362 and {x['target_id'] for x in tab}==targets,'target identity')
+                      for x in tab:
+                          need(all(math.isfinite(float(x[k])) and float(x[k])>=0 for k in ('tpm','est_counts','length','eff_length')),'abundance finite')
+                      need(abs(sum(float(x['tpm']) for x in tab)-1e6)<200,'TPM')
+                      need(abs(sum(float(x['est_counts']) for x in tab)-v['n_pseudoaligned'])<100,'counts')
+                      pathlib.Path(run+'.tsv').write_bytes(b)
+                      r['accepted'].append({'run':run,'artifact_id':a['id'],'digest':digest,'job_id':matching[0]['id'],'processed':v['n_processed'],'pseudoaligned':v['n_pseudoaligned']})
+              need(any(x['run']=='SRR5126229' for x in r['accepted']),'pilot required')
+              r['technical_status']='INPUT_FULL_READY' if len(r['accepted'])==12 else 'INPUT_PARTIAL_READY'
+          finally:
+              (out/'input_gate.json').write_text(json.dumps(r,indent=2)+'\n')
+              print(json.dumps(r,indent=2))
+          PY
+      - name: Install Bioconductor on standard runner
+        shell: bash {0}
+        run: |
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 update -qq && sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=30 install -y --no-install-recommends r-base-core r-bioc-tximport r-bioc-edger
+      - name: Length-aware aggregation and full-cohort gate
+        shell: bash {0}
+        run: |
+          Rscript --vanilla - <<'RS'
+          suppressPackageStartupMessages(library(tximport))
+          suppressPackageStartupMessages(library(edgeR))
+          d <- read.delim("design.tsv",stringsAsFactors=FALSE)
+          m <- read.delim("tx2gene.tsv",stringsAsFactors=FALSE)
+          p <- read.delim("fixed50_membership.tsv",stringsAsFactors=FALSE)
+          available <- d$run[file.exists(paste0(d$run,".tsv"))]
+          stopifnot(length(available)>=1, "SRR5126229" %in% available)
+          full <- length(available)==12
+          # Partial inputs are explicitly QC only: aggregate pilot alone, not partial cohort.
+          chosen <- if(full) d$run else "SRR5126229"
+          f <- setNames(paste0(chosen,".tsv"),chosen)
+          a <- tximport(f,type="kallisto",tx2gene=m,countsFromAbundance="lengthScaledTPM",ignoreTxVersion=FALSE)
+          stopifnot(nrow(a$counts)==24368,ncol(a$counts)==length(chosen),all(is.finite(a$counts)),all(a$counts>=0),all(abs(colSums(a$abundance)-1e6)<200))
+          expected <- sapply(f,function(x)sum(read.delim(x)$est_counts))
+          stopifnot(all(abs(colSums(a$counts)-expected)<100))
+          e <- p[p$release116_status=="PASS" & p$release113_membership=="PASS",]
+          stopifnot(nrow(e)==40,all(e$bovine_id %in% rownames(a$counts)))
+          qc <- data.frame(run=chosen,genes=nrow(a$counts),positive=colSums(a$counts>0),TPM_sum=colSums(a$abundance),count_sum=colSums(a$counts),scope=if(full)"FULL_FR_MATRIX" else "FR_PILOT_ONLY_NOT_FOR_DE")
+          write.table(qc,"evidence/aggregation_qc.tsv",sep="\t",row.names=FALSE,quote=FALSE)
+          print(qc)
+          if(full){
+            X <- read.delim("design_matrix.tsv",check.names=FALSE)
+            stopifnot(identical(X$run,d$run),identical(colnames(a$counts),d$run))
+            mat <- as.matrix(X[,-1])
+            stopifnot(qr(mat)$rank==8,nrow(mat)-qr(mat)$rank==4)
+            saveRDS(a,"evidence/bovine_fr_gene_tximport.rds")
+            write.table(data.frame(gene_id=rownames(a$counts),a$counts,check.names=FALSE),"evidence/bovine_fr_lengthscaled_counts.tsv",sep="\t",row.names=FALSE,quote=FALSE)
+            cat("TECHNICAL_PASS_FULL_FR_MATRIX; no DE fit in this workflow\n")
+          } else cat("TECHNICAL_PASS_FR_PILOT_AGGREGATION; full matrix HOLD\n")
+          writeLines(capture.output(sessionInfo()),"evidence/sessionInfo.txt")
+          RS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-bovine-fr-integration
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
