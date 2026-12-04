@@ -1,0 +1,113 @@
+name: Glaucoma IOVS fixed cross-time cell-type summary concordance
+on:
+  push:
+    branches: [research/glau-iovs-time-cell-summary-20261204]
+    paths: ['.github/workflows/glau-iovs-time-cell-summary.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        shell: bash {0}
+        run: python -m pip install pandas==2.2.3 numpy==2.2.6 scipy==1.15.3 openpyxl==3.1.5 requests==2.32.4
+      - name: Evaluate six fixed contrasts using published summary statistics only
+        shell: bash {0}
+        run: |
+          python - <<'PY'
+          import io,zipfile,hashlib,json,subprocess,collections,re,pathlib,gzip
+          import pandas as pd,numpy as np,requests
+          from openpyxl import load_workbook
+          from scipy.stats import spearmanr
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'status':'HOLD','scientific_status':'HOLD_DONOR_AND_INDEPENDENCE','comparisons':[]}
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def art(i,h):
+              b=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{i}/zip'],timeout=90)
+              need(sha(b)==h,'archive pin '+str(i))
+              z=zipfile.ZipFile(io.BytesIO(b));need(z.testzip() is None,'CRC');return z
+          try:
+              with art(15819865143,'3999d3cbec87f9ac8351e4f6800c343ae792c89bfbb1acaaad52f3c9462652f2') as z:q=pd.read_csv(z.open('paired_ql.tsv'),sep='\t')
+              q['id']=q.gene_id.str.split('.').str[0]
+              need(len(q)==17420 and q.id.is_unique and np.isfinite(q.DEX_logFC).all(),'discovery universe')
+              with art(15818532688,'d9681c7d525615cee925301e2aa1b0444a8f5eb1a7113ca593632222f1a17a80') as z:
+                  panels={}
+                  for line in gzip.decompress(z.read('analyzed_gene_sets.gmt.gz')).decode().splitlines():
+                      term,name,*genes=line.split('\t')
+                      if term in {'GO:0005201','GO:0030198','GO:0031012','REAC:R-HSA-1474244'}:
+                          need(term not in panels,'duplicate term');panels[term]=set(genes)
+              need({k:len(v) for k,v in panels.items()}=={'GO:0005201':143,'GO:0030198':261,'GO:0031012':277,'REAC:R-HSA-1474244':252},'fixed sets')
+              union=set.union(*panels.values())
+              need(len(union)==543 and union<=set(q.id),'union')
+              q['ecm']=q.id.isin(union)
+              raw=bytearray()
+              with requests.get('https://pmc-oa-opendata.s3.amazonaws.com/PMC12882097.1/iovs-67-2-13_s003.xlsx',stream=True,timeout=(15,60)) as r:
+                  r.raise_for_status()
+                  for c in r.iter_content(1048576):
+                      raw.extend(c);need(len(raw)<=16686303,'byte cap')
+              need(len(raw)==16686303 and sha(raw)=='3c30e93461812d05f42a1978b8e446235709f2283e11f620c212beb26478698d','workbook pin')
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:need(z.testzip() is None,'workbook CRC')
+              wb=load_workbook(io.BytesIO(raw),read_only=True,data_only=True)
+              report['sheets']=wb.sheetnames
+              # Use only explicitly named full DEG tables, never high-confidence selected tables.
+              pattern=re.compile(r'^SuppTable\d+_(TM|SCE)(1(?:Hour|Hr|H)|6(?:Hours?|Hrs?|H)|2Days?)_All_DEGs$',re.I)
+              tables={}
+              for name in wb.sheetnames:
+                  match=pattern.fullmatch(name)
+                  if not match:continue
+                  cell=match[1].upper();v=match[2].lower();time='1h' if v.startswith('1') else '6h' if v.startswith('6') else '48h'
+                  key=(cell,time);need(key not in tables,'duplicate contrast')
+                  tables[key]=name
+              report['identified_tables']=[dict(cell=k[0],time=k[1],sheet=v) for k,v in sorted(tables.items())]
+              need(tables.get(('TM','48h'))=='SuppTable4_TM2Days_All_DEGs','known reference sheet')
+              def read(name):
+                  it=wb[name].iter_rows(values_only=True);h=[str(v).strip() if v is not None else '' for v in next(it)]
+                  need(all(h.count(k)==1 for k in ['ID','log2FoldChange','padj']),'header '+name)
+                  rows=[]
+                  for r in it:
+                      if r[h.index('ID')]:rows.append([str(r[h.index('ID')]).strip().split('.')[0],pd.to_numeric(r[h.index('log2FoldChange')],errors='coerce'),pd.to_numeric(r[h.index('padj')],errors='coerce')])
+                  e=pd.DataFrame(rows,columns=['id','external_lfc','external_fdr'])
+                  need(e.id.is_unique and e.id.str.fullmatch(r'ENSG\d+').all() and np.isfinite(e.external_lfc).all() and e.external_fdr.dropna().between(0,1).all(),'external schema '+name)
+                  return e
+              def stats(x):
+                  agree=x.DEX_logFC*x.external_lfc>0
+                  sig=x.external_fdr<.05
+                  return dict(n=len(x),agree=int(agree.sum()),sig_agree=int((agree&sig).sum()),missing_fdr=int(x.external_fdr.isna().sum()),rho=float(spearmanr(x.DEX_logFC,x.external_lfc).statistic) if len(x)>2 else None)
+              merged={}
+              for k,name in sorted(tables.items()):
+                  try:
+                      e=read(name);x=q.merge(e,on='id',validate='one_to_one');s=stats(x)
+                      if k==('TM','48h'):need(len(e)==13313 and s['n']==12013 and s['agree']==6217 and s['sig_agree']==622,'known result parity')
+                      merged[k]=x
+                      report['comparisons'].append(dict(cell=k[0],time=k[1],external_rows=len(e),all=s,ecm=stats(x[x.ecm]),other=stats(x[~x.ecm])))
+                  except Exception as exc:report.setdefault('table_errors',[]).append(dict(cell=k[0],time=k[1],reason=str(exc)))
+              wb.close()
+              if len(merged)==6:
+                  common=set.intersection(*(set(x.id) for x in merged.values()))
+                  report['common_all_six']=len(common)
+                  report['common_universe']=[dict(cell=k[0],time=k[1],all=stats(x[x.id.isin(common)]),ecm=stats(x[x.id.isin(common)&x.ecm]),other=stats(x[x.id.isin(common)&~x.ecm])) for k,x in sorted(merged.items())]
+                  report['status']='TECHNICAL_PASS_SIX_SUMMARY_CONTRASTS'
+              elif len(merged)>0:report['status']='PARTIAL_SUMMARY_CONTRASTS'
+          except Exception as e:report['reason']=type(e).__name__+': '+str(e)[:200]
+          finally:
+              report['limitations']=['published summary effects only; not new RNA-seq quantification','discovery alias pairing remains unverified','time and cell type estimates are not a formal interaction test; shared donors and correlated genes','selected ECM pathways; no new inference or independent holdout','only exact full-table names accepted; missing FDR remains in denominator']
+              (out/'summary.json').write_text(json.dumps(report,indent=2,allow_nan=False)+'\n')
+              print(json.dumps(report,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-iovs-time-cell-summary
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
