@@ -1,0 +1,87 @@
+name: MASTER glaucoma fixed ortholog release 113 cDNA membership
+on:
+  push:
+    branches: [research/glau-bovine-ortholog-recovery-20261204]
+    paths: ['.github/workflows/glau-bovine-release113-compat.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compatibility:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check fixed validated release 116 pairs against release 113 transcript annotations
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import collections,csv,gzip,hashlib,io,json,pathlib,re,subprocess,urllib.request,urllib.parse,zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'technical_status':'HOLD','scientific_status':'HOLD','stages':{}}
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def save():
+              (out/'compatibility.json').write_text(json.dumps(report,indent=2)+'\n')
+          def reference(species,name,cap,expected_size=None,expected_sha=None,expected_sum=None):
+              url='https://ftp.ensembl.org/pub/release-113/fasta/'+species+'/cdna/'+name
+              p=pathlib.Path(name);h=hashlib.sha256();n=0
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept-Encoding':'identity'}),timeout=90) as r,p.open('wb') as w:
+                  need(r.status==200 and urllib.parse.urlsplit(r.geturl()).hostname=='ftp.ensembl.org','reference source')
+                  for chunk in iter(lambda:r.read(1048576),b''):
+                      n+=len(chunk);need(n<=cap,'download cap');h.update(chunk);w.write(chunk)
+              need(expected_size is None or n==expected_size,'reference size')
+              need(expected_sha is None or h.hexdigest()==expected_sha,'reference SHA256')
+              if expected_sum is not None:
+                  chk=subprocess.check_output(['sum',str(p)],text=True).split()
+                  need([int(x) for x in chk[:2]]==expected_sum,'reference official BSD checksum')
+              genes=collections.Counter();targets=set();missing=0
+              with gzip.open(p,'rt') as f:
+                  for line in f:
+                      if not line.startswith('>'):continue
+                      t=line[1:].split()[0];need(t not in targets,'duplicate transcript');targets.add(t)
+                      m=re.search(r'(?:^|\s)gene:(ENS[A-Z]*G\d+)(?:\.\d+)?(?:\s|$)',line)
+                      if m:genes[m.group(1)]+=1
+                      else:missing+=1
+              need(len(targets)>0 and missing==0,'missing gene identifiers in reference')
+              report[species]={'bytes':n,'sha256':h.hexdigest(),'transcripts':len(targets),'genes':len(genes),'missing_gene_headers':missing,'release':113,'source':url}
+              save()
+              return genes
+          try:
+              b=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/15839971783/zip'],timeout=90)
+              need(len(b)==5218 and sha(b)=='eae0284d6717b6e56b1245ccbc6ba288964b2207e5b8394f04416e204e9f7a1a','orthology archive pin')
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  need(z.testzip() is None,'ZIP CRC')
+                  data=json.loads(z.read('ortholog_recovery.json'))
+              rows=data['rows'];pairs=[r for r in rows if r['status']=='PASS']
+              need(data['release']=={'releases':[116]} and len(rows)==50 and len(pairs)==40,'frozen orthology contract')
+              need(len({r['human_id'] for r in pairs})==len({r['bovine_id'] for r in pairs})==40,'one-to-one identity')
+              report['stages']['source_artifact']='PASS';save()
+              hg=reference('homo_sapiens','Homo_sapiens.GRCh38.cdna.all.fa.gz',600000000,expected_sha='34f848e2dd9c2a4e30d6ff2c7918a3e06c51fe1716c1e955e71e0c36ce28d5ad')
+              need(report['homo_sapiens']['transcripts']==207133,'human transcript universe')
+              bg=reference('bos_taurus','Bos_taurus.ARS-UCD1.3.cdna.all.fa.gz',33575813,expected_size=33575813,expected_sum=[40718,32789])
+              result=[]
+              for r in rows:
+                  h=r['human_id'];b=r.get('bovine_id','')
+                  eligible=r['status']=='PASS'
+                  result.append({'human_id':h,'bovine_id':b,'symbol':r.get('published_symbol',''),'release116_status':r['status'],'human113_transcripts':hg[h],'bovine113_transcripts':bg[b] if b else 0,'release113_membership':'PASS' if eligible and hg[h]>0 and bg[b]>0 else 'HOLD'})
+              n=sum(r['release113_membership']=='PASS' for r in result)
+              report.update(source_artifact=15839971783,source_release=116,total_panel=50,release116_pass=40,release113_both_present=n,eligible_missing=40-n,technical_status='TECHNICAL_PASS_MEMBERSHIP_AUDIT')
+              with (out/'membership.tsv').open('w') as f:
+                  w=csv.DictWriter(f,fieldnames=list(result[0]),delimiter='\t');w.writeheader();w.writerows(result)
+          except Exception as e:
+              report['reason']=type(e).__name__+': '+str(e)[:250]
+              raise
+          finally:
+              report['limitations']=['reference membership only, not release 113 historical Compara orthology certification','no symbol-based remapping or imputation','no expression or effect-size replication','fixed 50-gene panel only; not genome-wide mapping']
+              save();print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-bovine-release113-compat
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
