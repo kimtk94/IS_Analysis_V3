@@ -1,0 +1,127 @@
+name: IS HAEC RNA eQTL full source scan
+on:
+  push:
+    branches: [research/is-ckb-haec-source-20261204]
+    paths: ['.github/workflows/is-haec-rna-eqtl-20261204.yml']
+permissions:
+  contents: read
+jobs:
+  rna:
+    if: github.repository == 'kimtk94/IS_Analysis_V3' && github.ref == 'refs/heads/research/is-ckb-haec-source-20261204'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - label: control
+            id: 32118872
+            bytes: 1536995477
+            md5: 263f240aec276dc886262e6c61902dba
+          - label: IL1B
+            id: 32118878
+            bytes: 1512543957
+            md5: a65c5423e0d802daf09fd52245c5c619
+    steps:
+      - name: Download checksum pinned aggregate summary and scan
+        shell: python
+        env:
+          FILE_ID: ${{ matrix.id }}
+          FILE_BYTES: ${{ matrix.bytes }}
+          FILE_MD5: ${{ matrix.md5 }}
+          LABEL: ${{ matrix.label }}
+        run: |
+          import os, urllib.request, hashlib, gzip, json, csv, re, collections
+          from pathlib import Path
+          out=Path('eqtl-result');out.mkdir()
+          p=Path('source.gz')
+          ident=os.environ['FILE_ID']; n=int(os.environ['FILE_BYTES']); md5=os.environ['FILE_MD5']
+          report={'id':ident,'label':os.environ['LABEL'],'expected_bytes':n,'expected_md5':md5,'status':'HOLD'}
+          refs={'CCNY':{'NM_145012','NM_181698','NM_001282852','NM_001282853','CCNY','ENSG00000108100'},'FZD8':{'NM_031866','FZD8'},'CCNY-AS1':{'CCNY-AS1','AL117336.3'}}
+          targets={'rs2767060','rs994544','rs2767061','rs875656','rs9418151','rs2129981'}
+          try:
+              h=hashlib.md5(); s=hashlib.sha256(); count=0
+              with urllib.request.urlopen('https://ndownloader.figshare.com/files/'+ident,timeout=90) as r,p.open('wb') as f:
+                  report['http']=r.status
+                  while True:
+                      b=r.read(8*1024*1024)
+                      if not b:break
+                      count+=len(b)
+                      assert count<=n,'source size cap exceeded'
+                      h.update(b);s.update(b);f.write(b)
+              report.update(bytes=count,sha256=s.hexdigest(),md5=h.hexdigest())
+              assert count==n and h.hexdigest()==md5,'source pin mismatch'
+              report['source_pin']='PASS'
+              counts=collections.Counter(); gene_counts=collections.Counter(); combos=collections.Counter(); hitrows=0; rows=0; bad=0
+              with gzip.open(p,'rb') as f,(out/'selected.tsv').open('w',newline='') as g:
+                  header=f.readline().decode('utf-8-sig').rstrip('\r\n').split('\t')
+                  report['header']=header
+                  norm=[re.sub(r'[^a-z0-9]','',x.lower()) for x in header]
+                  si=[i for i,k in enumerate(norm) if k in {'snp','rsid','variantid'}]
+                  gi=[i for i,k in enumerate(norm) if k in {'gene','geneid','generefseqid','refseqid','refseq'}]
+                  assert len(si)==len(gi)==1 and len(set(header))==len(header),'unknown schema'
+                  si,gi=si[0],gi[0]
+                  w=csv.writer(g,delimiter='\t');w.writerow(header+['matched_gene','fixed_snp'])
+                  for line in f:
+                      rows+=1
+                      fields=line.rstrip(b'\r\n').split(b'\t')
+                      if len(fields)!=len(header):bad+=1;continue
+                      sn=fields[si].decode().split(':',1)[0].strip()
+                      gn=fields[gi].decode().strip()
+                      tokens=set(re.split(r'[,;| ]+',gn))
+                      tokens |= {re.sub(r'^(NM_[0-9]+|NR_[0-9]+|ENSG[0-9]+)\.[0-9]+$',r'\1',t) for t in tokens}
+                      genes=[k for k,v in refs.items() if tokens & v]
+                      target=sn in targets
+                      if target:counts[sn]+=1
+                      for gene in genes:
+                          gene_counts[gene]+=1
+                          if target:combos[gene+'|'+sn]+=1
+                      if target or genes:
+                          hitrows+=1
+                          assert hitrows<=250000,'selected output cap exceeded'
+                          w.writerow([x.decode() for x in fields]+[';'.join(genes),sn if target else ''])
+              report.update(rows=rows,ragged=bad,selected=hitrows,gene_counts=dict(gene_counts),anchor_counts=dict(counts),gene_anchor_counts=dict(combos))
+              assert bad==0,'ragged source rows'
+              report['status']='PASS'
+          except Exception as e:
+              report['error']=type(e).__name__+': '+str(e)
+          finally:
+              p.unlink(missing_ok=True)
+              report['scope']='Exact fixed rsIDs and explicitly mapped current RefSeq stems/aliases only; historical annotation completeness not certified. No SE imputation, interaction test, regional coverage certification, formal coloc or replication.'
+              (out/'report.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-haec-rna-eqtl-${{ matrix.label }}
+          path: eqtl-result/
+          if-no-files-found: error
+  ckb:
+    if: github.repository == 'kimtk94/IS_Analysis_V3' && github.ref == 'refs/heads/research/is-ckb-haec-source-20261204'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Public GVM metadata
+        shell: python
+        run: |
+          import urllib.request, hashlib, json, re
+          from pathlib import Path
+          p=Path('ckb-metadata');p.mkdir()
+          url='https://ngdc.cncb.ac.cn/gvm/getProjectDetail?project=GVP000045'
+          d={'url':url,'status':'HOLD'}
+          try:
+              with urllib.request.urlopen(url,timeout=40) as r:
+                  b=r.read(2*1024*1024+1)
+                  assert len(b)<=2*1024*1024
+                  d.update(http=r.status,final_url=r.url,bytes=len(b),sha256=hashlib.sha256(b).hexdigest())
+              text=b.decode('utf-8',errors='replace')
+              d['accession_token']=bool(re.search(r'GVP000045',text))
+              d['protein_token']=bool(re.search(r'proteom|pQTL|SomaScan',text,re.I))
+              d['scope']='HTML metadata only; no gated downloads or claim of access.'
+              (p/'source.html').write_bytes(b)
+          except Exception as e: d['error']=type(e).__name__+': '+str(e)
+          (p/'report.json').write_text(json.dumps(d,indent=2))
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-ckb-gvm-metadata
+          path: ckb-metadata/
+          if-no-files-found: error
