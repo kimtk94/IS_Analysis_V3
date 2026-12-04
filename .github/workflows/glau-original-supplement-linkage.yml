@@ -1,0 +1,83 @@
+name: Glaucoma original supplement donor linkage audit
+on:
+  push:
+    branches: [research/glau-iovs2026-crosswalk-20261204]
+    paths: ['.github/workflows/glau-original-supplement-linkage.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install pypdf==5.9.0
+      - name: Inspect pinned supplement and alternate NCBI public metadata
+        run: |
+          mkdir -p evidence
+          python - <<'PY'
+          import urllib.request as u, urllib.parse as p, json, zipfile, io, hashlib, re, time, xml.etree.ElementTree as E
+          from pathlib import Path
+          from pypdf import PdfReader
+          def need(x,m):
+              if not x: raise ValueError(m)
+          def get(url,cap):
+              with u.urlopen(u.Request(url,headers={"User-Agent":"public-research-metadata-audit/1.0"}),timeout=20) as r:
+                  b=r.read(cap+1)
+              need(len(b)<=cap,"byte cap")
+              return b
+          ids=["18-39","18-49","18-52","18-53","18-56","19-02","19-03","19-04"]
+          out={"status":"HOLD_EXPLICIT_DONOR_LINKAGE","pdf":{},"ncbi":{}}
+          try:
+              raw=get("https://pmc-oa-opendata.s3.amazonaws.com/PMC9140469.1/genes-13-00882-s001.zip",3667745)
+              need(len(raw)==3667745 and hashlib.sha256(raw).hexdigest()=="818e09df5d1594b56a400c59ad02c3d384f3da5269c2c97cb4ffbfe82c387523","pinned ZIP")
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  names=[n for n in z.namelist() if n.endswith("Supplementary Table 27.4.22.pdf")]
+                  need(len(names)==1 and z.testzip() is None,"archive contract")
+                  pdf=z.read(names[0])
+              need(len(pdf)==423505,"PDF length")
+              reader=PdfReader(io.BytesIO(pdf))
+              pages=[x.extract_text(extraction_mode="layout") or "" for x in reader.pages]
+              def matches(s):
+                  return [i for i in ids if re.search(r"(?<![0-9])"+re.escape(i)+r"(?![0-9])",s)]
+              records=[]
+              for j,s in enumerate(pages):
+                  if not s.strip(): continue
+                  found=matches(s)
+                  headings=sorted(set(re.findall(r"(?i)\bTable\s+S\s*\d+[a-z]?",s)))
+                  if found or headings:
+                      records.append({"page":j+1,"table_labels":headings[:20],"candidate_id_matches":len(found),"explicit_treatment_suffix_matches":sum(bool(re.search(re.escape(i)+r"\s*(DEX|ETH)",s,re.I)) for i in found)})
+              out["pdf"]={"status":"TEXT_EXTRACTED_REVIEW_REQUIRED","sha256":hashlib.sha256(pdf).hexdigest(),"pages":len(pages),"nonempty_pages":sum(bool(s.strip()) for s in pages),"candidate_id_matches_total":len(matches("\n".join(pages))),"page_summary":records}
+          except Exception as e:
+              out["pdf"]={"status":"HOLD","error_type":type(e).__name__}
+          targets=[("SAMN19184914","DEX","GC-nonResponder"),("SAMN19184913","ETH","GC-nonResponder"),("SAMN19184904","DEX","GC-Responder"),("SAMN19184915","ETH","GC-nonResponder"),("SAMN19184908","DEX","GC-Responder")]
+          rows=[]
+          for acc,treatment,phenotype in targets:
+              try:
+                  base="https://eutils.ncbi.nlm.nih.gov/entrez/eutils/"
+                  q=json.loads(get(base+"esearch.fcgi?"+p.urlencode({"db":"biosample","term":acc+"[Accession]","retmode":"json"}),100000))
+                  v=q["esearchresult"]["idlist"]
+                  need(len(v)==1,"unique accession")
+                  time.sleep(.5)
+                  b=get(base+"efetch.fcgi?"+p.urlencode({"db":"biosample","id":v[0],"retmode":"xml"}),300000)
+                  root=E.fromstring(b)
+                  samples=[x for x in root.iter("BioSample") if x.attrib.get("accession")==acc]
+                  need(len(samples)==1,"sample accession")
+                  attrs={str(x.attrib.get("attribute_name","")).lower():str(x.text or "").strip() for x in samples[0].iter("Attribute")}
+                  rows.append({"status":"READ","treatment_match":attrs.get("treatment","").upper()==treatment,"phenotype_match":attrs.get("isolate","").lower()==phenotype.lower(),"explicit_donor_field":any(bool(attrs.get(k)) for k in ["donor","donor id","donor_id","donor identifier"]),"sha256":hashlib.sha256(b).hexdigest()})
+              except Exception as e:
+                  rows.append({"status":"HOLD","error_type":type(e).__name__})
+              time.sleep(.5)
+          out["ncbi"]={"requested":5,"read":sum(r["status"]=="READ" for r in rows),"treatment_matches":sum(r.get("treatment_match",False) for r in rows),"phenotype_matches":sum(r.get("phenotype_match",False) for r in rows),"explicit_donor_fields":sum(r.get("explicit_donor_field",False) for r in rows),"aggregate_results":rows}
+          out["limits"]=["Text matches not explicit linkage; visual table review required","No donor clinical attributes exported","No DE or scientific promotion"]
+          Path("evidence/summary.json").write_text(json.dumps(out,indent=2)+"\n")
+          print(json.dumps(out,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-original-supplement-linkage
+          path: evidence/
+          retention-days: 30
