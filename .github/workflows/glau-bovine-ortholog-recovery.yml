@@ -1,0 +1,79 @@
+name: Glaucoma recover nine timed-out bovine orthologs
+on:
+  push:
+    branches: [research/glau-bovine-ortholog-recovery-20261204]
+    paths: ['.github/workflows/glau-bovine-ortholog-recovery.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  recovery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Recover only frozen timeout rows, preserve original evidence
+        shell: bash {0}
+        run: |
+          python - <<'PY'
+          import io, zipfile, hashlib, json, subprocess, urllib.request, urllib.error, pathlib, time, concurrent.futures
+          out=pathlib.Path('evidence');out.mkdir()
+          def need(ok,msg):
+              if not ok: raise ValueError(msg)
+          b=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/15838350204/zip'],timeout=90)
+          need(len(b)==5030 and hashlib.sha256(b).hexdigest()=='e81950d8da6986f4d2483cacd1aad2189987b21be06a10782944bfdc9f453c7e','prior ZIP pin')
+          with zipfile.ZipFile(io.BytesIO(b)) as z:
+              need(z.testzip() is None,'ZIP CRC')
+              prior=json.loads(z.read('ortholog.json'))
+          rows=prior['rows']
+          fixed={'ENSG00000096060','ENSG00000113361','ENSG00000163145','ENSG00000179954','ENSG00000183876','ENSG00000188483','ENSG00000060718','ENSG00000138347','ENSG00000117594'}
+          need(len(rows)==50 and len({x['human_id'] for x in rows})==50 and sum(x['status']=='PASS' for x in rows)==36,'prior contract')
+          need({x['human_id'] for x in rows if x.get('error')=='TimeoutError'}==fixed,'fixed timeout set')
+          def get(path):
+              for attempt in range(2):
+                  try:
+                      req=urllib.request.Request('https://rest.ensembl.org'+path,headers={'Accept':'application/json','Content-Type':'application/json','User-Agent':'public-research-audit/1.0'})
+                      with urllib.request.urlopen(req,timeout=25) as r: raw=r.read(2000001)
+                      need(len(raw)<=2000000,'response cap')
+                      return json.loads(raw),hashlib.sha256(raw).hexdigest()
+                  except (TimeoutError,urllib.error.URLError) as exc:
+                      if isinstance(exc,urllib.error.HTTPError) and exc.code not in (429,500,502,503,504): raise
+                      if attempt: raise
+                      time.sleep(5)
+          release,rh=get('/info/data')
+          need(release==prior['release']=={'releases':[116]},'release changed; do not mix')
+          def check(old):
+              gene=old['human_id'];symbol=old['published_symbol']
+              d={'human_id':gene,'published_symbol':symbol,'status':'HOLD'}
+              try:
+                  j,h=get('/homology/id/human/'+gene+'?target_species=bos_taurus;type=orthologues;sequence=none')
+                  d['homology_sha256']=h
+                  hs=[x for a in j.get('data',[]) if a.get('id')==gene for x in a.get('homologies',[]) if x.get('target',{}).get('species')=='bos_taurus']
+                  d['homology_count']=len(hs)
+                  if len(hs)!=1 or hs[0].get('type')!='ortholog_one2one':
+                      d['reason']='not unique one-to-one';return d
+                  target=hs[0]['target']['id'];d['bovine_id']=target
+                  t,h=get('/lookup/id/'+target);d['bovine_lookup_sha256']=h;d['bovine_symbol']=t.get('display_name')
+                  d['status']='PASS' if t.get('id')==target and str(t.get('display_name','')).upper()==symbol.upper() else 'HOLD_SYMBOL'
+              except Exception as e:
+                  d['error']=type(e).__name__;d['detail']=str(e)[:150]
+              return d
+          with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+              recovered=list(pool.map(check,[x for x in rows if x['human_id'] in fixed]))
+          byid={x['human_id']:x for x in recovered}
+          combined=[byid.get(x['human_id'],x) for x in rows]
+          need(all(a==c for a,c in zip(rows,combined) if a['human_id'] not in fixed),'unchanged rows')
+          ids=[x['bovine_id'] for x in combined if x['status']=='PASS']
+          need(len(ids)==len(set(ids)),'target collision')
+          report={'status':'TECHNICAL_PASS_RECOVERY_AUDIT','scientific_status':'HOLD','release':release,'release_sha256':rh,'source_artifact':15838350204,'prior_pass':36,'pass':len(ids),'new_pass':sum(x['status']=='PASS' for x in recovered),'recovered':recovered,'rows':combined,'limitations':['current release 116 only, not historical assembly certification','no inferred orthology, no independent replication or interaction inference','only nine previously timed-out rows queried']}
+          (out/'ortholog_recovery.json').write_text(json.dumps(report,indent=2)+'\n')
+          print(json.dumps({k:v for k,v in report.items() if k!='rows'},indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-bovine-ortholog-recovery
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
