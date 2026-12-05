@@ -1,0 +1,96 @@
+name: IS LAS prospective predictive assurance
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-las-predictive-assurance.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  design:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-las-predictive-assurance-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Evaluate uncertainty-integrated directional replication planning
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import csv, hashlib, io, json, math, subprocess, zipfile
+          from pathlib import Path
+          from statistics import NormalDist
+          def pin(aid,h,name):
+              b=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{aid}/zip'],timeout=40)
+              assert len(b)<2000000 and hashlib.sha256(b).hexdigest()==h
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  assert z.testzip() is None and sum(x.file_size for x in z.infolist())<5000000
+                  return json.loads(z.read(name))
+          sources=[(15317402063,'860c16e9a625d1b7a687bffea43730e6b5db72e58678b1bbc99ebd374a0dcb7f','las_design.json'),(15353525784,'70adafa0f388c50ad04a299ce4ddc1e967f912c722c03d4eddfec83cbb870e37','power.json')]
+          prior,small=[pin(*s) for s in sources]
+          assert prior['status']=='PROSPECTIVE_DESIGN_SENSITIVITY_ONLY' and prior['scenario_count']==324
+          assert small['status']=='EXACT_ALLELIC_PLANNING_VERIFIED' and (small['family'],small['evaluable'])==(192,158)
+          c=next(x for x in prior['calibration'] if x['study']=='EAS_LAS')
+          assert c['observed_se']==.068 and c['reported_eaf']==.0596
+          beta=.3582; f=c['reported_eaf']; discovery_se=c['observed_se']
+          assert any(x['hypothetical_logodds']==beta and x['retained_fraction']==1 for x in prior['scenarios'])
+          nd=NormalDist()
+          def variance(n,m,infl):return infl*(1/n+1/m)/(2*f*(1-f))
+          def prediction(mu,tau,var,alpha):
+              s=math.sqrt(var); t=nd.inv_cdf(1-alpha/2)*s
+              sd=math.sqrt(tau*tau+var)
+              pos=.5*math.erfc((t-mu)/(sd*math.sqrt(2)))
+              neg=.5*math.erfc((t+mu)/(sd*math.sqrt(2)))
+              return pos,neg,max(0.,1-pos-neg)
+          def min_cases(mu,tau,alpha,infl,goal):
+              ceiling=nd.cdf(mu/tau) if tau else 1.
+              if ceiling<=goal:return None,ceiling,'ASYMPTOTIC_CEILING'
+              def p(n):return prediction(mu,tau,variance(n,4*n,infl),alpha)[0]
+              # Monotonicity for mu>0 and positive fixed critical value:
+              # (mu-z*s)/sqrt(tau^2+s^2) decreases as s increases.
+              lo,hi=0,1
+              while hi<10000000 and p(hi)<goal:hi=min(10000000,hi*2)
+              if p(hi)<goal:return None,ceiling,'ABOVE_SEARCH_CAP'
+              while hi-lo>1:
+                  mid=(lo+hi)//2
+                  if p(mid)>=goal:hi=mid
+                  else:lo=mid
+              assert p(hi)>=goal and (hi==1 or p(hi-1)<goal)
+              return hi,ceiling,'CONDITIONAL_N'
+          assert abs(sum(prediction(0,0,1,.05)[:2])-.05)<1e-12
+          rows=[]
+          for x in small['rows']:
+              mu=x['hypothetical_logOR'];n=x['cases'];m=x['controls'];alpha=x['alpha']
+              assert abs(mu-beta*x['retained_fraction'])<1e-12 and x['assumed_control_eaf']==f
+              for scale in (0,1,2):
+                  tau=discovery_se*scale
+                  for infl in (1.,1.5):
+                      pos,neg,ns=prediction(mu,tau,variance(n,m,infl),alpha)
+                      assert abs(pos+neg+ns-1)<1e-12
+                      if scale==0 and infl==1:assert abs(pos+neg-x['normal_local_power'])<1e-10
+                      rows.append(dict(cohort=x['cohort'],cases=n,controls=m,family=x['family'],retained_fraction=x['retained_fraction'],mean_logOR=mu,assumed_effect_sd=tau,variance_inflation=infl,directional_success=pos,opposite_significant=neg,not_significant=ns))
+          designs=[]
+          for retain in (1.,.75,.5):
+              for scale in (0,1,2):
+                  for family in (24,48):
+                      for infl in (1.,1.5):
+                          for goal in (.8,.9):
+                              mu=beta*retain;tau=scale*discovery_se
+                              n,ceiling,status=min_cases(mu,tau,.05/family,infl,goal)
+                              designs.append(dict(retained_fraction=retain,mean_logOR=mu,assumed_effect_sd=tau,family=family,variance_inflation=infl,target_directional_assurance=goal,asymptotic_ceiling=ceiling,required_cases=n,required_controls=None if n is None else 4*n,status=status))
+          assert len(rows)==108 and len(designs)==72
+          selected=[x for x in designs if x['family']==48 and x['variance_inflation']==1.5 and x['target_directional_assurance']==.8]
+          cohort_selected=[x for x in rows if x['family']==48 and x['variance_inflation']==1.5 and x['retained_fraction']==.5]
+          out={'status':'CONDITIONAL_ASSURANCE_GRID_VERIFIED','scientific_validation':False,'independent_replication':'HOLD','family':192,'evaluable':158,'sources':[{'id':a,'sha256':h} for a,h,_ in sources],'discovery_beta':beta,'discovery_se':discovery_se,'assumed_control_eaf':f,'cohort_scenarios':len(rows),'design_scenarios':len(designs),'selected_design':selected,'selected_cohort':cohort_selected,'limits':['Normal hypothetical effect distributions centered at attenuated discovery beta; SD=0/1/2 times discovery SE is a sensitivity assumption, not a fitted posterior, estimated winner curse or measured between-study heterogeneity.','Independent normal replication estimate with local-effect variance, no cohort eligibility or independence established. Directional success requires same sign and two-sided threshold; opposite sign also recorded.','24/48 prospective family scenarios require protocol approval. No new discovery tests, direct EAS-EUR replication, causal claim or scientific promotion.']}
+          p=Path('evidence');p.mkdir()
+          for name,rr in [('cohort_assurance.tsv',rows),('design_assurance.tsv',designs)]:
+              with (p/name).open('w',newline='') as fobj:
+                  w=csv.DictWriter(fobj,fieldnames=list(rr[0]),delimiter='\t');w.writeheader();w.writerows(rr)
+          (p/'audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-las-predictive-assurance
+          path: evidence/
+          if-no-files-found: error
