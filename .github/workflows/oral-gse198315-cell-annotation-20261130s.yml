@@ -1,0 +1,62 @@
+name: oral-gse198315-cell-annotation-20261130s
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/oral-gse198315-cell-annotation-20261130s.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import hashlib,json,os,pathlib,re,urllib.request,urllib.parse,csv,io,gzip,collections as C
+          out=pathlib.Path('evidence');out.mkdir()
+          def get(url,label,cap):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0'}),timeout=90) as f:b=f.read(cap+1)
+              r['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              if len(b)>cap:raise ValueError('cap')
+              return b
+          r={'task_id':'ORAL-EXT-24','prior_run':46306344726,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          try:
+              from html.parser import HTMLParser
+              class Links(HTMLParser):
+                  def __init__(self):super().__init__();self.links=[]
+                  def handle_starttag(self,t,a):
+                      if t=='a':self.links.extend(v for k,v in a if k=='href' and v)
+              base='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE198nnn/GSE198315/'
+              b=get(base+'matrix/GSE198315_series_matrix.txt.gz','matrix',1000000)
+              if hashlib.sha256(b).hexdigest()!='0c1fc954d1abc4d942a2e1facb8dc0c32f8bfbc5268db377d0b51e6ce1086339':raise ValueError('matrix drift')
+              m=[next(csv.reader([x],delimiter='\t')) for x in gzip.decompress(b).decode().splitlines() if x.startswith('!Sample_')]
+              titles=next(x[1:] for x in m if x[0]=='!Sample_title');ids=next(x[1:] for x in m if x[0]=='!Sample_geo_accession')
+              p=Links();p.feed(get(base+'suppl/','listing',1000000).decode())
+              files=sorted({urllib.parse.unquote(v.rsplit('/',1)[-1]) for v in p.links if re.fullmatch(r'GSE198315[^/]*\.(?:gz|tar|zip|xlsx|csv|tsv|rds)',urllib.parse.unquote(v.rsplit('/',1)[-1]))})
+              r['supplement_files']=files
+              b=get(base+'suppl/GSE198315_barcodes.tsv.gz','barcodes',20000000)
+              if hashlib.sha256(b).hexdigest()!='1ee3b0f85f983524b1b4d49fe04032f212029ecde0038ec96ffd4dfc441cdf44':raise ValueError('barcode drift')
+              bc=gzip.decompress(b).decode().splitlines();r['barcode_inventory']={'rows':len(bc),'unique_rows':len(set(bc))}
+              cc=C.Counter();amb=0
+              for x in bc:
+                  hit=[j for j,t in enumerate(titles) if x.startswith(t+'_') or x.endswith('_'+t) or x.startswith(t+':') or x.endswith(':'+t)]
+                  if len(hit)==1:cc[hit[0]]+=1
+                  elif len(hit)>1:amb+=1
+              r['barcode_title_linkage']={'linked_rows':sum(cc.values()),'ambiguous_rows':amb,'linked_samples':len(cc),'unlinked_rows':len(bc)-sum(cc.values())-amb}
+              r['annotation_filename_candidates']=[x for x in files if re.search(r'annot|metadata|cell.?type|cluster',x,re.I)]
+              r['technical_status']='TECHNICAL_PASS_BARCODE_LINKAGE_INVENTORY'
+              r['limits']='Literal public sample title delimiter matches only; not certified barcode-to-donor mapping, annotation or integer counts; no individual identifiers exported.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:160])
+          (out/'result.json').write_text(json.dumps(r,indent=2));print(json.dumps(r,indent=2))
+          if r['technical_status'].startswith('HOLD'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-gse198315-cell-annotation-20261130s
+          path: evidence/result.json
+          if-no-files-found: error
+          retention-days: 30
