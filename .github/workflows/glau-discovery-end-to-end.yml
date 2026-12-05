@@ -1,0 +1,84 @@
+name: MASTER glaucoma discovery end-to-end numerical reconstruction
+on:
+  push:
+    branches: ['research/glau-discovery-filter-audit-20261205']
+    paths: ['.github/workflows/glau-discovery-end-to-end.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Verify original pinned input archives
+        shell: python
+        run: |
+          import hashlib,io,json,pathlib,subprocess,zipfile
+          p=pathlib.Path("evidence");p.mkdir()
+          def get(i,h,n):
+              b=subprocess.check_output(["gh","api",f"repos/kimtk94/IS_Analysis_V3/actions/artifacts/{i}/zip"],timeout=120)
+              assert len(b)==n and hashlib.sha256(b).hexdigest()==h
+              z=zipfile.ZipFile(io.BytesIO(b));assert z.testzip() is None
+              return z
+          with get(15804921082,"f7d9cd42ba62cfcff0036f5995ff33f576fcb49e3fb60bd8c34dc324755be0a0",13904513) as z:
+              for n in ("gene_lengthscaled_counts.tsv","ena_public_sample_metadata.tsv","gene_matrix_qc.tsv"):pathlib.Path(n).write_bytes(z.read(n))
+          with get(15819865143,"3999d3cbec87f9ac8351e4f6800c343ae792c89bfbb1acaaad52f3c9462652f2",810985) as z:
+              pathlib.Path("reference.tsv").write_bytes(z.read("paired_ql.tsv"))
+              gate=json.loads(z.read("source_gate.json"));assert gate["donor_certification"]=="HOLD_EXACT_16_SOURCE_LINKAGE"
+          (p/"scope.json").write_text(json.dumps({"source_artifacts":[15804921082,15819865143],"scope":"Reconstruct full archived QL from complete matrix using verified filter and frozen design; no parameter selection; conditional aliases; historical source code unverified","scientific_status":"HOLD"},indent=2))
+      - name: Install archived-compatible distribution edgeR
+        shell: bash {0}
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends r-base-core r-bioc-edger r-cran-statmod
+      - name: Reconstruct independent mask to archived QL results
+        shell: bash {0}
+        run: |
+          Rscript --vanilla - <<'RS'
+          library(edgeR)
+          x <- as.matrix(read.delim("gene_lengthscaled_counts.tsv",row.names=1,check.names=FALSE))
+          m <- read.delim("ena_public_sample_metadata.tsv",check.names=FALSE)
+          q <- read.delim("reference.tsv",check.names=FALSE)
+          stopifnot(nrow(x)==41130,ncol(x)==16,nrow(q)==17420,!anyDuplicated(q$gene_id),!anyDuplicated(rownames(x)),all(is.finite(x)),all(x>=0),setequal(m$run_accession,colnames(x)),all(m$sample_alias==m$library_name),all(grepl("^[0-9]{2}-[0-9]{2}(DEX|ETH)$",m$sample_alias)))
+          x<-x[,m$run_accession,drop=FALSE]
+          m$pair<-factor(substr(m$sample_alias,1,5))
+          m$arm<-substring(m$sample_alias,6)
+          m$R<-ifelse(m$experiment_title=="NextSeq 500 sequencing: GC-Responder",1,ifelse(m$experiment_title=="NextSeq 500 sequencing: GC-nonResponder",0,NA))
+          stopifnot(!anyNA(m$R),nlevels(m$pair)==8,all(table(m$pair,m$arm)==1),all(tapply(m$R,m$pair,function(v)length(unique(v)))==1),sum(m$R)==8)
+          m$dex<-as.numeric(m$arm=="DEX");m$interaction<-m$dex*m$R
+          des<-model.matrix(~0+pair+dex+interaction,m)
+          stopifnot(qr(des)$rank==10,nrow(des)-ncol(des)==6)
+          keep<-filterByExpr(x,group=interaction(m$R,m$arm),lib.size=colSums(x))
+          stopifnot(sum(keep)==17420,setequal(rownames(x)[keep],q$gene_id))
+          # Fit the mask independently in original matrix order; align only after fitting.
+          y<-calcNormFactors(DGEList(counts=x[keep,,drop=FALSE]),method="TMM")
+          y<-estimateDisp(y,des,robust=TRUE)
+          f<-glmQLFit(y,des,robust=TRUE)
+          a<-topTags(glmQLFTest(f,contrast=c(rep(0,8),1,.5)),n=Inf,sort.by="none")$table
+          b<-topTags(glmQLFTest(f,contrast=c(rep(0,9),1)),n=Inf,sort.by="none")$table
+          stopifnot(setequal(rownames(a),q$gene_id),setequal(rownames(b),q$gene_id))
+          a<-a[q$gene_id,,drop=FALSE];b<-b[q$gene_id,,drop=FALSE]
+          s<-do.call(rbind,lapply(c("DEX","interaction"),function(k){
+            z<-if(k=="DEX")a else b
+            ref<-q[[paste0(k,"_FDR")]]
+            lf<-q[[paste0(k,"_logFC")]]
+            stopifnot(all(is.finite(z$FDR)),all(is.finite(ref)),all(is.finite(lf)),all(is.finite(z$logFC)))
+            data.frame(contrast=k,n=nrow(z),archived_FDR05=sum(ref<.05),reconstructed_FDR05=sum(z$FDR<.05),significance_membership_mismatch=sum((ref<.05)!=(z$FDR<.05)),max_abs_logFC_diff=max(abs(z$logFC-lf)),max_abs_FDR_diff=max(abs(z$FDR-ref)),direction_mismatch=sum(sign(z$logFC)!=sign(lf)))
+          }))
+          write.table(s,"evidence/reconstruction_summary.tsv",sep="\t",row.names=FALSE,quote=FALSE)
+          write.table(data.frame(gene_id=q$gene_id,DEX_logFC=a$logFC,DEX_PValue=a$PValue,DEX_FDR=a$FDR,interaction_logFC=b$logFC,interaction_PValue=b$PValue,interaction_FDR=b$FDR),"evidence/reconstructed_ql.tsv",sep="\t",row.names=FALSE,quote=FALSE)
+          capture.output(sessionInfo(),file="evidence/sessionInfo.txt")
+          print(s,row.names=FALSE)
+          ok<-all(s$significance_membership_mismatch==0)&all(s$max_abs_logFC_diff<1e-5)&all(s$max_abs_FDR_diff<1e-5)
+          cat(if(ok)"TECHNICAL_PASS_END_TO_END_NUMERICAL_RECONSTRUCTION" else "HOLD_NUMERICAL_DISCREPANCY","\n")
+          cat("Scientific HOLD: conditional donor pairing; historical source provenance not certified; no independent validation.\n")
+          if(!ok)stop("Predefined numerical reproduction gate not met")
+          RS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-discovery-end-to-end
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 90
