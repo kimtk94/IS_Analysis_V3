@@ -1,0 +1,80 @@
+name: IS FZD8 exact UKB PPP assay evidence
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-fzd8-ukbppp-exact-assay.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-fzd8-ukbppp-exact-assay-20261201'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install openpyxl==3.1.5
+      - name: Correct target identity and scan all published tables
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import hashlib,io,json,re,urllib.request,urllib.parse,zipfile,subprocess
+          from pathlib import Path
+          import openpyxl
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          out={'status':'HOLD','formal_coloc':'HOLD','family':192,'evaluable':158,'sheets':[]}
+          assay='FZD8:Q9H461:OID30818:v1'
+          def match(v):
+              s=str(v or '').strip()
+              return s.upper() in {assay.upper(),'FZD8','Q9H461','OID30818'}
+          assert match(assay) and match('FZD8') and match('OID30818') and not match('FZD80') and not match('OID308180')
+          try:
+              old=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/15443504488/zip'],timeout=90)
+              assert sha(old)=='58b9d55ef3355be2ce410d3b43336e16d206b89c5c5b584b5fbfa099427df368'
+              with zipfile.ZipFile(io.BytesIO(old)) as z:
+                  assert z.testzip() is None
+                  prior=json.loads(z.read('audit.json'))
+              assert prior['status']=='PUBLISHER_SUPPLEMENT_TARGET_INVENTORY'
+              st3=next(s for s in prior['sheets'] if s['title']=='ST3')
+              assert st3['target_rows']==1 and st3['retained_rows'][0]['values'][0]==assay
+              out['assay']=assay;out['source']=prior['source']
+              with urllib.request.urlopen(urllib.request.Request(prior['source'],headers={'User-Agent':'IS-research-public-supplement/1.0'}),timeout=75) as f:
+                  d=urllib.parse.urlsplit(f.geturl());assert f.status==200 and d.scheme=='https' and d.hostname=='media.springernature.com'
+                  raw=f.read(35_000_000)
+              assert len(raw)==34411394 and sha(raw)=='e174964b81e0d16f84e485593d4b349e9c24790f60983724d4f9f37681938cc7'
+              out['source_sha256']=sha(raw)
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  assert sum(x.file_size for x in z.infolist())<1_500_000_000
+                  assert len(z.namelist())==len(set(z.namelist()))
+                  assert all(not n.startswith('/') and '..' not in n.split('/') for n in z.namelist())
+              wb=openpyxl.load_workbook(io.BytesIO(raw),read_only=True,data_only=True,keep_links=False)
+              assert set(wb.sheetnames)=={'Contents'}|{'ST'+str(i) for i in range(1,31)}
+              for sheet in wb:
+                  headers=[];matches=[];n=0;exact=0
+                  for i,row in enumerate(sheet.iter_rows(values_only=True),1):
+                      if i>600000:raise ValueError('row cap')
+                      if i<=12:headers.append({'row':i,'values':[str(v) if v is not None else None for v in row]})
+                      cols=[j+1 for j,v in enumerate(row) if match(v)]
+                      if cols:
+                          n+=1
+                          if any(str(v or '').strip().upper()==assay.upper() for v in row):exact+=1
+                          if len(matches)<3000:matches.append({'row':i,'columns':cols,'values':[str(v) if v is not None else None for v in row]})
+                  out['sheets'].append({'title':sheet.title,'target_rows':n,'exact_assay_rows':exact,'headers':headers,'retained_rows':matches,'truncated':n>len(matches)})
+              assert len(out['sheets'])==31
+              assert next(s for s in out['sheets'] if s['title']=='ST3')['exact_assay_rows']==1
+              out['status']='EXACT_ASSAY_INVENTORY_COMPLETE'
+          except Exception as e:out['error']=type(e).__name__+': '+str(e)[:300]
+          out['limits']='Exact assay/cell identity inventory across all sheets; no automatic cis assignment, ancestry, effect direction or significance interpretation; selected publication tables are not full nominal GWAS. No PP.H4 or causal claim.'
+          Path('audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps({**out,'sheets':[{k:v for k,v in s.items() if k not in ('headers','retained_rows')} for s in out['sheets']]},indent=2))
+          if out['status']!='EXACT_ASSAY_INVENTORY_COMPLETE':raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: is-fzd8-ukbppp-exact-assay
+          path: audit.json
+          if-no-files-found: error
