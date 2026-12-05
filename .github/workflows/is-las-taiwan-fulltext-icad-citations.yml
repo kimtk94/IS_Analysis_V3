@@ -1,0 +1,111 @@
+name: IS LAS Taiwan full text and ICAD cited cohort inventory
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-las-taiwan-fulltext-icad-citations.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-las-taiwan-fulltext-icad-citations-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Verify public Taiwan XML and 13 frozen ICAD references
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import hashlib,io,json,re,subprocess,time,zipfile,xml.etree.ElementTree as ET
+          from pathlib import Path
+          from urllib.request import Request,urlopen
+          from urllib.parse import urlsplit
+          from urllib.error import HTTPError
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          out={'status':'HOLD_SOURCE','scientific_validation':False,'family':192,'evaluable':158,'direct_replication':'HOLD','taiwan':{},'icad':{}}
+          Path('evidence').mkdir()
+          def norm(s):return ' '.join(s.split())
+          def txt(e):return norm(' '.join(e.itertext())) if e is not None else ''
+          def local(tag):return tag.rsplit('}',1)[-1]
+          def hit(s,t):return bool(re.search(r'(?<![A-Za-z0-9])'+re.escape(t)+r'(?![A-Za-z0-9])',s,re.I))
+          def links(e):
+              return [{'tag':local(x.tag),'href':v} for x in e.iter() for k,v in x.attrib.items() if local(k)=='href']
+          def get(url,cap):
+              assert urlsplit(url).scheme=='https' and urlsplit(url).hostname=='www.ebi.ac.uk'
+              with urlopen(Request(url,headers={'User-Agent':'IS-public-source-audit/1.0','Accept-Encoding':'identity'}),timeout=35) as f:
+                  assert f.status==200 and urlsplit(f.geturl()).hostname=='www.ebi.ac.uk'
+                  b=f.read(cap+1)
+              assert 0<len(b)<=cap
+              return b
+          targets=['rs2767060','rs2767061','rs7203740','rs2129981','rs994544']
+          def article(b):
+              root=ET.fromstring(b);a=root if local(root.tag)=='article' else root.find('.//article')
+              assert a is not None
+              return a
+          def ids(a):return {x.get('pub-id-type'):txt(x) for x in a.findall('./front/article-meta/article-id')}
+          try:
+              raw=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/15359847248/zip'],timeout=60)
+              assert len(raw)<1_000_000 and sha(raw)=='117348a1a83e257b31d79632bad8329bb9f52be41593f5144d6ae04a1b1378a4'
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  assert len(z.namelist())==len(set(z.namelist())) and sum(x.file_size for x in z.infolist())<10_000_000
+                  def member(n):
+                      m=[x for x in z.namelist() if Path(x).name==n];assert len(m)==1
+                      return z.read(m[0])
+                  prior=json.loads(member('audit.json'))
+                  icad=member('ICAD_REVIEW-xml.xml')
+              assert prior['status']=='FIXED_TWO_SOURCE_INVENTORY_COMPLETE' and (prior['family'],prior['evaluable'])==(192,158)
+              assert prior['records'][0]['pmcid']=='PMC13239414'
+              assert sha(icad)==prior['sources']['ICAD_REVIEW-xml']['sha256']
+              a=article(icad);assert ids(a)['doi'].lower()=='10.1161/jaha.125.048672'
+              fixed=['jah371244-bib-%04d'%i for i in range(10,23)]
+              assert prior['records'][1]['selection_xrefs']==fixed
+              refs={x.get('id'):x for x in a.findall('.//ref-list/ref')}
+              rows=[]
+              for rid in fixed:
+                  x=refs[rid];t=txt(x)
+                  row={'ref_id':rid,'title':txt(x.find('.//article-title')),'year':txt(x.find('.//year')),'doi':next((txt(y) for y in x.findall('.//pub-id') if y.get('pub-id-type')=='doi'),None),'pmid':next((txt(y) for y in x.findall('.//pub-id') if y.get('pub-id-type')=='pmid'),None),'title_indicators':{w:hit(t,w) for w in ('Korea','Korean','Japan','Japanese','China','Chinese','Taiwan','stroke','stenosis','RNF213','GWAS')}}
+                  rows.append(row)
+              tables=[]
+              for t in a.findall('.//table-wrap'):
+                  caption=txt(t.find('caption')); table=t.find('table')
+                  if table is None:continue
+                  rr=[[txt(c) for c in list(tr) if local(c.tag) in ('th','td')] for tr in table.findall('.//tr')]
+                  tables.append({'id':t.get('id'),'label':txt(t.find('label')),'caption':caption,'rows':rr})
+              out['icad']={'status':'FIXED_13_CITATIONS_VERIFIED','ids':ids(a),'source_sha256':sha(icad),'references':rows,'table_inventory':tables,'supplement_links':[links(x) for x in a.findall('.//supplementary-material')],'direct_replication':'NOT_ESTABLISHED'}
+              url='https://www.ebi.ac.uk/europepmc/webservices/rest/PMC13239414/fullTextXML'
+              try:
+                  b=get(url,8_000_000);a=article(b)
+                  ident=ids(a);assert ident.get('doi','').lower()=='10.1212/wnl.0000000000218126' and ident.get('pmid')=='42224635'
+                  Path('evidence/taiwan.xml').write_bytes(b)
+                  body=a.find('body');assert body is not None
+                  bodytext=txt(body)
+                  indicators=['TOAST','TPMI','Taiwan Precision Medicine Initiative','Taiwan Biobank','large artery atherosclerosis','large-artery atherosclerosis','large artery','large-artery','LAA','LAS','5,546','143,017','21,544','267,198','GIGASTROKE','MEGASTROKE','rs541118668','summary statistics','data availability']
+                  snippets=[]
+                  for sec in a.findall('.//sec'):
+                      title=txt(sec.find('title'))
+                      if re.search(r'data availability|data sharing|availability of data|ethics',title,re.I):
+                          snippets.append({'heading':title,'links':links(sec),'access_indicators':{w:hit(txt(sec),w) for w in ('request','available','public','restricted','repository','accession','TPMI','Taiwan Biobank')}})
+                  tabs=[]
+                  for t in a.findall('.//table-wrap'):
+                      table=t.find('table')
+                      rows2=[[txt(c) for c in list(tr) if local(c.tag) in ('th','td')] for tr in table.findall('.//tr')] if table is not None else []
+                      tabs.append({'id':t.get('id'),'label':txt(t.find('label')),'caption':txt(t.find('caption')),'rows':rows2})
+                  out['taiwan']={'status':'EXACT_XML_VERIFIED','url':url,'sha256':sha(b),'bytes':len(b),'ids':ident,'target_mentions':{t:hit(bodytext,t) for t in targets},'body_indicators':{w:hit(bodytext,w) for w in indicators},'data_sections':snippets,'supplement_links':[links(x) for x in a.findall('.//supplementary-material')],'tables':tabs,'direct_replication':'NOT_ESTABLISHED','nonoverlap':'NOT_ESTABLISHED'}
+              except HTTPError as e:
+                  out['taiwan']={'status':'HOLD_HTTP','http_status':e.code,'url':url}
+              except Exception as e:
+                  out['taiwan']={'status':'HOLD_XML','reason':type(e).__name__+': '+str(e)[:180],'url':url}
+              out['status']='FIXED_SOURCE_FOLLOWUP_COMPLETE' if out['taiwan']['status']=='EXACT_XML_VERIFIED' else 'PARTIAL_SOURCE_FOLLOWUP_HOLD'
+          except Exception as e:
+              out['reason']=type(e).__name__+': '+str(e)[:180]
+          out['limits']=['Fixed 13 citation IDs are the explicit selection paragraph xrefs, not asserted to equal all 14 pooled studies. Table and citation metadata do not establish cohort overlap, clinical LAS comparability, target summary statistics or replication. No supplementary files downloaded, no controlled data, no requests, no access bypass or new association tests.']
+          Path('evidence/audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: is-las-taiwan-fulltext-icad-citations
+          path: evidence/
+          if-no-files-found: error
