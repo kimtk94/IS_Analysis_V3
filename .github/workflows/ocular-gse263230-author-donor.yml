@@ -1,0 +1,114 @@
+name: Ocular GSE263230 author donor crosswalk
+on:
+  push:
+    branches: [research/ocular-gse263230-author-donor-20261201]
+    paths: ['.github/workflows/ocular-gse263230-author-donor.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Audit explicit author table and exact GEO sample identity
+        run: |
+          python -u - <<'PY'
+          import csv,io,gzip,hashlib,json,collections,urllib.request,urllib.parse,xml.etree.ElementTree as ET,math
+          from pathlib import Path
+          out={"technical_status":"HOLD","scientific_status":"HOLD_PASSAGE_AND_DISEASE_CONTEXT","sources":{}}
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          def get(url,tag,cap,pin=None):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={"User-Agent":"MASTER-research/1.0","Accept-Encoding":"identity"}),timeout=60) as f:
+                  need(f.status==200 and urllib.parse.urlparse(f.geturl()).hostname==urllib.parse.urlparse(url).hostname,"source identity")
+                  b=f.read(cap+1)
+              need(0<len(b)<=cap,"source cap")
+              h=hashlib.sha256(b).hexdigest();out["sources"][tag]={"bytes":len(b),"sha256":h}
+              need(pin is None or h==pin,"source pin")
+              return b
+          def txt(x):return " ".join("".join(x.itertext()).split())
+          try:
+              b=get("https://ftp.ncbi.nlm.nih.gov/geo/series/GSE263nnn/GSE263230/matrix/GSE263230_series_matrix.txt.gz","geo",4000000,"a0c947fa474aae87aeb0a677b72dac6f16148df81ab9bf0b57c59da39b2fb9b9")
+              m=collections.defaultdict(list)
+              with gzip.GzipFile(fileobj=io.BytesIO(b)) as f:
+                  for line in f:
+                      if line.startswith(b"!"):
+                          r=next(csv.reader([line.decode()],delimiter="\t"));m[r[0]].append(r[1:])
+              need(m["!Series_geo_accession"]==[["GSE263230"]],"GEO accession")
+              ids=m["!Sample_geo_accession"][0];titles=m["!Sample_title"][0]
+              need(len(ids)==len(set(ids))==len(titles)==len(set(titles))==17,"exact GEO inventory")
+              a=[collections.defaultdict(set) for _ in ids]
+              for row in m["!Sample_characteristics_ch1"]:
+                  need(len(row)==17,"metadata width")
+                  for i,s in enumerate(row):
+                      k,sep,v=s.partition(":")
+                      if sep:a[i][k.strip().lower()].add(v.strip())
+              def one(x,k):
+                  need(len(x[k])==1,"metadata ambiguity "+k)
+                  return next(iter(x[k]))
+              geo={t:(one(x,"tissue"),one(x,"cell line"),one(x,"genotype")) for t,x in zip(titles,a)}
+              raw=get("https://www.ebi.ac.uk/europepmc/webservices/rest/PMC11829053/fullTextXML","article_xml",10000000,"8347c42763253556ddef139a65252d64584785bfccd480fb41dcbe23576a5e70")
+              root=ET.fromstring(raw)
+              doi={txt(x).lower() for x in root.findall("./front/article-meta/article-id") if x.get("pub-id-type")=="doi"}
+              need(doi=={"10.1038/s41597-025-04528-5"},"article DOI")
+              need("GSE263230" in txt(root),"article GEO linkage")
+              records={};table_inventory=[]
+              expected={"Donor_ID","Sample_ID","Sample Type","Disease","Side","Passage"}
+              for wrap in root.findall(".//table-wrap"):
+                  table=wrap.find("table")
+                  if table is None:continue
+                  headers=[txt(x) for x in table.findall("./thead/tr/th")]
+                  label=wrap.find("label")
+                  table_inventory.append({"label":txt(label) if label is not None else "", "headers":headers})
+                  if not expected<=set(headers):continue
+                  need(len(headers)==len(set(headers)),"unique table header")
+                  for row in table.findall("./tbody/tr"):
+                      cells=[txt(x) for x in row if x.tag in ("th","td")]
+                      need(len(cells)==len(headers) and all(x.get("rowspan","1")=="1" and x.get("colspan","1")=="1" for x in row),"explicit rectangular author row")
+                      r=dict(zip(headers,cells));key=r["Sample_ID"]
+                      need(key and key not in records and r["Donor_ID"],"unique author sample and donor")
+                      records[key]=r
+              out["table_inventory"]=table_inventory
+              out["author_rows"]=len(records)
+              overlap=set(records)&set(geo)
+              out["exact_title_matches"]=len(overlap)
+              out["exact_cultured_matches"]=sum(geo[k][0]=="primary cell culture" for k in overlap)
+              # No inferred suffix normalization, no output of identifiers.
+              need(len(records)==17 and len(geo)==17,"original full inventory")
+              cultured={k for k,(t,d,p) in geo.items() if t=="primary cell culture"}
+              need(len(cultured)==14 and cultured<=set(records),"exact cultured sample title coverage")
+              need(overlap==cultured and len(set(geo)-overlap)==3 and all(geo[k][0]=="post-mortem tissue" for k in set(geo)-overlap),"preserve original three nonculture mismatches")
+              need(collections.Counter(geo[k][1] for k in cultured)=={"glaucoma":4,"healthy":10},"fixed cultured arms")
+              out["unmatched_nonculture_samples"]=3
+              out["full_series_crosswalk_certified"]=False
+              out["scope"]="Previously defined 14 cultured specimens only; all three unmatched tissue specimens remain HOLD; no name normalization."
+              people=collections.defaultdict(set);passages=collections.defaultdict(collections.Counter);donor_arms=collections.defaultdict(set)
+              for k in sorted(cultured):
+                  tissue,group,passage=geo[k]
+                  r=records[k]
+                  need(r["Sample Type"].lower()==tissue.lower() and r["Disease"].lower()==group.lower() and r["Passage"]==passage,"source disease tissue passage concordance")
+                  if tissue!="primary cell culture":continue
+                  d=r["Donor_ID"];people[group].add(d);passages[group][passage]+=1;donor_arms[d].add(group)
+              need(all(len(v)==1 for v in donor_arms.values()),"cross-arm donor conflict")
+              out["cultured_unique_donors"]={k:len(v) for k,v in people.items()}
+              out["passages"]={k:dict(v) for k,v in passages.items()}
+              out["strict_P1_unique_donors"]={g:len({records[k]["Donor_ID"] for k,(t,d,p) in geo.items() if t=="primary cell culture" and d==g and p=="P1"}) for g in people}
+              out["technical_status"]="TECHNICAL_PASS_EXACT_CULTURED_AUTHOR_DONOR_JOIN"
+              out["limits"]="Metadata only. Fourteen cultured specimens in fixed scope; original three tissue mismatches remain HOLD. Donor linkage does not remove passage imbalance or prove independence from other studies. No individual identifiers, clinical rows or expression results exported."
+          except Exception as e:
+              out["reason"]=str(e)[:180] if isinstance(e,ValueError) else type(e).__name__
+          Path("evidence").mkdir(exist_ok=True)
+          Path("evidence/result.json").write_text(json.dumps(out,indent=2,allow_nan=False))
+          print(json.dumps(out,indent=2,allow_nan=False))
+          if not out["technical_status"].startswith("TECHNICAL_PASS"):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ocular-gse263230-author-donor
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
