@@ -1,0 +1,104 @@
+name: IS QTD000140 signal-specific credible set coverage
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-qtd000140-signal-coverage.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-qtd000140-signal-coverage-20261201'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Quantify unique credible set coverage without assigning unverified LBF signal indexes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import csv, hashlib, io, json, math, subprocess, zipfile
+          from collections import defaultdict
+          from pathlib import Path
+          def sha(b): return hashlib.sha256(b).hexdigest()
+          def pin(aid,digest,cap):
+              b=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{aid}/zip'],timeout=120)
+              assert len(b)<=cap and sha(b)==digest
+              z=zipfile.ZipFile(io.BytesIO(b));assert z.testzip() is None
+              return z
+          def tsv(b):return list(csv.DictReader(io.StringIO(b.decode()),delimiter='\t'))
+          def write(name,rows):
+              with open(name,'w',newline='') as f:
+                  w=csv.DictWriter(f,fieldnames=list(rows[0]),delimiter='\t')
+                  w.writeheader();w.writerows(rows)
+          out={'status':'HOLD','formal_coloc':'HOLD','family':192,'evaluable':158,'rows':[]}
+          try:
+              with pin(15435379921,'9b17c635bdbd54e3791ae513d69e6f1d2a6ca0fb35503a4becaf585eb6142063',2000000) as q:
+                  cs=tsv(q.read('credible_sets.tsv'));lbf=tsv(q.read('lbf_events.tsv'))
+              with pin(15437253593,'4cca8489e90ae46dc893e16cd001712a6ac3553e9e49c47bffb25cf24196e5a0',2000000) as g:
+                  raw=g.read('qtl_las_coverage.tsv');assert sha(raw)==json.loads(g.read('audit.json'))['grid_sha256'];grid=tsv(raw)
+              with pin(15437993887,'a04ad21dc5df5f3d01f98a6de6f2740e3bffc4aa1c249fdaf631d30af6d52211',60000000) as d:
+                  raw=d.read('variant-order.tsv');assert sha(raw)==json.loads(d.read('regional-audit.json'))['order_sha256'];order=tsv(raw)
+              assert (len(cs),len(lbf),len(grid),len(order))==(64,12118,24236,2671)
+              ld={r['variant'] for r in order};assert len(ld)==2671
+              by=defaultdict(list)
+              for r in cs:by[r['molecular_trait_id'],r['cs_id']].append(r)
+              assert len(by)==2
+              hits=defaultdict(set)
+              for r in grid:
+                  if r['status']=='MATCHED_COORD_ALLELE':
+                      assert r['strict_nonpal']=='True'
+                      hits[r['event'],r['study']].add(r['variant'])
+              details=[];columns=[]
+              for (event,signal),rows in sorted(by.items()):
+                  unique=defaultdict(list)
+                  for r in rows:unique[r['variant']].append(r)
+                  assert len(unique)==int(rows[0]['cs_size'])
+                  qrows=[r for r in lbf if r['molecular_trait_id']==event]
+                  keys={r['variant'] for r in qrows}
+                  assert len(keys)==len(qrows) and set(unique)<=keys
+                  eas=hits[event,'EAS_LAS'];eur=hits[event,'EUR_LAS'];common=eas&eur&ld
+                  pip={}
+                  for v,rs in sorted(unique.items()):
+                      for field in ('gene_id','pip','beta','se','pvalue','cs_size','region'):
+                          assert len({r[field] for r in rs})==1
+                      p=float(rs[0]['pip']);assert math.isfinite(p) and 0<=p<=1;pip[v]=p
+                      details.append({'event':event,'cs_id':signal,'variant':v,'rsids':';'.join(sorted({r['rsid'] for r in rs})),'pip':p,'source_rows':len(rs),'EAS_match':v in eas,'EUR_match':v in eur,'common_LD':v in common})
+                  total=math.fsum(pip.values());kept=math.fsum(p for v,p in pip.items() if v in common)
+                  peak=max(pip,key=pip.get)
+                  rec={'event':event,'cs_id':signal,'gene_id':rows[0]['gene_id'],'source_rows':len(rows),'unique_cs':len(unique),'common_LD_cs':len(set(unique)&common),'source_pip_sum':total,'matched_pip_sum':kept,'missing_pip_sum':total-kept,'within_cs_pip_sum_fraction':kept/total,'top_variant':peak,'top_pip':pip[peak],'top_retained':peak in common,'anchor_cs_members':[r['rsid'] for r in rows if r['rsid'] in {'rs2767060','rs2767061','rs994544'}]}
+                  out['rows'].append(rec)
+                  # Each exported LBF column gets a separate descriptive uniform-prior normalized weight fraction.
+                  # No assumption that suffix L1 maps to any particular column.
+                  for col in ['lbf_variable'+str(i) for i in range(1,11)]:
+                      vals=[float(r[col]) for r in qrows]
+                      assert all(math.isfinite(v) for v in vals)
+                      mx=max(vals);weights=[math.exp(x-mx) for x in vals];den=math.fsum(weights)
+                      for name,subset in [('EAS_LAS',eas),('EUR_LAS',eur),('COMMON_LD',common)]:
+                          columns.append({'event':event,'lbf_column':col,'subset':name,'n':len(keys&subset),'uniform_normalized_bf_weight_fraction':math.fsum(w for r,w in zip(qrows,weights) if r['variant'] in subset)/den})
+              assert sorted(r['unique_cs'] for r in out['rows'])==[11,44]
+              assert sorted(r['common_LD_cs'] for r in out['rows'])==[9,36]
+              assert len(details)==55 and len(columns)==60
+              write('credible-set-coverage.tsv',details);write('lbf-column-coverage.tsv',columns)
+              out['coverage_sha256']=sha(Path('credible-set-coverage.tsv').read_bytes())
+              out['lbf_sha256']=sha(Path('lbf-column-coverage.tsv').read_bytes())
+              out['status']='SIGNAL_COVERAGE_READBACK_COMPLETE'
+          except Exception as e:
+              out['reason']=type(e).__name__+': '+str(e)[:300]
+          out['limits']='Marginal PIP sum is not calibrated signal mass; duplicate rsID aliases are not independent variants. LBF column weight fractions are descriptive, not PP.H4; signal index mapping and QTL ancestry remain unverified. No causal inference, new association, posterior calculation for colocalization, imputation or variant exclusions from fixed family.'
+          Path('audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          if out['status']!='SIGNAL_COVERAGE_READBACK_COMPLETE':raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: is-qtd000140-signal-coverage
+          path: |
+            audit.json
+            credible-set-coverage.tsv
+            lbf-column-coverage.tsv
+          if-no-files-found: error
