@@ -1,0 +1,65 @@
+name: Ocular PNAS final supplement source audit
+on:
+  push:
+    branches: [research/ocular-pnas67-source-20261204]
+    paths: ['.github/workflows/ocular-pnas67-source.yml']
+permissions:
+  contents: read
+jobs:
+  inventory:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Audit final publication and bounded supplement inventory
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import urllib.request, hashlib, pathlib, xml.etree.ElementTree as ET, zipfile, io, json
+          out=pathlib.Path("evidence");out.mkdir()
+          report={"technical_status":"HOLD","scientific_status":"HOLD","pmcid":"PMC13778663","doi":"10.1073/pnas.2609070123","limits":"Source inventory only, not 67-gene list certification or independent replication. GSE301517 contributed to frozen panel selection."}
+          def get(url,cap):
+              req=urllib.request.Request(url,headers={"User-Agent":"public-research-audit/1.0","Accept-Encoding":"identity"})
+              with urllib.request.urlopen(req,timeout=90) as f:b=f.read(cap+1)
+              if len(b)>cap:raise ValueError("source size cap")
+              return b
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          try:
+              base="https://www.ebi.ac.uk/europepmc/webservices/rest/PMC13778663/"
+              b=get(base+"fullTextXML",12000000)
+              root=ET.fromstring(b)
+              assert report["doi"] in [e.text for e in root.findall(".//article-id") if e.get("pub-id-type")=="doi"],"DOI mismatch"
+              report["xml_sha256"]=sha(b)
+              report["supplement_links"]=[{"label":" ".join(s.itertext())[:180],"href":v} for s in root.iter("supplementary-material") for e in s.iter() for k,v in e.attrib.items() if k.endswith("href")]
+              report["technical_status"]="TECHNICAL_PASS_FINAL_XML_ONLY"
+              b=get(base+"supplementaryFiles",100000000)
+              report["archive_sha256"]=sha(b)
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  files=z.infolist()
+                  assert len(files)<=300 and sum(i.file_size for i in files)<=300000000,"archive cap"
+                  report["archive_members"]=[{"name":i.filename,"size":i.file_size} for i in files]
+                  report["xlsx_inventory"]=[]
+                  for i in files:
+                      if not i.filename.lower().endswith(".xlsx") or i.file_size>30000000:continue
+                      raw=z.read(i)
+                      with zipfile.ZipFile(io.BytesIO(raw)) as w:
+                          assert sum(j.file_size for j in w.infolist())<=150000000,"workbook cap"
+                          book=ET.fromstring(w.read("xl/workbook.xml"))
+                          sheets=[e.get("name") for e in book.iter() if e.tag.endswith("}sheet")]
+                          report["xlsx_inventory"].append({"name":i.filename,"sha256":sha(raw),"sheets":sheets})
+              report["technical_status"]="TECHNICAL_PASS_SUPPLEMENT_INVENTORY"
+          except Exception as e:
+              report["error_type"]=type(e).__name__
+              report["error"]=str(e)[:180]
+          (out/"result.json").write_text(json.dumps(report,indent=2)+"\n")
+          print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ocular-pnas67-source
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
