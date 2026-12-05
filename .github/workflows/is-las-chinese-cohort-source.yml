@@ -1,0 +1,59 @@
+name: IS Chinese LAS cohort source audit
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-las-chinese-cohort-source.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-las-chinese-cohort-source-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Audit fixed three public article records
+        run: |
+          python3 - <<'PY'
+          import hashlib,json,urllib.request,urllib.error,re,xml.etree.ElementTree as ET
+          from pathlib import Path
+          sha=lambda b:hashlib.sha256(b).hexdigest()
+          out=Path('audit');out.mkdir()
+          fixed={'PMC9673712':'TARGETED_SEQUENCING','PMC6567875':'CONFERENCE_I_LAA','PMC10374992':'CKB_ETIOLOGIC_CLASSIFICATION'}
+          report={'family':192,'evaluable':158,'scientific_validation':False,'independent_replication':'HOLD','sources':[]}
+          patterns={'target':r'\brs(?:2767060|2767061|994544)\b','las':r'large[- ](?:artery|vessel)|\bLAA\b|I-LAA','subtype':r'TOAST|Causative Classification System|\bCCS\b','genotyping':r'targeted sequencing|genotyp|whole.genome|GWAS','cohort':r'Kadoorie|Chang Gung|Taiwan|Han Chinese|geography.matched','availability':r'data availab|accession|reasonable request|dbGaP|GSA|GWAS Catalog','overlap':r'GIGASTROKE|MEGASTROKE|overlap|independent'}
+          for pmc,role in fixed.items():
+              row={'pmcid':pmc,'role':role,'target_association':'HOLD','nonoverlap':'HOLD','clinical_las_replication':'HOLD'}
+              url='https://www.ebi.ac.uk/europepmc/webservices/rest/'+pmc+'/fullTextXML'
+              try:
+                  with urllib.request.urlopen(url,timeout=35) as r:
+                      assert r.status==200 and r.geturl().startswith('https://www.ebi.ac.uk/'),'response gate'
+                      raw=r.read(6_000_001)
+                  assert len(raw)<=6_000_000,'size cap'
+                  root=ET.fromstring(raw)
+                  ids=[{'type':e.get('pub-id-type'),'value':''.join(e.itertext()).strip()} for e in root.findall('.//article-meta/article-id')]
+                  assert any(x['type']=='pmc' and x['value'].removeprefix('PMC')==pmc[3:] for x in ids),'PMCID mismatch'
+                  (out/(pmc+'.xml')).write_bytes(raw)
+                  text=lambda e:' '.join(' '.join(e.itertext()).split())
+                  title=root.find('.//article-meta/title-group/article-title')
+                  row.update(status='PUBLIC_XML_READ',ids=ids,title=text(title) if title is not None else '',bytes=len(raw),sha256=sha(raw))
+                  paras=root.findall('.//body//p')+root.findall('.//abstract//p')
+                  row['evidence']={k:[{'paragraph':i,'sha256':sha(text(p).encode()),'text':text(p)[:900]} for i,p in enumerate(paras) if re.search(pattern,text(p),re.I)][:12] for k,pattern in patterns.items()}
+                  row['supplement_links']=[{'tag':e.tag,'href':e.get('{http://www.w3.org/1999/xlink}href')} for e in root.iter() if e.tag in ('supplementary-material','media') and e.get('{http://www.w3.org/1999/xlink}href')][:100]
+                  row['tables']=[{'id':e.get('id'),'caption':text(e.find('caption')) if e.find('caption') is not None else '', 'target_tokens':sorted(set(re.findall(patterns['target'],text(e),re.I)))} for e in root.findall('.//table-wrap')]
+              except Exception as e:row.update(status='HOLD_SOURCE',reason=repr(e)[:300])
+              report['sources'].append(row)
+          report['status']='FIXED_SOURCE_INVENTORY_COMPLETE' if all(x['status']=='PUBLIC_XML_READ' for x in report['sources']) else 'HOLD_SOURCE'
+          report['limits']='Text matches and source roles only. Targeted panels do not imply target coverage; conference abstract does not establish full results; clinical subtype classification does not establish genetic association or independence. No new tests.'
+          (out/'audit.json').write_text(json.dumps(report,indent=2)+'\n')
+          print(json.dumps({**report,'sources':[{**x,'evidence':{k:len(v) for k,v in x.get('evidence',{}).items()}} for x in report['sources']]},indent=2))
+          if report['status']!='FIXED_SOURCE_INVENTORY_COMPLETE':raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: is-las-chinese-cohort-source
+          path: audit/
+          if-no-files-found: error
