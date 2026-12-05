@@ -1,0 +1,77 @@
+name: MASTER glaucoma fixed ECM47 model robustness
+on:
+  push:
+    branches: ['research/glau-ecm47-robustness-20261205']
+    paths: ['.github/workflows/master-glau-ecm47-robustness-20261205.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  robustness:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Fixed membership, model intersections and interaction audit
+        shell: python
+        run: |
+          import csv, gzip, hashlib, io, json, math, pathlib, statistics, subprocess, zipfile
+          out=pathlib.Path("evidence");out.mkdir()
+          pins={15925464851:"2bcb29d4c24b8d11cf657dafad9c08f1647c83c1dc6e87af129db0770aaf0add",15907362901:"5f579b37b7c81f86a7e58ffca7b48c3d221c74c4bd28ba73913357e1fbe2f720"}
+          def need(v,m):
+              if not v: raise ValueError(m)
+          def load(i):
+              b=subprocess.check_output(["gh","api",f"repos/kimtk94/IS_Analysis_V3/actions/artifacts/{i}/zip"],timeout=120)
+              need(hashlib.sha256(b).hexdigest()==pins[i],"archive digest")
+              z=zipfile.ZipFile(io.BytesIO(b));need(z.testzip() is None,"CRC");return z
+          def table(z,n):
+              b=z.read(n)
+              if n.endswith(".gz"):b=gzip.decompress(b)
+              return list(csv.DictReader(io.StringIO(b.decode()),delimiter="\t"))
+          def val(x):
+              y=float(x);need(math.isfinite(y),"nonfinite");return y
+          def sig(x):return val(x)<.05
+          def sign(x):return (x>0)-(x<0)
+          def ranks(a):
+              s=sorted(range(len(a)),key=lambda i:a[i]);r=[0.0]*len(a);j=0
+              while j<len(s):
+                  k=j+1
+                  while k<len(s) and a[s[k]]==a[s[j]]:k+=1
+                  for i in s[j:k]:r[i]=(j+k-1)/2
+                  j=k
+              return r
+          def rho(a,b):return statistics.correlation(ranks(a),ranks(b))
+          A,B=[load(i) for i in pins]
+          rows=table(A,"ecm47_all.tsv")
+          need(len(rows)==len({r["human_id"] for r in rows})==47,"fixed panel")
+          need(all(r["mapping_status"]=="PASS" and sig(r["human_fdr"]) for r in rows),"mapping/selection")
+          models=["base_avg","adjusted_avg","base_N","adjusted_N"]
+          joint=[r for r in rows if all(r[m+"_lfc"]!="" and r[m+"_fdr"]!="" for m in models)]
+          need(len(joint)==43,"joint tested")
+          need(all(len({r["bovine_id"] for r in joint})==43 for m in models),"unique mapping")
+          for r in joint:
+              for m in models:need(0<=val(r[m+"_fdr"])<=1,"FDR range")
+          def aligned(r,m):return sign(val(r["human_lfc"]))*sign(val(r[m+"_lfc"]))
+          intersections={}
+          for name,ms in [("average_both",models[:2]),("nonresponder_both",models[2:]),("all_four",models)]:
+              intersections[name]={"n":len(joint),"all_same":sum(all(aligned(r,m)==1 for m in ms) for r in joint),"all_opposite":sum(all(aligned(r,m)==-1 for m in ms) for r in joint),"all_fdr_same":sum(all(aligned(r,m)==1 and sig(r[m+"_fdr"]) for m in ms) for r in joint),"all_fdr_opposite":sum(all(aligned(r,m)==-1 and sig(r[m+"_fdr"]) for m in ms) for r in joint)}
+              intersections[name]["mixed_or_zero"]=len(joint)-intersections[name]["all_same"]-intersections[name]["all_opposite"]
+          comparisons={}
+          for a,b in [("base_avg","adjusted_avg"),("base_N","adjusted_N")]:
+              x=[val(r[a+"_lfc"]) for r in joint];y=[val(r[b+"_lfc"]) for r in joint]
+              comparisons[a+"_vs_"+b]={"rho":rho(x,y),"direction_flip":sum(sign(i)!=sign(j) for i,j in zip(x,y)),"median_abs_lfc_change":statistics.median(abs(i-j) for i,j in zip(x,y)),"fdr_status_changed":sum(sig(r[a+"_fdr"])!=sig(r[b+"_fdr"]) for r in joint)}
+          interaction={}
+          for m in ["base_interaction","adjusted_interaction"]:
+              t=table(B,m+"_ql.tsv.gz");need(len(t)==len({r["gene_id"] for r in t})==15201,"interaction universe")
+              need(all(0<=val(r["FDR"])<=1 for r in t),"FDR domain")
+              interaction[m]={"tested":len(t),"fdr05":sum(sig(r["FDR"]) for r in t),"panel_tested":sum(r[m+"_lfc"]!="" for r in rows),"panel_fdr05":sum(r[m+"_fdr"]!="" and sig(r[m+"_fdr"]) for r in rows)}
+          report={"technical_status":"PASS_FIXED_MODEL_INTERSECTIONS","scientific_status":"HOLD","pins":pins,"intersections":intersections,"comparisons":comparisons,"interaction":interaction,"limitations":["discovery-selected ECM47","conditional human donor pairing","unstranded bovine sensitivity only","no new DE or independent confirmation","no gene independence or causal claim"]}
+          (out/"report.json").write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-ecm47-robustness
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 90
