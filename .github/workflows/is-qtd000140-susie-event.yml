@@ -1,0 +1,92 @@
+name: IS QTD000140 exact-event fine mapping
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/is-qtd000140-susie-event.yml'
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Inspect official fine-mapping files
+        shell: python
+        run: |
+          import csv, gzip, hashlib, io, json, math, pathlib, tempfile, time, urllib.request, urllib.parse
+          out = pathlib.Path("is-qtd000140-audit")
+          out.mkdir(exist_ok=True)
+          root = "https://ftp.ebi.ac.uk/pub/databases/spot/eQTL/susie/QTS000015/QTD000140/"
+          events = {"10:35566185:35569054:clu_22991_+":"CCNY", "10:35316409:35335928:clu_48285_-":"RP11-324I22.4"}
+          anchors = {("10",35833363,frozenset("TC")):"rs2767060",("10",35832984,frozenset("GA")):"rs2767061",("10",36110736,frozenset("GA")):"rs994544"}
+          summary = {"dataset":"QTD000140","study":"QTS000015","quant_method":"leafcutter","n_manifest":213,"manifest_blob":"2a5aea0b8fe7f75ace257dc3b4ff59ec18b97a68","prior_artifact":15364793406,"prior_sha256":"58ab246a402decffca0e46e308099c772cc91c00e73f06fef4e8686684e0118c","fixed_family":192,"evaluable":158,"formal_coloc":"HOLD","files":{}}
+          def key(v):
+              p=v.split("_")
+              if len(p)!=4: return None
+              try: return (p[0].removeprefix("chr"),int(p[1]),frozenset(p[2:]))
+              except ValueError: return None
+          for kind,suffix in [("cs","credible_sets.tsv.gz"),("lbf","lbf_variable.txt.gz")]:
+              a={"status":"HOLD","events":{e:{"gene":g,"rows":0,"anchor_rows":[],"credible_sets":[]} for e,g in events.items()}}
+              summary["files"][kind]=a
+              url=root+"QTD000140."+suffix
+              a["url"]=url
+              try:
+                  with tempfile.TemporaryFile() as f:
+                      h=hashlib.sha256(); size=0; deadline=time.monotonic()+240
+                      req=urllib.request.Request(url,headers={"User-Agent":"IS-research-public-data/1.0"})
+                      with urllib.request.urlopen(req,timeout=30) as r:
+                          if r.geturl()!=url: raise ValueError("unexpected redirect")
+                          a["http_status"]=r.status
+                          while True:
+                              if time.monotonic()>deadline: raise TimeoutError("transfer deadline")
+                              b=r.read(1024*1024)
+                              if not b: break
+                              size+=len(b)
+                              if size>160*1024**2: raise ValueError("compressed byte cap")
+                              h.update(b); f.write(b)
+                      a.update(compressed_bytes=size,sha256=h.hexdigest()); f.seek(0)
+                      expanded=0; n=0; deadline=time.monotonic()+180
+                      with gzip.GzipFile(fileobj=f) as gz:
+                          def lines():
+                              global expanded
+                              while True:
+                                  if time.monotonic()>deadline: raise TimeoutError("parse deadline")
+                                  b=gz.readline(2*1024**2)
+                                  if not b: break
+                                  expanded+=len(b)
+                                  if len(b)>=2*1024**2 or expanded>1024**3: raise ValueError("expanded byte or line cap")
+                                  yield b.decode("utf-8")
+                          reader=csv.DictReader(lines(),delimiter="\t")
+                          fields=reader.fieldnames or []
+                          a["header"]=fields
+                          required={"molecular_trait_id","variant"}|({"cs_id","pip"} if kind=="cs" else set())
+                          if len(fields)!=len(set(fields)) or not required.issubset(fields): raise ValueError("unrecognized schema; no inferred column aliases")
+                          for row in reader:
+                              n+=1
+                              if None in row or any(v is None for v in row.values()): raise ValueError("ragged row")
+                              e=row["molecular_trait_id"]
+                              if e not in events: continue
+                              entry=a["events"][e]; entry["rows"]+=1
+                              if kind=="cs":
+                                  pip=float(row["pip"])
+                                  if not math.isfinite(pip) or not 0<=pip<=1: raise ValueError("invalid PIP")
+                                  cs=row["cs_id"]
+                                  if cs not in entry["credible_sets"]: entry["credible_sets"].append(cs)
+                              anchor=anchors.get(key(row["variant"]))
+                              if anchor:
+                                  if len(entry["anchor_rows"])>=100: raise ValueError("anchor row cap")
+                                  entry["anchor_rows"].append({"rsid":anchor,"source_variant":row["variant"],"source_fields":{k:row[k] for k in fields if k in {"cs_id","cs_index","pip","cs_log10bf"} or (kind=="lbf" and k not in {"molecular_trait_id","variant"})}})
+                      a.update(status="COMPLETE_READ",rows=n,expanded_bytes=expanded)
+              except Exception as exc:
+                  a.update(status="HOLD",error_type=type(exc).__name__,error=str(exc)[:300])
+          (out/"audit.json").write_text(json.dumps(summary,indent=2)+"\n")
+          print(json.dumps(summary,indent=2))
+          if any(a["status"]!="COMPLETE_READ" for a in summary["files"].values()):
+              raise SystemExit(1)
+      - name: Upload audit
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: is-qtd000140-susie-event
+          path: is-qtd000140-audit/
+          if-no-files-found: error
