@@ -1,0 +1,65 @@
+name: IS GIGASTROKE published fine mapping inventory
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-gigastroke-published-finemap.yml']
+permissions:
+  contents: read
+jobs:
+  inventory:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-gigastroke-published-finemap-inventory-20261201'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install openpyxl==3.1.5
+      - name: Inspect official supplementary tables 17 through 19
+        run: |
+          mkdir -p results
+          python - <<'PY'
+          import hashlib, io, json, re, csv, urllib.request, zipfile
+          from pathlib import Path
+          from openpyxl import load_workbook
+          url='https://static-content.springer.com/esm/art%3A10.1038%2Fs41586-022-05165-3/MediaObjects/41586_2022_5165_MOESM4_ESM.xlsx'
+          expected='7c688f864c73ec2e9624bde9f53ac48a9880a6a08e59f5e1266690e243618ba4'
+          out=dict(status='HOLD',source=url,formal_coloc='HOLD',scientific_validation=False,source_sha256_expected=expected,fixed_family=192,evaluable=158)
+          try:
+              with urllib.request.urlopen(url,timeout=45) as r:
+                  b=r.read(756911)
+              assert len(b)==756910 and hashlib.sha256(b).hexdigest()==expected
+              with zipfile.ZipFile(io.BytesIO(b)) as z: assert z.testzip() is None
+              wb=load_workbook(io.BytesIO(b),read_only=True,data_only=True)
+              out['sheet_names']=wb.sheetnames
+              targets=['Suppl.Table.17','Suppl.Table.18','Suppl.Table.19']
+              out['tables']=[]
+              rx=re.compile(r'(?<![A-Za-z0-9_])(?:rs2767060|rs2767061|rs994544|CCNY-AS1|CCNY|FZD8)(?![A-Za-z0-9_])',re.I)
+              for t in targets:
+                  assert t in wb.sheetnames, t
+                  ws=wb[t]
+                  assert ws.max_row<=20000 and ws.max_column<=100
+                  rows=list(ws.values)
+                  rows=[['' if v is None else str(v) for v in row] for row in rows]
+                  hits=[dict(row=i,columns=[j for j,v in enumerate(row,1) if rx.search(v)],values=row) for i,row in enumerate(rows,1) if any(rx.search(v) for v in row)]
+                  las=[i for i,row in enumerate(rows,1) if any(re.search(r'(?<![A-Za-z])(?:LAS|LAA)(?![A-Za-z])|large.artery',v,re.I) for v in row)]
+                  chr10=[i for i,row in enumerate(rows,1) if any(re.search(r'(?<![A-Za-z0-9])chr(?:omosome)?[ :_-]*10(?![0-9])',v,re.I) for v in row)]
+                  with open(Path('results')/(t+'.tsv'),'w',newline='') as f:
+                      csv.writer(f,delimiter='\t').writerows([['source_row']+['col_'+str(i) for i in range(1,ws.max_column+1)]]+[[i]+r for i,r in enumerate(rows,1)])
+                  out['tables'].append(dict(sheet=t,rows=len(rows),columns=ws.max_column,first_eight_rows=rows[:8],exact_token_hits=hits,las_label_rows=las,chr10_literal_rows=chr10))
+              wb.close()
+              out['status']='PUBLISHED_TABLE_INVENTORY_COMPLETE'
+              out['source_sha256']=expected
+          except Exception as e:
+              out['error']=repr(e)[:500]
+          out['limitations']='Literal token inventory and complete table export only; no interpretation of missing matches as absence of regional signal, no assumed trait or build, no PIP-derived LBF, no formal coloc, no association. Manual schema and locus crosswalk needed.'
+          Path('results/audit.json').write_text(json.dumps(out,indent=2)+'\n')
+          print(out['status'])
+          if out['status']!='PUBLISHED_TABLE_INVENTORY_COMPLETE': raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-gigastroke-published-finemap
+          path: results/
+          if-no-files-found: error
