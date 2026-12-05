@@ -1,0 +1,124 @@
+name: Ocular GSE263230 culture disease-context source gate
+on:
+  push:
+    branches: [research/ocular-gse263230-culture-source-20261201]
+    paths: ['.github/workflows/ocular-gse263230-culture-source.yml']
+permissions:
+  contents: read
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install h5py==3.13.0 numpy==2.2.6
+      - name: Verify official metadata and two fixed H5AD structural pilots
+        run: |
+          python -u - <<'PY'
+          import csv,collections,gzip,hashlib,io,json,urllib.request,urllib.parse,re
+          from pathlib import Path
+          import h5py,numpy as np
+          out={"accession":"GSE263230","technical_status":"HOLD","scientific_status":"HOLD_DONOR_PASSAGE_AND_COUNT_PROVENANCE","sources":{}}
+          def need(x,m):
+              if not x:raise ValueError(m)
+          def retrieve(url,p,cap,tag):
+              h=hashlib.sha256();n=0
+              with urllib.request.urlopen(urllib.request.Request(url,headers={"Accept-Encoding":"identity"}),timeout=75) as f,p.open("wb") as w:
+                  need(f.status==200 and urllib.parse.urlparse(f.geturl()).hostname=="ftp.ncbi.nlm.nih.gov","source identity")
+                  for b in iter(lambda:f.read(1048576),b""):
+                      n+=len(b);need(n<=cap,"transfer cap");h.update(b);w.write(b)
+              need(n>0,"empty source")
+              out["sources"][tag]={"bytes":n,"sha256":h.hexdigest()}
+          def decode(a):
+              return [x.decode() if isinstance(x,bytes) else str(x) for x in a]
+          fixed=set("PIK3R1 PIK3R3 SOCS2 TSLP ACKR4 BDKRB1 CHRM3 CXCL12 CYSLTR1 FPR1 GPER1 PTHLH WNT2".split())
+          def index(g):
+              k=g.attrs.get("_index","_index");k=k.decode() if isinstance(k,bytes) else k
+              need(k in g and isinstance(g[k],h5py.Dataset),"explicit index")
+              x=decode(g[k][:]);need(len(x)==len(set(x)) and len(x)>0,"unique index")
+              return x
+          def matrix(obj,shape):
+              if isinstance(obj,h5py.Dataset):
+                  need(tuple(obj.shape)==shape,"matrix shape")
+                  blocks=(obj[i:i+128] for i in range(0,shape[0],128))
+                  nnz=None;kind="dense"
+              else:
+                  kind=obj.attrs.get("encoding-type","");kind=kind.decode() if isinstance(kind,bytes) else kind
+                  need(kind in ("csr_matrix","csc_matrix") and tuple(obj.attrs["shape"])==shape,"sparse encoding and shape")
+                  d=obj["data"];idx=obj["indices"];ptr=obj["indptr"][:]
+                  major,minor=shape if kind=="csr_matrix" else shape[::-1]
+                  need(len(ptr)==major+1 and ptr[0]==0 and ptr[-1]==len(d)==len(idx) and np.all(np.diff(ptr)>=0),"sparse pointers")
+                  for i in range(0,len(idx),1048576):
+                      q=idx[i:i+1048576];need(np.all((q>=0)&(q<minor)),"sparse bounds")
+                  blocks=(d[i:i+1048576] for i in range(0,len(d),1048576));nnz=len(d)
+              nonfinite=negative=fractional=0
+              for a in blocks:
+                  nonfinite+=int(np.count_nonzero(~np.isfinite(a)))
+                  negative+=int(np.count_nonzero(a<0))
+                  fractional+=int(np.count_nonzero(np.isfinite(a)&(a!=np.rint(a))))
+              return {"encoding":kind,"shape":list(shape),"stored_nnz":nnz,"nonfinite":nonfinite,"negative":negative,"fractional":fractional,"integer_nonnegative":nonfinite==negative==fractional==0}
+          try:
+              p=Path("series.gz")
+              retrieve("https://ftp.ncbi.nlm.nih.gov/geo/series/GSE263nnn/GSE263230/matrix/GSE263230_series_matrix.txt.gz",p,4000000,"series")
+              with gzip.open(p,"rt") as f:rows=[next(csv.reader([s],delimiter="\t")) for s in f if s.startswith("!")]
+              m=collections.defaultdict(list)
+              for r in rows:m[r[0]].append(r[1:])
+              need(m["!Series_geo_accession"]==[["GSE263230"]],"series identity")
+              ids=m["!Sample_geo_accession"][0];titles=m["!Sample_title"][0]
+              need(len(ids)==len(set(ids))==len(titles)==len(set(titles))==17 and set(ids)=={"GSM"+str(i) for i in range(8188166,8188183)},"exact source inventory")
+              attrs=[collections.defaultdict(set) for _ in ids]
+              for r in m["!Sample_characteristics_ch1"]:
+                  need(len(r)==17,"metadata width")
+                  for i,s in enumerate(r):
+                      k,sep,v=s.partition(":")
+                      if sep:attrs[i][k.strip().lower()].add(v.strip())
+              def one(a,k):
+                  need(len(a[k])==1,"explicit metadata "+k)
+                  return next(iter(a[k]))
+              design=collections.Counter();passage=collections.defaultdict(collections.Counter);donor_keys=set()
+              for a in attrs:
+                  tissue=one(a,"tissue");status=one(a,"cell line");p=one(a,"genotype")
+                  need(tissue in ("primary cell culture","post-mortem tissue") and status in ("healthy","glaucoma"),"fixed group vocabulary")
+                  design[tissue+"|"+status]+=1;passage[tissue+"|"+status][p]+=1
+                  donor_keys.update(k for k in a if re.fullmatch(r"(donor|patient|subject|individual)([ _-]?(id|identifier|number))?",k))
+              need(design["primary cell culture|glaucoma"]==4 and design["primary cell culture|healthy"]==10 and sum(v for k,v in design.items() if k.startswith("post-mortem tissue|"))==3,"fixed source design")
+              out["design"]={"counts":dict(design),"passage_field_by_group":{k:dict(v) for k,v in passage.items()},"explicit_donor_fields":sorted(donor_keys),"donor_independence_certified":False}
+              pilots=[("GSM8188166","10x3V31_GTM_1672_P3","glaucoma"),("GSM8188169","10x3V31_hTM_0114_P1","healthy")]
+              out["pilots"]={}
+              for gsm,title,status in pilots:
+                  i=ids.index(gsm)
+                  need(titles[i]==title and one(attrs[i],"cell line")==status and one(attrs[i],"tissue")=="primary cell culture","fixed pilot identity")
+                  path=Path("pilot.h5ad")
+                  url="https://ftp.ncbi.nlm.nih.gov/geo/samples/GSM8188nnn/"+gsm+"/suppl/"+gsm+"_obj_query_afterPrediction_"+title+".h5ad"
+                  retrieve(url,path,150000000,status)
+                  with h5py.File(path,"r") as f:
+                      cells=index(f["obs"]);features=index(f["var"]);shape=(len(cells),len(features))
+                      report={"cells":len(cells),"features":len(features),"obs_fields":sorted(f["obs"].keys()),"var_fields":sorted(f["var"].keys()),"fixed13_exact_var_index_symbols":sorted(fixed&set(features)),"matrices":{"X":matrix(f["X"],shape)}}
+                      if "layers" in f:
+                          for k in f["layers"]:
+                              report["matrices"]["layers/"+k]=matrix(f["layers"][k],shape)
+                      if "raw" in f and isinstance(f["raw"],h5py.Group) and "X" in f["raw"]:
+                          rf=index(f["raw"]["var"])
+                          report["raw_features"]=len(rf)
+                          report["raw_fixed13_exact_symbols"]=sorted(fixed&set(rf))
+                          report["matrices"]["raw/X"]=matrix(f["raw"]["X"],(len(cells),len(rf)))
+                      out["pilots"][status]=report
+                  path.unlink()
+              out["technical_status"]="TECHNICAL_PASS_FIXED_H5AD_STRUCTURE_AND_METADATA"
+              out["limits"]="Two fixed structural pilots only. Author source uses SoupX and other preprocessing; integer nonnegative values alone cannot certify raw UMI provenance. No individual identifiers or expression effects exported. No donor independence, passage adjustment, disease-specific inference or DEX replication."
+          except Exception as e:
+              out["reason"]=str(e)[:160] if isinstance(e,ValueError) else type(e).__name__
+          Path("evidence").mkdir(exist_ok=True)
+          Path("evidence/result.json").write_text(json.dumps(out,indent=2,allow_nan=False))
+          print(json.dumps(out,indent=2,allow_nan=False))
+          if not out["technical_status"].startswith("TECHNICAL_PASS"):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ocular-gse263230-culture-source
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
