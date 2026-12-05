@@ -1,0 +1,131 @@
+name: MASTER glaucoma fixed 12-run unstranded tximport edgeR QL sensitivity
+on:
+  push:
+    branches: ['research/glau-bovine-unstranded-ql-20261205']
+    paths: ['.github/workflows/glau-bovine-unstranded-ql-20261205.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: master-glau-bovine-unstranded-ql
+  cancel-in-progress: false
+jobs:
+  ql:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Read fixed artifacts and verify inputs
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import csv, hashlib, io, json, pathlib, subprocess, zipfile, math
+          def need(ok,msg):
+              if not ok: raise ValueError(msg)
+          out=pathlib.Path('evidence'); out.mkdir()
+          work=pathlib.Path('inputs'); work.mkdir()
+          def get(i,n,h):
+              b=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{i}/zip'],timeout=120)
+              need(len(b)==n and hashlib.sha256(b).hexdigest()==h,'artifact pin '+str(i))
+              z=zipfile.ZipFile(io.BytesIO(b)); need(z.testzip() is None,'CRC'); return z
+          pins=[[6228,15870173783,916697,"39b5bd5831a453aaa3c84e38391aeb95b9113dbe612aba68a9141136e024abe4"],[6229,15866773840,916883,"462d32476fc5cf3dc11692627b2d7f4e4173d792e73149e88de97c7e7122b8be"],[6230,15867578168,900546,"fb6585b85bec71fd29f58bd8433c2b3050c5ba7fb486dc4172ff702198f3207c"],[6231,15871177252,918992,"a72abc35ce7a93b22c8507550289b139dc81ae3ca7b9d1ab20ad06a07bd40de8"],[6232,15868033506,905687,"551c41d6347649b9554cd46abef17272e002667f97ee0ac7bae524980f0b0475"],[6233,15870987530,904759,"698e81e7182ed67afb6d913e88636da838e32c97e5f4160b5d43dc8d75097043"],[6234,15871342606,908312,"dff0ec1c203e84dd76d713c78c860777bead071e38fd5dfe71c6f7669b32eecc"],[6235,15871263854,918822,"ebe16c777719f0decd5aedfd7e3e03749af23d9242d57dec3b257c7dde0f066f"],[6236,15874565223,905155,"e9f823b7e7afa6c52b6d0b4ab4235689bff0ae342dd8faedf852eb9755d27142"],[6237,15876756319,924777,"a2e5e396192abc3453fc691fa69d0c4f6dc1c4c53072abb2a9c40deb141f474b"],[6238,15876991353,913845,"9aed455bba4c4a05bf3f144ff808f928f2b37397c03fdb361919d81446b70ecd"],[6239,15876653742,909147,"238beb019ff74ec38a91d445123f1b90201887dfed66d2040cc1f44c57994a63"]]
+          with get(15859108727,372005,'52d426864e531f2eb3b82adfadf057f04226b9b78e0022aae8e553d0a39a645e') as z:
+              p=json.loads(z.read('result.json'))
+              for f,h in p['sha256'].items():
+                  b=z.read(f); need(hashlib.sha256(b).hexdigest()==h,f); (work/f).write_bytes(b)
+          design=list(csv.DictReader((work/'design.tsv').open(),delimiter='\t'))
+          need([r['run'] for r in design]==['SRR512'+str(i[0]) for i in pins],'design order')
+          tx=list(csv.DictReader((work/'tx2gene.tsv').open(),delimiter='\t'))
+          need(len(tx)==60362 and len({r['transcript_id'] for r in tx})==60362,'tx map')
+          ids={r['transcript_id'] for r in tx}; orientation=[]; expected=None; source=[]
+          for (suffix,aid,size,sha),d in zip(pins,design):
+              run='SRR512'+str(suffix)
+              with get(aid,size,sha) as z:
+                  q=json.loads(z.read('result.json'))
+                  need(q['run']==run and q['project']=='PRJNA315985' and q['mode']=='unstranded' and q['stages']['quantification']=='PASS' and q['stages']['pair_qc']=='PASS',run)
+                  need(q['quantification']['n_processed']==int(d['expected_pairs']) and q['quantification']['n_targets']==60362 and q['quantification']['kallisto_version']=='0.48.0',run)
+                  b=z.read('abundance.tsv')
+                  rows=list(csv.DictReader(io.StringIO(b.decode()),delimiter='\t'))
+                  this=[r['target_id'] for r in rows]
+                  need(len(this)==60362 and len(set(this))==60362 and set(this)==ids,'transcripts')
+                  lengths=[(r['target_id'],r['length']) for r in rows]
+                  if expected is None: expected=lengths
+                  need(lengths==expected,'reference target and length identity')
+                  for r in rows:
+                      a=[float(r[k]) for k in ('length','eff_length','est_counts','tpm')]
+                      need(all(math.isfinite(v) and v>=0 for v in a) and a[0]>0 and a[1]>0,'numeric')
+                  need(abs(sum(float(r['tpm']) for r in rows)-1e6)<20,'TPM sum')
+                  (work/(run+'.tsv')).write_bytes(b)
+                  p=q['prior_directionality']; n=p['pseudoaligned']; fr=n['fr']/(n['fr']+n['rf']); rf=1-fr
+                  cls='FR' if fr>=.9 and n['fr']/n['unstranded']>=.8 else 'RF' if rf>=.9 and n['rf']/n['unstranded']>=.8 else 'mixed'
+                  orientation.append((run,cls))
+                  source.append({'run':run,'artifact':aid,'sha256':sha,'orientation':cls,'bytes':size,'quantification':q['quantification']})
+          need([sum(c==k for _,c in orientation) for k in ('FR','RF','mixed')]==[4,3,5],'orientation counts')
+          with (work/'orientation.tsv').open('w') as f:
+              f.write('run\torientation\n')
+              for r,c in orientation: f.write(r+'\t'+c+'\n')
+          (out/'sources.json').write_text(json.dumps({'design_artifact':15859108727,'source':source,'scientific_status':'HOLD','scope':'Uniform unstranded sensitivity only'},indent=2)+'\n')
+          PY
+      - name: Install distribution R Bioconductor packages
+        shell: bash {0}
+        run: |
+          sudo apt-get update && sudo apt-get install -y r-base-core r-bioc-tximport r-bioc-edger r-cran-statmod
+      - name: Fit frozen designs with common filter and TMM
+        shell: bash {0}
+        run: |
+          Rscript --vanilla - <<'RS'
+          library(tximport)
+          library(edgeR)
+          options(stringsAsFactors=FALSE)
+          d <- read.delim("inputs/design.tsv",check.names=FALSE)
+          m <- read.delim("inputs/tx2gene.tsv",check.names=FALSE)
+          x <- read.delim("inputs/design_matrix.tsv",check.names=FALSE)
+          o <- read.delim("inputs/orientation.tsv",check.names=FALSE)
+          p <- read.delim("inputs/fixed50_membership.tsv",check.names=FALSE)
+          stopifnot(identical(d$run,x$run),identical(d$run,o$run),nrow(d)==12,nrow(m)==60362,!anyDuplicated(m$transcript_id))
+          files <- setNames(file.path("inputs",paste0(d$run,".tsv")),d$run)
+          txi <- tximport(files,type="kallisto",tx2gene=m[,c("transcript_id","gene_id")],countsFromAbundance="lengthScaledTPM",dropInfReps=TRUE)
+          stopifnot(identical(colnames(txi$counts),d$run),nrow(txi$counts)==24368,all(is.finite(txi$counts)),all(txi$counts>=0))
+          a <- as.matrix(x[,-1]); rownames(a)<-d$run
+          b <- cbind(a,RF=as.numeric(o$orientation=="RF"),mixed=as.numeric(o$orientation=="mixed"))
+          stopifnot(qr(a)$rank==8L,qr(b)$rank==10L,identical(colnames(a)[7:8],c("DEX","DEX_x_R")))
+          y <- DGEList(counts=txi$counts)
+          keep <- filterByExpr(y,group=interaction(d$group,d$treatment))
+          stopifnot(sum(keep)>0)
+          y <- calcNormFactors(y[keep,,keep.lib.sizes=FALSE],method="TMM")
+          write.table(data.frame(gene_id=rownames(txi$counts),txi$counts,check.names=FALSE),gzfile("evidence/lengthscaled_counts.tsv.gz"),sep="\t",row.names=FALSE,quote=FALSE)
+          write.table(data.frame(gene_id=rownames(txi$counts),tested=keep), "evidence/filter.tsv",sep="\t",row.names=FALSE,quote=FALSE)
+          write.table(data.frame(run=d$run,y$samples), "evidence/tmm.tsv",sep="\t",row.names=FALSE,quote=FALSE)
+          eligible <- subset(p,release116_status=="PASS" & release113_membership=="PASS")
+          stopifnot(nrow(eligible)==40,!anyDuplicated(eligible$bovine_id),all(eligible$bovine_id %in% rownames(txi$counts)))
+          summ <- list()
+          panel <- eligible
+          for (nm in c("base","adjusted")){
+            M <- if(nm=="base") a else b
+            z <- estimateDisp(y,M,robust=TRUE)
+            f <- glmQLFit(z,M,robust=TRUE)
+            for (contrast in c("avg","N","interaction")){
+              v <- rep(0,ncol(M)); v[7] <- as.numeric(contrast!="interaction"); v[8] <- switch(contrast,avg=.5,N=0,interaction=1)
+              q <- glmQLFTest(f,contrast=v)
+              tt <- topTags(q,n=Inf,sort.by="none")$table
+              stopifnot(identical(rownames(tt),rownames(y)))
+              k <- paste(nm,contrast,sep="_")
+              write.table(data.frame(gene_id=rownames(tt),tt),gzfile(paste0("evidence/",k,"_ql.tsv.gz")),sep="\t",row.names=FALSE,quote=FALSE)
+              idx <- match(panel$bovine_id,rownames(tt))
+              for (col in c("logFC","PValue","FDR")) panel[[paste(k,col,sep="_")]] <- tt[idx,col]
+              summ[[k]] <- data.frame(model=nm,contrast=contrast,rank=qr(M)$rank,df=nrow(M)-qr(M)$rank,tested=nrow(tt),fdr05=sum(tt$FDR<.05),panel_tested=sum(!is.na(idx)),panel_fdr05=sum(tt$FDR[idx]<.05,na.rm=TRUE))
+            }
+          }
+          write.table(panel,"evidence/fixed40_ql.tsv",sep="\t",row.names=FALSE,quote=FALSE)
+          write.table(do.call(rbind,summ),"evidence/summary.tsv",sep="\t",row.names=FALSE,quote=FALSE)
+          capture.output(sessionInfo(),file="evidence/sessionInfo.txt")
+          print(do.call(rbind,summ))
+          cat("TECHNICAL_PASS_QL_UNSTRANDED_SENSITIVITY_ONLY; SCIENTIFIC_HOLD\n")
+          RS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-bovine-unstranded-fixed12-ql-sensitivity
+          path: evidence/
+          if-no-files-found: error
