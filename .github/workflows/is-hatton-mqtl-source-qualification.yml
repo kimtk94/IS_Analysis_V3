@@ -1,0 +1,119 @@
+name: IS Hatton mQTL source qualification
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-hatton-mqtl-source-qualification.yml']
+permissions:
+  contents: read
+jobs:
+  qualify:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-hatton-mqtl-source-qualification-20261202'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install openpyxl==3.1.5
+      - name: Qualify official archive metadata and selected supplement
+        shell: python
+        run: |
+          import urllib.request, urllib.parse, hashlib, json, io, pathlib, zipfile, re
+          from html.parser import HTMLParser
+          from openpyxl import load_workbook
+          out=pathlib.Path('results');out.mkdir(exist_ok=True)
+          page='https://yanglab.westlake.edu.cn/software/smr/download.html'
+          supp='https://media.springernature.com/original/springer-static/esm/art%3A10.1038%2Fs41467-024-47005-0/MediaObjects/41467_2024_47005_MOESM4_ESM.xlsx'
+          targets={'rs2767060','rs994544','rs2129981'}
+          pattern=re.compile(r'(?<![A-Za-z0-9])(?:rs2767060|rs994544|rs2129981)(?![A-Za-z0-9])')
+          a={'scientific_status':'HOLD','formal_coloc':'HOLD','doi':'10.1038/s41467-024-47005-0','reported_n':{'EAS':2099,'EUR_abstract_results':3701,'EUR_data_availability':3071},'archives':[],'supplement':{},'limits':'Selected SMR supplement only; not a nominal mQTL inventory. Archive HEAD only. No association or causal inference. No CAS retry.'}
+          def read(url,cap):
+              with urllib.request.urlopen(url,timeout=35) as r:
+                  if urllib.parse.urlsplit(r.geturl()).scheme!='https' or r.status!=200:raise ValueError('unexpected scheme/status')
+                  b=r.read(cap+1)
+                  if len(b)>cap:raise ValueError('size cap')
+                  if r.headers.get('Content-Length') and int(r.headers['Content-Length'])!=len(b):raise ValueError('length mismatch')
+                  return b
+          class Links(HTMLParser):
+              def __init__(self):super().__init__();self.cur=None;self.links=[]
+              def handle_starttag(self,t,attrs):
+                  if t=='a':self.cur=[dict(attrs).get('href',''),'']
+              def handle_data(self,d):
+                  if self.cur is not None:self.cur[1]+=d
+              def handle_endtag(self,t):
+                  if t=='a' and self.cur is not None:self.links.append(self.cur);self.cur=None
+          a['prior_artifact']=15534640822
+          a['archives']=[{'population':p,'status':'HOLD_HTTP403_NO_RETRY'} for p in ('EAS','EUR')]
+          s=a['supplement'];s['status']='HOLD'
+          try:
+              b=read(supp,20000000);s.update(bytes=len(b),sha256=hashlib.sha256(b).hexdigest())
+              if s['sha256']!='f8019b0923bbf69225706f4f4c8e84da83daf10b34d42e337ded4293a0d30738':raise ValueError('prior supplement hash mismatch')
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  if sum(i.file_size for i in z.infolist())>100000000 or z.testzip():raise ValueError('XLSX archive bounds/CRC')
+              w=load_workbook(io.BytesIO(b),read_only=True,data_only=True)
+              s['sheets']=[]
+              for sh in w:
+                  row={'name':sh.title,'rows':0,'target_hits':[],'stroke_terms':0,'stroke_rows':[],'first_rows':[]};s['sheets'].append(row)
+                  if sh.max_row and sh.max_row>100000 or sh.max_column and sh.max_column>200:raise ValueError('worksheet dimensions')
+                  for i,vals in enumerate(sh.iter_rows(values_only=True),1):
+                      row['rows']=i
+                      if i>100000 or len(vals)>200:raise ValueError('sheet bounds')
+                      cells=[str(v) for v in vals if v is not None]
+                      aligned=[None if v is None else str(v) for v in vals]
+                      if i<=3:row['first_rows'].append(aligned)
+                      hit=sorted(set(pattern.findall(' '.join(cells))))
+                      if hit:
+                          if len(row['target_hits'])>=100:raise ValueError('hit cap')
+                          row['target_hits'].append({'row':i,'rsids':hit,'values':cells})
+                      if any(re.search(r'\bstroke\b|\bLAA\b|\bLAS\b',v,re.I) for v in cells):row['stroke_terms']+=1;row['stroke_rows'].append({'row':i,'values':aligned})
+              w.close()
+              # Preserve all abbreviation collisions; require exact unambiguous IS mapping.
+              import collections,math,traceback
+              w=load_workbook(io.BytesIO(b),read_only=True,data_only=True)
+              sa={'stage':'trait_dictionary'};s['semantic_audit']=sa
+              it=iter(w['Supplementary Data 1'].values); h=next(it)
+              sa['trait_header']=[str(x) for x in h]
+              if h.count('Abbr')!=1 or h.count('Phenotype')!=1:raise ValueError('required trait columns missing or duplicated')
+              i,j=h.index('Abbr'),h.index('Phenotype')
+              traits=collections.defaultdict(list);ntraits=0
+              for k,vals in enumerate(it,2):
+                  if not any(x is not None for x in vals):continue
+                  ntraits+=1
+                  if vals[i] is None or vals[j] is None:
+                      sa.setdefault('missing_trait_rows',[]).append(k);continue
+                  traits[str(vals[i]).strip()].append(str(vals[j]).strip())
+              sa.update(trait_rows=ntraits,unique_codes=len(traits),duplicate_codes={k:v for k,v in traits.items() if len(v)>1},IS_mapping=traits.get('IS',[]))
+              if ntraits!=220 or set(traits.get('IS',[]))!={'Ischemic stroke'}:raise ValueError('trait count or exact IS mapping mismatch')
+              sa['stage']='SMR_rows'
+              it=iter(w['Supplementary Data 2'].values);h=next(it)
+              required={'Trait','probeID','probeChr','Probe_bp','leadSNP','leadSNP_bp','p_SMR','p_HEIDI','driving ancestry'}
+              sa['smr_header']=[str(x) for x in h]
+              if not all(h.count(k)==1 for k in required):raise ValueError('required SMR columns missing or duplicated')
+              counts=collections.Counter();ancestry=collections.Counter();is_rows=[];chrom_rows=[];unmapped=set();gate_fail=[];invalid=[]
+              n=0
+              for k,vals in enumerate(it,2):
+                  if not any(x is not None for x in vals):continue
+                  n+=1
+                  r={key:v for key,v in zip(h,vals) if key is not None};t=str(r['Trait']).strip();counts[t]+=1;ancestry[str(r['driving ancestry'])]+=1
+                  if t not in traits:unmapped.add(t)
+                  if t=='IS':is_rows.append(r)
+                  if str(r['probeChr']).strip() in ('4','10','4.0','10.0'):chrom_rows.append(r)
+                  try:
+                      p,q=float(r['p_SMR']),float(r['p_HEIDI'])
+                      if not (math.isfinite(p) and math.isfinite(q) and 0<=p<1e-6 and .01<q<=1):gate_fail.append(k)
+                  except (TypeError,ValueError):invalid.append(k)
+              w.close()
+              sa.update(rows=n,trait_count=len(counts),trait_counts=dict(counts),ancestry_counts=dict(ancestry),unmapped_trait_codes=sorted(unmapped),exact_IS_rows=is_rows,probe_chr4_10_rows=chrom_rows,published_threshold_fail_rows=gate_fail,invalid_p_rows=invalid,coordinate_limit='Chromosome only; build not inferred; no locus equivalence or LAS replication.')
+              if n!=163:raise ValueError('SMR row count mismatch')
+              sa['stage']='complete'
+              s['status']='EXACT_TRAIT_SCREEN_COMPLETE'
+          except Exception as e:s['error']=type(e).__name__+': '+str(e)[:200];import traceback;s['traceback']=traceback.format_exc(limit=3)
+          (out/'audit.json').write_text(json.dumps(a,indent=2))
+          print(json.dumps(a,indent=2))
+          if s['status']!='EXACT_TRAIT_SCREEN_COMPLETE' and not any(r['status']=='HEAD_METADATA_ONLY' for r in a['archives']):raise SystemExit(1)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-hatton-mqtl-source-qualification
+          path: results/audit.json
+          if-no-files-found: error
