@@ -1,0 +1,146 @@
+name: MASTER fixed skin nominal QTL and muscle published allele audit
+on:
+  pull_request:
+    paths: ['.github/workflows/master-skin-nominal-muscle-allele-audit-20261130.yml']
+permissions:
+  contents: read
+jobs:
+  skin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 040eee7a16e3a1079e4ab5e2bcbd74ac3bea9bc7
+          path: indexed
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install PyYAML==6.0.2
+      - env:
+          PYTHONPATH: indexed/scripts:indexed/scripts/is
+        run: |
+          python -u - <<'PY'
+          import csv,hashlib,json,math,os,pathlib,re,time
+          import fixed_subtype_indexed as idx
+          out=pathlib.Path('evidence');out.mkdir(exist_ok=True)
+          r={'task_id':'SKIN-QTL-76','prior_run':46377129852,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','release':'GTEx_V8 (not V10)','results':[]}
+          for tissue in ['Skin_Not_Sun_Exposed_Suprapubic','Skin_Sun_Exposed_Lower_leg']:
+              rec={'tissue':tissue,'status':'HOLD'};r['results'].append(rec)
+              url='https://ftp.ebi.ac.uk/pub/databases/spot/eQTL/imported/GTEx_V8/ge/'+tissue+'.tsv.gz'
+              try:
+                  ir,_=idx.get(url+'.tbi',12_000_000);tbi=idx.parse_index(ir)
+                  first,cr=idx.get(url,65536,(0,65535));total=int(cr.rsplit('/',1)[1])
+                  rec['source']={'url':url,'index_sha256':idx.sha(ir),'header_sha256':idx.sha(first),'remote_bytes':total}
+                  h=idx.parse_bgzf_range(first,0,0)['data_lines'].readline().lstrip('#').rstrip('\r\n').split('\t')
+                  req={'variant','chromosome','position','ref','alt','molecular_trait_id','gene_id','beta','se','pvalue','maf','an'}
+                  if not req<=set(h) or len(h)!=len(set(h)) or h[tbi['seq']-1]!='chromosome' or h[tbi['begin']-1]!='position' or tbi['format']&0x10000:raise ValueError('nominal schema')
+                  rec['anchors']=[]
+                  for rs,chrom,pos,ref,alts in [('rs322458','3',120866468,'C',['T']),('rs2066853','7',17339486,'G',['A'])]:
+                      a={'rsid':rs,'chromosome':chrom,'position':pos,'ref':ref,'alts':alts,'exact_rows':[]};rec['anchors'].append(a)
+                      span=idx.indexed_span(tbi,chrom,pos,pos,total)
+                      if span is None:a['status']='NO_INDEX_SPAN';continue
+                      lo,hi,x,y=span
+                      if hi-lo+1>32000000:raise ValueError('range cap')
+                      rr,rc=idx.get(url,hi-lo+1,(lo,hi));a.update(range=rc,range_sha256=idx.sha(rr))
+                      coord=0
+                      for row in csv.reader(idx.parse_bgzf_range(rr,x,y)['data_lines'],delimiter='\t'):
+                          if len(row)!=len(h):continue
+                          d=dict(zip(h,row))
+                          if d['chromosome'].removeprefix('chr')!=chrom or d['position']!=str(pos):continue
+                          coord+=1
+                          alt=d['alt']
+                          if d['ref']!=ref or alt not in alts or d['variant'] not in (f'chr{chrom}_{pos}_{ref}_{alt}',f'{chrom}_{pos}_{ref}_{alt}') or d['gene_id'].split('.')[0]!=d['molecular_trait_id'].split('.')[0]:continue
+                          beta,se,p,maf,an=[float(d[k]) for k in ('beta','se','pvalue','maf','an')]
+                          if not all(math.isfinite(w) for w in (beta,se,p,maf,an)) or se<=0 or not 0<=p<=1 or not 0<maf<=.5 or an<2 or not an.is_integer():raise ValueError('nominal statistics')
+                          a['exact_rows'].append({'variant':d['variant'],'gene_id':d['gene_id'],'molecular_trait_id':d['molecular_trait_id'],'beta_alt':beta,'se':se,'p':p,'maf':maf,'an':int(an)})
+                      a['coordinate_rows']=coord
+                      if len({(v['variant'],v['gene_id']) for v in a['exact_rows']})!=len(a['exact_rows']):raise ValueError('duplicate exact allele')
+                      a['status']='EXACT_NOMINAL_QUERY_COMPLETE'
+                  rec['status']='TECHNICAL_PASS_INDEXED_NOMINAL_QUERY'
+              except Exception as e:rec.update(error_type=type(e).__name__,reason=str(e)[:160])
+              time.sleep(1)
+          r['technical_status']='TECHNICAL_PASS_TWO_TISSUE_NOMINAL_QUERY' if all(v['status'].startswith('TECHNICAL_PASS') for v in r['results']) else 'HOLD_PARTIAL_NOMINAL_QUERY'
+          r['gate']='HOLD_EXPOSURE_DEFINITION_INDEPENDENCE_AND_COLOCALIZATION'
+          r['limits']='All exact nominal gene rows at two fixed biallelic outcome variants, not selected exposure instruments. No tissue-specific causality, independent replication, MR or association absence inferred from missing rows.'
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-skin-fixed-nominal-v8
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
+
+  muscle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install openpyxl==3.1.5
+      - run: |
+          python -u - <<'PY'
+          import os,json,hashlib,io,re,math,urllib.request,urllib.error,collections
+          from pathlib import Path
+          import openpyxl
+          p=Path('evidence');p.mkdir()
+          r={'task_id':'MUS-RT-EXPR-83','prior_run':46374061879,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,key,cap=15000000):
+              rec={'url':url};r['sources'][key]=rec
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept':'application/json' if 'rest.ensembl' in url else '*/*','User-Agent':'MASTER-research/1.0'}),timeout=60) as f:b=f.read(cap+1);rec['http_status']=f.status
+              except urllib.error.HTTPError as e:rec['http_status']=e.code;raise
+              if not 0<len(b)<=cap:raise ValueError('source cap')
+              rec.update(bytes=len(b),sha256=hashlib.sha256(b).hexdigest());return b
+          try:
+              b=get('https://pmc-oa-opendata.s3.amazonaws.com/PMC13371584.1/JCSM-17-e70347-s002.xlsx','supplement')
+              if hashlib.sha256(b).hexdigest()!='2d5698c75a7276e7826344720648cd9b325acd3bba538bca1471f0918fd032b9':raise ValueError('source checksum')
+              w=openpyxl.load_workbook(io.BytesIO(b),read_only=True,data_only=True)
+              def table(name,n):
+                  rows=list(w[name].iter_rows(min_row=1,max_row=n,max_col=40,values_only=True));h=list(rows[1]);ix=h.index('rsID')
+                  if len([v for v in h if v is not None])!=len(set(v for v in h if v is not None)):raise ValueError('duplicate header')
+                  return h,[dict(zip(h,x)) for x in rows[2:] if isinstance(x[ix],str) and re.fullmatch(r'rs\d+',x[ix])]
+              h,s2=table('Supplementary Table S2',47);h4,s4=table('Supplementary Table S4',91)
+              if len(s2)!=44 or len(s4)!=88:raise ValueError('fixed tables')
+              targets=['rs10212396','rs12519717','rs12055037','rs2131183','rs75968146','rs4370982','rs74038095','rs73966436','rs12625907']
+              r['frequency_headers']=[v for v in h if isinstance(v,str) and re.search(r'frequency|\bMAF\b|\bEAF\b',v,re.I)]
+              r['variants']=[]
+              for rs in targets:
+                  rec={'rsid':rs,'status':'HOLD'};r['variants'].append(rec)
+                  rows=[x for x in s2 if x['rsID']==rs];eq=[x for x in s4 if x['rsID']==rs];rec.update(s2_rows=len(rows),s4_rows=len(eq))
+                  if len(rows)!=1:rec['reason']='missing or nonunique S2';continue
+                  x=rows[0]
+                  ea,oa=str(x['effect_allele']).upper(),str(x['non_effect_allele']).upper()
+                  rec.update(published_ea=ea,published_oa=oa,published_beta=x.get('beta'),published_frequency_fields={k:x.get(k) for k in r['frequency_headers']},s2_index=x.get('IndSigSNP'),s4_index_agreement_rows=sum(str(y.get('IndSigSNP'))==str(x.get('IndSigSNP')) for y in eq))
+                  try:
+                      j=json.loads(get('https://rest.ensembl.org/variation/human/'+rs+'?content-type=application/json',rs,2000000))
+                      if j.get('name')!=rs:raise ValueError('reference identity')
+                      maps=[m for m in j.get('mappings',[]) if m.get('assembly_name')=='GRCh38' and str(m.get('seq_region_name')) in [str(i) for i in range(1,23)] and m.get('start')==m.get('end') and m.get('strand')==1]
+                      if len(maps)!=1:raise ValueError('primary reference mapping')
+                      m=maps[0];a=m['allele_string'].split('/')
+                      rec['reference']={'chromosome':m['seq_region_name'],'position':m['start'],'allele_string':m['allele_string']}
+                      if len(a)!=2 or any(len(v)!=1 or v not in 'ACGT' for v in a):raise ValueError('not strict biallelic SNV')
+                      if set(a) in ({'A','T'},{'C','G'}):raise ValueError('palindromic')
+                      if set(a)!={ea,oa}:raise ValueError('published/reference allele mismatch')
+                      rec['status']='PASS_NONPALINDROMIC_ALLELE_SET_ONLY'
+                  except Exception as e:rec['reason']=str(e)[:120]
+              r['eligible_allele_set_only']=sum(v['status'].startswith('PASS') for v in r['variants'])
+              r['technical_status']='TECHNICAL_PASS_FIXED_NINE_ALLELE_SET_AUDIT'
+              r['gate']='HOLD_DISCOVERY_EAF_SIGNED_LD_AND_COLOCALIZATION'
+              r['limits']='Published selected nine rsIDs, no effect direction alignment without discovery build/strand and signed LD provenance, MAF not assumed EAF, no selected locus replacement or new association.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',reason=str(e)[:150])
+          (p/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False,default=str));print(json.dumps(r,indent=2,allow_nan=False,default=str))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-muscle-nine-alleles
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
