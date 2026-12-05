@@ -1,0 +1,158 @@
+name: MASTER skin independent-study anchor and muscle row diagnosis
+on:
+  pull_request:
+    paths: ['.github/workflows/master-skin-twinsuk-muscle-row-diagnostic-20261130.yml']
+permissions:
+  contents: read
+jobs:
+  skin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 040eee7a16e3a1079e4ab5e2bcbd74ac3bea9bc7
+          path: indexed
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install PyYAML==6.0.2
+      - env:
+          PYTHONPATH: indexed/scripts:is-unused:indexed/scripts/is
+        run: |
+          python -u - <<'PY'
+          import csv,hashlib,json,math,os,pathlib,urllib.request
+          import fixed_subtype_indexed as idx
+          out=pathlib.Path('evidence');out.mkdir()
+          url='https://ftp.ebi.ac.uk/pub/databases/spot/eQTL/sumstats/QTS000029/QTD000544/QTD000544.all.tsv.gz'
+          report={'task_id':'SKIN-QTL-78','run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'dataset':'QTD000544','study':'QTS000029','tissue':'skin','source_url':url,'fixed_variant':'3_120866468_C_T','gene':'ENSG00000173230','scientific_status':'HOLD_MATCHED_ANCESTRY_REGIONAL_VALIDATION'}
+          try:
+              for gene in ('ENSG00000173230','ENSG00000135968'):
+                  u='https://rest.ensembl.org/lookup/id/'+gene+'?content-type=application/json'
+                  with urllib.request.urlopen(urllib.request.Request(u,headers={'Accept':'application/json'}),timeout=60) as f:b=f.read(1000001)
+                  if not 0<len(b)<=1000000:raise ValueError('annotation size')
+                  j=json.loads(b)
+                  if j.get('id')!=gene or j.get('species')!='homo_sapiens' or j.get('object_type')!='Gene':raise ValueError('annotation identity')
+                  report.setdefault('annotations',{})[gene]={'symbol':j.get('display_name'),'biotype':j.get('biotype'),'chromosome':j.get('seq_region_name'),'start':j.get('start'),'end':j.get('end'),'assembly':j.get('assembly_name'),'sha256':hashlib.sha256(b).hexdigest()}
+              ir,_=idx.get(url+'.tbi',12_000_000);tbi=idx.parse_index(ir)
+              first,cr=idx.get(url,65536,(0,65535));total=int(cr.rsplit('/',1)[1])
+              h=idx.parse_bgzf_range(first,0,0)['data_lines'].readline().lstrip('#').rstrip('\r\n').split('\t')
+              report.update(index_sha256=idx.sha(ir),header_sha256=idx.sha(first),header=h,remote_bytes=total)
+              req={'variant','chromosome','position','ref','alt','molecular_trait_id','gene_id','beta','se','pvalue','maf','an'}
+              if not req<=set(h) or len(h)!=len(set(h)) or h[tbi['seq']-1]!='chromosome' or h[tbi['begin']-1]!='position' or tbi['format']&0x10000:raise ValueError('nominal schema or coordinate index')
+              span=idx.indexed_span(tbi,'3',120866468,120866468,total)
+              if span is None:raise ValueError('no indexed span')
+              a,b,x,y=span
+              if b-a+1>12_000_000:raise ValueError('range cap')
+              raw,rc=idx.get(url,b-a+1,(a,b));report.update(range=rc,range_sha256=idx.sha(raw))
+              coord=0;exact=[];gene_rows=0
+              for row in csv.reader(idx.parse_bgzf_range(raw,x,y)['data_lines'],delimiter='\t'):
+                  if len(row)!=len(h):continue
+                  d=dict(zip(h,row))
+                  if d['chromosome'].removeprefix('chr')!='3' or d['position']!='120866468':continue
+                  coord+=1
+                  if d['gene_id'].split('.')[0]!='ENSG00000173230':continue
+                  gene_rows+=1
+                  if d['ref']!='C' or d['alt']!='T' or d['variant'] not in ('chr3_120866468_C_T','3_120866468_C_T') or d['molecular_trait_id'].split('.')[0]!='ENSG00000173230':continue
+                  beta,se,p,maf,an=[float(d[k]) for k in ('beta','se','pvalue','maf','an')]
+                  if not all(math.isfinite(v) for v in (beta,se,p,maf,an)) or se<=0 or not 0<=p<=1 or not 0<maf<=.5 or an<2 or not an.is_integer():raise ValueError('invalid nominal statistics')
+                  exact.append({'beta_alt_T':beta,'se':se,'p':p,'maf':maf,'allele_number':int(an)})
+              report.update(coordinate_rows=coord,fixed_gene_coordinate_rows=gene_rows,exact_rows=len(exact))
+              if len(exact)==1:report.update(technical_status='TECHNICAL_PASS_NOMINAL_ANCHOR',nominal=exact[0])
+              else:report['technical_status']='HOLD_MISSING_OR_DUPLICATE_ANCHOR'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:180])
+          report['limits']='Single fixed follow-up of previously selected outcome-derived rs322458 and gene; TwinsUK is a different study, not ancestry-matched or certified disjoint from GTEx. Original GCC2 gene annotation only, not replaced. No colocalization, MR, causal or independent outcome replication. Nominal p only, no full regional coverage.'
+          (out/'anchor.json').write_text(json.dumps(report,indent=2))
+          print(json.dumps(report,indent=2))
+          if report['technical_status']!='TECHNICAL_PASS_NOMINAL_ANCHOR':raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-skin-twinsuk-fixed-gene
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
+
+  muscle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 040eee7a16e3a1079e4ab5e2bcbd74ac3bea9bc7
+          path: indexed
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install PyYAML==6.0.2
+      - env:
+          PYTHONPATH: indexed/scripts:indexed/scripts/is
+        run: |
+          python -u - <<'PY'
+          import csv,hashlib,json,math,os,pathlib,re,time
+          import fixed_subtype_indexed as idx
+          out=pathlib.Path('evidence');out.mkdir(exist_ok=True)
+          r={'task_id':'MUS-RT-EXPR-84-R1','prior_run':46379466805,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','release':'GTEx_V8 (not V10)','results':[]}
+          for tissue in ['Brain_Spinal_cord_cervical_c-1']:
+              rec={'tissue':tissue,'status':'HOLD'};r['results'].append(rec)
+              url='https://ftp.ebi.ac.uk/pub/databases/spot/eQTL/imported/GTEx_V8/ge/'+tissue+'.tsv.gz'
+              try:
+                  ir,_=idx.get(url+'.tbi',12_000_000);tbi=idx.parse_index(ir)
+                  first,cr=idx.get(url,65536,(0,65535));total=int(cr.rsplit('/',1)[1])
+                  rec['source']={'url':url,'index_sha256':idx.sha(ir),'header_sha256':idx.sha(first),'remote_bytes':total}
+                  h=idx.parse_bgzf_range(first,0,0)['data_lines'].readline().lstrip('#').rstrip('\r\n').split('\t')
+                  req={'variant','chromosome','position','ref','alt','molecular_trait_id','gene_id','beta','se','pvalue','maf','an'}
+                  if not req<=set(h) or len(h)!=len(set(h)) or h[tbi['seq']-1]!='chromosome' or h[tbi['begin']-1]!='position' or tbi['format']&0x10000:raise ValueError('nominal schema')
+                  if tissue=='Muscle_Skeletal' and (idx.sha(ir)!='de8fc85bf6f2aa44259dc0e7eec864b49bfe423d4a8ee11f1e5867b317bdebed' or idx.sha(first)!='d8823a8e9bd00e780afbf43d734d43c17c2e24f8330438cb75d7bc85a14ad7e4'):raise ValueError('pinned muscle source drift')
+                  rec['anchors']=[]
+                  for rs,chrom,pos,ref,alts in [('rs75968146','8',39386947,'C',['A']),('rs73966436','18',23055813,'T',['C']),('rs12625907','20',13182798,'G',['A'])]:
+                      a={'rsid':rs,'chromosome':chrom,'position':pos,'ref':ref,'alts':alts,'exact_rows':[],'invalid_rows':[]};rec['anchors'].append(a)
+                      span=idx.indexed_span(tbi,chrom,pos,pos,total)
+                      if span is None:a['status']='NO_INDEX_SPAN';continue
+                      lo,hi,x,y=span
+                      if hi-lo+1>32000000:raise ValueError('range cap')
+                      rr,rc=idx.get(url,hi-lo+1,(lo,hi));a.update(range=rc,range_sha256=idx.sha(rr))
+                      coord=0
+                      for row in csv.reader(idx.parse_bgzf_range(rr,x,y)['data_lines'],delimiter='\t'):
+                          if len(row)!=len(h):continue
+                          d=dict(zip(h,row))
+                          if d['chromosome'].removeprefix('chr')!=chrom or d['position']!=str(pos):continue
+                          coord+=1
+                          alt=d['alt']
+                          if d['ref']!=ref or alt not in alts or d['variant'] not in (f'chr{chrom}_{pos}_{ref}_{alt}',f'{chrom}_{pos}_{ref}_{alt}') or d['gene_id'].split('.')[0]!=d['molecular_trait_id'].split('.')[0]:continue
+                          raw={k:d[k] for k in ('beta','se','pvalue','maf','an')}
+                          try:
+                              beta,se,p,maf,an=[float(raw[k]) for k in ('beta','se','pvalue','maf','an')]
+                              bad=[k for k,v in zip(raw,(beta,se,p,maf,an)) if not math.isfinite(v)]
+                              if se<=0:bad.append('se')
+                              if not 0<=p<=1:bad.append('pvalue')
+                              if not 0<maf<=.5:bad.append('maf')
+                              if an<2 or not an.is_integer():bad.append('an')
+                          except ValueError:bad=['numeric_parse']
+                          if bad:
+                              a['invalid_rows'].append({'gene_id':d['gene_id'],'variant':d['variant'],'invalid_fields':sorted(set(bad)),'source_statistics':raw})
+                              continue
+                          a['exact_rows'].append({'variant':d['variant'],'gene_id':d['gene_id'],'molecular_trait_id':d['molecular_trait_id'],'beta_alt':beta,'se':se,'p':p,'maf':maf,'an':int(an)})
+                      a['coordinate_rows']=coord
+                      if len({(v['variant'],v['gene_id']) for v in a['exact_rows']})!=len(a['exact_rows']):raise ValueError('duplicate exact allele')
+                      a['status']='HOLD_INVALID_SOURCE_ROWS' if a['invalid_rows'] else 'EXACT_NOMINAL_QUERY_COMPLETE'
+                  rec['status']='TECHNICAL_PASS_INDEXED_NOMINAL_QUERY' if len(rec['anchors'])==3 and all(a.get('status')=='EXACT_NOMINAL_QUERY_COMPLETE' for a in rec['anchors']) else 'HOLD_INCOMPLETE_ANCHORS'
+              except Exception as e:rec.update(error_type=type(e).__name__,reason=str(e)[:160])
+              time.sleep(1)
+          r['technical_status']='TECHNICAL_PASS_REMAINING_SPINAL_ANCHORS' if all(v['status'].startswith('TECHNICAL_PASS') for v in r['results']) else 'HOLD_PARTIAL_NOMINAL_QUERY'
+          r['gate']='HOLD_DISCOVERY_EAF_SIGNED_LD_AND_COLOCALIZATION'
+          r['limits']='Only the three previously incomplete spinal cord anchors. Invalid source rows retained with exact fields and excluded from valid results; no threshold relaxation or inference of missing statistics. No harmonized discovery direction, independent replication, regional colocalization or inferred null from absent rows.'
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-muscle-spinal-row-diagnostic
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
+
