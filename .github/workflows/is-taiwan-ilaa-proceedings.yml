@@ -1,0 +1,79 @@
+name: IS Taiwan I-LAA proceedings identity
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-taiwan-ilaa-proceedings.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-taiwan-ilaa-proceedings-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Scope conference evidence to exact abstract
+        run: |
+          python3 - <<'PY'
+          import urllib.request,hashlib,json,re,gzip,io,xml.etree.ElementTree as ET
+          from pathlib import Path
+          out=Path('audit');out.mkdir()
+          sha=lambda b:hashlib.sha256(b).hexdigest()
+          fixed=[('6567875','10.1212/nxg.0000000000000324','Genome-wide association studies for subtypes of stroke in a Han Chinese population'),('6415586','10.1212/nxg.0000000000000235','A genome-wide association study identifies novel susceptibility variants for hypertensive intracerebral hemorrhage in a Han Chinese population')]
+          report={'family':192,'evaluable':158,'independent_replication':'HOLD','scientific_validation':False,'sources':[]}
+          norm=lambda e:' '.join(' '.join(e.itertext()).split())
+          for pmc,doi,title in fixed:
+              row={'pmcid':'PMC'+pmc,'doi':doi,'expected_title':title,'status':'HOLD'}
+              try:
+                  url='https://pmc.ncbi.nlm.nih.gov/api/oai/v1/mh/?verb=GetRecord&identifier=oai:pubmedcentral.nih.gov:'+pmc+'&metadataPrefix=pmc'
+                  cap=6000000
+                  with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept-Encoding':'gzip'}),timeout=35) as r:
+                      assert r.status==200 and r.geturl().startswith('https://pmc.ncbi.nlm.nih.gov/')
+                      enc=r.headers.get('Content-Encoding','').lower()
+                      wire=r.read(cap+1)
+                  assert len(wire)<=cap
+                  if enc=='gzip':
+                      with gzip.GzipFile(fileobj=io.BytesIO(wire)) as f:b=f.read(cap+1)
+                  else:
+                      assert enc in ('','identity')
+                      b=wire
+                  assert len(b)<=cap
+                  root=ET.fromstring(b)
+                  for e in root.iter():e.tag=e.tag.rsplit('}',1)[-1]
+                  errors=[{'code':e.get('code'),'text':e.text} for e in root.findall('./error')]
+                  assert not errors,repr(errors)
+                  rec=root.find('./GetRecord/record')
+                  assert rec is not None and rec.findtext('header/identifier')=='oai:pubmedcentral.nih.gov:'+pmc
+                  meta=rec.find('metadata');assert meta is not None and len(meta)==1
+                  a=meta[0]
+                  ids={x.get('pub-id-type'):norm(x) for x in a.findall('./front/article-meta/article-id')}
+                  assert ids.get('doi','').lower()==doi and any(ids.get(k,'').removeprefix('PMC')==pmc for k in ('pmc','pmcid'))
+                  row.update(xml_sha256=sha(b),xml_bytes=len(b))
+                  candidates=[]
+                  for e in a.iter():
+                      if e.tag not in ('sub-article','sec'):continue
+                      ts=e.findall('./front-stub/title-group/article-title')+e.findall('./front/article-meta/title-group/article-title')+e.findall('./title')
+                      if any(re.sub(r'^\d+\.\s*','',norm(t)).casefold()==title.casefold() for t in ts):candidates.append(e)
+                  assert len(candidates)==1, 'exact abstract count '+str(len(candidates))
+                  t=norm(candidates[0])
+                  rsids=sorted(set(re.findall(r'\brs\d+\b',t,re.I)))
+                  has_ilaa=bool(re.search(r'\bI-LAA\b',t,re.I))
+                  has_chr10=bool(re.search(r'chromosome\s*10\b',t,re.I))
+                  if pmc=='6567875':
+                      assert has_ilaa and has_chr10 and re.search(r'\b170\b',t) and re.search(r'1,?731',t)
+                  else:
+                      assert not has_ilaa and re.search(r'\b363\b',t) and re.search(r'1,?731',t)
+                  row.update(status='SCOPED_ABSTRACT_READ',abstract_sha256=sha(t.encode()),rsids=rsids,ilaa=has_ilaa,chr10=has_chr10,numeric_tokens=re.findall(r'\d[\d,]*',t),supplement_links=[x.get('{http://www.w3.org/1999/xlink}href') for x in candidates[0].iter() if x.tag in ('media','supplementary-material')])
+              except Exception as e:row['reason']=repr(e)[:400]
+              report['sources'].append(row)
+          report['status']='PROCEEDINGS_SCOPE_VERIFIED' if all(x['status']=='SCOPED_ABSTRACT_READ' for x in report['sources']) else 'HOLD_SOURCE_OR_SCHEMA'
+          report['limits']='Conference-level results only; no SNP identity, same locus, cohort nonoverlap or replication inferred. Separate 2018 HICH abstract from I-LAA. No full proceedings archive or new statistical tests.'
+          (out/'audit.json').write_text(json.dumps(report,indent=2)+'\n')
+          print(json.dumps(report,indent=2))
+          if report['status']!='PROCEEDINGS_SCOPE_VERIFIED':raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: is-taiwan-ilaa-proceedings
+          path: audit/
+          if-no-files-found: error
