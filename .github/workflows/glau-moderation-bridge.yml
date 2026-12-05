@@ -1,0 +1,109 @@
+name: MASTER glaucoma matched logCPM variance moderation bridge
+on:
+  push:
+    branches: ['research/glau-moderation-bridge-20261205']
+    paths: ['.github/workflows/glau-moderation-bridge.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  bridge:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Validate immutable input data
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import csv, hashlib, io, json, pathlib, subprocess, zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          def get(i,n,h):
+              b=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{i}/zip'],timeout=120)
+              assert len(b)==n and hashlib.sha256(b).hexdigest()==h
+              z=zipfile.ZipFile(io.BytesIO(b));assert z.testzip() is None
+              return z
+          with get(15804921082,13904513,'f7d9cd42ba62cfcff0036f5995ff33f576fcb49e3fb60bd8c34dc324755be0a0') as z:
+              for n in ['gene_lengthscaled_counts.tsv','ena_public_sample_metadata.tsv','gene_matrix_qc.tsv']:
+                  pathlib.Path(n).write_bytes(z.read(n))
+          with get(15819865143,810985,'3999d3cbec87f9ac8351e4f6800c343ae792c89bfbb1acaaad52f3c9462652f2') as z:
+              pathlib.Path('paired_ql.tsv').write_bytes(z.read('paired_ql.tsv'))
+              g=json.loads(z.read('source_gate.json'));assert g['donor_certification']=='HOLD_EXACT_16_SOURCE_LINKAGE'
+          (out/'input_gate.json').write_text(json.dumps({'status':'PASS','artifacts':[15804921082,15819865143],'scientific_status':'HOLD'},indent=2))
+          PY
+      - name: Install R dependencies
+        shell: bash {0}
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends r-base-core r-bioc-limma r-bioc-edger r-cran-statmod
+      - name: Matched unmoderated and moderated donor difference models
+        shell: bash {0}
+        run: |
+          Rscript - <<'RS'
+          suppressPackageStartupMessages(library(edgeR))
+          suppressPackageStartupMessages(library(limma))
+          x <- as.matrix(read.delim("gene_lengthscaled_counts.tsv",row.names=1,check.names=FALSE))
+          m <- read.delim("ena_public_sample_metadata.tsv",check.names=FALSE)
+          qc <- read.delim("gene_matrix_qc.tsv",check.names=FALSE)
+          q <- read.delim("paired_ql.tsv",check.names=FALSE)
+          stopifnot(nrow(x)==41130,ncol(x)==16,nrow(q)==17420,!anyDuplicated(q$gene_id),all(q$gene_id %in% rownames(x)),setequal(m$run_accession,colnames(x)),setequal(qc$run,colnames(x)),all(is.finite(x)),all(x>=0))
+          stopifnot(sum(q$DEX_FDR<.05)==1438,sum(q$interaction_FDR<.05)==0)
+          m <- m[match(colnames(x),m$run_accession),]
+          qc <- qc[match(colnames(x),qc$run),]
+          stopifnot(all(m$sample_alias==m$library_name),!anyDuplicated(m$sample_alias),all(grepl("^[0-9]{2}-[0-9]{2}(DEX|ETH)$",m$sample_alias)),all(abs(colSums(x)-qc$library_size)/qc$library_size<1e-5))
+          m$pair <- substr(m$sample_alias,1,5)
+          m$arm <- substring(m$sample_alias,6)
+          m$group <- ifelse(m$experiment_title=="NextSeq 500 sequencing: GC-Responder","R",ifelse(m$experiment_title=="NextSeq 500 sequencing: GC-nonResponder","NR",NA))
+          stopifnot(!anyNA(m$group))
+          pairs <- sort(unique(m$pair));stopifnot(length(pairs)==8)
+          g <- sapply(pairs,function(p){a<-m[m$pair==p,];stopifnot(nrow(a)==2,setequal(a$arm,c("DEX","ETH")),length(unique(a$group))==1);a$group[1]})
+          stopifnot(sum(g=="R")==4,sum(g=="NR")==4)
+          design <- model.matrix(~0+factor(g,levels=c("NR","R")));colnames(design)<-c("NR","R")
+          ct <- matrix(c(.5,.5,-1,1),2,2,dimnames=list(c("NR","R"),c("DEX","interaction")))
+          xx <- x[q$gene_id,]
+          f <- calcNormFactors(DGEList(counts=xx),method="TMM")
+          libs <- list(archived=qc$library_size*qc$TMM_factor,fixed_universe=f$samples$lib.size*f$samples$norm.factors)
+          summ <- list();all <- list();idx <- 0
+          for (normal in names(libs)) {
+            cpm <- sweep(xx,2,libs[[normal]],"/")*1e6
+            for (pc in c(.1,1,5)) {
+              lc <- log2(cpm+pc)
+              d <- sapply(pairs,function(p){a<-which(m$pair==p & m$arm=="DEX");b<-which(m$pair==p & m$arm=="ETH");lc[,a]-lc[,b]})
+              fit <- contrasts.fit(lmFit(d,design),ct)
+              stopifnot(all(fit$df.residual==6),all(fit$sigma>0))
+              # Trend predictor must be expression abundance, not mean paired difference.
+              fit$Amean <- rowMeans(lc)
+              for (method in c("unmoderated","ebayes","ebayes_trend_robust")) {
+                if(method=="unmoderated"){
+                  se <- fit$stdev.unscaled*fit$sigma
+                  p <- 2*pt(-abs(fit$coefficients/se),df=6)
+                  vp <- fit$sigma^2;df <- rep(6,nrow(q))
+                } else {
+                  b <- eBayes(fit,trend=method=="ebayes_trend_robust",robust=method=="ebayes_trend_robust")
+                  p <- b$p.value;vp<-b$s2.post;df<-b$df.total
+                }
+                stopifnot(all(is.finite(p)),all(is.finite(vp)),all(vp>0))
+                adj <- apply(p,2,p.adjust,method="BH")
+                idx<-idx+1
+                sg<-adj[,1]<.05; qs<-q$DEX_FDR<.05
+                summ[[idx]]<-data.frame(normalization=normal,pc=pc,model=method,DEX_FDR05=sum(sg),interaction_FDR05=sum(adj[,2]<.05),overlap_QL=sum(sg&qs),QL_only=sum(qs&!sg),model_only=sum(sg&!qs),effect_rho=cor(fit$coefficients[,1],q$DEX_logFC,method="spearman"),median_raw_variance=median(fit$sigma^2),median_posterior_variance=median(vp),median_df=median(df))
+                all[[idx]]<-data.frame(gene_id=q$gene_id,normalization=normal,pc=pc,model=method,mean_logCPM=fit$Amean,DEX_logFC=fit$coefficients[,1],interaction_logFC=fit$coefficients[,2],raw_variance=fit$sigma^2,posterior_variance=vp,df=df,DEX_P=p[,1],DEX_FDR=adj[,1],interaction_P=p[,2],interaction_FDR=adj[,2])
+              }
+            }
+          }
+          s<-do.call(rbind,summ)
+          stopifnot(nrow(s)==18,all(s$interaction_FDR05>=0))
+          a<-s[s$normalization=="archived"&s$model=="unmoderated",]
+          stopifnot(identical(as.integer(a$DEX_FDR05),c(273L,199L,123L)),all(a$interaction_FDR05==0))
+          write.table(s,"evidence/summary.tsv",sep="\t",quote=FALSE,row.names=FALSE)
+          con<-gzfile("evidence/gene_results.tsv.gz","wt");write.table(do.call(rbind,all),con,sep="\t",quote=FALSE,row.names=FALSE);close(con)
+          write.table(data.frame(run=m$run_accession,archived=libs$archived,fixed_universe=libs$fixed_universe),"evidence/effective_libraries.tsv",sep="\t",quote=FALSE,row.names=FALSE)
+          writeLines(c("Conditional paired-difference model, donor linkage HOLD.","Unmoderated vs limma empirical Bayes at identical logCPM values isolates effect of moderation within this model, not all edgeR QL differences.","Normalization scope and pseudocount sensitivity are separate; no new confirmatory claims.",paste("edgeR",packageVersion("edgeR")),paste("limma",packageVersion("limma"))),"evidence/scope.txt")
+          print(s,row.names=FALSE)
+          RS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-moderation-bridge
+          path: evidence/
+          if-no-files-found: error
