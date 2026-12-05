@@ -1,0 +1,112 @@
+name: IS QTD000140 full nominal fixed two events
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-qtd000140-full-nominal-two-events.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  nominal:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-qtd000140-full-nominal-two-events-20261201'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: a1e73db8beda7c34e7311d58559c5d9ce304c678
+          persist-credentials: false
+      - name: Extend pinned indexed coronary nominal source to both fixed windows
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import csv,collections,hashlib,io,json,math,subprocess,zipfile,time
+          from pathlib import Path
+          from importlib import import_module
+          reader=import_module('scripts.is.qtl_original_indexed_http_range')
+          cols=import_module('scripts.is.audit_p3a_indexed_qtl_real_chr10').OFFICIAL_COLUMN_ORDER
+          out=Path('evidence');out.mkdir(exist_ok=True)
+          def sha(b): return hashlib.sha256(b).hexdigest()
+          def pin(aid,digest):
+              b=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{aid}/zip'],timeout=60)
+              assert sha(b)==digest
+              z=zipfile.ZipFile(io.BytesIO(b));assert z.testzip() is None
+              return z
+          audit=dict(status='HOLD',scientific_status='HOLD',formal_coloc='HOLD',family=192,evaluable=158)
+          events={'10:35316409:35335928:clu_48285_-':('ENSG00000271335','clu_48285_-',34317740,36317740),'10:35566185:35569054:clu_22991_+':('ENSG00000108100','clu_22991_+',34567620,36567620)}
+          try:
+              with pin(15365510493,'0d2e63585295bf126e50dd1eddf2a8c2196d25355460b9221ddd3cf39025a8b0') as z:
+                  oldaudit=json.loads(z.read('audit.json'));old=json.loads(z.read('matched-events.json'))
+              with pin(15437253593,'4cca8489e90ae46dc893e16cd001712a6ac3553e9e49c47bffb25cf24196e5a0') as z:
+                  grid=list(csv.DictReader(io.StringIO(z.read('qtl_las_coverage.tsv').decode()),delimiter='\t'))
+              assert len(old)==2157 and len(grid)==24236
+              assert oldaudit['manifest_row']['dataset_id']=='QTD000140' and oldaudit['manifest_row']['sample_size']=='213'
+              path='/pub/databases/spot/eQTL/sumstats/QTS000015/QTD000140/QTD000140.cc.tsv.gz'
+              assert oldaudit['manifest_row']['ftp_path']=='ftp://ftp.ebi.ac.uk'+path
+              reader.ALLOWED_ORIGINAL_QTL_PATHS=frozenset((path,))
+              reader.MAX_BGZF_COMPRESSED_SPAN=16000000
+              reader.MAX_BGZF_UNCOMPRESSED=100000000
+              nominal={};ranges=[];aliases=collections.defaultdict(set)
+              for lo in range(34317740,36567621,500000):
+                  hi=min(lo+499999,36567620)
+                  audit['stage']=f'indexed_range_{lo}_{hi}'
+                  time.sleep(3)
+                  lines,m=reader.source_indexed_range('https://ftp.ebi.ac.uk'+path,{'start':lo,'end':hi})
+                  assert m['tabix_index_SHA256']==oldaudit['index_sha256']
+                  ranges.append(dict(start=lo,end=hi,index_sha256=m['tabix_index_SHA256'],range_sha256=m['raw_source_metadata']['publisher_compressed_range_SHA256']))
+                  for line in lines:
+                      if not line.strip() or line.startswith('#'):continue
+                      c=line.rstrip('\r\n').split('\t')
+                      if tuple(c)==cols:continue
+                      assert len(c)==len(cols)
+                      v=dict(zip(cols,c));e=v['molecular_trait_id'];pos=int(v['position'])
+                      if e not in events or v['chromosome'].removeprefix('chr')!='10' or not lo<=pos<=hi:continue
+                      gene,obj,start,end=events[e]
+                      if not start<=pos<=end:continue
+                      assert v['gene_id'].split('.')[0]==gene and v['molecular_trait_object_id']==obj
+                      ref,alt=v['ref'],v['alt']
+                      assert v['variant']==f'chr10_{pos}_{ref}_{alt}'
+                      b,se,p=map(float,(v['beta'],v['se'],v['pvalue']))
+                      assert all(map(math.isfinite,[b,se,p])) and se>0 and 0<=p<=1
+                      key=(e,v['variant'])
+                      row=dict(event=e,gene_id=gene,variant=v['variant'],position=pos,ref=ref,alt=alt,beta_source=b,se=se,pvalue=p,an=v['an'],ac=v['ac'],maf=v['maf'],type=v['type'])
+                      assert key not in nominal or nominal[key]==row,('alias conflict',key)
+                      nominal[key]=row;aliases[key].add(v['rsid'])
+              for r in old:
+                  k=(r['molecular_trait_id'],f"chr10_{r['position']}_{r['ref']}_{r['alt']}")
+                  assert k in nominal and r['rsid'] in aliases[k],('old missing',k)
+                  v=nominal[k]
+                  assert (v['beta_source'],v['se'],v['pvalue'])==(r['beta_source'],r['se'],r['pvalue']),('old drift',k)
+              audit['ranges']=ranges;audit['old_rows_parity']=len(old)
+              output=[];summary=[]
+              for e in events:
+                  for s in ['EAS_LAS','EUR_LAS']:
+                      g=[r for r in grid if r['event']==e and r['study']==s and r['status']=='MATCHED_COORD_ALLELE']
+                      matched=0;cs_total=0;cs_matched=0
+                      lead=min(g,key=lambda r:float(r['gwas_p']))
+                      for r in g:
+                          k=(e,r['variant']);v=nominal.get(k);ok=bool(v)
+                          cs=r['cs_member']=='True';cs_total+=cs;cs_matched+=cs and ok;matched+=ok
+                          output.append(dict(event=e,study=s,variant=r['variant'],rsid=r['gwas_rsid'],gwas_beta_qtl_ALT=r['gwas_beta_qtl_ALT'],gwas_se=r['gwas_se'],gwas_p=r['gwas_p'],cs_member=cs,nominal_status='MATCHED' if ok else 'HOLD',qtl_beta_source=v['beta_source'] if ok else '',qtl_se=v['se'] if ok else '',qtl_p=v['pvalue'] if ok else '',qtl_an=v['an'] if ok else '',qtl_ac=v['ac'] if ok else '',qtl_maf=v['maf'] if ok else '',qtl_rsid_aliases=';'.join(sorted(aliases[k])) if ok else ''))
+                      summary.append(dict(event=e,study=s,gwas_lbf_matched=len(g),nominal_matched=matched,nominal_coverage=matched/len(g),cs_observed=cs_total,cs_nominal=cs_matched,lead=lead['gwas_rsid'],lead_nominal=(e,lead['variant']) in nominal))
+              assert len(summary)==4 and len(output)==11695
+              def write(name,rows):
+                  assert rows
+                  with (out/name).open('w',newline='') as f:
+                      w=csv.DictWriter(f,fieldnames=list(rows[0]),delimiter='\t');w.writeheader();w.writerows(rows)
+              write('nominal_event_rows.tsv',[dict(v,rsid_aliases=';'.join(sorted(aliases[k]))) for k,v in sorted(nominal.items())])
+              write('ancestry_specific_nominal_grid.tsv',output);write('coverage_summary.tsv',summary)
+              audit.update(status='FULL_WINDOW_NOMINAL_READBACK',nominal_unique_event_rows=len(nominal),summary=summary)
+          except Exception as e:
+              audit.update(error_type=type(e).__name__,error=str(e)[:500])
+          audit['limitations']='Catalog-selected two event windows only, not all molecular phenotypes. Source ALT definition from official Columns.md; source beta and AN preserved, no inferred sdY, per-SNP N, matched ancestry, posterior or causal conclusion. No new association tests. Fixed192/158 unchanged.'
+          (out/'audit.json').write_text(json.dumps(audit,indent=2,allow_nan=False)+'\n');print(json.dumps(audit,indent=2,allow_nan=False))
+          if audit['status']!='FULL_WINDOW_NOMINAL_READBACK':raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-qtd000140-full-nominal-two-events
+          path: evidence/
+          if-no-files-found: error
