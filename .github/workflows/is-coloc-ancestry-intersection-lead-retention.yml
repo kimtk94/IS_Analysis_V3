@@ -1,0 +1,74 @@
+name: IS coloc ancestry intersection lead retention
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-coloc-ancestry-intersection-lead-retention.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-coloc-ancestry-intersection-lead-retention-20261201'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Audit ancestry-specific vs common matched sets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/15437253593/zip" > source.zip
+          python - <<'PY'
+          import csv,io,json,hashlib,zipfile,math
+          from pathlib import Path
+          p=Path('source.zip');out=Path('results');out.mkdir()
+          digest='4cca8489e90ae46dc893e16cd001712a6ac3553e9e49c47bffb25cf24196e5a0'
+          assert hashlib.sha256(p.read_bytes()).hexdigest()==digest
+          with zipfile.ZipFile(p) as z:
+              assert z.testzip() is None
+              a=json.loads(z.read('audit.json'))
+              assert a['status']=='FULL_REGION_COVERAGE_READBACK'
+              rows=list(csv.DictReader(io.StringIO(z.read('qtl_las_coverage.tsv').decode()),delimiter='\t'))
+          assert len(rows)==24236==len({(r['event'],r['study'],r['variant']) for r in rows})
+          events=sorted({r['event'] for r in rows});studies=['EAS_LAS','EUR_LAS']
+          assert len(events)==2
+          results=[];missing=[]
+          expected={'clu_48285_-':(2586,3076,2289,36),'clu_22991_+':(2802,3231,2480,9)}
+          for event in events:
+              label=event.split(':')[-1]
+              g={s:{r['variant']:r for r in rows if r['event']==event and r['study']==s} for s in studies}
+              assert set(g[studies[0]])==set(g[studies[1]])
+              m={s:{k:r for k,r in g[s].items() if r['status']=='MATCHED_COORD_ALLELE'} for s in studies}
+              common=set(m[studies[0]])&set(m[studies[1]])
+              assert (len(m[studies[0]]),len(m[studies[1]]),len(common))==expected[label][:3]
+              for s in studies:
+                  for name,keys in [('ancestry_specific',set(m[s])),('common_EAS_EUR',common)]:
+                      rr=sorted((m[s][k] for k in keys),key=lambda r:(float(r['gwas_p']),r['variant']))
+                      assert all(r['strict_nonpal']=='True' and math.isfinite(float(r['gwas_p'])) and 0<=float(r['gwas_p'])<=1 for r in rr)
+                      cs=[(i+1,r) for i,r in enumerate(rr) if r['cs_member']=='True']
+                      assert len(cs)==expected[label][3]
+                      rank,best=cs[0];lead=rr[0]
+                      count=sum(float(r['gwas_p'])<.05 for i,r in cs)
+                      assert count==0 and lead['cs_member']=='False'
+                      assert lead['gwas_rsid']==('rs2767060' if s=='EAS_LAS' else ('rs875656' if name=='ancestry_specific' else 'rs994544'))
+                      results.append(dict(event=event,study=s,subset=name,n=len(rr),lead=lead['gwas_rsid'],lead_variant=lead['variant'],lead_p=float(lead['gwas_p']),cs_n=len(cs),best_cs=best['gwas_rsid'],best_cs_p=float(best['gwas_p']),best_cs_rank=rank,cs_nominal_p_lt_05=count))
+                  other=studies[1-studies.index(s)]
+                  lead=min(m[s].values(),key=lambda r:(float(r['gwas_p']),r['variant']))
+                  if lead['variant'] not in common:
+                      absent=g[other][lead['variant']]
+                      missing.append(dict(event=event,study=s,lead=lead['gwas_rsid'],variant=lead['variant'],beta=lead['gwas_beta_qtl_ALT'],se=lead['gwas_se'],p=lead['gwas_p'],eaf=lead['gwas_eaf_qtl_ALT'],other_study=other,other_status=absent['status'],other_literal_key_present=absent['literal_key_present']))
+          assert len(results)==8 and len(missing)==2
+          assert all(r['lead']=='rs875656' and r['other_status']=='HOLD' and r['other_literal_key_present']=='False' for r in missing)
+          for name,data in [('coloc_subset_lead_and_cs_rank.tsv',results),('coloc_subset_lead_loss.tsv',missing)]:
+              with (out/name).open('w',newline='') as f:
+                  w=csv.DictWriter(f,fieldnames=list(data[0]),delimiter='\t');w.writeheader();w.writerows(data)
+          audit=dict(status='DESCRIPTIVE_INPUT_GATE_COMPLETE',scientific_status='HOLD',formal_coloc='HOLD',source_artifact=15437253593,source_sha256=digest,grid_rows=len(rows),comparison_rows=len(results),lead_loss_rows=len(missing),results=results,missing=missing,limitations=['Ranks only within strict matched QTL variants, not all GWAS variants or independent SNPs.','Missing EAS literal key is not evidence of a null association or monomorphism.','Observed CS P-values cannot exclude missing causal variants.','No posterior, new association testing, causal inference or replication. Fixed192/158 unchanged.'])
+          (out/'audit.json').write_text(json.dumps(audit,indent=2)+'\n');print(json.dumps(audit,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-coloc-intersection-lead-retention
+          path: results/
+          if-no-files-found: error
