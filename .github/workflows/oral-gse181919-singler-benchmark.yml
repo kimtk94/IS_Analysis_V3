@@ -1,0 +1,162 @@
+name: Oral GSE181919 SingleR author label benchmark
+on:
+  push:
+    branches: [research/oral-gse181919-singler-benchmark-20261201]
+    paths: ['.github/workflows/oral-gse181919-singler-benchmark.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy==2.2.6
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: '4.5.1'
+          use-public-rspm: true
+      - name: Install matched SingleR environment
+        run: |
+          mkdir -p evidence
+          Rscript - <<'RS'
+          tryCatch({
+            install.packages("BiocManager")
+            BiocManager::install(c("SingleR","celldex","BiocParallel"),version="3.22",ask=FALSE,update=FALSE,Ncpus=2)
+            stopifnot(as.character(BiocManager::version())=="3.22",requireNamespace("SingleR",quietly=TRUE),requireNamespace("celldex",quietly=TRUE))
+            writeLines("PASS_BIOC_3_22","evidence/dependency-status.txt")
+          },error=function(e){
+            writeLines(conditionMessage(e),"evidence/dependency-status.txt")
+            stop(e)
+          },finally=writeLines(capture.output(sessionInfo()),"evidence/install-session-info.txt"))
+          RS
+      - name: Digest-pinned reference counts and donor balanced deterministic QC sample
+        run: |
+          python -u - <<'PY'
+          import csv,gzip,hashlib,json,pathlib,re,urllib.request,warnings,collections
+          import numpy as np
+          out=pathlib.Path("evidence");out.mkdir(exist_ok=True)
+          work=pathlib.Path("benchmark");work.mkdir()
+          r={"accession":"GSE181919","technical_status":"HOLD","scientific_status":"HOLD_TARGET_COHORT_LABELS","sources":{}}
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          def download(name,cap,digest):
+              p=work/name;h=hashlib.sha256();n=0
+              with urllib.request.urlopen(urllib.request.Request(base+name,headers={"Accept-Encoding":"identity"}),timeout=90) as f,p.open("wb") as w:
+                  need(f.status==200,"HTTP status")
+                  for b in iter(lambda:f.read(1048576),b""):
+                      n+=len(b);need(n<=cap,"compressed cap");h.update(b);w.write(b)
+              need(h.hexdigest()==digest,"source digest")
+              r["sources"][name]={"bytes":n,"sha256":h.hexdigest()}
+              return p
+          base="https://ftp.ncbi.nlm.nih.gov/geo/series/GSE181nnn/GSE181919/suppl/"
+          try:
+              p=download("GSE181919_Barcode_metadata.txt.gz",2000000,"a505edb89f7561266890afac7d3c4819a4bbb1058e6299a2fc49bcee86811ead")
+              with gzip.open(p,"rt",encoding="utf-8-sig") as f: rows=list(csv.reader(f,delimiter="\t"))
+              fields=["patient.id","sample.id","Gender","Age","tissue.type","subsite","hpv","cell.type"]
+              need(rows[0]==fields and len(rows)==54240 and all(len(x)==9 for x in rows[1:]),"metadata shape")
+              def unquote(k):
+                  return k[1:-1] if len(k)>=2 and k[0]==k[-1] and k[0] in ("'",'"') else k
+              md={unquote(x[0]):dict(zip(fields,x[1:])) for x in rows[1:]}
+              need(len(md)==54239,"metadata unique")
+              selected={k for k,v in md.items() if (v["subsite"],v["tissue.type"],v["hpv"])==("OC","CA","HPV-")}
+              need(len({md[k]["patient.id"] for k in selected})==10 and len({md[k]["sample.id"] for k in selected})==10,"fixed oral donor scope")
+              p=download("GSE181919_UMI_counts.txt.gz",200000000,"cc5e83a48afa4ec48f2b2f64d449354124cb54976c7a9755f96a759543e5c6d6")
+              with gzip.open(p,"rb") as f:
+                  raw=f.readline(10000001);need(len(raw)<=10000000,"header cap")
+                  h=next(csv.reader([raw.decode("utf-8-sig").rstrip("\r\n")],delimiter="\t"))
+                  if len(h)==54240:h=h[1:]
+                  h=[re.sub(r"^([ACGT]{16})[.]([0-9]+)$",r"\1-\2",unquote(k)) for k in h]
+                  need(len(h)==len(set(h))==54239 and set(h)==set(md),"exact barcode bijection")
+                  ix=np.array([i for i,k in enumerate(h) if k in selected])
+                  keys=[h[i] for i in ix];n=len(keys)
+                  need(n<=20000,"cell storage cap")
+                  donors=np.array([md[k]["patient.id"] for k in keys])
+                  labels=np.array([md[k]["cell.type"] for k in keys])
+                  X=np.empty((20000,n),dtype=np.float32);genes=[];seen=set();tot=np.zeros(n);mt=np.zeros(n);det=np.zeros(n,dtype=int);expanded=0
+                  for raw in f:
+                      expanded+=len(raw);need(expanded<=12000000000 and len(raw)<=10000000,"expanded cap")
+                      if not raw.strip():continue
+                      g,sep,b=raw.rstrip(b"\r\n").partition(b"\t");g=unquote(g.decode())
+                      need(sep and g not in seen and b.count(b"\t")==54238,"row contract");seen.add(g)
+                      with warnings.catch_warnings():
+                          warnings.simplefilter("error")
+                          x=np.fromstring(b.decode("ascii"),sep="\t")
+                      need(x.size==54239 and np.isfinite(x).all() and (x>=0).all() and (x==np.floor(x)).all(),"integer count contract")
+                      if g in {"CXCR4","SPP1"}:continue
+                      y=x[ix];tot+=y;det+=y>0
+                      if g.startswith("MT-"):mt+=y
+                      need(len(genes)<20000,"gene storage cap");X[len(genes)]=y;genes.append(g)
+                  need(len(seen)==20000 and len(genes)==19998 and {"CXCR4","SPP1"}<=seen,"gene contract")
+              qc=(det>=200)&(tot>=500)&(mt/np.maximum(tot,1)<0.1)
+              order=[];groups=[];sizes=[]
+              for j,d in enumerate(sorted(set(donors))):
+                  ids=np.flatnonzero(qc&(donors==d))
+                  take=sorted(ids,key=lambda i:hashlib.sha256(("ORAL-SINGLER-BENCH-V1:"+keys[i]).encode()).digest())[:256]
+                  need(len(take)>0,"donor without QC cells")
+                  order.extend(take);groups.extend([j]*len(take));sizes.append(len(take))
+              need(len(order)==len(set(order)) and len(groups)==len(order),"selection partition")
+              with gzip.open(work/"counts.tsv.gz","wt") as f:
+                  f.write("gene\t"+"\t".join("c"+str(i) for i in range(len(order)))+"\n")
+                  for j,g in enumerate(genes):
+                      f.write(g+"\t"+"\t".join(str(int(v)) for v in X[j,order])+"\n")
+              with (work/"truth.tsv").open("w") as f:
+                  w=csv.writer(f,delimiter="\t");w.writerow(["cell","donor_group","author_label"])
+                  for j,(i,d) in enumerate(zip(order,groups)):w.writerow(["c"+str(j),d,labels[i]])
+              r.update(technical_status="TECHNICAL_PASS_PINNED_REFERENCE_INPUT",donors=10,selected_cells=len(order),min_per_donor=min(sizes),max_per_donor=max(sizes),author_label_counts=dict(collections.Counter(labels[order])),qc_eligible=int(qc.sum()),full_gzip_crc_read=True)
+          finally:
+              (out/"input.json").write_text(json.dumps(r,indent=2)+"\n");print(json.dumps(r,indent=2))
+          PY
+      - name: SingleR HPCA author-label comparison with predeclared broad mapping
+        run: |
+          Rscript - <<'RS'
+          library(SingleR);library(celldex);library(SummarizedExperiment)
+          x <- as.matrix(read.delim(gzfile("benchmark/counts.tsv.gz"),row.names=1,check.names=FALSE))
+          md <- read.delim("benchmark/truth.tsv",stringsAsFactors=FALSE)
+          stopifnot(identical(colnames(x),md$cell),length(unique(md$donor_group))==10,nrow(x)==19998,!anyDuplicated(rownames(x)),!any(rownames(x) %in% c("CXCR4","SPP1")))
+          ref <- HumanPrimaryCellAtlasData()
+          stopifnot(!anyDuplicated(rownames(ref)),all(!is.na(ref$label.main)),"logcounts" %in% assayNames(ref))
+          ref <- ref[!rownames(ref) %in% c("CXCR4","SPP1"),]
+          common <- sort(intersect(rownames(ref),rownames(x)))
+          stopifnot(length(common)>=5000)
+          saveRDS(ref,"benchmark/hpca.rds",version=3)
+          system2("sha256sum","benchmark/hpca.rds",stdout="evidence/hpca-sha256.txt")
+          pred <- SingleR(test=x[common,],ref=ref[common,],labels=ref$label.main,prune=TRUE,BPPARAM=BiocParallel::SerialParam())
+          stopifnot(identical(rownames(pred),md$cell))
+          raw <- as.character(pred$pruned.labels);raw[is.na(raw)] <- "Unclassified"
+          # Mapping defined without looking at benchmark results. Epithelial is not a malignant label.
+          a <- c("T.cells"="T","Macrophages"="Macrophage","Malignant.cells"="Epithelial","Epithelial.cells"="Epithelial","Fibroblasts"="Fibroblast","Endothelial.cells"="Endothelial","B_Plasma.cells"="B_Plasma")
+          b <- c("T_cells"="T","Macrophage"="Macrophage","Epithelial_cells"="Epithelial","Keratinocytes"="Epithelial","Fibroblasts"="Fibroblast","Endothelial_cells"="Endothelial","B_cell"="B_Plasma","Plasma_cells"="B_Plasma")
+          truth <- unname(a[md$author_label]);truth[is.na(truth)] <- "Other_author"
+          called <- unname(b[raw]);called[is.na(called)] <- "Other_HPCA"
+          called[raw=="Unclassified"] <- "Unclassified"
+          cls <- sort(unique(unname(a)));mapped <- truth %in% cls
+          stopifnot(all(cls %in% truth),length(raw)==ncol(x))
+          tab <- table(truth,called)
+          metrics <- do.call(rbind,lapply(cls,function(k){
+            tp <- sum(truth==k & called==k);p <- sum(called==k);n <- sum(truth==k)
+            pr <- if(p>0) tp/p else NA_real_;re <- tp/n
+            data.frame(class=k,truth_n=n,pred_n=p,tp=tp,precision=pr,recall=re,F1=if(is.na(pr)) NA_real_ else if(pr+re>0) 2*pr*re/(pr+re) else 0)
+          }))
+          donor_acc <- sapply(sort(unique(md$donor_group)),function(d){i<-mapped & md$donor_group==d;if(any(i))mean(truth[i]==called[i]) else NA_real_})
+          stopifnot(all(is.finite(donor_acc)))
+          other <- !mapped
+          unknown <- if(any(other))mean(!called[other] %in% cls) else NA_real_
+          reject <- if(any(other))mean(raw[other]=="Unclassified") else NA_real_
+          write.table(as.data.frame(tab),"evidence/confusion.tsv",sep="\t",quote=FALSE,row.names=FALSE)
+          write.table(metrics,"evidence/class-metrics.tsv",sep="\t",quote=FALSE,row.names=FALSE)
+          write.table(as.data.frame(table(author=md$author_label,predicted=raw)),"evidence/raw-label-confusion.tsv",sep="\t",quote=FALSE,row.names=FALSE)
+          writeLines(c(paste0("common_genes=",length(common)),paste0("cells=",ncol(x)),paste0("mapped_cells=",sum(mapped)),paste0("other_author_cells=",sum(other)),paste0("mapped_accuracy=",mean(truth[mapped]==called[mapped])),paste0("macro_donor_accuracy=",mean(donor_acc)),paste0("all_cell_pruned_coverage=",mean(raw!="Unclassified")),paste0("mapped_six_class_coverage=",mean(called[mapped] %in% cls)),paste0("other_author_non_six_class_fraction=",unknown),paste0("other_author_pruned_fraction=",reject),"technical_status=TECHNICAL_PASS_AUTHOR_LABEL_BENCHMARK","scientific_status=HOLD_TARGET_COHORT_LABELS_AND_CLASS_VALIDITY","Other_author is heterogeneous and not validated open-set ground truth. No threshold tuning; no target cohort predictions or scientific effect claim."),"evidence/summary.txt")
+          print(metrics);print(readLines("evidence/summary.txt"));print(tab)
+          writeLines(capture.output(sessionInfo()),"evidence/session-info.txt")
+          RS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-gse181919-singler-benchmark
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
