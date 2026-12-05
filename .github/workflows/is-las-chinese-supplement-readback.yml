@@ -1,0 +1,62 @@
+name: IS Chinese LAS supplement artifact readback
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-las-chinese-supplement-readback.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-las-chinese-supplement-readback-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Install and verify PDF tools
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends poppler-utils && command -v pdfinfo && command -v pdftotext
+      - name: Read pinned PDF artifact without external source download
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import hashlib,io,json,zipfile,subprocess,re
+          from pathlib import Path
+          sha=lambda b:hashlib.sha256(b).hexdigest()
+          out=Path('audit');out.mkdir()
+          report={'family':192,'evaluable':158,'scientific_validation':False,'independent_replication':'HOLD','capture_coverage':'HOLD','status':'HOLD'}
+          try:
+              raw=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/15374949423/zip'],timeout=60)
+              assert sha(raw)=='061772b1fa8b5bcaf3569af11242eef42dfc3e31dfba8cdabc99e25e8ff12b0b','archive digest'
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  name='JAH3-11-e025245-s001.pdf'
+                  hits=[x for x in z.namelist() if Path(x).name==name]
+                  assert len(hits)==1 and z.getinfo(hits[0]).file_size==2376047
+                  pdf=z.read(hits[0])
+              assert sha(pdf)=='82bd966917f4ef892afb15b155ca756db087364c43c5f9c79885c8733941bbd8'
+              p=out/'supplement.pdf';p.write_bytes(pdf)
+              info=subprocess.check_output(['pdfinfo',str(p)],text=True,timeout=20)
+              pages=int(re.search(r'^Pages:\s+(\d+)',info,re.M).group(1))
+              txt=subprocess.check_output(['pdftotext','-layout',str(p),'-'],timeout=40).decode()
+              parts=txt.split('\f')[:pages]
+              assert pages==len(parts)==56
+              nonempty=sum(bool(s.strip()) for s in parts);assert nonempty==55
+              targets=['rs2767060','rs2767061','rs994544','rs2845914','rs2845915','rs495369','FZD8','CCNY','GJD4']
+              matches={t:[i+1 for i,s in enumerate(parts) if re.search(r'(?<![A-Za-z0-9])'+re.escape(t)+r'(?![A-Za-z0-9])',s,re.I)] for t in targets}
+              assert all(not v for v in matches.values())
+              discovery=sorted(set(re.findall(r'\brs\d+\b',' '.join(parts[23:38]),re.I)))
+              replication=sorted(set(re.findall(r'\brs\d+\b',' '.join(parts[38:45]),re.I)))
+              assert len(discovery)==89 and len(replication)==34
+              (out/'layout.txt').write_text(txt)
+              report.update(status='PINNED_SUPPLEMENT_READBACK_COMPLETE',pdf_sha256=sha(pdf),pages=pages,text_pages=nonempty,empty_pages=[i+1 for i,s in enumerate(parts) if not s.strip()],text_chars=len(txt),text_sha256=sha(txt.encode()),target_pages=matches,discovery_reported_rsids=discovery,replication_reported_rsids=replication,discovery_n=len(discovery),replication_n=len(replication))
+          except Exception as e:report['error']=repr(e)
+          report['limits']='Literal extractable text only; selected reported rsIDs are not full capture or tested variants. No SNP-specific LAS effect or independence.'
+          (out/'audit.json').write_text(json.dumps(report,indent=2)+'\n');print(json.dumps(report,indent=2))
+          if report['status']!='PINNED_SUPPLEMENT_READBACK_COMPLETE':raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: is-las-chinese-supplement-readback
+          path: audit/
+          if-no-files-found: error
