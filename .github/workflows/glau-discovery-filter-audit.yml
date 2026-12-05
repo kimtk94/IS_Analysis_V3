@@ -1,0 +1,79 @@
+name: MASTER glaucoma discovery filter universe audit
+on:
+  push:
+    branches: ['research/glau-discovery-filter-audit-20261205']
+    paths: ['.github/workflows/glau-discovery-filter-audit.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Verify original pinned input archives
+        shell: python
+        run: |
+          import hashlib,io,json,pathlib,subprocess,zipfile
+          p=pathlib.Path("evidence");p.mkdir()
+          def get(i,h,n):
+              b=subprocess.check_output(["gh","api",f"repos/kimtk94/IS_Analysis_V3/actions/artifacts/{i}/zip"],timeout=120)
+              assert len(b)==n and hashlib.sha256(b).hexdigest()==h
+              z=zipfile.ZipFile(io.BytesIO(b));assert z.testzip() is None
+              return z
+          with get(15804921082,"f7d9cd42ba62cfcff0036f5995ff33f576fcb49e3fb60bd8c34dc324755be0a0",13904513) as z:
+              for n in ("gene_lengthscaled_counts.tsv","ena_public_sample_metadata.tsv","gene_matrix_qc.tsv"):pathlib.Path(n).write_bytes(z.read(n))
+          with get(15819865143,"3999d3cbec87f9ac8351e4f6800c343ae792c89bfbb1acaaad52f3c9462652f2",810985) as z:
+              pathlib.Path("reference.tsv").write_bytes(z.read("paired_ql.tsv"))
+              gate=json.loads(z.read("source_gate.json"));assert gate["donor_certification"]=="HOLD_EXACT_16_SOURCE_LINKAGE"
+          (p/"scope.json").write_text(json.dumps({"source_artifacts":[15804921082,15819865143],"scope":"Prespecified standard filter mask comparison only; no new DE, no tuning to match archived size; original code provenance not established","scientific_status":"HOLD"},indent=2))
+      - name: Install archived-compatible distribution edgeR
+        shell: bash {0}
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends r-base-core r-bioc-edger
+      - name: Compare prespecified filter masks, not significance
+        shell: bash {0}
+        run: |
+          Rscript --vanilla - <<'RS'
+          library(edgeR)
+          x <- as.matrix(read.delim("gene_lengthscaled_counts.tsv",row.names=1,check.names=FALSE))
+          m <- read.delim("ena_public_sample_metadata.tsv",check.names=FALSE)
+          q <- read.delim("reference.tsv",check.names=FALSE)
+          qc <- read.delim("gene_matrix_qc.tsv",check.names=FALSE)
+          stopifnot(nrow(x)==41130,ncol(x)==16,nrow(q)==17420,!anyDuplicated(q$gene_id),!anyDuplicated(rownames(x)),all(q$gene_id %in% rownames(x)),all(is.finite(x)),all(x>=0),setequal(m$run_accession,colnames(x)),setequal(qc$run,colnames(x)))
+          m <- m[match(colnames(x),m$run_accession),];qc<-qc[match(colnames(x),qc$run),]
+          stopifnot(all(m$sample_alias==m$library_name),all(grepl("^[0-9]{2}-[0-9]{2}(DEX|ETH)$",m$sample_alias)),max(abs(colSums(x)-qc$library_size)/qc$library_size)<1e-5)
+          m$pair <- factor(substr(m$sample_alias,1,5))
+          m$arm <- substring(m$sample_alias,6)
+          m$R <- ifelse(m$experiment_title=="NextSeq 500 sequencing: GC-Responder",1,ifelse(m$experiment_title=="NextSeq 500 sequencing: GC-nonResponder",0,NA))
+          stopifnot(!anyNA(m$R),nlevels(m$pair)==8,all(table(m$pair,m$arm)==1),all(tapply(m$R,m$pair,function(v)length(unique(v)))==1))
+          m$dex<-as.numeric(m$arm=="DEX");m$interaction<-m$dex*m$R
+          des<-model.matrix(~0+pair+dex+interaction,m);stopifnot(qr(des)$rank==10)
+          y<-DGEList(x)
+          raw<-colSums(x);tmm<-qc$library_size*qc$TMM_factor
+          ref<-rownames(x)%in%q$gene_id
+          masks<-list()
+          for (nm in c("raw","archived_TMM")){
+            lib<-if(nm=="raw")raw else tmm
+            masks[[paste0(nm,"_CPM1_min4")]]<-rowSums(cpm(x,lib.size=lib)>=1)>=4
+            masks[[paste0(nm,"_CPM1_min2")]]<-rowSums(cpm(x,lib.size=lib)>=1)>=2
+            masks[[paste0(nm,"_filterByExpr_design")]]<-filterByExpr(x,design=des,lib.size=lib)
+            masks[[paste0(nm,"_filterByExpr_arm")]]<-filterByExpr(x,group=m$arm,lib.size=lib)
+            masks[[paste0(nm,"_filterByExpr_response_arm")]]<-filterByExpr(x,group=interaction(m$R,m$arm),lib.size=lib)
+          }
+          s<-do.call(rbind,lapply(names(masks),function(n){k<-masks[[n]];data.frame(filter=n,retained=sum(k),intersection=sum(k&ref),extra=sum(k&!ref),missing=sum(!k&ref),exact=identical(as.logical(k),as.logical(ref)),jaccard=sum(k&ref)/sum(k|ref))}))
+          write.table(s,"evidence/filter_summary.tsv",sep="\t",row.names=FALSE,quote=FALSE)
+          write.table(data.frame(gene_id=rownames(x),archived=ref,as.data.frame(masks),check.names=FALSE),"evidence/filter_membership.tsv",sep="\t",row.names=FALSE,quote=FALSE)
+          capture.output(sessionInfo(),file="evidence/sessionInfo.txt")
+          capture.output(getS3method("filterByExpr","default"),file="evidence/filterByExpr_source.txt")
+          print(s,row.names=FALSE)
+          cat("Exact mask match is a reproducibility diagnostic, not proof of original source code. No QL refitting, no new significance, no scientific promotion.\n")
+          RS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-discovery-filter-audit
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 90
