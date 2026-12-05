@@ -1,0 +1,131 @@
+name: Oral GSE234933 author metadata source gate
+on:
+  push:
+    branches: [research/oral-gse234933-metadata-20261130]
+    paths: [.github/workflows/oral-gse234933-metadata.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  metadata:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Verify bounded official GEO annotations
+        shell: bash
+        run: |
+          python - <<'PY'
+          import collections, csv, gzip, hashlib, io, json, pathlib, re, urllib.request
+          out=pathlib.Path("oral-gse234933-audit")
+          out.mkdir()
+          base="https://ftp.ncbi.nlm.nih.gov/geo/series/GSE234nnn/GSE234933/suppl/"
+          summary={"accession":"GSE234933","technical_status":"HOLD","scientific_status":"HOLD_EXTERNAL_LABEL_TRANSFER_AND_INDEPENDENCE","sources":{},"limits":"Author annotations only. No count matrices, model transfer, verified donor disjointness, metastasis inference or threshold tuning. Aggregate output only."}
+          def norm(x):
+              return re.sub(r"[^a-z0-9]+","",x.lower())
+          def parse(b):
+              text=b.decode("utf-8-sig")
+              reader=csv.reader(io.StringIO(text),delimiter="\t")
+              header=next(reader)
+              rows=[r for r in reader if r]
+              assert rows and len({len(r) for r in rows})==1,"nonrectangular table"
+              width=len(rows[0])
+              if len(header)==width-1: header=["__rowname__"]+header
+              assert len(header)==width,"header width"
+              header=[h if h else "__rowname__" for h in header]
+              assert len(set(header))==width,"duplicate header"
+              return header,rows
+          def joins(sh,sr,ch,cr):
+              allowed={"samplename","sampleid","sample","sampleidentifier","specimen","specimenid","library","libraryid","libraryname","rowname","origident","origidentification","origidentity","origid","orig"}
+              result=[]
+              for i,h in enumerate(sh):
+                  if norm(h) not in allowed: continue
+                  ids=[r[i] for r in sr]
+                  if any(not v.strip() for v in ids) or len(set(ids))!=len(ids): continue
+                  idset=set(ids)
+                  for j,k in enumerate(ch):
+                      if norm(k) not in allowed: continue
+                      cv=[r[j] for r in cr]
+                      n=sum(v in idset for v in cv)
+                      if n:
+                          result.append({"sample_column":h,"cell_column":k,"matched_cells":n,"total_cells":len(cv),"matched_samples":len(set(cv)&idset),"total_samples":len(ids)})
+              return result
+          assert joins(["sample"],[["A"],["B"]],["sample","barcode"],[["A","a"],["B","b"]])[0]["matched_cells"]==2
+          assert not joins(["sample"],[["A"],["A"]],["sample"],[["A"]])
+          assert joins(["sample"],[["A"]],["sample"],[["A"],["a"]])[0]["matched_cells"]==1
+          assert parse(b'\tsample\nrow1\tA\n')[0]==["__rowname__","sample"]
+          assert parse(b'sample\nrow1\tA\n')[0]==["__rowname__","sample"]
+          def fetch(kind,limit,expanded_limit):
+              name="GSE234933_MGH_HNSCC_"+kind+"_annotation.txt.gz"
+              url=base+name
+              req=urllib.request.Request(url,headers={"User-Agent":"Research-source-audit/1.0"})
+              with urllib.request.urlopen(req,timeout=90) as f:
+                  assert f.status==200,"HTTP status"
+                  b=f.read(limit+1)
+              assert 0<len(b)<=limit,"compressed size bound"
+              with gzip.GzipFile(fileobj=io.BytesIO(b)) as g:
+                  raw=g.read(expanded_limit+1)
+              assert 0<len(raw)<=expanded_limit,"expanded size bound"
+              info={"url":url,"compressed_bytes":len(b),"sha256":hashlib.sha256(b).hexdigest(),"expanded_bytes":len(raw)}
+              summary["sources"][kind]=info
+              h,r=parse(raw)
+              info.update({"headers":h,"rows":len(r),"distinct_values_by_column":{k:len(set(x[i] for x in r)) for i,k in enumerate(h)}})
+              return h,r
+          def categorical(h,r,allowed):
+              result={}
+              for i,k in enumerate(h):
+                  if norm(k) in allowed:
+                      c=collections.Counter(x[i] for x in r)
+                      if len(c)<=80: result[k]=dict(sorted(c.items()))
+              return result
+          try:
+              sh,sr=fetch("sample",128*1024,2*1024*1024)
+              ch,cr=fetch("cell",8*1024*1024,100*1024*1024)
+              summary["sample_vocab"]=categorical(sh,sr,{"hpv","hpvstatus","hpvpositive","site","anatomicsite","anatomicalsite","primarysite","originalsite","tumorsite","tissue","tissuesite","sourcename","sampletype","tumortype","type","disease","diseasestatus","clinicalstatus","specimentype","origin"})
+              summary["cell_vocab"]=categorical(ch,cr,{"celltype","celltypes","cellclassification","cellclass","cellannotation","annotation","celltypeannotation","majorcelltype","minorcelltype","celltypemajor","celltypeminor","celltypefine","celltypecoarse","cellsubtype","cellidentity","cellidentitymajor","cellidentityminor","class","classification","lineage"})
+              summary["exact_join_candidates"]=joins(sh,sr,ch,cr)
+              full=[x for x in summary["exact_join_candidates"] if x["matched_cells"]==len(cr)]
+              summary["full_coverage_candidates"]=len(full)
+              summary["technical_status"]="TECHNICAL_PASS_ANNOTATION_DOWNLOAD_SCHEMA"
+              summary["join_status"]="CANDIDATE_EXACT_JOIN_REQUIRES_SEMANTIC_REVIEW" if full else "HOLD_NO_FULL_EXPLICIT_JOIN"
+              assert summary["sources"]["sample"]["sha256"]=="53e3c6daa8092c875a166a54b374019bbbfd3cf382f3b12c1cbfa183e99c964a","sample source drift"
+              assert summary["sources"]["cell"]["sha256"]=="b292d020d1388973785427ad50ed7cea7a77c0843b0753c4f2639788b3e307f9","cell source drift"
+              assert len(sr)==52 and len(cr)==187399,"source row drift"
+              sidx={x:i for i,x in enumerate(sh)}
+              cidx={x:i for i,x in enumerate(ch)}
+              sm={x[sidx["Sample"]]:x for x in sr}
+              assert len(sm)==len(sr) and all(x[cidx["sample"]] in sm for x in cr),"exact sample linkage"
+              barcodes=[x[cidx["sample_barcode"]] for x in cr]
+              assert len(set(barcodes))==len(cr) and all(barcodes),"unique sample barcode"
+              site="Original anatomic site"
+              specimen="Anatomic location of scRNA-seq specimen"
+              hpv="HPV-Status"
+              summary["source_categories"]={k:dict(sorted(collections.Counter(x[sidx[k]] for x in sr).items())) for k in (site,specimen,hpv)}
+              joint=collections.Counter((x[sidx[site]],x[sidx[specimen]],x[sidx[hpv]]) for x in sr)
+              summary["sample_cross_tab"]=[{"original_site":a,"specimen":b,"hpv":c,"samples":n} for (a,b,c),n in sorted(joint.items())]
+              eligible={k for k,x in sm.items() if norm(x[sidx[site]])=="oralcavity" and norm(x[sidx[hpv]])=="negative" and norm(x[sidx[specimen]]) in {"primary","primarytumor","primarytumour"}}
+              oral_negative={k for k,x in sm.items() if norm(x[sidx[site]])=="oralcavity" and norm(x[sidx[hpv]])=="negative"}
+              summary["eligibility"]={"hpv_negative_oral_cavity_samples":len(oral_negative),"explicit_primary_samples":len(eligible),"explicit_primary_cells":sum(x[cidx["sample"]] in eligible for x in cr),"unique_patient_count":"NOT_CERTIFIED","specimen_label_rule":"Exact normalized primary, primary tumor, or primary tumour; no site-based guess."}
+              for name,selected in (("all",set(sm)),("oral_negative",oral_negative),("oral_negative_primary",eligible)):
+                  subset=[x for x in cr if x[cidx["sample"]] in selected]
+                  major=collections.Counter(x[cidx["major_state"]] for x in subset)
+                  minor=collections.Counter(x[cidx["minor_state"]] for x in subset)
+                  hits={k:v for k,v in minor.items() if re.search(r"(?i)(?:^|[^a-z])(?:nk|dendritic|dc|pdc|cdc[12]?|mast)(?:[^a-z]|$)|natural killer",k)}
+                  summary[name+"_labels"]={"major_state":dict(sorted(major.items())),"minor_state_count":len(minor),"candidate_open_set_label_counts":dict(sorted(hits.items()))}
+              summary["join_status"]="TECHNICAL_PASS_EXACT_SAMPLE_KEY_AND_UNIQUE_BARCODE"
+              summary["technical_status"]="TECHNICAL_PASS_PINNED_ANNOTATION_ELIGIBILITY"
+
+          except Exception as e:
+              summary["technical_status"]="HOLD"
+              summary["error"]=type(e).__name__+": "+str(e)[:300]
+          (out/"summary.json").write_text(json.dumps(summary,indent=2,allow_nan=False)+"\n")
+          print(json.dumps(summary,indent=2,allow_nan=False))
+          if not summary["technical_status"].startswith("TECHNICAL_PASS"): raise SystemExit(1)
+          PY
+      - name: Preserve aggregate evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: oral-gse234933-metadata-audit
+          path: oral-gse234933-audit/summary.json
+          if-no-files-found: error
+          retention-days: 30

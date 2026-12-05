@@ -1,0 +1,179 @@
+name: Oral GSE234933 GSM and count matrix gate
+on:
+  push:
+    branches: [research/oral-gse234933-metadata-20261130]
+    paths: [.github/workflows/oral-gse234933-count-gate.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  source:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - name: Qualify exact GSM and fixed first primary matrix
+        shell: bash
+        run: |
+          python - <<'PY'
+          import collections,csv,gzip,hashlib,io,json,pathlib,re,urllib.parse,urllib.request
+          out=pathlib.Path("oral-count-audit");out.mkdir()
+          tmp=pathlib.Path("oral-count-local");tmp.mkdir()
+          root="https://ftp.ncbi.nlm.nih.gov/geo/series/GSE234nnn/GSE234933/"
+          report={"scientific_status":"HOLD_EXTERNAL_LABEL_TRANSFER_AND_INDEPENDENCE","technical_status":"HOLD","limits":"Exact sample token in official supplementary basename only. Donor IDs from explicit GEO title are source claims, not proof of cross-study disjointness. First eligible GSM by accession, no selection by expression or size. No raw or per-cell data uploaded."}
+          def get(url,cap):
+              with urllib.request.urlopen(url,timeout=100) as f:
+                  assert f.status==200
+                  b=f.read(cap+1)
+              assert 0<len(b)<=cap
+              return b
+          def annotation(kind,digest,cap):
+              b=get(root+"suppl/GSE234933_MGH_HNSCC_"+kind+"_annotation.txt.gz",cap)
+              assert hashlib.sha256(b).hexdigest()==digest
+              with gzip.GzipFile(fileobj=io.BytesIO(b)) as g: raw=g.read(100_000_001)
+              assert len(raw)<=100_000_000
+              return list(csv.DictReader(io.StringIO(raw.decode("utf-8-sig")),delimiter="\t"))
+          def records(text):
+              result={};cur=None
+              for line in text.splitlines():
+                  if line.startswith("^SAMPLE = "):
+                      cur=line.split(" = ",1)[1];assert cur not in result;result[cur]=collections.defaultdict(list)
+                  elif line.startswith("^"):cur=None
+                  elif cur and line.startswith("!Sample_") and " = " in line:
+                      k,v=line.split(" = ",1);result[cur][k].append(v)
+              return result
+          def sample_token(url):
+              name=urllib.parse.unquote(urllib.parse.urlsplit(url).path.rsplit("/",1)[-1])
+              m=re.fullmatch(r"(?:GSE234933_|GSM[0-9]+_)?(.+)_gex_raw_counts\.rds",name)
+              return m.group(1) if m else None
+          assert sample_token("https://ftp.ncbi.nlm.nih.gov/GSE234933_ABC_gex_raw_counts.rds")=="ABC"
+          assert sample_token("https://ftp.ncbi.nlm.nih.gov/ABC_totalseq_raw_counts.rds") is None
+          try:
+              sr=annotation("sample","53e3c6daa8092c875a166a54b374019bbbfd3cf382f3b12c1cbfa183e99c964a",128*1024)
+              cr=annotation("cell","b292d020d1388973785427ad50ed7cea7a77c0843b0753c4f2639788b3e307f9",8*1024*1024)
+              assert len(sr)==52 and len(cr)==187399
+              elig={x["Sample"] for x in sr if x["Original anatomic site"]=="Oral cavity" and x["HPV-Status"]=="Negative" and x["Anatomic location of scRNA-seq specimen"]=="Primary"}
+              assert len(elig)==11
+              z=get(root+"soft/GSE234933_family.soft.gz",16*1024*1024)
+              with gzip.GzipFile(fileobj=io.BytesIO(z)) as g: soft=g.read(80_000_001)
+              assert len(soft)<=80_000_000
+              report["soft_sha256"]=hashlib.sha256(z).hexdigest()
+              rec=records(soft.decode("utf-8"))
+              assert len(rec)==52 and all(re.fullmatch(r"GSM\d+",k) for k in rec)
+              report["gsm_records"]=len(rec)
+              matches=collections.defaultdict(list);title_donors=[]
+              for gsm,row in rec.items():
+                  title=row.get("!Sample_title",[])
+                  if len(title)==1:
+                      m=re.search(r"\bpatient\s+(HN\d+)\b",title[0],re.I)
+                      if m:title_donors.append(m.group(1).upper())
+                  for k,values in row.items():
+                      if k.startswith("!Sample_supplementary_file"):
+                          for url in values:
+                              token=sample_token(url)
+                              if token in elig: matches[token].append((gsm,url,title))
+              report["title_explicit_patient_records"]=len(title_donors)
+              report["title_explicit_distinct_patients"]=len(set(title_donors))
+              assert report["soft_sha256"]=="83664fe60240cadc5b4b43a692d78bb64a425b5a0a8b63a5b283e5bbd7d31e68","SOFT drift"
+              report["per_gsm_supplement_fields"]=dict(collections.Counter(k for row in rec.values() for k in row if k.startswith("!Sample_supplementary_file")))
+              series_urls=[line.split(" = ",1)[1] for line in soft.decode("utf-8").splitlines() if line.startswith("!Series_supplementary_file") and " = " in line]
+              series_map=collections.defaultdict(list)
+              for u in series_urls:
+                  token=sample_token(u)
+                  if token:series_map[token].append(u)
+              report["series_supplementary_count"]=len(series_urls)
+              report["series_gex_token_count"]=len(series_map)
+              report["series_exact_eligible_tokens"]=len(set(series_map)&elig)
+              report["sample_token_shapes"]=dict(collections.Counter(re.sub(r"\\d+","#",k) if re.fullmatch(r"HN\\d+[A-Za-z]*",k) else "other" for k in elig))
+              report["series_token_shapes"]=dict(collections.Counter(re.sub(r"\\d+","#",k) if re.fullmatch(r"HN\\d+[A-Za-z]*",k) else "other" for k in series_map))
+              title_map=collections.defaultdict(list)
+              for gsm,row in rec.items():
+                  t=row.get("!Sample_title",[])
+                  m=re.search(r"\\bpatient\\s+(HN\\d+)\\b",t[0],re.I) if len(t)==1 else None
+                  if m:title_map[m.group(1)].append((gsm,t))
+              report["exact_eligible_title_tokens"]=len(set(title_map)&elig)
+              # Only identical explicit keys across annotation, GEO title and series file; no suffix stripping.
+              for k in elig:
+                  if k not in matches and len(title_map[k])==1 and len(series_map[k])==1:
+                      gsm,t=title_map[k][0]
+                      matches[k].append((gsm,series_map[k][0],t))
+              report["eligible_exact_file_matches"]=len(matches)
+              report["eligible_unique_gsm_matches"]=sum(len(v)==1 for v in matches.values())
+              report["eligible_gsm_count"]=len({v[0][0] for v in matches.values() if len(v)==1})
+              candidates=sorted((v[0][0],k,v[0][1],v[0][2]) for k,v in matches.items() if len(v)==1)
+              if len(candidates)!=11 or len({x[0] for x in candidates})!=11:
+                  report["technical_status"]="HOLD_INCOMPLETE_EXACT_GSM_FILE_MAP"
+              else:
+                  ed=[]
+                  for gsm,k,url,t in candidates:
+                      m=re.search(r"\bpatient\s+(HN\d+)\b",t[0],re.I) if len(t)==1 else None
+                      if m:ed.append(m.group(1).upper())
+                  report["eligible_title_patient_records"]=len(ed)
+                  report["eligible_title_distinct_patients"]=len(set(ed))
+                  gsm,k,url,title=candidates[0]
+                  report["selected_gsm"]=gsm
+                  parsed=urllib.parse.urlsplit(url)
+                  assert parsed.hostname=="ftp.ncbi.nlm.nih.gov" and parsed.scheme in ("ftp","https"),"official host"
+                  url=urllib.parse.urlunsplit(("https",parsed.netloc,parsed.path,parsed.query,""))
+                  report["selected_source_is_gex"]=True
+                  keys=[x["sample_barcode"] for x in cr if x["sample"]==k]
+                  assert keys and len(keys)==len(set(keys))
+                  report["expected_annotated_cells"]=len(keys)
+                  (tmp/"keys.txt").write_text("\n".join(keys)+"\n")
+                  (tmp/"sample.txt").write_text(k)
+                  cap=300*1024*1024; h=hashlib.sha256();n=0
+                  with urllib.request.urlopen(url,timeout=120) as f,(tmp/"counts.rds").open("wb") as o:
+                      assert f.status==200
+                      cl=f.headers.get("Content-Length")
+                      if cl is not None: assert int(cl)<=cap,"matrix size cap"
+                      while True:
+                          block=f.read(1024*1024)
+                          if not block:break
+                          n+=len(block);assert n<=cap,"matrix size cap"
+                          h.update(block);o.write(block)
+                  assert n>0
+                  report.update({"matrix_bytes":n,"matrix_sha256":h.hexdigest(),"technical_status":"TECHNICAL_PASS_FIXED_GSM_MATRIX_DOWNLOAD"})
+                  (tmp/"ready").touch()
+          except Exception as e:
+              report["error_type"]=type(e).__name__
+              report["error"]=str(e)[:150] if isinstance(e,AssertionError) else "source/transport failure"
+          (out/"source.json").write_text(json.dumps(report,indent=2)+"\n")
+          print(json.dumps(report,indent=2))
+          if not report["technical_status"].startswith("TECHNICAL_PASS"):raise SystemExit(1)
+          PY
+      - name: Inspect public sparse RDS and exact annotation keys
+        shell: bash
+        run: |
+          if ! command -v Rscript >/dev/null || ! Rscript -e 'quit(status=if(requireNamespace("Matrix",quietly=TRUE)) 0 else 1)'; then
+            sudo apt-get update && sudo apt-get install -y r-base r-cran-matrix || exit 1
+          fi
+          ulimit -v 6000000
+          Rscript - <<'RS'
+          suppressPackageStartupMessages(library(Matrix))
+          x <- readRDS("oral-count-local/counts.rds")
+          stopifnot(inherits(x,"sparseMatrix"),length(dim(x))==2)
+          stopifnot(!is.null(rownames(x)),!is.null(colnames(x)),!anyDuplicated(rownames(x)),!anyDuplicated(colnames(x)))
+          stopifnot("x" %in% slotNames(x))
+          v <- slot(x,"x")
+          stopifnot(all(is.finite(v)),all(v>=0),all(v==floor(v)))
+          keys <- readLines("oral-count-local/keys.txt")
+          sample <- readLines("oral-count-local/sample.txt")
+          exact <- sum(keys %in% colnames(x))
+          # Candidate transforms use only the exact known sample token; report separately, not certified identity.
+          prefix <- paste0(sample,"_")
+          suffix <- paste0("_",sample)
+          kp <- ifelse(startsWith(keys,prefix),substring(keys,nchar(prefix)+1L),NA_character_)
+          ks <- ifelse(endsWith(keys,suffix),substring(keys,1L,nchar(keys)-nchar(suffix)),NA_character_)
+          p <- sum(!is.na(kp) & kp %in% colnames(x))
+          s <- sum(!is.na(ks) & ks %in% colnames(x))
+          result <- data.frame(metric=c("features","raw_barcode_columns","nonzero_values","annotated_cells","exact_matches","prefix_candidate_matches","suffix_candidate_matches","prefix_unique","suffix_unique","scientific_status"),value=c(nrow(x),ncol(x),length(v),length(keys),exact,p,s,!anyDuplicated(na.omit(kp)),!anyDuplicated(na.omit(ks)),"HOLD_EXTERNAL_TRANSFER_AND_DONOR_DISJOINTNESS"))
+          print(result,row.names=FALSE)
+          write.table(result,"oral-count-audit/matrix.tsv",sep="\t",row.names=FALSE,quote=FALSE)
+          RS
+      - name: Upload aggregate audit only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: oral-gse234933-count-gate
+          path: oral-count-audit/
+          if-no-files-found: error
+          retention-days: 30

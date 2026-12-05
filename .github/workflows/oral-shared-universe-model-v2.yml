@@ -1,0 +1,363 @@
+name: Oral shared gene contract and reference-only model v2
+on:
+  push:
+    branches: [research/oral-gse234933-metadata-20261130]
+    paths: [.github/workflows/oral-shared-universe-model-v2.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  archive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: oral-gse181919-frozen-model
+          run-id: 46434093290
+          github-token: ${{ github.token }}
+          path: frozen
+      - name: Pin annotation and scan official archive without extracting arbitrary paths
+        shell: bash
+        run: |
+          python - <<'PY'
+          import collections,csv,gzip,hashlib,io,json,pathlib,re,tarfile,urllib.request
+          out=pathlib.Path("oral-archive-audit");out.mkdir()
+          tmp=pathlib.Path("oral-archive-local");tmp.mkdir()
+          root="https://ftp.ncbi.nlm.nih.gov/geo/series/GSE234nnn/GSE234933/suppl/"
+          r={"technical_status":"HOLD","scientific_status":"HOLD_DONOR_DISJOINTNESS_AND_EXTERNAL_TRANSFER","limits":"Series-level public count archive, not FASTQ. Exact sample token only, no guessed patient suffix mapping. One preselected lexicographic annotation sample, no expression-based selection. Only aggregate results uploaded."}
+          def annotation(kind,digest,cap):
+              with urllib.request.urlopen(root+"GSE234933_MGH_HNSCC_"+kind+"_annotation.txt.gz",timeout=90) as f:b=f.read(cap+1)
+              assert len(b)<=cap and hashlib.sha256(b).hexdigest()==digest,"annotation digest"
+              with gzip.GzipFile(fileobj=io.BytesIO(b)) as g: raw=g.read(100_000_001)
+              assert len(raw)<=100_000_000
+              return list(csv.DictReader(io.StringIO(raw.decode("utf-8-sig")),delimiter="\t"))
+          def token(name):
+              m=re.fullmatch(r"(?:GSE234933_)?(.+)_gex_raw_counts\.rds",pathlib.PurePosixPath(name).name)
+              return m.group(1) if m else None
+          assert token("data/HN1_gex_raw_counts.rds")=="HN1"
+          assert token("HN1_totalseq_raw_counts.rds") is None
+          try:
+              sr=annotation("sample","53e3c6daa8092c875a166a54b374019bbbfd3cf382f3b12c1cbfa183e99c964a",128*1024)
+              cr=annotation("cell","b292d020d1388973785427ad50ed7cea7a77c0843b0753c4f2639788b3e307f9",8*1024*1024)
+              assert len(sr)==52 and len(cr)==187399
+              allkeys={x["Sample"] for x in sr}
+              elig={x["Sample"] for x in sr if x["Original anatomic site"]=="Oral cavity" and x["HPV-Status"]=="Negative" and x["Anatomic location of scRNA-seq specimen"]=="Primary"}
+              assert len(elig)==11
+              selected=sorted(elig)[0]
+              url=root+"GSE234933_MGH_HNSCC_gex_raw_counts.tar.gz"
+              r["archive_url"]=url
+              cap=1400*1024*1024;h=hashlib.sha256();n=0
+              local=tmp/"gex.tar.gz"
+              with urllib.request.urlopen(url,timeout=120) as f,local.open("wb") as o:
+                  assert f.status==200
+                  if f.headers.get("Content-Length"):assert int(f.headers["Content-Length"])<=cap,"archive size cap"
+                  while True:
+                      b=f.read(2*1024*1024)
+                      if not b:break
+                      n+=len(b);assert n<=cap,"archive size cap"
+                      h.update(b);o.write(b)
+              r.update(archive_bytes=n,archive_sha256=h.hexdigest())
+              assert n==1090860145 and h.hexdigest()=="07350517bef9b5d7e1606f78abf072329630cfc1cb49e1a3c73442abf467bcf6","archive digest"
+              counts=collections.Counter();total=0;expanded=0;selected_hash=None;selected_size=None;regular=0
+              with tarfile.open(local,"r|gz") as tar:
+                  for member in tar:
+                      total+=1;assert total<=300,"member cap"
+                      if not member.isfile():continue
+                      regular+=1;expanded+=member.size
+                      assert expanded<=4*1024**3,"expanded cap"
+                      k=token(member.name)
+                      if k is None:continue
+                      counts[k]+=1
+                      if k==selected:
+                          assert counts[k]==1 and 0<member.size<=300*1024**2,"selected member size/duplicate"
+                          f=tar.extractfile(member);hh=hashlib.sha256();written=0
+                          with (tmp/"counts.rds").open("wb") as o:
+                              while True:
+                                  b=f.read(1024*1024)
+                                  if not b:break
+                                  written+=len(b);assert written<=member.size
+                                  hh.update(b);o.write(b)
+                          assert written==member.size
+                          selected_hash=hh.hexdigest();selected_size=written
+              r.update(tar_members=total,regular_members=regular,gex_members=sum(counts.values()),distinct_gex_tokens=len(counts),all_exact_sample_matches=len(allkeys&counts.keys()),eligible_exact_sample_matches=len(elig&counts.keys()),eligible_unique_matches=sum(counts[k]==1 for k in elig),selected_member_bytes=selected_size,selected_member_sha256=selected_hash)
+              assert selected_hash=="cd237cb588a11d8a4f27a99ec98c1821ed0f3745808105830faef1049d81eed8","fixed member digest"
+              if not selected_hash or counts[selected]!=1:
+                  r["technical_status"]="HOLD_FIXED_SAMPLE_MEMBER_NOT_EXACT"
+              else:
+                  keys=[x["sample_barcode"] for x in cr if x["sample"]==selected]
+                  assert len(keys)==len(set(keys)) and keys
+                  r["expected_annotated_cells"]=len(keys)
+                  (tmp/"keys.txt").write_text("\n".join(keys)+"\n")
+                  (tmp/"sample.txt").write_text(selected)
+                  r["technical_status"]="TECHNICAL_PASS_FIXED_MEMBER_EXTRACTION"
+          except Exception as e:
+              r["error_type"]=type(e).__name__
+              r["error"]=str(e)[:160] if isinstance(e,AssertionError) else "source/archive processing failure"
+          (out/"archive.json").write_text(json.dumps(r,indent=2)+"\n");print(json.dumps(r,indent=2))
+          if not r["technical_status"].startswith("TECHNICAL_PASS"):raise SystemExit(1)
+          PY
+      - name: Inspect selected sparse RDS and exact cell key coverage
+        shell: bash
+        run: |
+          if ! command -v Rscript >/dev/null || ! Rscript -e 'quit(status=if(requireNamespace("Matrix",quietly=TRUE)) 0 else 1)'; then
+            sudo apt-get update && sudo apt-get install -y r-base r-cran-matrix || exit 1
+          fi
+          ulimit -v 6000000
+          Rscript - <<'RS'
+          suppressPackageStartupMessages(library(Matrix))
+          x <- readRDS("oral-archive-local/counts.rds")
+          stopifnot(inherits(x,"sparseMatrix"),nrow(x)==33514,!anyDuplicated(rownames(x)),all(nzchar(rownames(x))))
+          writeLines(rownames(x),"oral-archive-local/features.txt")
+          RS
+      - name: Verify frozen model hash and exact gene namespace contract
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib,json,pathlib,re
+          p=pathlib.Path("frozen/frozen_model.json")
+          raw=p.read_bytes()
+          assert hashlib.sha256(raw).hexdigest()=="5fc0650362e0669f742382ddbd717663a70356525d38c5549c2ff5aa50a3bfe9","frozen model digest"
+          m=json.loads(raw)
+          assert len(m["features"])==175 and len(m["normalization_universe"])==19998 and len(m["full_qc_universe"])==20000
+          genes=pathlib.Path("oral-archive-local/features.txt").read_text().splitlines()
+          assert len(genes)==len(set(genes))==33514
+          assert not set(m["excluded_endpoints"])&set(m["normalization_universe"])
+          target=set(genes)
+          metrics={}
+          for name in ("features","normalization_universe","full_qc_universe"):
+              expected=set(m[name]);missing=expected-target
+              metrics[name]={"expected":len(expected),"exact_match":len(expected&target),"missing":len(missing),"missing_gene_examples":sorted(missing)[:20]}
+          full=all(v["missing"]==0 for v in metrics.values())
+          r={"technical_status":"TECHNICAL_PASS_EXACT_FEATURE_CONTRACT" if full else "HOLD_INCOMPLETE_EXACT_FEATURE_CONTRACT","scientific_status":"HOLD_EXTERNAL_TRANSFER_AND_DONOR_DISJOINTNESS","frozen_model_sha256":hashlib.sha256(raw).hexdigest(),"target_feature_count":len(genes),"target_ensembl_style_count":sum(bool(re.fullmatch(r"ENSG[0-9]+(?:[.][0-9]+)?",x)) for x in genes),"target_mt_prefix_count":sum(x.startswith("MT-") for x in genes),"metrics":metrics,"limits":"One pinned matrix feature inventory, previous all-11 audit established identical feature order. Exact string matches only, no inferred aliases, zero imputation, scoring, refit or threshold tuning."}
+          pathlib.Path("oral-archive-audit/feature_contract.json").write_text(json.dumps(r,indent=2)+"\n")
+          print(json.dumps(r,indent=2))
+          shared=sorted(set(m["full_qc_universe"])&target)
+          assert len(shared)==16822 and {"CXCR4","SPP1"}<=set(shared)
+          contract={"version":"exact-common-universe-v2","genes":shared,"v1_model_sha256":hashlib.sha256(raw).hexdigest(),"target_feature_inventory_sha256":hashlib.sha256(("\n".join(genes)+"\n").encode()).hexdigest(),"source_archive_sha256":"07350517bef9b5d7e1606f78abf072329630cfc1cb49e1a3c73442abf467bcf6","limits":"Target schema only; no target expression or labels used for refit."}
+          contract_raw=(json.dumps(contract,sort_keys=True,separators=(",",":"))+"\n").encode()
+          pathlib.Path("oral-archive-audit/shared_contract.json").write_bytes(contract_raw)
+          print("SHARED_CONTRACT_SHA256",hashlib.sha256(contract_raw).hexdigest())
+          print("TECHNICAL_PASS_SHARED_SCHEMA_ONLY")
+          PY
+      - name: Preserve aggregate results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: oral-shared-universe-contract
+          path: oral-archive-audit/
+          if-no-files-found: error
+          retention-days: 30
+
+  reference_refit:
+    needs: archive
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: oral-shared-universe-contract
+          path: contract
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy==2.2.6
+      - name: Fit and freeze reference-only donor-balanced centroid
+        run: |
+          python -u - <<'PY'
+          import collections,csv,gzip,hashlib,json,pathlib,urllib.request,warnings
+          import numpy as np
+          out=pathlib.Path("evidence");out.mkdir()
+          r={"accession":"GSE181919","prior_metadata_run":46409925606,"prior_marker_benchmark":46419560975,"scientific_status":"HOLD_TARGET_ANNOTATION_AND_COHORT_INDEPENDENCE","technical_status":"HOLD","sources":{}}
+          base="https://ftp.ncbi.nlm.nih.gov/geo/series/GSE181nnn/GSE181919/suppl/"
+          markers={"T_cell":["CD3D","CD3E","TRAC"],"Macrophage_like":["LST1","TYROBP","CD68"],"Epithelial_like":["EPCAM","KRT19","KRT8"],"B_cell":["MS4A1","CD79A","CD79B"],"NK_like":["NKG7","GNLY","KLRD1"],"Fibroblast_like":["COL1A1","DCN","LUM"],"Endothelial_like":["PECAM1","VWF","CLDN5"]}
+          panel=set(sum(markers.values(),[]));names=list(markers)
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          def download(name,cap):
+              p=pathlib.Path(name);h=hashlib.sha256();n=0
+              with urllib.request.urlopen(urllib.request.Request(base+name,headers={"Accept-Encoding":"identity"}),timeout=90) as f,p.open("wb") as w:
+                  need(f.status==200,"HTTP status")
+                  while True:
+                      b=f.read(1048576)
+                      if not b:break
+                      n+=len(b);need(n<=cap,"compressed cap");h.update(b);w.write(b)
+              r["sources"][name]={"bytes":n,"sha256":h.hexdigest(),"url":base+name}
+              return p
+          def classify(v,qc):
+              scores=np.vstack([np.mean([v[g] for g in markers[k]],axis=0) for k in names])
+              support=np.vstack([np.sum([v[g]>0 for g in markers[k]],axis=0) for k in names])
+              ranks=np.argsort(scores,axis=0);top=ranks[-1];c=np.arange(len(qc))
+              good=qc&(support[top,c]>=2)&(scores[top,c]>=1)&((scores[top,c]-scores[ranks[-2],c])>=0.5)
+              return np.where(good,np.array(names)[top],"unclassified")
+          try:
+              contract_raw=pathlib.Path("contract/shared_contract.json").read_bytes()
+              contract=json.loads(contract_raw)
+              shared=set(contract["genes"])
+              need(len(shared)==16822 and {"CXCR4","SPP1"}<=shared,"shared contract scope")
+              r["shared_contract_sha256"]=hashlib.sha256(contract_raw).hexdigest()
+              need(len(panel)==21 and not panel.intersection({"CXCR4","SPP1"}),"target-free frozen markers")
+              v={g:np.zeros(4) for g in panel}
+              for g in markers["T_cell"]:v[g][:3]=2
+              for g in markers["NK_like"]:v[g][1]=2
+              need(classify(v,np.array([True,True,False,True])).tolist()==["T_cell","unclassified","unclassified","unclassified"],"synthetic assignment/ambiguity/QC")
+              m=download("GSE181919_Barcode_metadata.txt.gz",2_000_000)
+              need(r["sources"][m.name]["sha256"]=="a505edb89f7561266890afac7d3c4819a4bbb1058e6299a2fc49bcee86811ead","metadata digest drift")
+              with gzip.open(m,"rt",encoding="utf-8-sig") as f:rows=list(csv.reader(f,delimiter="\t"))
+              fields=["patient.id","sample.id","Gender","Age","tissue.type","subsite","hpv","cell.type"]
+              need(rows[0]==fields and len(rows)==54240 and all(len(x)==9 for x in rows[1:]),"metadata shape")
+              md={x[0]:dict(zip(fields,x[1:])) for x in rows[1:]}
+              need(len(md)==54239,"unique metadata keys")
+              selected={k for k,v in md.items() if (v["subsite"],v["tissue.type"],v["hpv"])==("OC","CA","HPV-")}
+              need(len({md[k]["sample.id"] for k in selected})==10,"fixed oral primary stratum")
+              r["selected_cells_before_matrix_QC"]=len(selected)
+              r["selected_donors"]=len({md[k]["patient.id"] for k in selected})
+              p=download("GSE181919_UMI_counts.txt.gz",200_000_000)
+              need(r["sources"][p.name]["bytes"]==127878601 and r["sources"][p.name]["sha256"]=="cc5e83a48afa4ec48f2b2f64d449354124cb54976c7a9755f96a759543e5c6d6","prior observed UMI source drift")
+              with gzip.open(p,"rb") as f:
+                  raw=f.readline(10_000_001);need(len(raw)<=10_000_000,"header cap")
+                  header=next(csv.reader([raw.decode("utf-8-sig").rstrip("\r\n")],delimiter="\t"))
+                  if len(header)==54240:header=header[1:]
+                  r["matrix_header_cells"]=len(header);r["metadata_exact_overlap"]=len(set(header)&set(md))
+                  need(len(header)==len(set(header))==54239,"unique source matrix keys")
+                  def unquote(k):
+                      return k[1:-1] if len(k)>=2 and k[0]==k[-1] and k[0] in ("'",'"') else k
+                  need(unquote("'AA-1'")=="AA-1" and unquote("AA-1")=="AA-1" and unquote("'AA-1")=="'AA-1","literal wrapper normalization tests")
+                  norm_h=[unquote(k) for k in header]
+                  norm_m={unquote(k):v for k,v in md.items()}
+                  r["barcode_diagnostic"]={"raw_matrix_examples":header[:3],"raw_metadata_examples":list(md)[:3],"matrix_wrapped":sum(k!=v for k,v in zip(header,norm_h)),"metadata_wrapped":sum(k!=unquote(k) for k in md),"normalized_overlap":len(set(norm_h)&set(norm_m)),"normalized_matrix_unique":len(set(norm_h)),"normalized_metadata_unique":len(norm_m)}
+                  import re
+                  def matrix_key(k):
+                      return re.sub(r"^([ACGT]{16})[.]([0-9]+)$",r"\1-\2",k)
+                  need(matrix_key("AAACGGGCATGACGGA.1")=="AAACGGGCATGACGGA-1" and matrix_key("AAACGGGCATGACGGA-1")=="AAACGGGCATGACGGA-1" and matrix_key("X.1")=="X.1","strict suffix conversion fixture")
+                  canonical=[matrix_key(k) for k in norm_h]
+                  r["barcode_suffix_diagnostic"]={"matrix_dot_suffix":sum(k!=v for k,v in zip(norm_h,canonical)),"canonical_unique":len(set(canonical)),"exact_overlap":len(set(canonical)&set(norm_m)),"metadata_dash_suffix":sum(bool(re.fullmatch(r"[ACGT]{16}-[0-9]+",k)) for k in norm_m),"unmatched_matrix_examples":sorted(set(canonical)-set(norm_m))[:5],"unmatched_metadata_examples":sorted(set(norm_m)-set(canonical))[:5]}
+                  need(len(set(canonical))==len(norm_m)==54239 and set(canonical)==set(norm_m),"exact bijection after strict observed suffix conversion")
+                  header=canonical
+                  md=norm_m
+                  selected={unquote(k) for k in selected}
+                  need(len(selected)==r["selected_cells_before_matrix_QC"],"selected key preservation")
+                  r["barcode_join"]="exact unique identifiers after strict 16-base barcode dot-to-dash numeric suffix conversion; no positional matching"
+                  ix=np.array([i for i,k in enumerate(header) if k in selected],dtype=int)
+                  keys=[header[i] for i in ix];n=len(ix);tot=np.zeros(n);det=np.zeros(n,dtype=int);mt=np.zeros(n);vectors={};seen=collections.Counter();expanded=0
+                  gene_names=[];expression=np.empty((20000,n),dtype=np.float32);target_tot=np.zeros(n)
+                  for raw in f:
+                      expanded+=len(raw);need(expanded<=12_000_000_000 and len(raw)<=10_000_000,"expanded cap")
+                      if not raw.strip():continue
+                      a,sep,b=raw.rstrip(b"\r\n").partition(b"\t")
+                      need(sep and b.count(b"\t")==54238,"matrix row width")
+                      g=unquote(a.decode());seen[g]+=1
+                      with warnings.catch_warnings():
+                          warnings.simplefilter("error")
+                          x=np.fromstring(b.decode("ascii"),sep="\t",dtype=float)
+                      need(x.size==54239 and np.isfinite(x).all() and (x>=0).all() and (x==np.floor(x)).all(),"integer UMI domain")
+                      if g not in shared:continue
+                      y=x[ix];tot+=y;det+=y>0
+                      if g.upper().startswith("MT-"):mt+=y
+                      if g in panel:vectors[g]=y.copy()
+                      if g in ("CXCR4","SPP1"):target_tot+=y
+                      else:
+                          need(len(gene_names)<20000,"gene storage cap");expression[len(gene_names)]=y;gene_names.append(g)
+                  r.update(gene_rows=sum(seen.values()),unique_gene_symbols=len(seen),marker_counts={g:seen[g] for g in sorted(panel)},mt_gene_rows=sum(v for g,v in seen.items() if g.upper().startswith("MT-")),full_gzip_crc_read=True)
+              need(len(seen)>10000 and all(seen[g]==1 for g in panel) and r["mt_gene_rows"]>0,"full fixed marker and mitochondrial inventory")
+              need(len(seen)==sum(seen.values())==20000 and all(seen[g]==1 for g in ("CXCR4","SPP1")),"fixed gene universe and excluded endpoints")
+              qc=(det>=200)&(tot>=500)&(mt/np.maximum(tot,1)<0.1)
+              need(set(gene_names)==shared-{"CXCR4","SPP1"},"exact common universe")
+              cross={"T.cells":"T_cell","Macrophages":"Macrophage_like","Malignant.cells":"Epithelial_like","Epithelial.cells":"Epithelial_like","Fibroblasts":"Fibroblast_like","Endothelial.cells":"Endothelial_like","B_Plasma.cells":"B_Plasma"}
+              true=np.array([cross.get(md[k]["cell.type"],"other_or_unmapped") for k in keys])
+              donors=np.array([md[k]["patient.id"] for k in keys])
+              classes=sorted(set(true[qc])-{"other_or_unmapped"})
+              need(len(classes)==6 and len(set(donors))==10,"fixed reference scope")
+              mapped=qc&(true!="other_or_unmapped")
+              # Exclude endpoint genes both from feature space and size-factor denominator.
+              X=expression[:len(gene_names)]
+              need(not {"CXCR4","SPP1"}.intersection(gene_names),"target leakage")
+              denom=np.maximum(tot-target_tot,1).astype(np.float32)
+              for start in range(0,len(gene_names),256):
+                  np.divide(X[start:start+256],denom,out=X[start:start+256])
+                  X[start:start+256]*=10000
+                  np.log1p(X[start:start+256],out=X[start:start+256])
+              prediction=np.full(len(keys),"unclassified",dtype="U32")
+              folds=[]
+              for held in sorted(set(donors)):
+                  train=mapped&(donors!=held);test=qc&(donors==held)
+                  need(not set(donors[train]).intersection(donors[test]) and train.any() and test.any(),"donor isolation")
+                  means=[];support={}
+                  for c in classes:
+                      profiles=[]
+                      for d in sorted(set(donors[train])):
+                          ids=np.flatnonzero(train&(donors==d)&(true==c))
+                          if len(ids)>=10:
+                              # avoid advanced indexing across the full matrix at once
+                              profile=np.concatenate([X[k:k+256,ids].mean(axis=1) for k in range(0,len(gene_names),256)])
+                              profiles.append(profile)
+                      support[c]=len(profiles)
+                      need(len(profiles)>=2,"insufficient independent training donor support "+c)
+                      means.append(np.mean(profiles,axis=0))
+                  C=np.stack(means)
+                  # Train-only one-vs-rest centroid contrast; fixed 30 positive features per class.
+                  contrast=C-(C.sum(axis=0,keepdims=True)-C)/(len(classes)-1)
+                  ix=np.unique(np.concatenate([np.argsort(-v,kind="stable")[:30] for v in contrast]))
+                  need(len(ix)>=30 and not {"CXCR4","SPP1"}.intersection(gene_names[k] for k in ix),"feature selection gate")
+                  ctr=C[:,ix];center=ctr.mean(axis=0);ctr=ctr-center
+                  ctr=ctr/np.maximum(np.linalg.norm(ctr,axis=1,keepdims=True),1e-12)
+                  tid=np.flatnonzero(test);A=X[np.ix_(ix,tid)].T-center
+                  A=A/np.maximum(np.linalg.norm(A,axis=1,keepdims=True),1e-12)
+                  scores=A@ctr.T;order=np.argsort(scores,axis=1);top=order[:,-1];row=np.arange(len(tid))
+                  good=(scores[row,top]>=0.1)&((scores[row,top]-scores[row,order[:,-2]])>=0.05)
+                  prediction[tid]=np.where(good,np.array(classes)[top],"unclassified")
+                  ev=mapped&test;need(ev.any(),"held donor reference support")
+                  folds.append({"train_donors":len(set(donors[train])),"train_support_by_class":support,"features":len(ix),"feature_sha256":hashlib.sha256("\n".join(gene_names[k] for k in ix).encode()).hexdigest(),"test_mapped":int(ev.sum()),"accuracy":float(np.mean(prediction[ev]==true[ev])),"coverage":float(np.mean(prediction[ev]!="unclassified"))})
+              need(len(folds)==10 and sum(x["test_mapped"] for x in folds)==int(mapped.sum()),"out of fold coverage")
+              r["folds"]=folds
+              r["class_metrics"]={}
+              for c in classes:
+                  ev=qc&(true==c);called=qc&(prediction==c)
+                  tp=int(np.sum(ev&called))
+                  r["class_metrics"][c]={"n":int(ev.sum()),"recall":tp/int(ev.sum()),"conservative_precision":tp/int(called.sum()) if called.any() else None}
+              r["confusion"]={t:{k:int(np.sum(qc&(true==t)&(prediction==k))) for k in classes+["unclassified"]} for t in sorted(set(true))}
+              r["accuracy_including_abstention"]=float(np.mean(prediction[mapped]==true[mapped]))
+              r["coverage"]=float(np.mean(prediction[mapped]!="unclassified"))
+              r["macro_donor_accuracy"]=float(np.mean([x["accuracy"] for x in folds]))
+              r["unknown_reference_rejection"]=float(np.mean(prediction[qc&(true=="other_or_unmapped")]=="unclassified"))
+
+              # Final full-reference fit; no target expression or labels in this job.
+              means=[];support={}
+              for cl in classes:
+                  profiles=[]
+                  for d in sorted(set(donors[mapped])):
+                      ids=np.flatnonzero(mapped&(donors==d)&(true==cl))
+                      if len(ids)>=10:
+                          profiles.append(np.concatenate([X[k:k+256,ids].mean(axis=1) for k in range(0,len(gene_names),256)]))
+                  support[cl]=len(profiles)
+                  need(len(profiles)>=2,"independent reference donor support "+cl)
+                  means.append(np.mean(profiles,axis=0))
+              C=np.stack(means)
+              contrast=C-(C.sum(axis=0,keepdims=True)-C)/(len(classes)-1)
+              ix=np.unique(np.concatenate([np.argsort(-v,kind="stable")[:30] for v in contrast]))
+              need(len(ix)>=30 and not {"CXCR4","SPP1"}.intersection(gene_names[k] for k in ix),"endpoint exclusion")
+              ctr=C[:,ix];center=ctr.mean(axis=0);ctr=ctr-center
+              ctr=ctr/np.maximum(np.linalg.norm(ctr,axis=1,keepdims=True),1e-12)
+              model={"version":"GSE181919-shared-schema-centroid-v2","reference_code_commit":"1212734aae3e7ced14f7a64b3e53f22a8e2791cf","classes":classes,"features":[gene_names[k] for k in ix],"normalization_universe":gene_names,"full_qc_universe":sorted(shared),"shared_contract_sha256":r["shared_contract_sha256"],"center":center.tolist(),"unit_centroids":ctr.tolist(),"normalization_scale":10000,"min_similarity":0.1,"min_margin":0.05,"qc_min_detected":200,"qc_min_total":500,"qc_max_mt_fraction_exclusive":0.1,"excluded_endpoints":["CXCR4","SPP1"],"training_donor_count":len(set(donors[mapped])),"training_mapped_cells":int(mapped.sum()),"train_support_by_class":support,"sources":r["sources"]}
+              need(model["training_donor_count"]==10,"reference scope drift")
+              need(len(gene_names)==16820 and len(set(gene_names))==16820,"frozen denominator universe")
+              need(np.isfinite(ctr).all() and np.isfinite(center).all() and np.allclose(np.linalg.norm(ctr,axis=1),1),"finite unit centroids")
+              raw=(json.dumps(model,sort_keys=True,separators=(",",":"),allow_nan=False)+"\n").encode()
+              (out/"frozen_model.json").write_bytes(raw)
+              r.update(model_sha256=hashlib.sha256(raw).hexdigest(),features=len(ix),classes=classes,normalization_genes=len(gene_names),training_mapped_cells=int(mapped.sum()),training_donors=len(set(donors[mapped])),class_donor_support=support,technical_status="TECHNICAL_PASS_REFERENCE_MODEL_FROZEN",scientific_status="HOLD_EXTERNAL_FEATURE_CONTRACT_AND_DONOR_DISJOINTNESS")
+              r["limits"]="Version 2 schema-adapted reference-only training and donor-held-out internal evaluation; same fixed thresholds, no target expression, labels, predictions or tuning. Metrics not directly comparable if QC denominators differ. Individual disjointness not certified."
+          except Exception as e:r["error"]=str(e)
+          finally:
+              (out/"summary.json").write_text(json.dumps(r,indent=2,allow_nan=False)+"\n")
+              print(json.dumps(r,indent=2,allow_nan=False))
+          if not r["technical_status"].startswith("TECHNICAL_PASS"):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-shared-universe-model-v2
+          path: evidence/
+          if-no-files-found: error
