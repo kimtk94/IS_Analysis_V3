@@ -1,0 +1,171 @@
+name: MASTER fixed muscle multiplicity and skin local QTL window
+on:
+  pull_request:
+    paths: ['.github/workflows/master-muscle-qtl-multiplicity-skin-local-window-20261130.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  muscle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import os,json,hashlib,io,zipfile,subprocess,math,collections
+          from pathlib import Path
+          p=Path('evidence');p.mkdir()
+          r={'task_id':'MUS-RT-EXPR-85','run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def req(v,m):
+              if not v:raise ValueError(m)
+          def get(aid,pin,task):
+              subprocess.run(['curl','-fLsS','--max-time','90','--max-filesize','4000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/'+str(aid)+'/zip','-o','prior.zip'],check=True)
+              b=Path('prior.zip').read_bytes();req(hashlib.sha256(b).hexdigest()==pin,'digest')
+              r['sources'][str(aid)]={'sha256':pin}
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  h=[x for x in z.infolist() if Path(x.filename).name=='result.json' and x.file_size<4000000];req(len(h)==1,'member');j=json.loads(z.read(h[0]))
+              req(j['task_id']==task,'task identity');return j
+          def adjust(ps,n):
+              o=sorted(range(len(ps)),key=lambda i:ps[i]);bh=[0.0]*len(ps);holm=[0.0]*len(ps);last=1.
+              for k in range(len(o)-1,-1,-1):
+                  i=o[k];last=min(last,ps[i]*n/(k+1));bh[i]=last
+              last=0.
+              for k,i in enumerate(o):
+                  last=max(last,min(1,ps[i]*(n-k)));holm[i]=last
+              return bh,holm
+          try:
+              old=get(15357044819,'aeadd767369b487645a08cb7d0b678babc0015a869ab831f44721aa3ad49f326','MUS-RT-EXPR-84')
+              new=get(15358296570,'58f9d742a093a371a227488ca1a562a5ecb9b1391e03a256fe5e75cb6cbb10b2','MUS-RT-EXPR-84-R1')
+              req(old['technical_status']==new['technical_status']=='HOLD_PARTIAL_NOMINAL_QUERY','preserve prior HOLD')
+              expected={'Muscle_Skeletal':[1,5,24,12,11,8],'Brain_Spinal_cord_cervical_c-1':[1,11,27,0,12,9]}
+              targets=['rs10212396','rs12519717','rs12055037','rs75968146','rs73966436','rs12625907']
+              rows=[];counts={};invalid=[];seen=set()
+              for t,nn in expected.items():
+                  first=next(x for x in old['results'] if x['tissue']==t)
+                  second=next((x for x in new['results'] if x['tissue']==t),None)
+                  if second: req(first['source']==second['source'],'spinal index/header identity')
+                  for rs,n in zip(targets,nn):
+                      candidates=[a for a in first['anchors'] if a['rsid']==rs and a.get('status')=='EXACT_NOMINAL_QUERY_COMPLETE']
+                      if second:candidates += [a for a in second['anchors'] if a['rsid']==rs]
+                      req(len(candidates)==1,'exact anchor')
+                      a=candidates[0];req(len(a['exact_rows'])==n,'row count')
+                      bad=a.get('invalid_rows',[])
+                      req(len(bad)==(14 if n==0 else 0) and a['coordinate_rows']==n+len(bad),'coordinate denominator')
+                      invalid+=bad
+                      counts[t,rs]=n
+                      for x in a['exact_rows']:
+                          key=(t,rs,x['gene_id']);req(key not in seen,'duplicate');seen.add(key)
+                          b,s,pv=map(float,(x['beta_alt'],x['se'],x['p']));req(all(map(math.isfinite,(b,s,pv))) and s>0 and 0<=pv<=1,'statistics')
+                          rows.append(dict(tissue=t,rsid=rs,gene_id=x['gene_id'],variant=x['variant'],beta_alt=b,se=s,p=pv,wald_f_proxy=(b/s)**2))
+              req(len(rows)==121 and len(invalid)==14,'frozen universe')
+              req(all(x['source_statistics']=={'beta':'0','se':'-nan','pvalue':'1','maf':'0','an':'NaN'} for x in invalid),'invalid source signature')
+              for n in (121,135):
+                  b,h=adjust([x['p'] for x in rows],n)
+                  for x,q,v in zip(rows,b,h):x.update({'bh'+str(n):q,'holm'+str(n):v})
+              pairs=collections.defaultdict(list)
+              for x in rows:pairs[x['rsid'],x['variant'],x['gene_id']].append(x)
+              common=[v for v in pairs.values() if len(v)==2]
+              r['summary']={'valid':121,'invalid':14,'nominal_lt_005':sum(x['p']<.05 for x in rows),'bh121_lt_005':sum(x['bh121']<.05 for x in rows),'holm121_lt_005':sum(x['holm121']<.05 for x in rows),'bh135_lt_005':sum(x['bh135']<.05 for x in rows),'holm135_lt_005':sum(x['holm135']<.05 for x in rows),'f_proxy_ge10':sum(x['wald_f_proxy']>=10 for x in rows),'shared_exact_gene_variant_pairs':len(common),'shared_direction_concordant':sum(v[0]['beta_alt']*v[1]['beta_alt']>0 for v in common),'shared_both_nominal':sum(all(x['p']<.05 for x in v) for v in common)}
+              r['top_by_p']=sorted(rows,key=lambda x:x['p'])[:6];r['all_rows']=rows
+              r['technical_status']='TECHNICAL_PASS_FIXED_VALID_ROWS_MULTIPLICITY'
+              r['gate']='HOLD_INVALID_SOURCE_DISCOVERY_EAF_LD_COLOC'
+              r['limits']='121 valid tests; conservative 135 planned-row denominator sensitivity without assigning invalid rows a measured null effect. Shared tissue ALT direction only, not discovery alignment or independent replication. Prior runs remain failed.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',reason=str(e)[:160])
+          (p/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps({k:v for k,v in r.items() if k!='all_rows'},indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-muscle-qtl-multiplicity
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
+  skin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 040eee7a16e3a1079e4ab5e2bcbd74ac3bea9bc7
+          path: indexed
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install PyYAML==6.0.2 scipy==1.15.3
+      - env:
+          PYTHONPATH: indexed/scripts:indexed/scripts/is
+        run: |
+          python -u - <<'PY'
+          import csv,json,math,os,pathlib,collections
+          import fixed_subtype_indexed as idx
+          from scipy.stats import spearmanr
+          out=pathlib.Path('evidence');out.mkdir()
+          center=120866468;low=center-100000;high=center+100000;gene='ENSG00000173230'
+          r={'task_id':'SKIN-QTL-79','run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','gene':gene,'window':['3',low,high],'results':[]}
+          base='https://ftp.ebi.ac.uk/pub/databases/spot/eQTL/'
+          sources={'GTEx_non_sun':base+'imported/GTEx_V8/ge/Skin_Not_Sun_Exposed_Suprapubic.tsv.gz','GTEx_sun':base+'imported/GTEx_V8/ge/Skin_Sun_Exposed_Lower_leg.tsv.gz','TwinsUK':base+'sumstats/QTS000029/QTD000544/QTD000544.all.tsv.gz'}
+          for name,url in sources.items():
+              a={'source':name,'url':url,'status':'HOLD'};r['results'].append(a)
+              try:
+                  ir,_=idx.get(url+'.tbi',12000000);tbi=idx.parse_index(ir)
+                  first,cr=idx.get(url,65536,(0,65535));total=int(cr.rsplit('/',1)[1])
+                  a.update(index_sha256=idx.sha(ir),header_sha256=idx.sha(first),remote_bytes=total)
+                  if name=='TwinsUK' and (idx.sha(ir)!='ff62517a5b3561c01f3a70c6414c970200f0bdf6684d9cf0f99d2be58a641c76' or idx.sha(first)!='157e7a7f811cdc8961dbd1612b73dda22f261df7a797b5f5037a9d8da06596f5'):raise ValueError('TwinsUK source drift')
+                  h=idx.parse_bgzf_range(first,0,0)['data_lines'].readline().lstrip('#').rstrip('\r\n').split('\t')
+                  req={'variant','chromosome','position','ref','alt','molecular_trait_id','gene_id','beta','se','pvalue','maf','an'}
+                  if not req<=set(h) or len(h)!=len(set(h)) or h[tbi['seq']-1]!='chromosome' or h[tbi['begin']-1]!='position' or tbi['format']&0x10000:raise ValueError('schema')
+                  span=idx.indexed_span(tbi,'3',low,high,total)
+                  if span is None:raise ValueError('no index span')
+                  lo,hi,x,y=span
+                  if hi-lo+1>32000000:raise ValueError('range cap')
+                  b,rc=idx.get(url,hi-lo+1,(lo,hi));a.update(range=rc,range_sha256=idx.sha(b))
+                  counts=collections.Counter();rows={};bad=[]
+                  for row in csv.reader(idx.parse_bgzf_range(b,x,y)['data_lines'],delimiter='\t'):
+                      if len(row)!=len(h):continue
+                      d=dict(zip(h,row))
+                      if d['chromosome'].removeprefix('chr')!='3' or not low<=int(d['position'])<=high:continue
+                      counts['window_rows']+=1
+                      if d['gene_id'].split('.')[0]!=gene or d['molecular_trait_id'].split('.')[0]!=gene:continue
+                      counts['gene_rows']+=1
+                      ref,alt=d['ref'],d['alt'];pos=int(d['position']);key=f'3_{pos}_{ref}_{alt}'
+                      if len(ref)!=1 or len(alt)!=1 or ref not in 'ACGT' or alt not in 'ACGT' or ref==alt or {ref,alt} in ({'A','T'},{'C','G'}) or d['variant'] not in (key,'chr'+key):
+                          counts['noneligible_allele_rows']+=1;continue
+                      try:
+                          beta,se,pv,maf,an=map(float,(d['beta'],d['se'],d['pvalue'],d['maf'],d['an']))
+                          if not all(map(math.isfinite,(beta,se,pv,maf,an))) or se<=0 or not 0<=pv<=1 or not 0<maf<=.5 or an<2 or not an.is_integer():raise ValueError('stats')
+                      except ValueError:bad.append(key);continue
+                      if key in rows:raise ValueError('duplicate allele')
+                      rows[key]={'beta_alt':beta,'se':se,'p':pv}
+                  a['counts']=dict(counts);a['invalid_statistics']=len(bad);a['rows']=rows
+                  anchor=rows.get('3_120866468_C_T')
+                  expected={'GTEx_non_sun':(-.0830571,.0238932,.000558298),'GTEx_sun':(-.0665146,.0221705,.00282432),'TwinsUK':(-.113562,.0606226,.0618548)}[name]
+                  if anchor is None or any(abs(anchor[k]-v)>1e-10 for k,v in zip(('beta_alt','se','p'),expected)):raise ValueError('prior exact anchor drift')
+                  a['status']='TECHNICAL_PASS_LOCAL_WINDOW' if not bad else 'HOLD_INVALID_LOCAL_ROWS'
+              except Exception as e:a.update(reason=str(e)[:160])
+          r['comparisons']=[]
+          for a,b in [(r['results'][0],r['results'][2]),(r['results'][1],r['results'][2]),(r['results'][0],r['results'][1])]:
+              keys=sorted(set(a.get('rows',{}))&set(b.get('rows',{})))
+              vals=[(a['rows'][k]['beta_alt'],b['rows'][k]['beta_alt']) for k in keys]
+              rho=float(spearmanr([x[0] for x in vals],[x[1] for x in vals]).statistic) if len(vals)>=3 else None
+              r['comparisons'].append({'sources':[a['source'],b['source']],'shared_exact_nonpal_snv':len(keys),'same_direction':sum(x*y>0 for x,y in vals),'spearman_beta':rho if rho is not None and math.isfinite(rho) else None})
+          r['technical_status']='TECHNICAL_PASS_FIXED_LOCAL_WINDOW' if all(a['status']=='TECHNICAL_PASS_LOCAL_WINDOW' for a in r['results']) else 'HOLD_LOCAL_WINDOW'
+          r['gate']='HOLD_FULL_CIS_WINDOW_OUTCOME_LD_AND_INDEPENDENCE'
+          r['limits']='Fixed +/-100kb around outcome-selected rs322458, not full GOLGB1 cis locus or coloc; LD-correlated descriptive cross-study effects, no causal or independent replication claim. No new instrument selection.'
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False))
+          print(json.dumps({**r,'results':[{**{k:v for k,v in a.items() if k!='rows'},'valid_rows':len(a.get('rows',{}))} for a in r['results']]},indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-skin-golgb1-local-window
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
