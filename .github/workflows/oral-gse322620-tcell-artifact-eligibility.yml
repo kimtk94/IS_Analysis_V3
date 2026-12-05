@@ -1,0 +1,74 @@
+name: Oral GSE322620 T-cell artifact eligibility
+on:
+  push:
+    branches: [research/oral-gse322620-tcell-artifact-eligibility-20261201]
+    paths: ['.github/workflows/oral-gse322620-tcell-artifact-eligibility.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify frozen artifact and count eligible specimens
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import csv, hashlib, io, json, os, pathlib, re, subprocess, zipfile
+          out=pathlib.Path("evidence"); out.mkdir(exist_ok=True)
+          report={"accession":"GSE322620","source_run":46558396914,"source_artifact":15444381851,"technical_status":"HOLD","scientific_status":"HOLD_DONOR_ID_RAW_PARITY_AND_ENDPOINT_LEAKAGE"}
+          def need(ok,msg):
+              if not ok: raise ValueError(msg)
+          def eligible(rows,col,k):
+              return {g:sum(int(r[col])>=k for r in rows if r["group"]==g) for g in ("Primary","Metastasis")}
+          def norm(x): return re.sub(r"[^a-z]","",x.lower())
+          need(eligible([{"group":"Primary","x":"50"},{"group":"Metastasis","x":"49"}],"x",50)=={"Primary":1,"Metastasis":0},"synthetic boundary")
+          need(norm("T cells")=="tcells" and norm("T/NK")!="tcells","synthetic lineage names")
+          try:
+              rc=subprocess.run(["curl","--fail","--silent","--show-error","--location","--max-time","90","--max-filesize","100000","--header","Authorization: Bearer "+os.environ["GH_TOKEN"],"--header","Accept: application/vnd.github+json","--output","source.zip","https://api.github.com/repos/kimtk94/IS_Analysis_V3/actions/artifacts/15444381851/zip"],check=False).returncode
+              need(rc==0,"artifact retrieval failed")
+              b=pathlib.Path("source.zip").read_bytes()
+              need(len(b)==2271 and hashlib.sha256(b).hexdigest()=="1d414f8761ba48b94aea9890ef0ef6e6671f5f69734c0f4aa9ca8cd17e96c920","artifact ZIP digest or length drift")
+              report["source_sha256"]=hashlib.sha256(b).hexdigest()
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  need(sum(x.file_size for x in z.infolist())<=100000,"expanded artifact size")
+                  need(z.testzip() is None,"ZIP CRC")
+                  names=[n for n in z.namelist() if pathlib.PurePosixPath(n).name=="sample-lineage-counts.tsv"]
+                  need(len(names)==1,"unique lineage table")
+                  reader=csv.DictReader(io.StringIO(z.read(names[0]).decode("utf-8")),delimiter="\t")
+                  fields=reader.fieldnames or []
+                  need(len(set(fields))==len(fields) and {"sample_id","group","Macrophage"}.issubset(fields),"schema")
+                  rows=list(reader)
+              need(len(rows)==10 and len(set(r["sample_id"] for r in rows))==10 and all(r["sample_id"] for r in rows),"unique specimens")
+              need(all(None not in r and all(v is not None for v in r.values()) for r in rows),"rectangular table")
+              need(all(sum(r["group"]==g for r in rows)==5 for g in ("Primary","Metastasis")),"5/5 group contract")
+              cols=[c for c in fields if c not in ("sample_id","group")]
+              need(all(re.fullmatch(r"[0-9]+",r[c]) for r in rows for c in cols),"nonnegative integer cells")
+              need(sum(int(r[c]) for r in rows for c in cols)==83137,"total cell parity")
+              need(eligible(rows,"Macrophage",50)=={"Primary":5,"Metastasis":3},"frozen macrophage parity")
+              report["technical_status"]="TECHNICAL_PASS_ARTIFACT_PARITY"
+              report["lineage_columns"]=cols
+              candidates=[c for c in cols if norm(c) in {"tcell","tcells","tlymphocyte","tlymphocytes"}]
+              report["t_cell_exact_candidates"]=candidates
+              if len(candidates)==1:
+                  report["eligibility"]={str(k):eligible(rows,candidates[0],k) for k in (20,50,100,200)}
+                  report["specimen_feasibility_gate_50_cells_min_4_per_arm"]=all(n>=4 for n in eligible(rows,candidates[0],50).values())
+                  report["technical_status"]="TECHNICAL_PASS_T_CELL_SPECIMEN_ELIGIBILITY"
+              else:
+                  report["technical_status"]="HOLD_NO_UNAMBIGUOUS_T_CELL_COLUMN"
+              report["limits"]="Same feasibility rule as macrophage, not statistical power. No expression inference, no sample identifiers exported, no donor independence, no raw count parity, no endpoint exclusion certification. No T/NK or other lineage substitution."
+          finally:
+              (out/"summary.json").write_text(json.dumps(report,indent=2)+"\n")
+              print(json.dumps(report,indent=2))
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-gse322620-tcell-artifact-eligibility
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
