@@ -1,0 +1,89 @@
+name: HCC independent published PDC crosswalk source qualification
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/hcc-published-pdc-crosswalk-20261130.yml']
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import csv, hashlib, io, json, os, pathlib, re, sys, urllib.request, urllib.parse, zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':'HCC-GCT-JOIN-08','run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD_OFFICIAL_ALIQUOT_MAPPING_AND_PAIRED_ANALYSIS','sources':{},'candidates':[]}
+          def get(url,cap):
+              if urllib.parse.urlsplit(url).hostname not in ('zenodo.org','www.zenodo.org'):raise ValueError('unexpected source host')
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept-Encoding':'identity','User-Agent':'HCC-research-source-audit/1.0'}),timeout=45) as resp:
+                  if urllib.parse.urlsplit(resp.geturl()).hostname not in ('zenodo.org','www.zenodo.org'):raise ValueError('unexpected redirect')
+                  raw=resp.read(cap+1)
+              if len(raw)>cap:raise ValueError('source cap')
+              return raw
+          def sha(x):return hashlib.sha256(x).hexdigest()
+          def norm(x):return re.sub('[^a-z0-9]','',str(x).lower())
+          def schema(cols):
+              h={norm(c) for c in cols}
+              return {'aliquot_id':bool(h&{'aliquotid','aliquotsubmitterid'}),'case_id':bool(h&{'caseid','casesubmitterid','patientid'}),'sample_id':bool(h&{'sampleid','samplesubmitterid'}),'quant_column':bool(h&{'quantcolumn','matrixcolumn','columnid','channel','tmtchannel'}),'pdc_study':bool(h&{'pdcstudyid','studyid','accession'})}
+          assert schema(['aliquot_id','case_id','quant_column'])['quant_column']
+          try:
+              url='https://zenodo.org/api/records/22897452';raw=get(url,2_000_000);doc=json.loads(raw)
+              report['sources']['record']={'url':url,'sha256':sha(raw),'bytes':len(raw)}
+              if str(doc.get('id'))!='22897452':raise ValueError('record identity')
+              md=doc.get('metadata',{});title=md.get('title','')
+              if 'hepatocellular carcinoma' not in title.lower():raise ValueError('record title not matched')
+              files=doc.get('files',[])
+              report['file_inventory']=[{'name':f.get('key'),'size':f.get('size'),'checksum':f.get('checksum')} for f in files]
+              # Inspect explicitly PDC-named tables, mapping/crosswalk/provenance tables; not arbitrary patient records.
+              def selected(name):return bool(re.search(r'pdc|crosswalk|aliquot|mapping|provenance|source.data',name,re.I))
+              budget=30_000_000
+              report['code_source_evidence']=[]
+              for f in sorted(files,key=lambda x:x.get('key','')):
+                  name=f.get('key','');size=f.get('size',0)
+                  if not (selected(name) or name=='Code_package.zip') or not isinstance(size,int) or not 0<size<=budget:continue
+                  if pathlib.PurePosixPath(name).suffix.lower() not in ('.csv','.tsv','.zip'):continue
+                  link=f.get('links',{}).get('self','')
+                  if not link:continue
+                  data=get(link,size);budget-=len(data)
+                  md5=hashlib.md5(data).hexdigest()
+                  if len(data)!=size or f.get('checksum')!='md5:'+md5:raise ValueError('publisher file integrity')
+                  report['sources'][name]={'bytes':len(data),'sha256':sha(data),'md5':md5}
+                  entries=[]
+                  if name.lower().endswith('.zip'):
+                      with zipfile.ZipFile(io.BytesIO(data)) as z:
+                          if name=='Code_package.zip':
+                              if md5!='4a19a33a9491c2dddf439d7d0a006d5c':raise ValueError('pinned code archive drift')
+                              for m in z.infolist():
+                                  if m.file_size>2_000_000 or not m.filename.lower().endswith(('.r','.py','.rmd','.md','.txt','.sh','.qmd','.ipynb')):continue
+                                  b=z.read(m);t=b.decode('utf-8',errors='replace')
+                                  hits={k:len(re.findall(k,t,re.I)) for k in ('PDC000198','PDC000199','aliquot','quantDataMatrix','submitter_id')}
+                                  if hits['PDC000198'] or hits['PDC000199'] or hits['quantDataMatrix']:
+                                      report['code_source_evidence'].append({'file':m.filename,'sha256':sha(b),'keyword_counts':hits})
+                          for m in z.infolist():
+                              if selected(m.filename) and m.file_size<=3_000_000 and m.filename.lower().endswith(('.csv','.tsv')):
+                                  entries.append((m.filename,z.read(m)))
+                  else:entries=[(name,data)]
+                  for filename,b in entries:
+                      head=b.splitlines()[0].decode('utf-8-sig') if b else ''
+                      cols=next(csv.reader([head],delimiter='\t' if filename.lower().endswith('.tsv') else ','))
+                      flags=schema(cols)
+                      report['candidates'].append({'file':filename,'sha256':sha(b),'columns':len(cols),'schema':flags,'potential_crosswalk':flags['aliquot_id'] and flags['case_id'] and flags['quant_column']})
+              report['technical_status']='HOLD_DERIVATIVE_CROSSWALK_REQUIRES_OFFICIAL_VERIFICATION' if any(c['potential_crosswalk'] for c in report['candidates']) else 'HOLD_NO_EXPLICIT_CROSSWALK_IN_BOUNDED_FILES'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,http_status=getattr(e,'code',None))
+          report['limits']='2026 PLOS ONE derivative publication dataset only; no assumed equivalence to original PDC, no patient rows or expression values exported, no inference or access bypass.'
+          (out/'hcc-source.json').write_text(json.dumps(report,indent=2))
+          print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hcc-published-pdc-crosswalk
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
