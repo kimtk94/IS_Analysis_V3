@@ -1,0 +1,181 @@
+name: MASTER ACACA filtered table and fixed skin signed effects
+on:
+  pull_request:
+    paths: ['.github/workflows/master-acaca-filtered-skin-signed-20261130.yml']
+permissions:
+  contents: read
+jobs:
+  hcc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install openpyxl==3.1.5
+      - run: |
+          python -u - <<'PY'
+          import os,io,zipfile,hashlib,json,urllib.request,re,collections
+          from pathlib import Path
+          import openpyxl
+          r={'task_id':'HCC-NOVELTY-16-R1','prior_run':46376267086,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD'}
+          p=Path('evidence');p.mkdir()
+          try:
+              url='https://pmc-oa-opendata.s3.amazonaws.com/PMC13705115.1/ijms-27-08977-s001.zip'
+              with urllib.request.urlopen(url,timeout=60) as f:b=f.read(20000001)
+              if len(b)>20000000 or hashlib.sha256(b).hexdigest()!='fd748d618ce222ef9ee6a2eecfd7a730a4934522cf2484216f3465bc31138972':raise ValueError('supplement digest')
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  hits=[x for x in z.infolist() if Path(x.filename).name=='Supplementary Table.xlsx' and x.file_size<20000000]
+                  if len(hits)!=1:raise ValueError('workbook member')
+                  b=z.read(hits[0])
+              r['workbook_sha256']=hashlib.sha256(b).hexdigest()
+              if r['workbook_sha256']!='9b36d450e24cf758b723ae20ce5082e504999442ac21df925702e831588aaf43':raise ValueError('workbook digest')
+              w=openpyxl.load_workbook(io.BytesIO(b),read_only=True,data_only=True)
+              r['sheets']=[]; pair_tables={}
+              pep='SSMSGLHLVK'
+              for s in w:
+                  if not re.fullmatch(r'Table S[1-6]',s.title):continue
+                  rows=s.iter_rows(values_only=True)
+                  first=[next(rows,()),next(rows,())]
+                  candidates=[]
+                  for i,row in enumerate(first):
+                      if any(isinstance(v,str) and re.search(r'sequence|peptide|accession|locali[sz]ation|probability',v,re.I) for v in row):candidates.append((i+1,row))
+                  entry={'sheet':s.title,'candidate_header_rows':[x[0] for x in candidates]};r['sheets'].append(entry)
+                  if not any(x[0]==2 for x in candidates):continue
+                  index,header=2,first[1]
+                  if s.title in ('Table S2','Table S4'):
+                      pairs=collections.defaultdict(dict)
+                      for v in header:
+                          if isinstance(v,str) and (m:=re.fullmatch(r'Pair(\d+)_(CTRL|HCC)_(.+)_log2',v)):
+                              if m[2] in pairs[int(m[1])]:raise ValueError('duplicate pair arm')
+                              pairs[int(m[1])][m[2]]=m[3]
+                      pair_tables[s.title]=dict(pairs)
+                      entry['explicit_pair_counts']={'pair_ids':len(pairs),'complete_pairs':sum(set(x)=={'CTRL','HCC'} for x in pairs.values())}
+                  fields={i:str(v) for i,v in enumerate(header) if isinstance(v,str) and re.search(r'locali[sz]ation|probability|phosphoRS|ptmRS|Ascore|modification|position|sequence|accession|adjusted|q.value|FDR|fold change|log2',v,re.I)}
+                  entry['candidate_fields']=[v for v in fields.values() if not re.match(r'Pair\d+_',v)]
+                  entry['site_probability_fields']=[v for v in fields.values() if re.search(r'locali[sz]ation.*probab|phosphoRS|ptmRS|Ascore|site.*probab',v,re.I)]
+                  entry['exact_peptide_rows']=0;entry['exact_peptide_accession_rows']=0;entry['site_probability_values']=[]
+                  for row in rows:
+                      exact=any(isinstance(v,str) and v.strip()==pep for v in row)
+                      if not exact:continue
+                      entry['exact_peptide_rows']+=1
+                      if any(isinstance(v,str) and v.strip()=='Q13085' for v in row):entry['exact_peptide_accession_rows']+=1
+                      for i,k in fields.items():
+                          if k in entry['site_probability_fields'] and i<len(row) and isinstance(row[i],(str,int,float)):
+                              entry['site_probability_values'].append({'field':k,'value':str(row[i])[:100]})
+              s3=[s for s in r['sheets'] if s['sheet']=='Table S3']
+              if len(s3)!=1 or s3[0].get('exact_peptide_accession_rows')!=1:raise ValueError('S3 exact target contract')
+              r['explicit_pair_comparison']={'S2_pairs':len(pair_tables.get('Table S2',{})),'S4_pairs':len(pair_tables.get('Table S4',{})),'exact_complete_cross_table_pair_agreement':bool(pair_tables.get('Table S2')) and pair_tables.get('Table S2')==pair_tables.get('Table S4') and all(set(x)=={'CTRL','HCC'} for x in pair_tables['Table S2'].values())}
+              r['technical_status']='TECHNICAL_PASS_FIXED_PEPTIDE_TABLE_TRACE'
+              r['gate']='HOLD_ROW_LEVEL_LOCALIZATION_AND_TISSUE_PAIRING'
+              r['limits']='Exact unmodified sequence and accession only; absence from another sheet does not establish filtering reason; no row probability inferred from paper threshold or PSM q-value.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',reason=str(e)[:160])
+          (p/'result.json').write_text(json.dumps(r,indent=2));print(json.dumps(r,indent=2))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-acaca-filtered-table
+          path: evidence/
+          retention-days: 30
+  skin:
+    if: ${{ false }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        accession: [GCST90094903, GCST90094904]
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install PyYAML==6.0.2
+      - env:
+          ACC: ${{ matrix.accession }}
+        run: |
+          python -u - <<'PY'
+          import os,re,json,hashlib,urllib.request,urllib.parse,gzip,math,time,yaml
+          from pathlib import Path
+          acc=os.environ['ACC'];targets=('rs6542772','rs322458','rs2066853','rs11979919')
+          r={'task_id':'SKIN-OUTCOME-74','prior_run':46375558851,'accession':acc,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','targets':list(targets),'sources':{}}
+          p=Path('evidence');p.mkdir()
+          base='https://ftp.ebi.ac.uk/pub/databases/gwas/summary_statistics/GCST90094001-GCST90095000/'+acc+'/harmonised/'
+          def get(url,cap):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept-Encoding':'identity','User-Agent':'MASTER-skin-research/1.0'}),timeout=60) as f:
+                  if urllib.parse.urlsplit(f.geturl()).hostname!='ftp.ebi.ac.uk':raise ValueError('source host')
+                  b=f.read(cap+1)
+              if not 0<len(b)<=cap:raise ValueError('source cap')
+              return b
+          try:
+              d=get(base,2000000)
+              names=sorted(set(re.findall(r'35421404-'+acc+r'-EFO_\d+\.h\.tsv\.gz(?=["\s<])',d.decode())))
+              if len(names)!=1:raise ValueError('unique exact harmonised filename')
+              name=names[0];url=base+name
+              meta=get(url+'-meta.yaml',500000);m=yaml.safe_load(meta)
+              if m.get('gwas_id')!=acc or m.get('data_file_name')!=name or str(m.get('genome_assembly','')).upper()!='GRCH38' or m.get('is_harmonised') is not True:raise ValueError('source metadata identity')
+              expected=str(m.get('data_file_md5sum','')).lower()
+              if not re.fullmatch(r'[a-f0-9]{32}',expected):raise ValueError('official digest missing')
+              manifest=get(base+'md5sum.txt',100000)
+              matches=[x.group(1).lower() for line in manifest.decode().splitlines() if (x:=re.fullmatch(r'([a-fA-F0-9]{32})\s+\*?(?:\./)?'+re.escape(name),line.strip()))]
+              if len(matches)>1 or (matches and matches[0]!=expected):raise ValueError('official digest conflict')
+              r['sources']={'directory_sha256':hashlib.sha256(d).hexdigest(),'metadata_sha256':hashlib.sha256(meta).hexdigest(),'manifest_sha256':hashlib.sha256(manifest).hexdigest(),'expected_md5':expected,'manifest_matches':len(matches),'filename':name}
+              req=urllib.request.Request(url,headers={'Range':'bytes=0-0','Accept-Encoding':'identity'})
+              with urllib.request.urlopen(req,timeout=60) as f:
+                  probe=re.fullmatch(r'bytes 0-0/(\d+)',f.headers.get('Content-Range',''))
+                  if f.status!=206 or not probe or len(f.read(2))!=1:raise ValueError('remote size probe')
+                  size=int(probe[1])
+              if not 0<size<=600000000:raise ValueError('size limit')
+              n=0;md=hashlib.md5();sha=hashlib.sha256();deadline=time.monotonic()+720
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept-Encoding':'identity'}),timeout=60) as f,open('source.gz','wb') as w:
+                  if f.status!=200 or urllib.parse.urlsplit(f.geturl()).hostname!='ftp.ebi.ac.uk':raise ValueError('download identity')
+                  while True:
+                      if time.monotonic()>deadline:raise TimeoutError('bounded download')
+                      block=f.read(1048576)
+                      if not block:break
+                      n+=len(block)
+                      if n>size:raise ValueError('size exceeded')
+                      md.update(block);sha.update(block);w.write(block)
+              if n!=size or md.hexdigest()!=expected:raise ValueError('source checksum or size')
+              r['sources']['full_file']={'url':url,'bytes':n,'md5':md.hexdigest(),'sha256':sha.hexdigest()}
+              rows={x:[] for x in targets};count=0;expanded=0
+              with gzip.open('source.gz','rt',encoding='utf-8') as f:
+                  h=f.readline().rstrip('\r\n').lstrip('#').split('\t');r['header']=h
+                  if len(h)!=len(set(h)):raise ValueError('duplicate header')
+                  def col(*keys):
+                      for k in keys:
+                          if k in h:return h.index(k)
+                      raise ValueError('missing field '+str(keys))
+                  rs=col('hm_rsid','rsid','rs_id');ch=col('hm_chrom','chromosome');pos=col('hm_pos','base_pair_location');ea=col('hm_effect_allele','effect_allele');oa=col('hm_other_allele','other_allele');beta=col('hm_beta','beta');se=col('standard_error','hm_standard_error');pv=col('p_value','hm_p_value');code=col('hm_code','harmonisation_code')
+                  for line in f:
+                      count+=1;expanded+=len(line)
+                      if count>30000000 or expanded>3000000000:raise ValueError('scan cap')
+                      a=line.split('\t',rs+1)
+                      if len(a)<=rs:raise ValueError('row width')
+                      key=a[rs].strip()
+                      if key not in rows:continue
+                      a=line.rstrip('\r\n').split('\t')
+                      if len(a)!=len(h):raise ValueError('target row width')
+                      rec={'chrom':a[ch],'pos':a[pos],'effect_allele':a[ea],'other_allele':a[oa],'harmonisation_code':a[code]}
+                      try:
+                          b,s,v=float(a[beta]),float(a[se]),float(a[pv])
+                          if not all(math.isfinite(x) for x in (b,s,v)) or s<=0 or not 0<=v<=1 or int(a[code]) not in (10,11,12,13) or len(a[ea])!=1 or len(a[oa])!=1 or a[ea]==a[oa] or not set(a[ea]+a[oa])<=set('ACGT'):raise ValueError('effect quality')
+                          rec.update(beta=b,se=s,p_value=v,status='SIGNED_SOURCE_ROW_NOT_HARMONIZED')
+                      except Exception:rec['status']='HOLD_INVALID_EFFECT'
+                      rows[key].append(rec)
+              if count<100000:raise ValueError('incomplete scan')
+              r['rows_scanned']=count;r['target_rows']=rows;r['unique_valid_targets']=sum(len(v)==1 and v[0]['status']=='SIGNED_SOURCE_ROW_NOT_HARMONIZED' for v in rows.values())
+              r['technical_status']='TECHNICAL_PASS_COMPLETE_FIXED_RSID_SCAN'
+              r['gate']='HOLD_REFERENCE_ALLELE_AND_COHORT_INDEPENDENCE'
+              r['limits']='Original harmonised GWAS rows; no instrument selection, exposure harmonization, LD, MR or independence claim. Absence is not null association.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',reason=str(e)[:160])
+          (p/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-skin-signed-${{ matrix.accession }}
+          path: evidence/
+          retention-days: 30
