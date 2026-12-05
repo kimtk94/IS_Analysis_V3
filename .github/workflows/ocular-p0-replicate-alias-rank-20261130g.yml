@@ -1,0 +1,89 @@
+name: "Ocular: conditional replicate fixed-effect identifiability"
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/ocular-p0-replicate-alias-rank-20261130g.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy==2.2.6
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET,math,zipfile,time
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':"OCU-DESIGN-11",'prior_run':46298408174,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap=8_000_000):
+              for attempt in range(3):
+                  try:
+                      with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}),timeout=40) as f:b=f.read(cap+1)
+                      break
+                  except (TimeoutError,urllib.error.URLError):
+                      if attempt==2:raise
+                      time.sleep(2**attempt)
+              if len(b)>cap:raise ValueError('transfer cap')
+              report['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return b
+          def norm(v):return re.sub(r'[^a-z0-9]','',str(v or '').lower())
+          def matrix(base,file,pin=None):
+              b=get(base+'matrix/'+file,'matrix',4_000_000)
+              if pin and hashlib.sha256(b).hexdigest()!=pin:raise ValueError('matrix drift')
+              with gzip.GzipFile(fileobj=io.BytesIO(b)) as f:t=f.read(100_000_001)
+              if len(t)>100_000_000:raise ValueError('matrix cap')
+              rows=[next(csv.reader([l],delimiter='\t')) for l in t.decode('utf-8-sig').splitlines() if l.startswith(('!Sample_','!Series_'))]
+              ids=next(r[1:] for r in rows if r[0]=='!Sample_geo_accession')
+              if len(ids)!=len(set(ids)):raise ValueError('duplicate accession')
+              a=[C.defaultdict(set) for _ in ids]
+              for r in rows:
+                  if r[0]!='!Sample_characteristics_ch1':continue
+                  if len(r)!=len(ids)+1:raise ValueError('width')
+                  for d,v in zip(a,r[1:]):
+                      k,sep,val=v.partition(':')
+                      if sep:d[norm(k)].add(val.strip())
+              return rows,ids,a
+          
+          try:
+              import numpy as np
+              fields='run_accession,sample_accession,experiment_accession,library_layout,library_strategy'
+              u='https://www.ebi.ac.uk/ena/portal/api/filereport?'+urllib.parse.urlencode({'accession':'PRJNA1243143','result':'read_run','fields':fields,'format':'tsv','download':'false'})
+              rows=list(csv.DictReader(io.StringIO(get(u,'manifest',4_000_000).decode()),delimiter='\t'))
+              if len(rows)!=46 or len({r['sample_accession'] for r in rows})!=46:raise ValueError('cohort')
+              data=[]
+              for i,r in enumerate(rows):
+                  x=ET.fromstring(get('https://www.ebi.ac.uk/ena/browser/api/xml/'+r['sample_accession'],'sample_'+str(i),1_000_000));ss=x.findall('.//SAMPLE')
+                  if len(ss)!=1:raise ValueError('XML')
+                  s=ss[0];ids={s.attrib.get('accession')}|{n.text for n in s.iter() if n.tag in ('PRIMARY_ID','SECONDARY_ID','EXTERNAL_ID')}
+                  if r['sample_accession'] not in ids:raise ValueError('identity')
+                  a=C.defaultdict(set)
+                  for at in s.iter('SAMPLE_ATTRIBUTE'):
+                      k=norm(at.findtext('TAG'));v=(at.findtext('VALUE') or '').strip()
+                      if norm(v) not in {'','na','unknown','notprovided','notapplicable','missing','notspecified','notcollected','restrictedaccess'}:a[k].add(v)
+                  vv=[{v for k in ks for v in a.get(k,set())} for ks in ({'biologicalreplicate'},{'cellline','strain','cellstrain'},{'tissue'},{'treatment'})]
+                  if any(len(v)!=1 for v in vv):raise ValueError('explicit design contract')
+                  data.append(tuple(next(iter(v)) for v in vv))
+              report['conditional_models']={}
+              for name,ix in [('replicate',(0,)),('replicate_strain_tissue',(0,1,2)),('strain_tissue',(1,2))]:
+                  keys=[tuple(d[i] for i in ix) for d in data];levels=sorted(set(keys));tr=sorted({d[3] for d in data})
+                  if len(tr)!=2:raise ValueError('treatment cardinality')
+                  X=np.array([[int(k==l) for l in levels] for k in keys],float);t=np.array([int(d[3]==tr[1]) for d in data],float)
+                  a=int(np.linalg.matrix_rank(X));b=int(np.linalg.matrix_rank(np.column_stack([X,t])))
+                  report['conditional_models'][name]={'groups':len(levels),'base_rank':a,'with_treatment_rank':b,'treatment_estimable':b>a,'residual_df':len(data)-b}
+              report['technical_status']='TECHNICAL_PASS_CONDITIONAL_IDENTIFIABILITY'
+              report['limits']='Replicate labels not certified donors; strain-only model may pseudoreplicate. No expression fit, no causal treatment claim.'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:150])
+          (out/'result.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ocular-p0-replicate-alias-rank-20261130g
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
