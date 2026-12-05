@@ -1,0 +1,174 @@
+name: HCC Jiang official BioSample lineage audit
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/hcc-jiang-biosample-lineage.yml'
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Audit explicit metadata lineage without expression download
+        shell: bash
+        run: |
+          python -u - <<'PY'
+          import csv,gzip,hashlib,io,json,re,time,urllib.request,urllib.parse,urllib.error,xml.etree.ElementTree as ET
+          from collections import Counter,defaultdict
+          from pathlib import Path
+          report={'task':'HCC-JIANG-LINEAGE-01-R1','failed_run':46467172668,'status':'HOLD','stage':'fixtures','prior_run':46464778819,'limits':'Exact public metadata keys only. No suffix/order joins, patient identifiers, sample values, clinical attributes or inferred pairing.'}
+          def require(ok,reason):
+              if not ok: raise ValueError(reason)
+          def norm(s): return re.sub(r'[^a-z0-9]','',s.lower())
+          allowed_hosts={'ftp.ncbi.nlm.nih.gov','eutils.ncbi.nlm.nih.gov'}
+          def check(u):
+              p=urllib.parse.urlsplit(u)
+              require(p.scheme=='https' and p.hostname in allowed_hosts and not p.username and not p.password,'host')
+          class Redirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,req,fp,code,msg,headers,newurl):
+                  check(newurl)
+                  return super().redirect_request(req,fp,code,msg,headers,newurl)
+          opener=urllib.request.build_opener(Redirect())
+          def fetch(u,cap):
+              check(u)
+              with opener.open(urllib.request.Request(u,headers={'User-Agent':'HCC-public-metadata-audit/1.0','Accept-Encoding':'identity'}),timeout=60) as r:
+                  n=r.headers.get('Content-Length')
+                  n=int(n) if n and n.isdecimal() else None
+                  obs={'stage':report['stage'],'http':r.status,'declared_bytes':n}
+                  report.setdefault('transfers',[]).append(obs)
+                  require(n is None or 0<n<=cap,'size')
+                  b=r.read(cap+1)
+                  obs.update({'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()})
+              require(0<len(b)<=cap and (n is None or n==len(b)),'size')
+              return b
+          def tissue(v):
+              k=norm(v)
+              if k in {'hcc','tumor','tumour','hcctissue','tumortissue'}:return 'tumor'
+              if k in {'normal','nontumor','nontumour','nontumortissue','adjacentnormal','adjacentnontumor'}:return 'nontumor'
+              return 'unknown'
+          def geo_parse(txt):
+              rows=list(csv.reader(io.StringIO(txt),delimiter='\t'))
+              def col(k):
+                  a=[r[1:] for r in rows if r and r[0]==k]
+                  require(len(a)==1,'geo_field')
+                  return a[0]
+              gsm=col('!Sample_geo_accession'); titles=col('!Sample_title'); sources=col('!Sample_source_name_ch1')
+              require(len(gsm)==70 and len(set(gsm))==70 and len(set(titles))==70 and titles==sources,'geo_contract')
+              tr=[r[1:] for r in rows if r and r[0]=='!Sample_characteristics_ch1' and len(r)==71 and all(v.partition(':')[0].strip().lower()=='tissue' for v in r[1:])]
+              require(len(tr)==1,'geo_tissue')
+              roles=[tissue(v.partition(':')[2]) for v in tr[0]]
+              require(Counter(roles)=={'tumor':35,'nontumor':35},'geo_tissue')
+              return dict(zip(gsm,zip(titles,roles))), rows
+          patient_keys={'patientid','patientidentifier','patient','subjectid','subjectidentifier','donorid','donoridentifier','individualid','participantid','caseid','hostsubjectid'}
+          def summarize(samples,geo):
+              counts=Counter(); keys=Counter(); patient=defaultdict(list); seen_gsm=set(); seen_bio=set()
+              for s in samples:
+                  bio=s.get('accession','')
+                  require(bool(re.fullmatch(r'SAM[NED][0-9]+',bio)) and bio not in seen_bio,'biosample_key')
+                  seen_bio.add(bio)
+                  ids={i.text.strip() for i in s.findall('./Ids/Id') if i.text and i.get('db','').upper()=='GEO'}
+                  if len(ids)!=1:counts['geo_id_missing_or_ambiguous']+=1;continue
+                  g=next(iter(ids))
+                  if g not in geo or g in seen_gsm:counts['geo_id_unmatched_or_duplicate']+=1;continue
+                  seen_gsm.add(g)
+                  attrs=defaultdict(list)
+                  for a in s.findall('./Attributes/Attribute'):
+                      k=norm(a.get('harmonized_name') or a.get('attribute_name') or '')
+                      v=(a.text or '').strip()
+                      if k and v:attrs[k].append(v);keys[k]+=1
+                  title,role=geo[g]
+                  if attrs.get('sourcename')==[title]:counts['source_exact']+=1
+                  else:counts['source_unconfirmed']+=1
+                  if len(attrs.get('tissue',[]))==1 and tissue(attrs['tissue'][0])==role:counts['tissue_exact']+=1
+                  else:counts['tissue_unconfirmed']+=1
+                  pk=[(k,attrs[k][0]) for k in sorted(patient_keys & attrs.keys()) if len(attrs[k])==1 and attrs[k][0].lower() not in {'na','n/a','unknown','not provided','missing','not applicable','not collected','none','null','-'}]
+                  if len(pk)==1 and attrs.get('sourcename')==[title] and len(attrs.get('tissue',[]))==1 and tissue(attrs['tissue'][0])==role:
+                      counts['explicit_patient_candidate']+=1;patient[pk[0]].append(role)
+                  elif pk:counts['patient_ambiguous_or_unconfirmed']+=1
+              counts['exact_geo_ids']=len(seen_gsm)
+              counts['unique_biosamples']=len(seen_bio)
+              counts['candidate_one_tumor_one_nontumor']=sum(Counter(x)=={'tumor':1,'nontumor':1} for x in patient.values())
+              counts['candidate_other_group_geometry']=sum(Counter(x)!={'tumor':1,'nontumor':1} for x in patient.values())
+              return dict(counts),{k:keys[k] for k in sorted(patient_keys) if k in keys}
+          def link_ids(xml):
+              require(b'<!ENTITY' not in xml.upper(),'xml_entity')
+              root=ET.fromstring(xml)
+              sets=root.findall('./LinkSet')
+              require(len(sets)==1,'link_source_contract')
+              ls=sets[0]
+              require(ls.findtext('DbFrom')=='bioproject' and [x.text for x in ls.findall('./IdList/Id')]==['512451'],'link_source_contract')
+              groups=[x for x in ls.findall('./LinkSetDb') if x.findtext('DbTo')=='biosample' and x.findtext('LinkName')=='bioproject_biosample']
+              require(len(groups)==1,'link_group_contract')
+              ids=[x.text or '' for x in groups[0].findall('./Link/Id')]
+              require(all(re.fullmatch(r'[0-9]+',x) for x in ids) and len(set(ids))==len(ids),'link_id_contract')
+              return ids
+          def fixture(g,b,t,r,p=None):
+              s=ET.Element('BioSample',accession=b);i=ET.SubElement(ET.SubElement(s,'Ids'),'Id',db='GEO');i.text=g
+              aa=ET.SubElement(s,'Attributes')
+              for k,v in [('source name',t),('tissue',r)]+([('patient id',p)] if p else []):ET.SubElement(aa,'Attribute',attribute_name=k).text=v
+              return s
+          try:
+              a=fixture('GSM1','SAMN1','a','HCC','p');b=fixture('GSM2','SAMN2','b','non-tumor','p')
+              g={'GSM1':('a','tumor'),'GSM2':('b','nontumor')}
+              assert summarize([a,b],g)[0]['candidate_one_tumor_one_nontumor']==1
+              assert summarize([a,fixture('GSM2','SAMN2','b','non-tumor')],g)[0]['candidate_one_tumor_one_nontumor']==0
+              assert summarize([a,fixture('GSM2','SAMN2','wrong','non-tumor','p')],g)[0]['candidate_one_tumor_one_nontumor']==0
+              assert summarize([a,fixture('GSM2','SAMN2','b','HCC','p')],g)[0]['candidate_one_tumor_one_nontumor']==0
+              assert summarize([a,fixture('GSM2','SAMN2','b','non-tumor','unknown')],g)[0]['candidate_one_tumor_one_nontumor']==0
+              assert link_ids(b'<eLinkResult><LinkSet><DbFrom>bioproject</DbFrom><IdList><Id>512451</Id></IdList><LinkSetDb><DbTo>biosample</DbTo><LinkName>bioproject_biosample</LinkName><Link><Id>1</Id></Link></LinkSetDb></LinkSet></eLinkResult>')==['1']
+              try:
+                  link_ids(b'<eLinkResult><LinkSet><DbFrom>bioproject</DbFrom><IdList><Id>1</Id></IdList></LinkSet></eLinkResult>')
+              except ValueError as e:
+                  assert str(e)=='link_source_contract'
+              else:raise AssertionError('wrong project accepted')
+              report['synthetic_checks']=7
+              report['stage']='geo_matrix_metadata'
+              raw=fetch('https://ftp.ncbi.nlm.nih.gov/geo/series/GSE124nnn/GSE124535/matrix/GSE124535_series_matrix.txt.gz',1000000)
+              require(hashlib.sha256(raw).hexdigest()=='b38f3760685f18c97dfe7571c33837ea5fe2661db822ca97c941d4878bb0352b','geo_drift')
+              with gzip.GzipFile(fileobj=io.BytesIO(raw)) as z: d=z.read(5000001)
+              require(len(d)<=5000000,'size')
+              geo,rows=geo_parse(d.decode('utf-8-sig'))
+              report['geo_n']=len(geo)
+              geo_patient=Counter()
+              for row in rows:
+                  if row and row[0]=='!Sample_characteristics_ch1':
+                      for v in row[1:]:
+                          k,sep,val=v.partition(':')
+                          if sep and norm(k) in patient_keys and val.strip():geo_patient[norm(k)]+=1
+              report['geo_explicit_patient_field_counts']=dict(geo_patient)
+              base='https://eutils.ncbi.nlm.nih.gov/entrez/eutils/'
+              report['stage']='biosample_elink'
+              q=urllib.parse.urlencode({'dbfrom':'bioproject','db':'biosample','id':'512451','linkname':'bioproject_biosample','retmode':'xml'})
+              ids=link_ids(fetch(base+'elink.fcgi?'+q,1000000))
+              report['linked_count']=len(ids)
+              require(len(ids)==70,'link_count_contract')
+              time.sleep(0.5)
+              report['stage']='biosample_efetch'
+              q=urllib.parse.urlencode({'db':'biosample','id':','.join(ids),'retmode':'xml'})
+              xml=fetch(base+'efetch.fcgi?'+q,5000000)
+              require(b'<!ENTITY' not in xml.upper(),'xml_entity')
+              root=ET.fromstring(xml); samples=root.findall('.//BioSample')
+              require(len(samples)==70,'biosample_count')
+              report['aggregate'],report['explicit_patient_field_counts']=summarize(samples,geo)
+              report['stage']='complete';report['technical_status']='PASS_METADATA_AUDIT_ONLY'
+          except Exception as e:
+              report['error_type']=type(e).__name__
+              if isinstance(e,urllib.error.HTTPError):report['http_status']=e.code
+              allowed={'host','size','geo_field','geo_contract','geo_tissue','biosample_key','geo_drift','search_contract','link_source_contract','link_group_contract','link_id_contract','link_count_contract','xml_entity','biosample_count'}
+              report['reason']=str(e) if str(e) in allowed else 'unclassified'
+          finally:
+              Path('hcc-jiang-biosample-lineage.json').write_text(json.dumps(report,indent=2,sort_keys=True))
+              print(json.dumps(report,indent=2,sort_keys=True))
+          if report['stage']!='complete':raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hcc-jiang-biosample-lineage
+          path: hcc-jiang-biosample-lineage.json
+          if-no-files-found: error
+          retention-days: 30
