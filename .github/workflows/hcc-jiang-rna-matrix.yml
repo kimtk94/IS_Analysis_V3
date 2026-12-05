@@ -1,0 +1,196 @@
+name: HCC Jiang public FPKM matrix qualification
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/hcc-jiang-rna-matrix.yml'
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Verify RNA matrix and exact GEO metadata overlap
+        shell: bash
+        run: |
+          python -u - <<'PY'
+          import csv,gzip,hashlib,io,json,math,re,urllib.request,urllib.parse,urllib.error
+          from collections import Counter
+          from pathlib import Path
+          report={'task':'HCC-JIANG-RNA-01-R1','verified_run':46464333178,'verified_artifact':15400535801,'prior_run':45600817403,'prior_artifact':15015287266,'status':'HOLD','stage':'fixtures','limits':'Public FPKM matrix and exact GEO metadata keys only. No inferred patient pairing, count-model DE, raw sample values or identifiers exported.'}
+          base='https://ftp.ncbi.nlm.nih.gov/geo/'
+          def require(ok,reason):
+              if not ok:raise ValueError(reason)
+          def check(u):
+              p=urllib.parse.urlsplit(u)
+              require(p.scheme=='https' and p.hostname=='ftp.ncbi.nlm.nih.gov' and p.path.startswith('/geo/') and not p.username and not p.password,'unexpected_host')
+          class Redirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,req,fp,code,msg,headers,newurl):
+                  check(newurl)
+                  return super().redirect_request(req,fp,code,msg,headers,newurl)
+          opener=urllib.request.build_opener(Redirect())
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def fetch(u,cap):
+              check(u)
+              with opener.open(urllib.request.Request(u,headers={'User-Agent':'HCC-public-data-audit/1.0','Accept-Encoding':'identity'}),timeout=120) as r:
+                  size=r.headers.get('Content-Length')
+                  n=int(size) if size and re.fullmatch(r'[0-9]{1,15}',size) else None
+                  obs={'stage':report['stage'],'status':r.status,'declared_bytes':n}
+                  report.setdefault('transfers',[]).append(obs)
+                  require(n is None or 0<n<=cap,'declared_size_cap')
+                  b=r.read(cap+1)
+                  obs.update({'observed_bytes':len(b),'sha256':sha(b)})
+              require(0<len(b)<=cap and (n is None or len(b)==n),'body_size_or_length')
+              return b
+          def expand(b,cap):
+              with gzip.GzipFile(fileobj=io.BytesIO(b)) as f:
+                  d=f.read(cap+1)
+              require(len(d)<=cap,'expanded_size_cap')
+              return d.decode('utf-8-sig',errors='strict')
+          def role(v):return re.sub(r'[^a-z0-9]','',v.lower())
+          def metadata(t):
+              rows=list(csv.reader(io.StringIO(t),delimiter='\t'))
+              fields={}
+              for row in rows:
+                  if row and row[0] in ('!Sample_geo_accession','!Sample_title','!Sample_source_name_ch1'):
+                      require(row[0] not in fields,'duplicate_geo_field')
+                      fields[row[0]]=row[1:]
+              return fields
+          def profile(t,fields):
+              rows=csv.reader(io.StringIO(t),delimiter='\t')
+              h=next(rows)
+              require(2<=len(h)<=100 and len(set(h[1:]))==len(h)-1,'matrix_header')
+              # First column is a row-key candidate, not automatically a gene symbol.
+              out={'header_fields':len(h),'first_header_role':role(h[0]) if role(h[0]) in {'gene','geneid','genesymbol','symbol','ensembl','ensemblgeneid','id','genename'} else 'unclassified','candidate_value_columns':len(h)-1}
+              out['geo_exact_overlap']={k:{'unique_metadata_keys':len(set(v)),'exact_overlap':len(set(h[1:])&set(v))} for k,v in fields.items()}
+              seen=set();duplicates=0;blank=0;badwidth=0;numeric=Counter();nrows=0;fixed={}
+              targets={'SQLE':'SQLE','ACACA':'ACACA','ENSG00000104549':'SQLE','ENSG00000278540':'ACACA','6713':'SQLE','31':'ACACA'}
+              for row in rows:
+                  if not row or all(v=='' for v in row):continue
+                  nrows+=1
+                  require(nrows<=200000,'row_cap')
+                  if len(row)!=len(h):badwidth+=1;continue
+                  k=row[0]
+                  if not k:blank+=1
+                  if k in seen:duplicates+=1
+                  seen.add(k)
+                  c=Counter()
+                  for v in row[1:]:
+                      if v in ('','NA','NaN','nan'):c['missing']+=1;continue
+                      try:a=float(v)
+                      except ValueError:c['nonnumeric']+=1;continue
+                      if not math.isfinite(a):c['nonfinite']+=1
+                      elif a<0:c['negative']+=1
+                      elif a==0:c['zero']+=1
+                      else:c['positive']+=1
+                  numeric.update(c)
+                  if k in targets:fixed[k]={'gene':targets[k],'value_classes':dict(c),'candidate_columns':len(h)-1}
+              out.update({'rows':nrows,'duplicate_row_keys':duplicates,'blank_row_keys':blank,'width_mismatch_rows':badwidth,'value_classes':dict(numeric),'fixed_exact_row_candidates':fixed})
+              return out
+          def classes(values):
+              c=Counter()
+              for v in values:
+                  if v in ('','NA','NaN','nan'):c['missing']+=1;continue
+                  try:a=float(v)
+                  except ValueError:c['nonnumeric']+=1;continue
+                  if not math.isfinite(a):c['nonfinite']+=1
+                  elif a<0:c['negative']+=1
+                  elif a==0:c['zero']+=1
+                  else:c['positive']+=1
+              return c
+          def tissue_class(v):
+              k=role(v)
+              if k in {'tumor','tumour','tumortissue','tumourtissue','hcc','hcctissue'}:return 'tumor_explicit'
+              if k in {'normal','nontumor','nontumour','nontumortissue','nontumourtissue','adjacentnormal','adjacentnontumor','adjacentnontumour','adjacentnormaltissue','adjacentnontumortissue','adjacentnontumourtissue','adjacenttissue'}:return 'nontumor_explicit'
+              return 'unclassified'
+          def tissue_metadata(t,n):
+              hits=[]
+              for row in csv.reader(io.StringIO(t),delimiter='\t'):
+                  if row and row[0]=='!Sample_characteristics_ch1' and len(row)==n+1 and all(v.partition(':')[0].strip().lower()=='tissue' and ':' in v for v in row[1:]):
+                      hits.append([tissue_class(v.partition(':')[2]) for v in row[1:]])
+              require(len(hits)==1,'tissue_field_contract')
+              return hits[0]
+          def strict_profile(t,fields,tissues):
+              rows=csv.reader(io.StringIO(t),delimiter='\t')
+              h=next(rows)
+              titles=fields['!Sample_title'];sources=fields['!Sample_source_name_ch1']
+              n=len(titles)
+              require(len(set(titles))==n and len(sources)==n and titles==sources and len(tissues)==n,'title_source_alignment')
+              require(len(set(h))==len(h) and all(v in h[1:] for v in titles),'exact_header_contract')
+              indices=[h.index(v) for v in titles]
+              extra=[i for i in range(1,len(h)) if i not in indices]
+              annotation_roles={'gene','geneid','genesymbol','symbol','genename','gene_name','genetype','genebiotype','biotype','length','genelength','description','genedescription','chromosome','chr','entrezgeneid'}
+              symbol_roles={'gene','genesymbol','symbol','genename'}
+              ann={i:role(h[i]) if role(h[i]) in annotation_roles else 'unclassified' for i in extra}
+              symcols=[i for i in extra if ann[i] in symbol_roles]
+              out={'exact_sample_columns':n,'excluded_columns':len(extra),'annotation_columns':[{'ordinal':i+1,'role':ann[i],'value_classes':{}} for i in extra],'tissue_counts':dict(Counter(tissues))}
+              total=Counter();extra_c={i:Counter() for i in extra};fixed={'SQLE':[],'ACACA':[]}
+              ids={'ENSG00000104549':'SQLE','ENSG00000278540':'ACACA','6713':'SQLE','31':'ACACA'}
+              seen=set();nr=0
+              for row in rows:
+                  if not row or all(v=='' for v in row):continue
+                  nr+=1
+                  require(nr<=200000 and len(row)==len(h) and row[0] and row[0] not in seen,'matrix_row_contract')
+                  seen.add(row[0])
+                  vals=[row[i] for i in indices]
+                  c=classes(vals);total.update(c)
+                  for i in extra:extra_c[i].update(classes([row[i]]))
+                  k=row[0]
+                  stable=re.fullmatch(r'(ENSG[0-9]+)\.[0-9]+',k)
+                  for gene in fixed:
+                      reasons=[]
+                      if ids.get(k)==gene or k==gene:reasons.append('exact_fixed_id')
+                      if stable and ids.get(stable.group(1))==gene:reasons.append('versioned_fixed_id')
+                      if any(row[i]==gene for i in symcols):reasons.append('exact_declared_symbol')
+                      if reasons:
+                          fixed[gene].append({'match_types':reasons,'value_classes':dict(c),'tissue_value_classes':{z:dict(classes([v for v,tissue in zip(vals,tissues) if tissue==z])) for z in sorted(set(tissues))}})
+              for item,i in zip(out['annotation_columns'],extra):item['value_classes']=dict(extra_c[i])
+              out.update({'rows':nr,'sample_value_classes':dict(total),'fixed_candidate_row_counts':{g:len(v) for g,v in fixed.items()},'fixed_candidates':fixed})
+              return out
+          try:
+              assert profile('gene\tGSM1\tGSM2\nSQLE\t1.2\tNA\n',{'!Sample_geo_accession':['GSM1','GSM3']})['geo_exact_overlap']['!Sample_geo_accession']['exact_overlap']==1
+              assert profile('gene\ta\nACACA\t-1\n',{})['value_classes']['negative']==1
+              assert profile('gene\ta\nb\t0\nb\t2\n',{})['duplicate_row_keys']==1
+              assert metadata('!Sample_geo_accession\tGSM1\tGSM2\n')['!Sample_geo_accession']==['GSM1','GSM2']
+              assert tissue_class('non-tumor')=='nontumor_explicit' and tissue_class('T')=='unclassified'
+              assert tissue_metadata('!Sample_characteristics_ch1\ttissue: tumor\ttissue: normal\n',2)==['tumor_explicit','nontumor_explicit']
+              fx=strict_profile('geneid\ta\tb\tgene_symbol\nold_id\t1\t0\tACACA\n',{'!Sample_title':['a','b'],'!Sample_source_name_ch1':['a','b']},['tumor_explicit','nontumor_explicit'])
+              assert fx['fixed_candidate_row_counts']['ACACA']==1 and fx['sample_value_classes']=={'positive':1,'zero':1}
+              report['synthetic_checks']=7
+              report['stage']='geo_metadata'
+              meta=fetch(base+'series/GSE124nnn/GSE124535/matrix/GSE124535_series_matrix.txt.gz',1000000)
+              require(sha(meta)=='b38f3760685f18c97dfe7571c33837ea5fe2661db822ca97c941d4878bb0352b','metadata_drift')
+              meta_text=expand(meta,5000000)
+              fields=metadata(meta_text)
+              require(len(fields.get('!Sample_geo_accession',[]))==70 and len(set(fields['!Sample_geo_accession']))==70,'geo_sample_contract')
+              report['stage']='fpkm_matrix'
+              raw=fetch(base+'series/GSE124nnn/GSE124535/suppl/GSE124535_HCC.RNA-seq.35.samples.fpkm.txt.gz',80000000)
+              require(sha(raw)=='d89057532dc1e766b23f88d7a69575047bbe1e959e234fbe55a2e689eedf2b56','fpkm_drift')
+              report['matrix_sha256']=sha(raw)
+              report['stage']='matrix_profile'
+              matrix_text=expand(raw,250000000)
+              prior=profile(matrix_text,fields)
+              require(prior['rows']==63652 and prior['candidate_value_columns']==73 and prior['geo_exact_overlap']['!Sample_title']['exact_overlap']==70 and prior['geo_exact_overlap']['!Sample_source_name_ch1']['exact_overlap']==70,'prior_profile_drift')
+              report['strict_profile']=strict_profile(matrix_text,fields,tissue_metadata(meta_text,70))
+              require(report['strict_profile']['exact_sample_columns']==70 and report['strict_profile']['excluded_columns']==3,'sample_geometry_drift')
+              report['stage']='complete';report['technical_status']='PASS_EXACT_RNA_SAMPLE_PROFILE_ONLY'
+          except Exception as e:
+              report['error_type']=type(e).__name__
+              if isinstance(e,urllib.error.HTTPError):report['http_status']=e.code
+              allowed={'unexpected_host','declared_size_cap','body_size_or_length','expanded_size_cap','duplicate_geo_field','matrix_header','row_cap','metadata_drift','geo_sample_contract','fpkm_drift','prior_profile_drift','tissue_field_contract','title_source_alignment','exact_header_contract','matrix_row_contract','sample_geometry_drift'}
+              report['reason']=str(e) if str(e) in allowed else 'unclassified'
+          finally:
+              Path('hcc-jiang-rna-matrix.json').write_text(json.dumps(report,indent=2,sort_keys=True))
+              print(json.dumps(report,indent=2,sort_keys=True))
+          if report['stage']!='complete':raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hcc-jiang-rna-matrix
+          path: hcc-jiang-rna-matrix.json
+          if-no-files-found: error
+          retention-days: 30
