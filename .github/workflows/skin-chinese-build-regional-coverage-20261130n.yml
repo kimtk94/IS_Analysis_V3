@@ -1,0 +1,71 @@
+name: Skin Chinese QTL alternate build regional coverage
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/skin-chinese-build-regional-coverage-20261130n.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import csv,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,collections as C,math
+          out=pathlib.Path('evidence');out.mkdir()
+          r={'task_id':'SKIN-QTL-19','prior_run':46302912266,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD_SOURCE_BUILD_ALLELE_AND_ANCESTRY','sources':{}}
+          def get(url,label,cap,sha=None):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0'}),timeout=90) as f:b=f.read(cap+1)
+              h=hashlib.sha256(b).hexdigest();r['sources'][label]={'bytes':len(b),'sha256':h}
+              if len(b)>cap or (sha and sha!=h):raise ValueError(label+' contract')
+              return b
+          try:
+              builds={'GRCh37':set(),'GRCh38':set()}
+              endpoints={'GRCh37':'https://grch37.rest.ensembl.org','GRCh38':'https://rest.ensembl.org'}
+              for build,host in endpoints.items():
+                  d=json.loads(get(host+'/variation/human/rs4584990?content-type=application/json','ensembl_'+build,4_000_000))
+                  if d.get('name')!='rs4584990':raise ValueError('fixed rsid contract')
+                  for p in d.get('mappings',[]):
+                      if p.get('assembly_name')==build and str(p.get('seq_region_name'))=='2' and p.get('start')==p.get('end'):
+                          builds[build].add(int(p['start']))
+              if any(len(x)!=1 for x in builds.values()) or builds['GRCh38']!={108872562}:raise ValueError('fixed anchor build contract')
+              anchors={k:next(iter(v)) for k,v in builds.items()};r['anchor_positions']=anchors;r['window_bp']=100000
+              gene=json.loads(get('https://rest.ensembl.org/lookup/symbol/homo_sapiens/GCC2?content-type=application/json','ensembl_gene',1_000_000))
+              if gene.get('display_name')!='GCC2' or not re.fullmatch(r'ENSG[0-9]+',gene.get('id','')):raise ValueError('GCC2 identifier')
+              r['approved_ensembl_candidate']=gene['id'];r['files']={}
+              for name,size,sha in [('skin eQTL summary statistics.txt',70906052,'165264e5ef824098f70249261836eb40f08c9e0d99cecde3c257902ee60ca28c'),('skin pQTL summary statistics.txt',8085897,'03084fb65d91708fbc3588076a4a25b94b19adff36079e87aa72344f11ee8b6a')]:
+                  b=get('https://zenodo.org/records/19638349/files/'+urllib.parse.quote(name)+'?download=1',name,size,sha)
+                  rows=csv.DictReader(io.StringIO(b.decode('utf-8-sig')),delimiter='\t')
+                  if not {'gene_id','variant_id','pval_nominal'}<=set(rows.fieldnames or []):raise ValueError('schema')
+                  n=0;parsed=0;target=0;unparsed=0;reg={k:C.Counter() for k in anchors};positions={k:set() for k in anchors}
+                  for x in rows:
+                      n+=1;v=x['variant_id'].strip();g=x['gene_id'].strip().split('.')[0];is_target=g in {'GCC2',gene['id']};target+=is_target
+                      m=re.fullmatch(r'(?:chr)?([0-9]+|X|Y|MT)[:_]([0-9]+)(?:[:_][ACGTN]+[:_][ACGTN]+)?(?:[:_]b(?:37|38))?',v,re.I)
+                      if not m:unparsed+=1;continue
+                      parsed+=1
+                      if m.group(1)!='2':continue
+                      pos=int(m.group(2))
+                      for k,a in anchors.items():
+                          if abs(pos-a)<=100000:
+                              reg[k]['regional_rows']+=1;positions[k].add(pos)
+                              reg[k]['target_gene_regional_rows']+=is_target
+                              reg[k]['exact_position_rows']+=pos==a
+                              reg[k]['target_gene_exact_position_rows']+=is_target and pos==a
+                  r['files'][name]={'rows':n,'coordinate_tokens_parsed':parsed,'unparsed_tokens':unparsed,'target_gene_rows':target,'candidate_windows':{k:dict(reg[k],unique_positions=len(positions[k])) for k in anchors}}
+              r['technical_status']='TECHNICAL_PASS_BUILD_ALTERNATIVE_REGIONAL_COVERAGE'
+              r['limits']='Ensembl assembly-specific anchor positions are explicit; source coordinate tokens are not proof of source assembly or allele orientation. Both fixed 100kb windows are exploratory coverage checks only; no substitution of locus, MR or coloc. Unparsed tokens excluded and reported.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:150])
+          (out/'result.json').write_text(json.dumps(r,indent=2));print(json.dumps(r,indent=2))
+          if r['technical_status'].startswith('HOLD'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: skin-chinese-build-regional-coverage-20261130n
+          path: evidence/result.json
+          if-no-files-found: error
+          retention-days: 30
