@@ -1,0 +1,119 @@
+name: IS AIDA fixed LAS coordinate screen
+on:
+  push:
+    branches: [research/is-aida-sqtl-source-screen-20261202]
+    paths: ['.github/workflows/is-aida-las-coordinate-screen-20261202.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Extract actual fixed LAS allele-pair matches and candidate gene rows
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import csv,collections,hashlib,io,json,math,pathlib,re,subprocess,urllib.request,zipfile
+          repo='kimtk94/IS_Analysis_V3'
+          out=pathlib.Path('results');out.mkdir()
+          report={'status':'HOLD','scientific_status':'HOLD','formal_coloc':'HOLD','source':'https://doi.org/10.5281/zenodo.8343365','scope':'GRCh38 coordinate plus unordered allele pair, not confirmed effect allele or exact REF/ALT. Mixed ancestry, threshold-selected archive; missing is not null. Raw field positions preserved, no inferred SE or N.'}
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def get(i,n,h):
+              b=subprocess.check_output(['gh','api',f'repos/{repo}/actions/artifacts/{i}/zip'],timeout=90)
+              assert len(b)==n and sha(b)==h
+              z=zipfile.ZipFile(io.BytesIO(b));assert z.testzip() is None;return z
+          def key(p,a,b):
+              assert int(p)>0 and a and b and a!=b
+              return (int(p),*sorted((a,b)))
+          def parsed(f):
+              if len(f)!=17:return None
+              try:
+                  c,p,a,b=f[9].split(':')
+                  if c!='chr10' or f[10]!=c or int(f[11])!=int(p):return None
+                  if not all(re.fullmatch('[ACGT]+',s) for s in (a,b)):return None
+                  pv=float(f[13]);slope=float(f[14])
+                  if not (0<=pv<=1 and math.isfinite(slope)):return None
+                  return key(p,a,b)
+              except (ValueError,IndexError,AssertionError):return None
+          # Original examples contain 16 fields; determine schema from the pinned source audit below.
+          def parsed16(f):
+              if len(f)!=16:return None
+              return parsed(f+[''])
+          assert parsed16('LARP4B chr10 885761 931428 - chr10:885760:931428:clu_4690_- 2 3830 399719 chr10:486042:A:G chr10 486042 486042 4.40469e-05 0.507329 0'.split())==(486042,'A','G')
+          assert parsed16('LARP4B chr10 885761 931428 - chr10:885760:931428:clu_4690_- 2 3830 399719 chr10:486042:A:G chr10 486043 486043 4.40469e-05 0.507329 0'.split()) is None
+          try:
+              with get(15513906648,263401,'a37b2801e17fd470730c5f3531a41247fb193878cf5cf6fdada68e229cb755a6') as z:
+                  m=json.loads(z.read('manifest.json'));assert set(z.namelist())==set(m)|{'manifest.json'}
+                  for name,x in m.items():
+                      b=z.read(name);assert len(b)==x['bytes'] and sha(b)==x['sha256']
+                  raw=z.read('variants.tsv');source=json.loads(z.read('inputs.json'))
+                  assert sha(raw)==source['variant_order_sha256'] and source['ancestry']=='EAS'
+                  v=list(csv.DictReader(io.StringIO(raw.decode()),delimiter='\t'));assert len(v)==3500
+                  keys={key(x['pos38'],x['ea'],x['oa']):x for x in v};assert len(keys)==3500
+                  cs=[]
+                  for rel in ('phase3','30x'):
+                      a=json.loads(z.read(rel+'-audit.json'));assert a['computational_gate'] and a['n_cs']==1
+                      c=a['credible_sets'][0];assert c['name']=='L1' and len(c['indices'])==18
+                      cs.append([key(v[i-1]['pos38'],v[i-1]['ea'],v[i-1]['oa']) for i in c['indices']])
+                  assert cs[0]==cs[1] and len(set(cs[0]))==18
+                  anchors=[k for k,x in keys.items() if x['rsid'] in ('rs2767060','rs994544')]
+                  assert len(anchors)==2 and sum(keys[k]['rsid']=='rs2767060' for k in cs[0])==1
+                  target=set(cs[0])|set(anchors);assert len(target)==19
+              with get(15515518307,1965,'84313ad66084e459f0b0fae1739e23cdf1b33b349e9bf785da1ec1e9796f0735') as z:
+                  prev=json.loads(z.read('audit.json'));assert prev['status']=='SOURCE_TOKEN_SCREEN'
+                  assert len(prev['files'])==19 and all(x['status']=='SCANNED' for x in prev['files'])
+                  baseline={x['name']:x for x in prev['files']}
+              url='https://zenodo.org/records/8343365/files/AIDA_PBMC_over_1e-4_cis-sQTL.zip?download=1'
+              p=pathlib.Path('aida.zip');md=hashlib.md5();h=hashlib.sha256();n=0
+              with urllib.request.urlopen(url,timeout=45) as r,p.open('wb') as f:
+                  while chunk:=r.read(1024*1024):
+                      n+=len(chunk);assert n<=123421586
+                      md.update(chunk);h.update(chunk);f.write(chunk)
+              assert n==123421586 and md.hexdigest()==prev['md5']=='adbfb5f566d8c90eeef6f70521decba5' and h.hexdigest()==prev['sha256']=='88603fae458a74c830138b3bd957697f0cc273cb95a927ee641621fd742b7faf'
+              report.update(source_sha256=h.hexdigest(),size=n,targets=[dict(key=list(k),rsid=keys[k]['rsid'],in_cs=k in cs[0]) for k in sorted(target)])
+              grid=[];selected=[];summ=[];total=0
+              with zipfile.ZipFile(p) as z:
+                  members=[i for i in z.infolist() if not i.is_dir()]
+                  assert {i.filename for i in members}==set(baseline)
+                  for i in members:
+                      name=i.filename;old=baseline[name];assert i.file_size==old['size'] and format(i.CRC,'08x')==old['crc']
+                      counts=collections.Counter();genes=collections.Counter();matches=collections.Counter();rows=bad=0
+                      with z.open(i) as stream:
+                          while line:=stream.readline(1_000_001):
+                              total+=len(line);assert len(line)<=1_000_000 and total<=4_000_000_000
+                              rows+=1;f=line.decode('utf-8').split()
+                              if not f:continue
+                              candidate=f[0] in ('CCNY','CCNY-AS1','FZD8')
+                              k=parsed16(f)
+                              if f[0] in ('CCNY','CCNY-AS1','FZD8'):genes[f[0]]+=1
+                              if len(f)>9 and f[9].startswith('chr10:') and k is None:bad+=1
+                              if k in keys:matches[k]+=1
+                              if k in target:counts[k]+=1
+                              if candidate or k in target:
+                                  assert len(selected)<100000
+                                  selected.append(dict(cell_file=name,line_number=rows,reason=('gene+target' if candidate and k in target else 'gene' if candidate else 'target'),rsid_candidate=keys[k]['rsid'] if k in keys else None,key=list(k) if k else None,fields=f))
+                      assert rows==old['rows']
+                      for k in sorted(target):grid.append(dict(cell_file=name,rsid=keys[k]['rsid'],pos38=k[0],alleles=list(k[1:]),in_cs=k in cs[0],n_rows=counts[k],status='ALLELE_PAIR_MATCH' if counts[k] else 'NOT_OBSERVED_IN_FILTERED_ARCHIVE'))
+                      summ.append(dict(cell_file=name,rows=rows,chr10_parse_hold=bad,regional_keys_observed=len(matches),fixed_keys_observed=len(counts),gene_rows=dict(genes)))
+              assert len(grid)==361 and sum(x['rows'] for x in summ)==7239643 and sum(x['gene_rows'].get('CCNY',0) for x in summ)==7
+              report.update(status='COORDINATE_SCREEN',cells=summ,grid=grid,selected_count=len(selected))
+              (out/'selected_rows.json').write_text(json.dumps(selected,indent=2))
+          except Exception as e:
+              report['error']=type(e).__name__+': '+str(e)[:500]
+          finally:
+              (out/'audit.json').write_text(json.dumps(report,indent=2))
+              print(json.dumps(report))
+              if report['status']=='COORDINATE_SCREEN':
+                  print(json.dumps({'selected_rows':selected[:100],'truncated_log':len(selected)>100}))
+          if report['status']!='COORDINATE_SCREEN':raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-aida-las-coordinate-screen
+          path: results/
+          if-no-files-found: error
