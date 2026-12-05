@@ -1,0 +1,150 @@
+name: MASTER fixed SQLE novelty overlap and skin literature coverage
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/master-novelty-skin-coverage-20261130.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  hcc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,subprocess,zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          def get(url,label,cap=2000000,hosts=()):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'master-public-source-audit/1.0','Accept-Encoding':'identity'}),timeout=60) as f:
+                  if hosts and urllib.parse.urlsplit(f.geturl()).hostname not in hosts:raise ValueError('redirect host')
+                  b=f.read(cap+1)
+              if not b or len(b)>cap:raise ValueError('source size '+label)
+              r['sources'][label]={'url':url,'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return b
+          def artifact(aid,pin,label):
+              p=pathlib.Path(label+'.zip')
+              subprocess.run(['curl','-fLsS','--max-time','60','--max-filesize','4000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/'+str(aid)+'/zip','-o',str(p)],check=True)
+              b=p.read_bytes();h=hashlib.sha256(b).hexdigest()
+              if h!=pin:raise ValueError('artifact drift '+label)
+              r['sources'][label]={'id':aid,'sha256':h,'bytes':len(b)}
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  ms=[m for m in z.infolist() if pathlib.PurePosixPath(m.filename).name=='result.json' and m.file_size<2000000]
+                  if len(ms)!=1:raise ValueError('artifact member')
+                  return json.loads(z.read(ms[0]))
+          r={'task_id':'HCC-NOVELTY-01','prior_run':46349796956,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          try:
+              import xml.etree.ElementTree as ET
+              d=artifact(15346190813,'235a16aee2802954e53555e6ab1af32a9895448148c2fcb9540aac5efdbc9dc0','cohort_provenance')
+              if d['task_id']!='HCC-EXT-49' or set(d['cohorts'])!={'GSE76297','GSE76427','GSE121248'}:raise ValueError('prior cohort contract')
+              r['articles']=[]
+              for pmc in ('PMC13246886','PMC5560912','PMC13705115','PMC13641348'):
+                  try:
+                      b=get('https://www.ebi.ac.uk/europepmc/webservices/rest/'+pmc+'/fullTextXML',pmc,20000000,('www.ebi.ac.uk',))
+                      root=ET.fromstring(b)
+                      meta=root.find('.//article-meta')
+                      if meta is None:raise ValueError('article meta')
+                      ids={x.get('pub-id-type'):x.text for x in meta.findall('article-id')}
+                      if str(ids.get('pmc','')).removeprefix('PMC')!=pmc.removeprefix('PMC'):raise ValueError('PMCID mismatch')
+                      title=' '.join(meta.find('title-group/article-title').itertext())
+                      t=' '.join(' '.join(root.find('body').itertext()).split())
+                      acc=sorted(set(re.findall(r'\bGSE\d+\b',t)))
+                      terms={k:bool(re.search(v,t,re.I)) for k,v in {'SQLE':r'\bSQLE\b','ACACA':r'\bACACA\b','paired':r'\bpaired\b','protein':r'proteom|immunohistochem','phosphorylation':r'phosphorylat|phosphoproteom','PDC000198':r'PDC000198','PDC000199':r'PDC000199'}.items()}
+                      evidence=[]
+                      for p in root.findall('.//body//p'):
+                          s=' '.join(''.join(p.itertext()).split())
+                          if re.search(r'\bSQLE\b|\bACACA\b',s,re.I) and re.search(r'paired|protein|GEO|phospho|cohort',s,re.I):evidence.append({'sha256':hashlib.sha256(s.encode()).hexdigest(),'mentions_sqle':bool(re.search(r'\bSQLE\b',s)),'mentions_acaca':bool(re.search(r'\bACACA\b',s)),'mentions_paired':bool(re.search(r'\bpaired\b',s,re.I))})
+                      r['articles'].append({'pmcid':pmc,'doi':ids.get('doi'),'title':title,'geo_accession_count':len(acc),'overlap_with_our_cohorts':sorted(set(acc)&set(d['cohorts'])),'terms':terms,'relevant_paragraphs':evidence[:30]})
+                  except Exception as e:r['articles'].append({'pmcid':pmc,'status':'HOLD_SOURCE','error_type':type(e).__name__,'http_status':getattr(e,'code',None)})
+              primary=[x for x in r['articles'] if x['pmcid']=='PMC13246886' and x.get('doi')=='10.1038/s41698-026-01529-4']
+              if len(primary)!=1 or 'GSE121248' not in primary[0]['overlap_with_our_cohorts']:raise ValueError('direct overlap evidence not retrieved')
+              r['novelty_gate']='HOLD_SIMPLE_SQLE_UPREGULATION_ALREADY_PUBLISHED'
+              r['technical_status']='TECHNICAL_PASS_FIXED_ARTICLE_OVERLAP_AUDIT'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,http_status=getattr(e,'code',None),reason=str(e)[:160] if isinstance(e,ValueError) else 'source failure')
+          r['limits']="Fixed four article fulltext term/accession inventory; keyword presence is not proof of identical method or absence of novelty. No causal claim or new results. Further systematic literature and official matched modalities required."
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-novelty-hcc
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
+  skin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,subprocess,zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          def get(url,label,cap=2000000,hosts=()):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'master-public-source-audit/1.0','Accept-Encoding':'identity'}),timeout=60) as f:
+                  if hosts and urllib.parse.urlsplit(f.geturl()).hostname not in hosts:raise ValueError('redirect host')
+                  b=f.read(cap+1)
+              if not b or len(b)>cap:raise ValueError('source size '+label)
+              r['sources'][label]={'url':url,'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return b
+          def artifact(aid,pin,label):
+              p=pathlib.Path(label+'.zip')
+              subprocess.run(['curl','-fLsS','--max-time','60','--max-filesize','4000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/'+str(aid)+'/zip','-o',str(p)],check=True)
+              b=p.read_bytes();h=hashlib.sha256(b).hexdigest()
+              if h!=pin:raise ValueError('artifact drift '+label)
+              r['sources'][label]={'id':aid,'sha256':h,'bytes':len(b)}
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  ms=[m for m in z.infolist() if pathlib.PurePosixPath(m.filename).name=='result.json' and m.file_size<2000000]
+                  if len(ms)!=1:raise ValueError('artifact member')
+                  return json.loads(z.read(ms[0]))
+          r={'task_id':'SKIN-QTL-54','prior_run':46346362444,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          try:
+              import time
+              d=artifact(15344586110,'224c414bcdf0e33ff85aa0a517f934f7b8b834903a74b57f55c2f15f7aed22cd','previous')
+              if d['task_id']!='SKIN-QTL-53' or len(d['queries'])!=2:raise ValueError('previous queries')
+              r['queries']=[];papers={}
+              for i,old in enumerate(d['queries']):
+                  q=old['query'];cursor='*';seen=set();total=None;pages=0
+                  while pages<10:
+                      u='https://www.ebi.ac.uk/europepmc/webservices/rest/search?'+urllib.parse.urlencode({'query':q,'format':'json','resultType':'core','pageSize':100,'cursorMark':cursor})
+                      time.sleep(.5)
+                      data=json.loads(get(u,'q'+str(i)+'_page'+str(pages),15000000,('www.ebi.ac.uk',)))
+                      rows=data.get('resultList',{}).get('result',[]);pages+=1
+                      if total is None:total=int(data['hitCount'])
+                      if total!=int(data['hitCount']):raise ValueError('search total drift')
+                      for x in rows:
+                          key=(str(x.get('source')),str(x.get('id')))
+                          if key in seen:raise ValueError('duplicate page record')
+                          seen.add(key)
+                          t=' '.join((x.get('title','') or '',x.get('abstractText','') or ''))
+                          if re.search(r'\bGCC2\b|rs4584990',t,re.I):
+                              papers[':'.join(key)]={'title':x.get('title'),'pmid':x.get('pmid'),'doi':x.get('doi'),'source_links':sorted(set(re.findall(r'GSE\d+|EGAS\d+|PRJNA\d+',t)))}
+                      nxt=data.get('nextCursorMark')
+                      if not rows or not nxt or nxt==cursor or len(seen)>=total:break
+                      cursor=nxt
+                  r['queries'].append({'query':q,'total':total,'unique_reviewed':len(seen),'pages':pages,'complete':len(seen)==total})
+              r['gcc2_explicit_candidates']=list(papers.values())
+              r['instrument_gate']='HOLD_NO_ANCESTRY_MATCHED_EXPOSURE_CERTIFIED'
+              r['technical_status']='TECHNICAL_PASS_BOUNDED_PAGINATED_EAS_SKIN_EQTL_SEARCH'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,http_status=getattr(e,'code',None),reason=str(e)[:160] if isinstance(e,ValueError) else 'source failure')
+          r['limits']="Extends previous first-page screen using same fixed queries, up to 10 pages each. Title/abstract explicit GCC2 terms only; no inference that unmentioned QTLs do not exist, no MR."
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-novelty-skin
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
