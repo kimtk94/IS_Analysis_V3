@@ -1,0 +1,95 @@
+name: GLAU supplement and spot structure
+on:
+  push:
+    branches: [research/glau-source-provenance-batch-20261206]
+    paths: ['.github/workflows/glau-supplement-spot-20261206.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 9
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [supplement, spot]
+    env:
+      TASK: ${{ matrix.task }}
+    steps:
+      - name: Install public spot metadata utility
+        if: matrix.task == 'spot'
+        continue-on-error: true
+        run: sudo apt-get install -y sra-toolkit
+      - name: Bounded source audit
+        shell: python {0}
+        run: |
+          import os, pathlib, json, urllib.request, hashlib, io, zipfile, xml.etree.ElementTree as ET, subprocess, collections, re, shutil
+          out=pathlib.Path("evidence"); out.mkdir()
+          report={"task":os.environ["TASK"],"technical_status":"HOLD","scientific_status":"HOLD"}
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def get(url,cap):
+              with urllib.request.urlopen(url,timeout=45) as f:
+                  b=f.read(cap+1)
+                  if f.status!=200 or len(b)>cap:raise ValueError("source status or size cap")
+                  return b
+          def counts(t):
+              return {c:len(re.findall(r"(?<![0-9])"+c+r"(?![0-9])",t)) for c in ("18-29","18-49")}
+          try:
+              if os.environ["TASK"]=="supplement":
+                  url="https://www.ebi.ac.uk/europepmc/webservices/rest/PMC10671261/supplementaryFiles"
+                  b=get(url,25_000_000)
+                  report["source"]={"url":url,"bytes":len(b),"sha256":sha(b)}
+                  z=zipfile.ZipFile(io.BytesIO(b))
+                  if z.testzip() is not None:raise ValueError("CRC")
+                  report["members"]=[]
+                  for m in z.infolist():
+                      if m.is_dir():continue
+                      e={"name":m.filename,"bytes":m.file_size}
+                      if m.file_size>10_000_000:
+                          e["status"]="SKIP_SIZE";report["members"].append(e);continue
+                      d=z.read(m);e["sha256"]=sha(d)
+                      suffix=pathlib.Path(m.filename).suffix.lower()
+                      t=""
+                      if suffix==".pdf":
+                          if shutil.which("pdftotext"):
+                              f=out/"temporary.pdf";f.write_bytes(d)
+                              p=subprocess.run(["pdftotext","-layout",str(f),"-"],capture_output=True,timeout=35)
+                              f.unlink()
+                              if p.returncode==0:t=p.stdout.decode("utf-8","replace")
+                      elif suffix==".docx":
+                          with zipfile.ZipFile(io.BytesIO(d)) as inner:
+                              x=ET.fromstring(inner.read("word/document.xml"))
+                              t="\n".join(" ".join(n.itertext()) for n in x.iter() if n.tag.endswith("}p"))
+                      if t:
+                          e.update({"status":"TEXT_EXTRACTED","characters":len(t),"target_code_hits":counts(t),"s1_heading_hits":len(re.findall(r"\bTable\s+S1\b",t,re.I))})
+                      else:e["status"]="NOT_TEXT_INSPECTED"
+                      report["members"].append(e)
+                  report["technical_status"]="PASS_SUPPLEMENT_TEXT_AUDIT" if any(x["status"]=="TEXT_EXTRACTED" for x in report["members"]) else "HOLD_NO_TEXT"
+                  report["limitations"]=["Exact text counts do not establish row-level response labels or donor identity","No visual table certification","No donor clinical details or raw supplement exported"]
+              else:
+                  if not shutil.which("vdb-dump"):raise ValueError("SRA toolkit unavailable")
+                  report["windows"]=[]
+                  # Small remote row samples only; no prefetch or full quantification.
+                  for lo in (1,6272840,12545600):
+                      hi=lo+19
+                      cmd=["vdb-dump","SRR5126232","-R",f"{lo}-{hi}","-C","READ_TYPE,READ_LEN,SPOT_GROUP","-f","tab"]
+                      try:
+                          p=subprocess.run(cmd,capture_output=True,text=True,timeout=55)
+                          if p.returncode:raise ValueError("vdb-dump exit "+str(p.returncode))
+                          lines=[x for x in p.stdout.splitlines() if x.strip()]
+                          if not lines or len(lines)>20:raise ValueError("unexpected row count")
+                          vals=[x.split("\t") for x in lines]
+                          if any(len(x)!=3 for x in vals):raise ValueError("unexpected columns")
+                          report["windows"].append({"range":[lo,hi],"rows":len(vals),"read_type_counts":dict(collections.Counter(x[0] for x in vals)),"read_length_counts":dict(collections.Counter(x[1] for x in vals)),"spot_group_unique":len(set(x[2] for x in vals)),"spot_group_hashes":sorted({sha(x[2].encode()) for x in vals}),"status":"PASS"})
+                      except Exception as e:report["windows"].append({"range":[lo,hi],"status":"HOLD","reason":type(e).__name__+": "+str(e)[:120]})
+                  report["technical_status"]="PASS_SPOT_SAMPLE" if all(x["status"]=="PASS" for x in report["windows"]) else "HOLD_SPOT_ACCESS"
+                  report["limitations"]=["20 spots per window, not a full run audit","Read type and spot group do not directly establish biological strand","No mate swapping or re-quantification"]
+          except Exception as e:report["reason"]=type(e).__name__+": "+str(e)[:180]
+          (out/"report.json").write_text(json.dumps(report,indent=2))
+          print(json.dumps(report,indent=2))
+      - uses: actions/upload-artifact@v4
+        with:
+          name: glau-supplement-spot-${{ matrix.task }}
+          path: evidence/report.json
+          if-no-files-found: error
+          retention-days: 30
