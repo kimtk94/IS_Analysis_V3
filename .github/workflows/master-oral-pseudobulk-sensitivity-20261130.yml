@@ -1,0 +1,278 @@
+name: MASTER oral conditional paired pseudobulk sensitivity
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/master-oral-pseudobulk-sensitivity-20261130.yml']
+permissions:
+  contents: read
+jobs:
+  counts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: '4.4.3'
+          use-public-rspm: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install missing GLPK runtime and check dynamic linker
+        run: |
+          mkdir -p evidence
+          sudo apt-get update && sudo apt-get install -y libglpk40 libglpk-dev && ldconfig -p > evidence/system-libraries.txt && grep -F libglpk.so.40 evidence/system-libraries.txt
+      - name: Install and load snapshot-pinned Seurat before large transfer
+        run: |
+          mkdir -p evidence
+          Rscript --vanilla - <<'RS'
+          options(repos=c(CRAN="https://packagemanager.posit.co/cran/__linux__/noble/2025-04-01"))
+          log <- "evidence/package-preflight.txt"
+          status <- tryCatch({
+            install.packages("Seurat", Ncpus=2)
+            library(Seurat)
+            library(Matrix)
+            writeLines(c("PACKAGE_LOAD_PASS",capture.output(sessionInfo())),log)
+            TRUE
+          },error=function(e){
+            writeLines(c("HOLD_PACKAGE_LOAD",conditionMessage(e),capture.output(sessionInfo())),log)
+            FALSE
+          })
+          cat(readLines(log),sep="\n")
+          if(!status) quit(status=1)
+          RS
+      - name: Bound and verify source transfer
+        run: |
+          python -u - <<'PY'
+          import gzip,hashlib,json,os,pathlib,urllib.request,shutil,urllib.parse
+          root='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE188nnn/GSE188737/suppl/'
+          out=pathlib.Path('evidence');out.mkdir(exist_ok=True)
+          report={'task_id':'ORAL-PB-08','run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD_PRIMARY_SUBSITE_INDEPENDENCE_AND_PSEUDOBULK','sources':{}}
+          cap=1_500_000_000;uncap=6_000_000_000
+          def fetch(name,limit):
+              h=hashlib.sha256();n=0;p=pathlib.Path(name)
+              with urllib.request.urlopen(urllib.request.Request(root+name,headers={'Accept-Encoding':'identity'}),timeout=90) as f:
+                  if urllib.parse.urlsplit(f.geturl()).hostname!='ftp.ncbi.nlm.nih.gov':raise ValueError('source host')
+                  declared=f.headers.get('Content-Length')
+                  if name.endswith('RData.gz') and (declared is None or int(declared)!=1455476891 or f.headers.get('Last-Modified')!='Fri, 12 Nov 2021 23:02:27 GMT'):raise ValueError('preflight source identity drift')
+                  if declared and int(declared)>limit:raise ValueError('declared compressed source cap')
+                  with p.open('wb') as w:
+                      while True:
+                          b=f.read(1024*1024)
+                          if not b:break
+                          n+=len(b)
+                          if n>limit:raise ValueError('compressed transfer cap')
+                          w.write(b);h.update(b)
+                  if declared and n!=int(declared):raise ValueError('content length mismatch')
+              report['sources'][name]={'bytes':n,'sha256':h.hexdigest()}
+              return p
+          try:
+              m=fetch('GSE188737_metacells.csv.gz',10_000_000)
+              if report['sources'][m.name]['sha256']!='7e71b6c22d4321df50049e3a89069dd2cdafc3c80d32f74100bce81332d939d6':raise ValueError('metadata drift')
+              mem={line.split(':')[0]:int(line.split()[1])*1024 for line in pathlib.Path('/proc/meminfo').read_text().splitlines() if line.startswith(('MemTotal:','MemAvailable:'))}
+              if mem['MemAvailable']<12_000_000_000 or shutil.disk_usage('.').free<16_000_000_000:raise ValueError('runner resource floor')
+              report['runner_memory']=mem
+              p=fetch('GSE188737_hnscc_seu.RData.gz',cap)
+              if report['sources'][p.name]['sha256']!='fe4716f38d81a0691f8c580e404d6fa134e254d5a383f22891dd8922acf0aa79':raise ValueError('full archive SHA drift')
+              with p.open('rb') as fd:
+                  prefix=fd.read(65536);fd.seek(-8,2);trailer=fd.read(8)
+              if hashlib.sha256(prefix).hexdigest()!='bda411cb92f290750e6870cb5180337ca8b97a2995d25188effd7e1d5acbc613' or hashlib.sha256(trailer).hexdigest()!='76a3329253a01a879133c72eb239ffebe9ea8cf73ff1b30822ec1c6eee91d385':raise ValueError('preflight prefix/trailer drift')
+              n=0
+              with gzip.open(p,'rb') as outer:
+                  if outer.peek(3)[:3]!=b'\x1f\x8b\x08':raise ValueError('nested gzip expected')
+                  with gzip.GzipFile(filename='',mode='rb',fileobj=outer) as inner,pathlib.Path('source.RData').open('wb') as w:
+                      while True:
+                          b=inner.read(1024*1024)
+                          if not b:break
+                          n+=len(b)
+                          if n>uncap:raise ValueError('inner uncompressed size cap')
+                          w.write(b)
+                  # Consume outer stream to EOF for its CRC; reject trailing decompressed bytes.
+                  if outer.read(1):raise ValueError('unexpected outer trailing data')
+              with pathlib.Path('source.RData').open('rb') as fd:
+                  magic=fd.read(5)
+              if magic not in (b'RDX2\n',b'RDX3\n',b'RDA2\n',b'RDA3\n',b'RDB2\n',b'RDB3\n'):raise ValueError('RData serialization magic')
+              report['serialization_magic']=magic.hex()
+              # Full-file SHA recorded; publisher checksum not independently available.
+              report['uncompressed_bytes']=n
+              p.unlink()
+              report['technical_status']='SOURCE_TRANSFER_PASS'
+          except Exception as e:report.update(technical_status='HOLD_SOURCE_TRANSFER',error_type=type(e).__name__,reason=str(e)[:160])
+          (out/'source.json').write_text(json.dumps(report,indent=2))
+          print(json.dumps(report,indent=2))
+          if report['technical_status']!='SOURCE_TRANSFER_PASS':raise SystemExit(1)
+          PY
+      - name: Reconstruct frozen six conditional OSCC donors from pinned source
+        run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,math,statistics
+          import xml.etree.ElementTree as ET
+          out=pathlib.Path('evidence');out.mkdir(exist_ok=True)
+          report={'task_id':'ORAL-COMP-01','source_run':46289574980,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'sources':{},'tables':[],'scientific_status':'HOLD_RAW_COUNT_PSEUDOBULK_AND_INDEPENDENCE'}
+          root='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE188nnn/GSE188737/'
+          def get(url,key,cap=10000000,expected=None):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'Mozilla/5.0'}),timeout=45) as f: raw=f.read(cap+1)
+              if len(raw)>cap: raise ValueError('source cap')
+              digest=hashlib.sha256(raw).hexdigest()
+              report['sources'][key]={'url':url,'bytes':len(raw),'sha256':digest}
+              if expected and expected!=digest: raise ValueError('source drift')
+              return raw
+          def norm(x):return re.sub(r'[^a-z0-9]','',str(x or '').lower())
+          # Anatomically ambiguous tongue and palate labels remain unclassified.
+          oral={'oralcavity','oraltongue','floorofmouth','buccalmucosa','gingiva','hardpalate','alveolarridge','retromolartrigone','oralcavityscc'}
+          nonoral={'oropharynx','hypopharynx','larynx','baseoftongue','tonguebase','tonsil','softpalate','nasopharynx'}
+          idheads={'patientid','patient','patientidentifier','patientno','patientnumber','caseid','sampleid','subjectid'}
+          siteheads={'tumorsite','tumoursite','subsite','anatomicalsubsite','anatomicalsite','primarysite','primarytumorsite','primarytumoursite','site','siteofprimarytumor','siteofprimarytumour','tumorlocation','tumourlocation','location'}
+          assert norm('Oral cavity') in oral and norm('Tongue') not in oral
+          try:
+              raw=pathlib.Path('GSE188737_metacells.csv.gz').read_bytes()
+              if hashlib.sha256(raw).hexdigest()!='7e71b6c22d4321df50049e3a89069dd2cdafc3c80d32f74100bce81332d939d6':raise ValueError('metadata drift')
+              with gzip.GzipFile(fileobj=io.BytesIO(raw)) as f: decoded=f.read(150000001)
+              if len(decoded)>150000000:raise ValueError('decompression cap')
+              rows=csv.DictReader(io.StringIO(decoded.decode('utf-8-sig')))
+              counts=C.defaultdict(C.Counter)
+              total=0
+              for row in rows:
+                  d=row['patientID'];s=row['P_Mid']
+                  if not re.fullmatch(r'HN[0-9]+',d):raise ValueError('donor key')
+                  s={'P':'Pri','M':'Met','Pri':'Pri','Met':'Met','Primary':'Pri','Metastatic':'Met'}.get(s)
+                  if s is None:raise ValueError('site key')
+                  lab=[k for k in row if norm(k) in {'celltype','celltypeclassification','celltypes','celltypemajor','majorcelltype','cellannotation','annotation'}]
+                  if len(lab)!=1 or not row[lab[0]]:raise ValueError('cell label')
+                  counts[d,s][row[lab[0]]]+=1;total+=1
+              paired={d for d,s in counts if (d,'Pri') in counts and (d,'Met') in counts}
+              if total!=53459 or len(paired)!=7 or len(counts)!=14:raise ValueError('prior paired denominator drift')
+              found=C.defaultdict(set)
+              # Independent secondary curation: exact published ID only, never derive HN IDs from numeric index.
+              try:
+                  xml=get('https://www.ebi.ac.uk/europepmc/webservices/rest/PMC12427710/fullTextXML','secondary_table',20000000,expected='245846d41f22ad4731e1a09146e024951657b298352dfd53bb611b2ea4af68c8')
+              except Exception:
+                  xml=get('https://www.ebi.ac.uk/europepmc/webservices/rest/PMC12427710/fullTextXML','secondary_table_pmc',20000000,expected='245846d41f22ad4731e1a09146e024951657b298352dfd53bb611b2ea4af68c8')
+              doc=ET.fromstring(xml)
+              all_tables=list(doc.iter('table-wrap'))
+              def label(t):return ''.join(t.find('label').itertext()).strip() if t.find('label') is not None else ''
+              def cap(t):return ' '.join(t.find('caption').itertext()) if t.find('caption') is not None else ''
+              report['table_inventory']=[{'label':label(t),'accession_in_caption':'GSE188737' in cap(t).replace(' ',''),'row_count':sum(1 for _ in t.iter('tr'))} for t in all_tables]
+              tables=[t for t in all_tables if 'GSE188737' in cap(t).replace(' ','')]
+              if len(tables)!=1 or norm(label(tables[0]))!='table5':raise ValueError('accession-qualified table identity drift')
+              t=tables[0]
+              caption=cap(t)
+              if 'GSE188737' not in caption.replace(' ',''):raise ValueError('wrong clinical table')
+              table=[[ ''.join(c.itertext()).strip() for c in row if c.tag in ('td','th')] for row in t.iter('tr')]
+              entry={'source':'secondary_accession_table5','rows':len(table),'matched_donors':0,'recognized_header':False,'header_tokens':[[norm(v)[:100] for v in row] for row in table[:1]]}
+              for i,row in enumerate(table[:4]):
+                  h=[norm(v) for v in row];di=[j for j,x in enumerate(h) if x in idheads];si=[j for j,x in enumerate(h) if x in siteheads or x in ('anatomicalsubsiteofthetumor','tumoranatomicalsubsite')]
+                  if len(di)!=1 or len(si)!=1:continue
+                  entry['recognized_header']=True
+                  for rr in table[i+1:]:
+                      if len(rr)!=len(row):continue
+                      d=rr[di[0]]
+                      if d not in paired:continue
+                      value=norm(rr[si[0]])
+                      found[d].add('ORAL' if value in oral else 'NONORAL' if value in nonoral else 'AMBIGUOUS')
+                  break
+              entry['matched_donors']=len(found);report['tables'].append(entry)
+              qualified={d for d in paired if found.get(d,set())=={'ORAL'}}
+              report['cohort']={'paired_donors':len(paired),'oral_exact':len(qualified),'nonoral_exact':sum(found.get(d,set())=={'NONORAL'} for d in paired),'ambiguous_or_missing':sum(found.get(d,set()) not in ({'ORAL'},{'NONORAL'}) for d in paired),'oral_cells':sum(sum(counts[d,s].values()) for d in qualified for s in ('Pri','Met'))}
+              labels=sorted({k for c in counts.values() for k in c})
+              report['oral_celltype_pair_coverage']={k:sum(min(counts[d,'Pri'][k],counts[d,'Met'][k])>=50 for d in qualified) for k in labels}
+              report['secondary_coverage_status']='PARTIAL_EXACT_DONOR_MATCH' if len(found)<len(paired) else 'ALL_DONORS_MATCHED'
+              if len(found)!=6 or len(qualified)!=6 or report['cohort']['oral_cells']!=47013:raise ValueError('fixed cohort drift')
+              pathlib.Path('qualified-donors.txt').write_text('\n'.join(sorted(qualified))+'\n')
+              report['technical_status']='TECHNICAL_PASS_CONDITIONAL_COHORT'
+              (out/'conditional-cohort.json').write_text(json.dumps(report,indent=2))
+          except Exception as e:
+              report.update(technical_status='HOLD_COHORT',error_type=type(e).__name__)
+              (out/'conditional-cohort.json').write_text(json.dumps(report,indent=2))
+              raise SystemExit(1)
+          PY
+      - name: Aggregate donor-site-cell type counts and test paired expression
+        run: |
+          ulimit -v 10000000
+          Rscript --vanilla - <<'RS'
+          out <- "evidence/counts.tsv"
+          result <- list(status="HOLD_COUNTS_OR_SCHEMA")
+          tryCatch({
+            suppressPackageStartupMessages(library(Seurat))
+            suppressPackageStartupMessages(library(Matrix))
+            e <- new.env(parent=emptyenv())
+            nm <- load("source.RData",envir=e)
+            objs <- nm[vapply(nm,function(x) inherits(get(x,envir=e),"Seurat"),logical(1))]
+            if(length(objs)!=1L) stop("unique Seurat object required")
+            obj <- get(objs[[1]],envir=e)
+            assays <- attr(obj,"assays")
+            if(is.null(assays)||!is.list(assays)||!"RNA" %in% names(assays)) stop("RNA assay unavailable")
+            a <- assays[["RNA"]]
+            mat <- attr(a,"counts")
+            if(is.null(mat)) {
+              layers <- attr(a,"layers")
+              if(is.null(layers)||!is.list(layers)||!"counts" %in% names(layers)) stop("exact counts layer unavailable")
+              mat <- layers[["counts"]]
+            }
+            # Reject unlabeled layers rather than inferring row or column names.
+            if(!inherits(mat,"dgCMatrix")) stop("expected dgCMatrix")
+            d <- attr(mat,"Dim");dn <- attr(mat,"Dimnames");p <- attr(mat,"p");i <- attr(mat,"i");x <- attr(mat,"x")
+            if(length(d)!=2L||any(d<1L)||length(dn)!=2L||length(dn[[1]])!=d[1]||length(dn[[2]])!=d[2]) stop("exact dimnames required")
+            if(anyNA(dn[[1]])||anyNA(dn[[2]])||any(!nzchar(dn[[1]]))||any(!nzchar(dn[[2]]))||anyDuplicated(dn[[1]])||anyDuplicated(dn[[2]])) stop("invalid dimnames")
+            if(length(p)!=d[2]+1L||p[1]!=0L||any(diff(p)<0L)||tail(p,1)!=length(x)||length(i)!=length(x)||any(i<0L|i>=d[1])) stop("invalid sparse structure")
+            # No dense conversion or patient identifiers in output.
+            if(any(!is.finite(x))||any(x<0)||any(x!=floor(x))) stop("noninteger or invalid RNA count entries")
+            meta <- read.csv(gzfile("GSE188737_metacells.csv.gz"),row.names=1,check.names=FALSE,stringsAsFactors=FALSE)
+            keys <- rownames(meta)
+            if(nrow(meta)!=53459L||anyDuplicated(keys)||any(!nzchar(keys))) stop("metadata key contract")
+            joined <- sum(keys %in% dn[[2]])
+            if(joined!=53459L||d[2]!=53459L||d[1]!=23148L) stop("count lineage drift")
+            donors <- scan("qualified-donors.txt",what=character(),quiet=TRUE)
+            if(length(donors)!=6L||anyDuplicated(donors)) stop("fixed cohort")
+            norm <- function(s) gsub("[^a-z0-9]","",tolower(s))
+            labcol <- names(meta)[norm(names(meta)) %in% c("celltype","celltypeclassification","celltypes","celltypemajor","majorcelltype","cellannotation","annotation")]
+            if(length(labcol)!=1L||!all(c("patientID","P_Mid") %in% names(meta))) stop("metadata schema")
+            site <- unname(c(P="Pri",M="Met",Pri="Pri",Met="Met",Primary="Pri",Metastatic="Met")[meta$P_Mid])
+            if(anyNA(site)) stop("site labels")
+            endpoints <- c("SPP1","CXCR4")
+            types <- c("TAMs","T cells")
+            summaries <- lapply(seq_along(endpoints),function(k){
+              pseudocounts <- c(0.1,0.5,1,5)
+              all_results <- lapply(pseudocounts,function(pc){
+              if(!endpoints[k] %in% dn[[1]]) stop("fixed gene missing")
+              values <- vapply(donors,function(dd){
+                v <- vapply(c("Pri","Met"),function(ss){
+                  sel <- which(meta$patientID==dd & site==ss & meta[[labcol]]==types[k])
+                  if(length(sel)<50L) stop("fixed cell coverage")
+                  cc <- match(keys[sel],dn[[2]])
+                  if(anyNA(cc)||anyDuplicated(cc)) stop("cell join")
+                  total <- sum(Matrix::colSums(mat[,cc,drop=FALSE]))
+                  target <- sum(mat[endpoints[k],cc,drop=FALSE])
+                  if(!is.finite(total)||total<=0||target<0||target>total) stop("library size")
+                  log2(1e6*(target+pc)/(total+2*pc))
+                },numeric(1))
+                v[2]-v[1]
+              },numeric(1))
+              nt <- sum(values!=0); pos <- sum(values>0)
+              pv <- if(nt) binom.test(pos,nt,p=0.5)$p.value else 1
+              loo <- vapply(seq_along(values),function(i) mean(values[-i]),numeric(1))
+              sign_matrix <- as.matrix(expand.grid(rep(list(c(-1,1)),length(values))))
+              perm <- abs(as.vector(sign_matrix %*% values)/length(values))
+              perm_p <- mean(perm >= abs(mean(values))-1e-12)
+              data.frame(gene=endpoints[k],cell_type=types[k],pseudocount=pc,paired_signflip_mean_p=perm_p,pairs=length(values),mean_log2_cpm_delta=mean(values),median_log2_cpm_delta=median(values),positive=pos,negative=sum(values<0),ties=sum(values==0),exact_sign_p=pv,loo_mean_min=min(loo),loo_mean_max=max(loo))
+              })
+              do.call(rbind,all_results)
+            })
+            stats <- do.call(rbind,summaries)
+            if(nrow(stats)!=8L||any(stats$pairs!=6L)) stop("fixed sensitivity denominator")
+            stats$holm_sign_p_all8 <- p.adjust(stats$exact_sign_p,method="holm",n=8)
+            stats$holm_signflip_p_all8 <- p.adjust(stats$paired_signflip_mean_p,method="holm",n=8)
+            write.table(stats,"evidence/paired-expression.tsv",row.names=FALSE,sep="\t",quote=TRUE)
+            print(stats,row.names=FALSE)
+            result <- list(status="TECHNICAL_PASS_CONDITIONAL_PSEUDOBULK_SENSITIVITY",scientific_status="HOLD_PRIMARY_SUBSITE_AND_INDEPENDENCE",pairs=6,features=d[1],cells=d[2],endpoints=2,pseudocounts=4,method="Fixed two endpoints and four pseudocounts; paired sign tests and mean sign-flip tests with separate Holm families eight; sign-flip symmetry assumption unverified; exploratory sensitivity only")
+          },error=function(err){result <<- list(status="HOLD_COUNTS_OR_SCHEMA",error=substr(conditionMessage(err),1,150))})
+          write.table(data.frame(key=names(result),value=vapply(result,as.character,character(1))),out,row.names=FALSE,sep="\t",quote=TRUE)
+          print(result)
+          if(!identical(result$status,"TECHNICAL_PASS_CONDITIONAL_PSEUDOBULK_SENSITIVITY")) quit(status=1)
+          RS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-oral-pseudobulk-sensitivity
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
