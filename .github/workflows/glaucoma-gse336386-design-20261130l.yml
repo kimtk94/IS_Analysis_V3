@@ -1,0 +1,81 @@
+name: "Glaucoma: new GSE336386 explicit design inventory"
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/glaucoma-gse336386-design-20261130l.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET,math,zipfile,subprocess,statistics
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':"GLAU-EXT-12",'prior_run':46301635986,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap=8_000_000):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}),timeout=90) as f:b=f.read(cap+1)
+              if len(b)>cap:raise ValueError('transfer cap')
+              report['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return b
+          def pin(url,label,sha,cap=8_000_000):
+              b=get(url,label,cap)
+              if hashlib.sha256(b).hexdigest()!=sha:raise ValueError(label+' drift')
+              return b
+          def artifact(aid,digest):
+              p=pathlib.Path(str(aid)+'.zip')
+              subprocess.run(['curl','-fLsS','--max-time','90','--max-filesize','4000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/'+str(aid)+'/zip','-o',str(p)],check=True)
+              b=p.read_bytes()
+              if hashlib.sha256(b).hexdigest()!=digest:raise ValueError('artifact digest')
+              report['sources'][str(aid)]={'sha256':digest,'bytes':len(b)}
+              return b
+          def norm(v):return re.sub('[^a-z0-9]','',str(v or '').lower())
+          
+          try:
+              from html.parser import HTMLParser
+              class L(HTMLParser):
+                  def __init__(self):super().__init__();self.links=[]
+                  def handle_starttag(self,t,a):
+                      if t=='a':self.links.extend(v for k,v in a if k=='href' and v)
+              base='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE336nnn/GSE336386/'
+              report['platforms']={};report['supplement_files']=[]
+              for sub in ('matrix','suppl'):
+                  p=L();p.feed(get(base+sub+'/',sub+'_listing',1_000_000).decode())
+                  names=sorted({urllib.parse.unquote(v) for v in p.links if re.fullmatch(r'GSE336386[^/]*\.(?:gz|tar|zip|txt|xlsx|csv|tsv)',urllib.parse.unquote(v))})
+                  if sub=='suppl':report['supplement_files']=names;continue
+                  for f in names:
+                      if not f.endswith('_series_matrix.txt.gz'):continue
+                      b=get(base+sub+'/'+f,f,8_000_000)
+                      with gzip.GzipFile(fileobj=io.BytesIO(b)) as g:t=g.read(60_000_001)
+                      if len(t)>60_000_000:raise ValueError('matrix cap')
+                      rr=[next(csv.reader([l],delimiter='\t')) for l in t.decode('utf-8-sig').splitlines() if l.startswith('!Sample_')]
+                      ids=next(r[1:] for r in rr if r[0]=='!Sample_geo_accession');a=[C.defaultdict(set) for _ in ids]
+                      for r in rr:
+                          if r[0]!='!Sample_characteristics_ch1':continue
+                          if len(r)!=len(ids)+1:raise ValueError('width')
+                          for d,v in zip(a,r[1:]):
+                              k,s,v=v.partition(':')
+                              if s:d[norm(k)].add(v.strip())
+                      groups={'donor':{'donor','donorid','patientid','subjectid','individualid'},'strain':{'strain','cellline','cellstrain'},'treatment':{'treatment','condition','drug','treatmentgroup'},'replicate':{'replicate','biologicalreplicate'},'timepoint':{'timepoint','time','duration','treatmentduration'}}
+                      d=[{g:{v for k in ks for v in x.get(k,set())} for g,ks in groups.items()} for x in a];cross=C.defaultdict(set)
+                      for x in d:
+                          if len(x['donor'])==len(x['treatment'])==1:cross[next(iter(x['donor']))].add(next(iter(x['treatment'])))
+                      report['platforms'][f]={'samples':len(ids),'attribute_keys':sorted({k for x in a for k in x}),'coverage':{g:sum(len(x[g])==1 for x in d) for g in groups},'distinct':{g:len({next(iter(x[g])) for x in d if len(x[g])==1}) for g in groups},'donors_with_multiple_treatments':sum(len(v)>1 for v in cross.values())}
+              report['technical_status']='TECHNICAL_PASS_GEO_DESIGN_INVENTORY' if report['platforms'] else 'HOLD_NO_MATRIX'
+              report['limits']='No donor inference or independent cohort certification.'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:150])
+          (out/'result.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glaucoma-gse336386-design-20261130l
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
