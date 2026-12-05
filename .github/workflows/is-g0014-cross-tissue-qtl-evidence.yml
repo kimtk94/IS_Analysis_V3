@@ -1,0 +1,81 @@
+name: IS G0014 cross tissue QTL evidence supplement
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/is-g0014-cross-tissue-qtl-evidence.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Retrieve pinned aggregate outputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api repos/kimtk94/IS_Analysis_V3/actions/artifacts/15261006434/zip > anchor.zip || exit 1
+          gh api repos/kimtk94/IS_Analysis_V3/actions/artifacts/15344454624/zip > pfc.zip || exit 1
+      - name: Preserve distinct evidence families in one descriptive supplement
+        run: |
+          python - <<'PY'
+          import csv,hashlib,io,json,math,zipfile
+          from pathlib import Path
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          pins={'anchor':(15261006434,'8f2cc50c4690bb504a529f13e504219f3a0983de6905d4d4501c9a80fcd2fdb6'),'pfc':(15344454624,'e86a988f3c448906649baee130db775d42c1c6598250c93ba90a71c2d2071754')}
+          def unpack(k):
+              b=Path(k+'.zip').read_bytes();need(len(b)<10000000 and sha(b)==pins[k][1],'Artifact digest '+k)
+              z=zipfile.ZipFile(io.BytesIO(b));need(sum(x.file_size for x in z.infolist())<20000000,'Expansion limit');return z
+          with unpack('anchor') as z:a=json.loads(z.read('g0014-anchor-qtl.json'))
+          with unpack('pfc') as z:
+              p=json.loads(z.read('audit.json'));t=z.read('filtered_qtl_overlap.tsv')
+          need(sha(t)==p['output_sha256']=='28792caa5a05ac24523187f2dfc493c3b7f47ac264cac70729c4d6d6e3a87e7b','PFC table hash')
+          need(p['status']=='FILTERED_QTL_OVERLAP_DIAGNOSTIC' and p['family']==192 and p['formal_coloc']==0,'PFC status')
+          need(a['anchor']=='rs2767060' and len(a['genes'])==9 and len(a['sources'])==3 and a['formal_coloc']==0,'Anchor identity')
+          need(all(s['status']=='PINNED_ANCHOR_CONTEXT_ONLY' and set(s['counts'])==set(a['genes']) for s in a['sources']),'Anchor source gate')
+          need({s['dataset'] for s in a['sources']}=={'QTD000131','QTD000171','QTD000434'},'Fixed tissue sources')
+          need(len(p['reports'])==2 and {r['population'] for r in p['reports']}=={'EAS','EUR'},'PFC groups')
+          need(all(r['status']=='FILTERED_PAIR_OVERLAP_VERIFIED' and set(r['counts'])==set(a['genes']) for r in p['reports']),'PFC source gate')
+          rows=list(csv.DictReader(io.StringIO(t.decode()),delimiter='\t'))
+          need(len(rows)==289 and len({(r['population'],r['gene_id'],r['rsid']) for r in rows})==289,'PFC row count/uniqueness')
+          outrows=[];observed=0;nominal=0;adjusted=0;shared=0;highld=0
+          for gid,gene in a['genes'].items():
+              v={'gene_id':gid,'historical_gene_label':gene}
+              for s in a['sources']:
+                  key=s['dataset'];x=s['counts'][gid];e=x['anchor_effect']
+                  need(x['anchor_rows']==int(e is not None),'Anchor status')
+                  v[key+'_anchor_status']='OBSERVED' if e is not None else 'NOT_OBSERVED'
+                  for k in ('beta_ALT_T','se','source_p','bonferroni_27'):
+                      v[key+'_'+k]=e[k] if e is not None else None
+                  if e is not None:
+                      observed+=1;nominal+=int(e['source_p']<.05);adjusted+=int(e['bonferroni_27']<.05)
+                      need(math.isclose(e['bonferroni_27'],min(1,27*e['source_p']),abs_tol=1e-12),'Multiplicity parity')
+              sets={}
+              for report in p['reports']:
+                  pop=report['population'];c=report['counts'][gid];rr=[r for r in rows if r['gene_id']==gid and r['population']==pop]
+                  need(len(rr)==c.get('matched_exact',0),'PFC counts')
+                  need(all(r['gene']==gene for r in rr),'Gene label')
+                  rr2=[float(r[pop+'_reference_r2_anchor']) for r in rr];need(all(math.isfinite(x) and 0<=x<=1 for x in rr2),'r2 range')
+                  n=sum(x>=.8 for x in rr2);need(n==c.get('same_ancestry_r2_ge_0_8',0),'High LD parity');highld+=n
+                  v[pop+'_PFC_filtered_rows']=c.get('published_rows',0);v[pop+'_PFC_exact_overlap']=len(rr)
+                  v[pop+'_PFC_max_reference_r2']=max(rr2,default=None);v[pop+'_PFC_high_LD_rows']=n
+                  sets[pop]={r['rsid'] for r in rr}
+              v['PFC_shared_matched_rsids']=len(sets['EAS']&sets['EUR']);shared+=v['PFC_shared_matched_rsids']
+              v['formal_coloc']='HOLD';outrows.append(v)
+          need((observed,nominal,adjusted,highld)==(14,1,0,0),'Frozen aggregate parity')
+          with Path('cross_tissue_qtl_evidence.tsv').open('w',newline='') as f:
+              w=csv.DictWriter(f,fieldnames=list(outrows[0]),delimiter='\t');w.writeheader();w.writerows(outrows)
+          out={'status':'CROSS_TISSUE_DESCRIPTIVE_QTL_EVIDENCE','scientific_validation':False,'fixed_discovery_family':192,'anchor_qtl_family':27,'anchor_observed':observed,'anchor_missing':27-observed,'anchor_nominal_p_lt_0_05':nominal,'anchor_adjusted_p_lt_0_05':adjusted,'pfc_filtered_overlap_rows':289,'pfc_high_ld_rows':highld,'pfc_shared_gene_rsid_pairs':shared,'formal_coloc':0,'rows':outrows,'source_artifacts':pins,'output_sha256':sha(Path('cross_tissue_qtl_evidence.tsv').read_bytes()),'limits':['Keep anchor 27-cell family separate from filtered PFC inventory and discovery 192. No combined p-values, new tests, ranking or causal promotion.','PFC overlap is selected and incomplete; absent rows are not evidence of null effects. Cross-tissue comparison descriptive only; no cohort independence or comparable effect scale assumed.','No formal coloc, full cis coverage, matched LD or independent replication.']}
+          Path('audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: is-g0014-cross-tissue-qtl-evidence
+          path: |
+            audit.json
+            cross_tissue_qtl_evidence.tsv
+          if-no-files-found: error
