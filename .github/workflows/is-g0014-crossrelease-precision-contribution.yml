@@ -1,0 +1,137 @@
+name: IS G0014 cross-release precision contribution
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-g0014-crossrelease-precision-contribution.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-g0014-crossrelease-precision-contribution-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install numpy==2.2.6
+      - name: Verify fixed diagnostic precision contribution from pinned aggregate artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import csv, hashlib, io, json, subprocess, zipfile, traceback
+          from pathlib import Path
+          import numpy as np
+          def sha(x): return hashlib.sha256(x).hexdigest()
+          def archive(aid,digest,cap):
+              raw=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{aid}/zip'],timeout=90)
+              assert len(raw)<=cap and sha(raw)==digest
+              return zipfile.ZipFile(io.BytesIO(raw))
+          def member(z,name):
+              matches=[n for n in z.namelist() if Path(n).name==name]
+              assert len(matches)==1 and z.getinfo(matches[0]).file_size<=20_000_000
+              return z.read(matches[0])
+          def order(raw):
+              rows=list(csv.DictReader(io.StringIO(raw.decode()),delimiter='\t'))
+              ids=[x['rsid'] for x in rows]
+              assert len(ids)==len(set(ids))
+              return rows,ids
+          out={'status':'HOLD_SOURCE_OR_PARITY','scientific_validation':False,'fine_mapping':'HOLD','family':192,'evaluable':158,'regional_denominator':1099,'diagnostic_n':1087,'cells':[],'contributions':[]}
+          try:
+              with archive(15360021173,'445f956298faed0ba2a3267b12e876ea64152f0a815201134b7d1fa771cb9b83',12_000_000) as q, archive(15319398363,'32e50f457f14c8bf8f799c06938d31c56bc0ce2f0378a9d0a41b91452e1d10af',30_000_000) as p, archive(14998202102,'6553d594e883a5edc57a8533ff8e6b37432b3df8d6227e7838d22afd90874226',2_000_000) as g:
+                  with archive(15360994655,'84d94e184a3bf9e3576795b3495b94c9a8244420f5aa6104359fdbc2ab127007',1_000_000) as rd:
+                      readback=json.loads(member(rd,'residual-audit.json'))
+                      raw=member(rd,'residuals.tsv')
+                      assert sha(raw)==readback['residuals_sha256']=='343781474563dab8097433efd41cfa1cd3cbcc137f8c09d54c171ecaa62e8c2b'
+                      assert readback['status']=='FIXED_COMMON1087_RESIDUAL_READBACK_COMPLETE'
+                      previous=list(csv.DictReader(io.StringIO(raw.decode()),delimiter='\t'))
+                      assert len(previous)==13044
+                  a=json.loads(member(q,'regional-audit.json')); old=json.loads(member(p,'signed-ld-audit.json')); gw=json.loads(member(g,'las-region.json'))
+                  assert a['status']=='FIXED_COMMON1087_REFERENCE_SENSITIVITY_COMPLETE' and (a['family'],a['evaluable'],a['regional_denominator'])==(192,158,1099)
+                  assert old['status']=='REFERENCE_SIGNED_LD_MATRIX_QC_PASS' and gw['status']=='DESCRIPTIVE_POST_READOUT_LAS_REGION'
+                  assert gw['region']=='10:35333363-36333363'
+                  ar=member(q,'variant-order.tsv'); am=member(q,'reference30x-ld.npz'); pr=member(p,'variant-order.tsv'); pm=member(p,'signed-dosage-ld.npz')
+                  assert sha(ar)==a['order_sha256'] and sha(am)==a['matrix_sha256']
+                  assert sha(pr)==old['order_sha256'] and sha(pm)==old['matrix_file_sha256']
+                  rr,ids=order(ar); _,prev=order(pr); ix=[prev.index(rs) for rs in ids]
+                  rows={x['rsid']:x for x in gw['rows']}
+                  assert len(rows)==len(gw['rows'])==1099 and len(ids)==1087 and len(prev)==1094
+                  assert set(ids)==set(rows)-set(a['excluded_from_diagnostic']['old_only'])-set(a['excluded_from_diagnostic']['new_only'])
+                  assert len(a['excluded_from_diagnostic']['old_only'])==7 and len(a['excluded_from_diagnostic']['new_only'])==5
+                  for x in rr:
+                      v=rows[x['rsid']]
+                      assert (int(x['pos38']),x['effect_allele'],x['other_allele'])==(int(v['pos']),v['effect_allele'],v['other_allele'])
+                  base={(x['ancestry'],x['release'],x['lambda']):x for x in a['z_ld_diagnostics']}
+                  assert len(base)==12
+                  rb={(x['ancestry'],x['release'],x['lambda']):x for x in readback['cells']}
+                  prior={(x['ancestry'],x['release'],float(x['lambda']),x['rsid']):x for x in previous}
+                  assert len(rb)==12 and len(prior)==13044
+                  fixed=('rs1857274','rs2767060','rs994544')
+                  assert set(fixed)<=set(ids)
+                  table=[]
+                  with np.load(io.BytesIO(am),allow_pickle=False) as new,np.load(io.BytesIO(pm),allow_pickle=False) as prevmat:
+                      for pop in ('EAS','EUR'):
+                          z=np.array([rows[rs][pop+'_beta']/rows[rs][pop+'_se'] for rs in ids])
+                          assert np.isfinite(z).all()
+                          for release,A in [('PHASE3',prevmat[pop][np.ix_(ix,ix)]),('PHASED2022',new[pop])]:
+                              assert A.shape==(1087,1087) and np.isfinite(A).all() and np.max(abs(A-A.T))<1e-12 and np.max(abs(A.diagonal()-1))<1e-12
+                              e,Q=np.linalg.eigh(A); assert min(e)>=-1e-9
+                              for lam in (.05,.1,.2):
+                                  w=1/((1-lam)*np.maximum(e,0)+lam)
+                                  v=(Q@(w*(Q.T@z)))/np.sqrt((Q*Q)@w)
+                                  assert np.isfinite(v).all()
+                                  peak=int(np.argmax(abs(v))); hit=[ids[i] for i in np.where(abs(v)>=4)[0]]
+                                  rec={'ancestry':pop,'release':release,'lambda':lam,'n':len(v),'rms':float(np.sqrt(np.mean(v*v))),'max_abs':float(abs(v[peak])),'abs_ge_4':len(hit),'anchor_residual':float(v[ids.index('rs2767060')]),'max_rsid':ids[peak],'max_signed_residual':float(v[peak]),'threshold_ids':hit}
+                                  expected=base[(pop,release,lam)]
+                                  for key in ('rms','max_abs','anchor_residual'): assert abs(rec[key]-expected[key])<1e-8
+                                  assert rec['abs_ge_4']==expected['abs_ge_4'] and rec['n']==expected['n']
+                                  assert rec['max_rsid']==rb[(pop,release,lam)]['max_rsid'] and rec['threshold_ids']==rb[(pop,release,lam)]['threshold_ids']
+                                  for i,rs in enumerate(ids):
+                                      saved=prior[(pop,release,lam,rs)]
+                                      assert abs(float(saved['z'])-z[i])<1e-10 and abs(float(saved['residual'])-v[i])<1e-8
+                                  out['cells'].append(rec)
+                                  # K=( (1-lambda) R_psd + lambda I )^-1.
+                                  # Exact linear contribution from a fixed source Z to each target residual.
+                                  # Hypothetical source Z shift that would set its own residual to zero;
+                                  # no actual alteration of observed Z or membership.
+                                  diag=(Q*Q)@w
+                                  j=ids.index(fixed[0]); col=Q@(w*Q[j,:])
+                                  dz=-float(v[j])/np.sqrt(diag[j])
+                                  for target in fixed:
+                                      i=ids.index(target)
+                                      sensitivity=float(col[i]/np.sqrt(diag[i]))
+                                      contribution=sensitivity*float(z[j])
+                                      shift=sensitivity*dz
+                                      # Reconstruct directly with an independent vector multiplication.
+                                      ztrial=z.copy(); ztrial[j]+=dz
+                                      trial=float((Q@(w*(Q.T@ztrial)))[i]/np.sqrt(diag[i]))
+                                      assert abs(trial-(float(v[i])+shift))<1e-8
+                                      if i==j: assert abs(trial)<1e-8
+                                      out['contributions'].append({'ancestry':pop,'release':release,'lambda':lam,'source':fixed[0],'target':target,'source_z':float(z[j]),'target_z':float(z[i]),'source_residual':float(v[j]),'target_residual':float(v[i]),'signed_ld':float(A[i,j]),'precision_normalized_cross':float(col[i]/np.sqrt(diag[i]*diag[j])),'unit_source_z_sensitivity':sensitivity,'observed_source_z_linear_term':contribution,'other_z_linear_terms':float(v[i])-contribution,'hypothetical_source_z_shift':float(dz),'hypothetical_target_residual_shift':shift,'hypothetical_target_residual':trial})
+                                  for i,rs in enumerate(ids):
+                                      table.append({'ancestry':pop,'release':release,'lambda':lam,'rsid':rs,'pos38':rr[i]['pos38'],'effect_allele':rr[i]['effect_allele'],'other_allele':rr[i]['other_allele'],'z':float(z[i]),'residual':float(v[i]),'abs_ge_4':int(abs(v[i])>=4)})
+                  assert len(table)==13044 and len(out['cells'])==12 and len(out['contributions'])==36
+                  with open('precision-contributions.tsv','w') as f:
+                      writer=csv.DictWriter(f,fieldnames=list(out['contributions'][0]),delimiter='\t');writer.writeheader();writer.writerows(out['contributions'])
+                  out['contributions_sha256']=sha(Path('precision-contributions.tsv').read_bytes())
+                  out['status']='FIXED_CROSSRELEASE_PRECISION_CONTRIBUTION_COMPLETE'
+          except Exception as exc:
+              out['reason']=type(exc).__name__+': '+str(exc)[:300]
+          out['limits']=['Same participants and archived matrices; no independent replication. Fixed-source linear decomposition and hypothetical shift are diagnostics under regularized covariance, not a correction, causal contribution or calibrated inference. Regularized null residuals and fixed absolute threshold are descriptive, not calibrated association p-values. No exclusion, new GWAS test, fine-mapping, causal claim or change to fixed 192/158.']
+          Path('precision-audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          if out['status']!='FIXED_CROSSRELEASE_PRECISION_CONTRIBUTION_COMPLETE': raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: is-g0014-crossrelease-precision-contribution
+          path: |
+            precision-audit.json
+            precision-contributions.tsv
+          if-no-files-found: error
