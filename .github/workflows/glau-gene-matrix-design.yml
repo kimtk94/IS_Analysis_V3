@@ -1,0 +1,114 @@
+name: Glaucoma length-aware gene matrix and donor metadata audit
+on:
+  push:
+    branches: [research/glau-gene-matrix-design-20261204]
+    paths: ['.github/workflows/glau-gene-matrix-design.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  matrix:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Reuse frozen inputs and read official sample metadata
+        shell: bash {0}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import csv,hashlib,io,json,os,pathlib,subprocess,zipfile,urllib.request,urllib.parse,xml.etree.ElementTree as ET
+          out=pathlib.Path("evidence");out.mkdir()
+          work=pathlib.Path("quant");work.mkdir()
+          def need(ok,msg):
+              if not ok: raise ValueError(msg)
+          def get(aid,dig,size=None):
+              p=work/(str(aid)+".zip")
+              rc=subprocess.run(["curl","--fail","--silent","--show-error","--location","--max-time","180","--max-filesize","10000000","-H","Authorization: Bearer "+os.environ["GH_TOKEN"],"-H","Accept: application/vnd.github+json","https://api.github.com/repos/kimtk94/IS_Analysis_V3/actions/artifacts/"+str(aid)+"/zip","-o",str(p)]).returncode
+              need(rc==0,"artifact transfer")
+              b=p.read_bytes()
+              need((size is None or len(b)==size) and hashlib.sha256(b).hexdigest()==dig,"artifact digest")
+              z=zipfile.ZipFile(io.BytesIO(b))
+              need(sum(x.file_size for x in z.infolist())<50000000 and z.testzip() is None,"archive contract")
+              return z
+          with get(15801459985,"dc679f2173feb4cba09f85b040a9e3e267eeb4b2eb8ef791146b75d49eda05a7",1379258) as z:
+              q=json.loads(z.read("integration.json"))
+              need(q["technical_status"]=="TECHNICAL_PASS_16_ARTIFACTS_AND_TX2GENE","prior gate")
+              tx=z.read("tx2gene.tsv")
+              need(hashlib.sha256(tx).hexdigest()==q["reference_mapping"]["tx2gene_sha256"],"map digest")
+              (work/"tx2gene.tsv").write_bytes(tx)
+              meta=z.read("ena_public_sample_metadata.tsv")
+              need(hashlib.sha256(meta).hexdigest()==q["metadata"]["sha256"],"metadata digest")
+              (out/"ena_public_sample_metadata.tsv").write_bytes(meta)
+              rows=list(csv.DictReader(io.StringIO(meta.decode()),delimiter="\t"))
+              need(len(rows)==16 and {x["run_accession"] for x in rows}=={"SRR145350"+str(i) for i in range(77,93)},"metadata bijection")
+              need(len(q["samples"])==16 and {x["run"] for x in q["samples"]}=={x["run_accession"] for x in rows},"quant manifest bijection")
+              for s in q["samples"]:
+                  with get(s["artifact_id"],s["zip_sha256"]) as a:
+                      b=a.read("abundance.tsv")
+                      need(hashlib.sha256(b).hexdigest()==s["abundance_sha256"],"abundance digest")
+                      (work/(s["run"]+".tsv")).write_bytes(b)
+          print("PUBLIC_ENA_METADATA_BEGIN")
+          for row in rows:
+              print(json.dumps(row,ensure_ascii=True))
+          print("PUBLIC_ENA_METADATA_END")
+          # Obtain public BioSample attributes independently; failures don't block gene matrix.
+          audit=[]
+          for row in rows:
+              accession=row["sample_accession"]
+              try:
+                  need(accession.startswith(("SAMN","SAMEA","SAMD")),"unexpected sample accession")
+                  url="https://www.ebi.ac.uk/ena/browser/api/xml/"+urllib.parse.quote(accession)
+                  with urllib.request.urlopen(url,timeout=25) as f: b=f.read(250001)
+                  need(len(b)<=250000,"sample XML cap")
+                  root=ET.fromstring(b)
+                  attrs=[{"tag":x.findtext("TAG"),"value":x.findtext("VALUE")} for x in root.findall(".//SAMPLE_ATTRIBUTE")]
+                  audit.append({"run":row["run_accession"],"sample":accession,"status":"PUBLIC_XML_READ","sha256":hashlib.sha256(b).hexdigest(),"title":root.findtext(".//SAMPLE/TITLE"),"attributes":attrs})
+              except Exception as e:
+                  audit.append({"run":row["run_accession"],"sample":accession,"status":"HOLD_XML","error_type":type(e).__name__})
+          (out/"biosample_design_audit.json").write_text(json.dumps(audit,indent=2)+"\n")
+          # Print only study-design-related fields from public metadata.
+          for a in audit:
+              print(json.dumps({"run":a["run"],"status":a["status"],"title":a.get("title"),"attributes":[x for x in a.get("attributes",[]) if any(k in (x.get("tag") or "").lower() for k in ("donor","treat","respond","cell","source","sample","condition","dose","time"))]}))
+          print("DONOR_PAIRING_NOT_CERTIFIED")
+          
+          PY
+      - name: Install Ubuntu Bioconductor packages
+        shell: bash {0}
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends r-base-core r-bioc-tximport r-bioc-edger
+      - name: Length-aware tximport gene matrix
+        shell: bash {0}
+        run: |
+          Rscript --vanilla - <<'RS'
+          library(tximport)
+          library(edgeR)
+          f <- setNames(file.path("quant",paste0("SRR145350",77:92,".tsv")),paste0("SRR145350",77:92))
+          stopifnot(all(file.exists(f)))
+          m <- read.delim("quant/tx2gene.tsv",check.names=FALSE,stringsAsFactors=FALSE)
+          stopifnot(nrow(m)==207133,length(unique(m[[1]]))==207133,length(unique(m[[2]]))==41130)
+          x <- tximport(f,type="kallisto",tx2gene=m,countsFromAbundance="lengthScaledTPM",ignoreTxVersion=FALSE)
+          stopifnot(nrow(x$counts)==41130,ncol(x$counts)==16,identical(colnames(x$counts),names(f)),all(is.finite(x$counts)),all(x$counts>=0),all(is.finite(x$abundance)),all(x$abundance>=0))
+          y <- calcNormFactors(DGEList(counts=x$counts))
+          keep <- rowSums(cpm(y)>=1)>=4
+          stopifnot(sum(keep)>0)
+          saveRDS(x,"evidence/gene_tximport.rds",compress="gzip")
+          write.table(data.frame(gene_id=rownames(x$counts),x$counts,check.names=FALSE),"evidence/gene_lengthscaled_counts.tsv",sep="\t",row.names=FALSE,quote=FALSE)
+          write.table(data.frame(run=names(f),library_size=y$samples$lib.size,TMM_factor=y$samples$norm.factors,TPM_sum=colSums(x$abundance)),"evidence/gene_matrix_qc.tsv",sep="\t",row.names=FALSE,quote=FALSE)
+          cat("TECHNICAL_PASS_GENE_MATRIX\n")
+          cat("genes=",nrow(x$counts)," samples=",ncol(x$counts)," expressed_CPM1_at_least4=",sum(keep),"\n",sep="")
+          print(y$samples)
+          cat("tximport=",as.character(packageVersion("tximport"))," edgeR=",as.character(packageVersion("edgeR")),"\n",sep="")
+          cat("SCIENTIFIC_HOLD_DONOR_DESIGN_AND_DE\n")
+          
+          RS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-gene-matrix-design
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: warn
