@@ -1,0 +1,69 @@
+name: MASTER glaucoma original supplementary exact linkage audit
+on:
+  push:
+    branches: ['research/glau-supplement-linkage-audit-20261205']
+    paths: ['.github/workflows/master-glau-supplement-linkage-audit-20261205.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Verify supplementary bytes and audit exact identifiers
+        shell: python
+        run: |
+          import collections, hashlib, io, json, pathlib, re, shutil, subprocess, tempfile, xml.etree.ElementTree as ET, zipfile
+          out=pathlib.Path("evidence");out.mkdir()
+          def need(x,m):
+              if not x: raise ValueError(m)
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          aid=15855473783
+          pin="a1c24ca765d651ad219f0f07bdd93e516cc8940f5c0c75abcaf7dcfec6558851"
+          b=subprocess.check_output(["gh","api",f"repos/kimtk94/IS_Analysis_V3/actions/artifacts/{aid}/zip"],timeout=120)
+          need(sha(b)==pin,"artifact digest")
+          z=zipfile.ZipFile(io.BytesIO(b));need(z.testzip() is None,"outer CRC")
+          prior=json.loads(z.read("result.json"))
+          need(prior["technical_status"]=="TECHNICAL_PASS_SUPPLEMENT_SOURCE_MD5","prior gate")
+          inner=z.read("genes-13-00882-s001.zip")
+          need(sha(inner)=="818e09df5d1594b56a400c59ad02c3d384f3da5269c2c97cb4ffbfe82c387523","source pin")
+          s=zipfile.ZipFile(io.BytesIO(inner));need(s.testzip() is None,"inner CRC")
+          pdfs=[n for n in s.namelist() if n.endswith("Supplementary Table 27.4.22.pdf")]
+          ppts=[n for n in s.namelist() if n.endswith("Supplementary Figures_27.4.22.pptx")]
+          need(len(pdfs)==len(ppts)==1,"source member identity")
+          keys=["18-39","18-49","18-52","18-53","18-56","19-02","19-03","19-04"]
+          runs={f"SRR145350{i}" for i in range(77,93)}
+          def hits(t,items):return {k for k in items if re.search(r"(?<![A-Za-z0-9])"+re.escape(k)+r"(?![A-Za-z0-9])",t,re.I)}
+          def summarize(t):
+              lines=t.splitlines()
+              return {"text_chars":len(t),"candidate_alias_exact_count":len(hits(t,keys)),"fixed_run_exact_count":len(hits(t,runs)),"biosample_accession_count":len(set(re.findall(r"\bSAM[NED]\d+\b",t,re.I))),"experiment_accession_count":len(set(re.findall(r"\b[SED]RX\d+\b",t,re.I))),"same_line_alias_and_run_count":sum(bool(hits(l,keys) and hits(l,runs)) for l in lines),"same_line_alias_treatment_count":sum(bool(hits(l,keys) and re.search(r"\b(?:DEX|ETH|vehicle)\b",l,re.I)) for l in lines),"same_line_alias_response_count":sum(bool(hits(l,keys) and re.search(r"\b(?:GC[- ]?NR|GC[- ]?R|non[- ]?responder|responder)\b",l,re.I)) for l in lines)}
+          if not shutil.which("pdftotext"):
+              subprocess.run(["sudo","apt-get","update"],check=True,timeout=120)
+              subprocess.run(["sudo","apt-get","install","-y","--no-install-recommends","poppler-utils"],check=True,timeout=120)
+          with tempfile.TemporaryDirectory() as tmp:
+              p=pathlib.Path(tmp)/"source.pdf";p.write_bytes(s.read(pdfs[0]))
+              text=subprocess.check_output(["pdftotext","-layout",str(p),"-"],timeout=60).decode("utf-8")
+          need(len(text)>1000,"text extraction")
+          pages=text.split("\f");pages=[t for t in pages if t.strip()]
+          # Only heading-matched pages and counts; no raw donor or clinical data exported.
+          tables={}
+          for t in [1,3,4]:
+              pattern=rf"(?im)^\s*(?:supplementary\s+)?table\s+s\s*{t}\b"
+              matches=[i for i,p in enumerate(pages) if re.search(pattern,p)]
+              tables[f"S{t}"]={"heading_pages":[i+1 for i in matches],"heading_page_metrics":summarize("\n".join(pages[i] for i in matches))}
+          ppt=zipfile.ZipFile(io.BytesIO(s.read(ppts[0])));need(ppt.testzip() is None,"PPTX CRC")
+          slides=[n for n in ppt.namelist() if re.fullmatch(r"ppt/slides/slide\d+\.xml",n)]
+          pt="\n".join(" ".join(ET.fromstring(ppt.read(n)).itertext()) for n in slides)
+          pdf_metrics=summarize(text);ppt_metrics=summarize(pt)
+          report={"technical_status":"PASS_EXACT_TEXT_AUDIT","scientific_status":"HOLD_DONOR_LINKAGE","source_artifact":aid,"source_artifact_sha256":pin,"pdf_sha256":sha(s.read(pdfs[0])),"pdf_pages":len(pages),"pdf":pdf_metrics,"table_heading_pages":tables,"ppt_slides":len(slides),"ppt":ppt_metrics,"limitations":["Exact literal checks only; no fuzzy alias mapping or sample inference","Same line does not establish row-level or cross-table linkage","Text extraction not visual or OCR review; negative hits do not establish absence from images","No donor IDs or clinical data exported","No DE or scientific promotion"]}
+          (out/"report.json").write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-supplement-linkage-audit
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 90
