@@ -1,0 +1,126 @@
+name: GLAU BTM81 conditional QL sensitivity
+on:
+  push:
+    branches: [research/glau-source-provenance-batch-20261206]
+    paths: ['.github/workflows/glau-btm81-ql-sensitivity-20261206.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  ql:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Recover pinned archives and run conditional edgeR diagnostic
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: python {0}
+        run: |
+          import pathlib, subprocess, hashlib, zipfile, json
+          w=pathlib.Path("work");w.mkdir()
+          e=pathlib.Path("evidence");e.mkdir()
+          report={"scientific_status":"HOLD","technical_status":"HOLD","sources":[]}
+          def cmd(a,t):
+              p=subprocess.run(a,capture_output=True,text=True,timeout=t)
+              if p.returncode:raise RuntimeError(a[0]+" exit "+str(p.returncode)+" "+p.stderr[-800:])
+              return p.stdout
+          try:
+              for id,sha,dirname in [(15907362901,"5f579b37b7c81f86a7e58ffca7b48c3d221c74c4bd28ba73913357e1fbe2f720","ql"),(15859108727,"52d426864e531f2eb3b82adfadf057f04226b9b78e0022aae8e553d0a39a645e","design")]:
+                  with (w/(dirname+".zip")).open("wb") as f:
+                      p=subprocess.run(["gh","api","repos/"+__import__("os").environ["GH_REPO"]+"/actions/artifacts/"+str(id)+"/zip"],stdout=f,stderr=subprocess.PIPE,timeout=90)
+                  if p.returncode:raise RuntimeError("artifact retrieval failed "+str(id))
+                  b=(w/(dirname+".zip")).read_bytes()
+                  if hashlib.sha256(b).hexdigest()!=sha:raise ValueError("artifact digest mismatch")
+                  with zipfile.ZipFile(w/(dirname+".zip")) as z:
+                      if z.testzip() is not None:raise ValueError("CRC")
+                      for n in z.namelist():
+                          if pathlib.PurePosixPath(n).name!=n:raise ValueError("unexpected archive path")
+                      z.extractall(w/dirname)
+                  report["sources"].append({"id":id,"sha256":sha,"bytes":len(b)})
+              cmd(["sudo","apt-get","install","-y","--no-install-recommends","r-bioc-edger","r-cran-jsonlite","r-cran-statmod"],300)
+              script=r'''
+          library(edgeR)
+          library(jsonlite)
+          stopifnot(as.character(packageVersion("edgeR"))=="4.0.16")
+          readtsv <- function(path) read.delim(path,check.names=FALSE,stringsAsFactors=FALSE)
+          cc <- readtsv("work/ql/lengthscaled_counts.tsv.gz")
+          ff <- readtsv("work/ql/filter.tsv")
+          tt <- readtsv("work/ql/tmm.tsv")
+          dd <- readtsv("work/design/design.tsv")
+          ss <- fromJSON("work/ql/sources.json")$source
+          stopifnot(nrow(cc)==24368,ncol(cc)==13,!anyDuplicated(cc$gene_id),sum(ff$tested)==15201)
+          ids <- cc$gene_id[cc$gene_id %in% ff$gene_id[ff$tested]]
+          mat <- as.matrix(cc[match(ids,cc$gene_id),-1])
+          rownames(mat)<-ids
+          dd <- dd[match(colnames(mat),dd$run),]
+          tt <- tt[match(colnames(mat),tt$run),]
+          orient <- ss$orientation[match(dd$run,ss$run)]
+          stopifnot(identical(dd$run,colnames(mat)),identical(tt$run,colnames(mat)),!anyNA(orient),all(is.finite(mat)),all(mat>=0))
+          stopifnot(setequal(dd$run[dd$strain=="BTM81"],c("SRR5126232","SRR5126233")))
+          fit_model <- function(keep,adjusted){
+            d<-dd[keep,]
+            x<-model.matrix(~0+factor(d$strain))
+            x<-cbind(x,DEX=as.integer(d$treatment=="DEX"),DEX_R=as.integer(d$treatment=="DEX"&d$group=="R"))
+            if(adjusted)x<-cbind(x,RF=as.integer(orient[keep]=="RF"),mixed=as.integer(orient[keep]=="mixed"))
+            stopifnot(qr(x)$rank==ncol(x))
+            y<-DGEList(counts=mat[,keep,drop=FALSE],lib.size=tt$lib.size[keep],norm.factors=tt$norm.factors[keep])
+            y<-estimateDisp(y,x,robust=TRUE)
+            f<-glmQLFit(y,x,robust=TRUE)
+            result<-list()
+            for(k in c("avg","N","interaction")){
+              c<-rep(0,ncol(x));names(c)<-colnames(x)
+              if(k=="avg")c[c("DEX","DEX_R")]<-c(1,.5)
+              if(k=="N")c["DEX"]<-1
+              if(k=="interaction")c["DEX_R"]<-1
+              tab<-topTags(glmQLFTest(f,contrast=c),n=Inf,sort.by="none")$table
+              tab$gene_id<-rownames(tab)
+              result[[k]]<-tab[match(ids,tab$gene_id),]
+            }
+            list(tables=result,rank=qr(x)$rank,df=nrow(x)-qr(x)$rank)
+          }
+          full<-list(base=fit_model(rep(TRUE,nrow(dd)),FALSE),adjusted=fit_model(rep(TRUE,nrow(dd)),TRUE))
+          replay<-list()
+          for(m in names(full))for(k in names(full[[m]]$tables)){
+            a<-full[[m]]$tables[[k]]
+            b<-readtsv(paste0("work/ql/",m,"_",k,"_ql.tsv.gz"))
+            b<-b[match(ids,b$gene_id),]
+            stopifnot(identical(a$gene_id,b$gene_id))
+            replay[[length(replay)+1]]<-data.frame(model=m,contrast=k,max_abs_logFC=max(abs(a$logFC-b$logFC)),FDR_membership_mismatch=sum((a$FDR<.05)!=(b$FDR<.05)),direction_mismatch=sum(sign(a$logFC)!=sign(b$logFC)))
+          }
+          replay<-do.call(rbind,replay)
+          write.table(replay,"evidence/replay.tsv",sep="\t",row.names=FALSE,quote=FALSE)
+          print(replay)
+          stopifnot(all(replay$max_abs_logFC<1e-5),all(replay$FDR_membership_mismatch==0),all(replay$direction_mismatch==0))
+          reduced<-list(base=fit_model(dd$strain!="BTM81",FALSE),adjusted=fit_model(dd$strain!="BTM81",TRUE))
+          results<-list()
+          for(m in names(reduced))for(k in names(reduced[[m]]$tables)){
+            a<-full[[m]]$tables[[k]];b<-reduced[[m]]$tables[[k]]
+            stopifnot(identical(a$gene_id,b$gene_id),all(is.finite(b$logFC)),all(is.finite(b$FDR)))
+            write.table(b,gzfile(paste0("evidence/",m,"_",k,"_BTM81_omit.tsv.gz")),sep="\t",row.names=FALSE,quote=FALSE)
+            results[[length(results)+1]]<-data.frame(model=m,contrast=k,n=nrow(b),rank=reduced[[m]]$rank,residual_df=reduced[[m]]$df,full_FDR=sum(a$FDR<.05),omit_FDR=sum(b$FDR<.05),both_FDR_same_direction=sum(a$FDR<.05&b$FDR<.05&sign(a$logFC)==sign(b$logFC)),same_direction=sum(sign(a$logFC)==sign(b$logFC)),rho=cor(a$logFC,b$logFC,method="spearman"))
+          }
+          results<-do.call(rbind,results)
+          write.table(results,"evidence/summary.tsv",sep="\t",row.names=FALSE,quote=FALSE)
+          print(results)
+          capture.output(sessionInfo(),file="evidence/sessionInfo.txt")
+          '''
+              (w/"fit.R").write_text(script)
+              p=subprocess.run(["Rscript",str(w/"fit.R")],capture_output=True,text=True,timeout=500)
+              (e/"fit_stdout.txt").write_text(p.stdout)
+              (e/"fit_stderr.txt").write_text(p.stderr)
+              print(p.stdout)
+              if p.returncode:raise RuntimeError("R fit or replay gate failed: "+p.stderr[-800:])
+              report["technical_status"]="PASS_CONDITIONAL_QL_SENSITIVITY"
+          except Exception as ex:
+              report["reason"]=str(ex)[:1000]
+          report["limitations"]=["Frozen tested universe and archived normalization; fractional lengthScaledTPM inputs, not raw integer counts","Both conditional designs use unverified strain labels","Full numerical replay required before reduced fit; reduced adjusted residual df=1","No biological certification, no mate swapping or new panel selection"]
+          (e/"report.json").write_text(json.dumps(report,indent=2))
+          print(json.dumps(report,indent=2))
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-btm81-conditional-ql
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
