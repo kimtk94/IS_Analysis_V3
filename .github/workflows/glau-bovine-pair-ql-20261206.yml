@@ -1,0 +1,120 @@
+name: MASTER glaucoma frozen-universe paired exclusion QL
+on:
+  push:
+    branches: ['research/glau-bovine-pair-ql-20261206']
+    paths: ['.github/workflows/glau-bovine-pair-ql-20261206.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: master-glau-bovine-pair-ql-20261206
+  cancel-in-progress: false
+jobs:
+  sensitivity:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Read pinned existing QL and design artifacts
+        shell: bash {0}
+        run: |
+          python - <<'PY'
+          import hashlib,io,json,pathlib,subprocess,zipfile
+          p=pathlib.Path('inputs'); p.mkdir()
+          out=pathlib.Path('evidence'); out.mkdir()
+          pins=[(15907362901,6085520,'5f579b37b7c81f86a7e58ffca7b48c3d221c74c4bd28ba73913357e1fbe2f720',['lengthscaled_counts.tsv.gz','filter.tsv','sources.json','base_avg_ql.tsv.gz','adjusted_avg_ql.tsv.gz','base_N_ql.tsv.gz','adjusted_N_ql.tsv.gz','base_interaction_ql.tsv.gz','adjusted_interaction_ql.tsv.gz','tmm.tsv','sessionInfo.txt']), (15859108727,372005,'52d426864e531f2eb3b82adfadf057f04226b9b78e0022aae8e553d0a39a645e',['design.tsv','design_matrix.tsv'])]
+          manifest=[]
+          for aid,size,sha,names in pins:
+              b=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{aid}/zip'],timeout=120)
+              assert len(b)==size and hashlib.sha256(b).hexdigest()==sha
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  assert z.testzip() is None
+                  for n in names: (p/n).write_bytes(z.read(n))
+              manifest.append(dict(artifact=aid,size=size,sha256=sha))
+          src=json.loads((p/'sources.json').read_text())['source']
+          (p/'orientation.tsv').write_text('run\torientation\n'+''.join(x['run']+'\t'+x['orientation']+'\n' for x in src))
+          (out/'source_manifest.json').write_text(json.dumps(manifest,indent=2))
+          PY
+      - name: Install original distribution edgeR
+        shell: bash {0}
+        run: |
+          sudo apt-get update && sudo apt-get install -y r-base-core r-bioc-edger r-cran-statmod
+      - name: Full model replay gate then all paired exclusions
+        shell: bash {0}
+        run: |
+          Rscript --vanilla - <<'RS'
+          library(edgeR)
+          stopifnot(as.character(packageVersion("edgeR"))=="4.0.16")
+          options(stringsAsFactors=FALSE)
+          d <- read.delim("inputs/design.tsv")
+          x <- read.delim("inputs/design_matrix.tsv",check.names=FALSE)
+          o <- read.delim("inputs/orientation.tsv")
+          C <- read.delim(gzfile("inputs/lengthscaled_counts.tsv.gz"),check.names=FALSE,row.names=1)
+          keep <- read.delim("inputs/filter.tsv")
+          stopifnot(identical(d$run,x$run),identical(d$run,o$run),identical(d$run,colnames(C)),identical(rownames(C),keep$gene_id),sum(keep$tested)==15201,nrow(C)==24368,all(is.finite(as.matrix(C))),all(C>=0))
+          C <- as.matrix(C[keep$tested,])
+          a <- as.matrix(x[,-1]); rownames(a)<-d$run
+          stopifnot(identical(colnames(a)[7:8],c("DEX","DEX_x_R")),all(table(d$strain)==2))
+          symbols <- c("HIPK2","SERTAD4","FKBP5","WNT2","FOXO3","KLF9","RHOJ","GDF15","ADAMTSL4","PIK3R1","PRSS35","SEMA3D","THY1","TSC22D3","KLF15","UGP2","NCKAP5","PER1","SSC5D","BGN","ARSI")
+          ids <- paste0("ENSBTAG",sprintf("%011d",c(17860,10850,47502,8097,11234,16229,17200,15618,3604,10989,52055,24394,19627,45877,8313,111,5238,3889,30885,5250,12834)))
+          hs <- c(1,-1,1,-1,1,1,-1,-1,1,1,-1,-1,-1,1,1,1,-1,1,-1,-1,-1)
+          stopifnot(length(ids)==21,all(ids %in% rownames(C)))
+          manifest <- list(); panel <- list(); replay <- list()
+          for (scenario in c("full",sort(unique(d$strain)))) {
+            sel <- if(scenario=="full") rep(TRUE,nrow(d)) else d$strain!=scenario
+            z <- d[sel,]
+            m0 <- a[sel,,drop=FALSE]
+            m0 <- m0[,colSums(abs(m0))>0,drop=FALSE]
+            for (model in c("base","adjusted")) {
+              M <- if(model=="base") m0 else cbind(m0,RF=as.numeric(o$orientation[sel]=="RF"),mixed=as.numeric(o$orientation[sel]=="mixed"))
+              rank <- qr(M)$rank; df <- nrow(M)-rank
+              k <- paste(scenario,model,sep="_")
+              if(rank<ncol(M) || df<1) {
+                manifest[[k]] <- data.frame(scenario,model,rank,columns=ncol(M),df,status="HOLD_NONESTIMABLE",contrast=NA,tested=NA,fdr05=NA,panel_direction=NA,panel_fdr_direction=NA)
+                next
+              }
+              y <- calcNormFactors(DGEList(counts=C[,sel,drop=FALSE]),method="TMM")
+              if(scenario=="full") {
+                t <- read.delim("inputs/tmm.tsv")
+                stopifnot(identical(t$run,z$run),max(abs(t$norm.factors-y$samples$norm.factors))<1e-10,max(abs(t$lib.size-y$samples$lib.size))<1e-6)
+              }
+              f <- glmQLFit(estimateDisp(y,M,robust=TRUE),M,robust=TRUE)
+              for (contrast in c("avg","N","interaction")) {
+                v <- setNames(rep(0,ncol(M)),colnames(M))
+                v["DEX"] <- as.numeric(contrast!="interaction")
+                v["DEX_x_R"] <- switch(contrast,avg=.5,N=0,interaction=1)
+                tt <- topTags(glmQLFTest(f,contrast=v),n=Inf,sort.by="none")$table
+                stopifnot(identical(rownames(tt),rownames(C)),all(is.finite(as.matrix(tt))))
+                kk <- paste(k,contrast,sep="_")
+                if(scenario=="full"){
+                  old <- read.delim(gzfile(paste0("inputs/",model,"_",contrast,"_ql.tsv.gz")),row.names=1)
+                  stopifnot(identical(rownames(old),rownames(tt)))
+                  e <- max(abs(old$logFC-tt$logFC)); n <- sum((old$FDR<.05)!=(tt$FDR<.05))
+                  pe <- max(abs(old$PValue-tt$PValue))
+                  replay[[kk]] <- data.frame(model,contrast,max_logfc_error=e,max_pvalue_error=pe,fdr_membership_mismatch=n)
+                  write.table(do.call(rbind,replay),"evidence/replay.tsv",sep="\t",row.names=FALSE,quote=FALSE)
+                  stopifnot(e<1e-5,pe<1e-5,n==0)
+                }
+                p <- tt[ids,]
+                direction <- if(contrast=="avg") sign(p$logFC)==hs else rep(NA,21)
+                panel[[kk]] <- data.frame(scenario,model,contrast,symbol=symbols,gene_id=ids,human_direction=hs,p,concordant=direction)
+                manifest[[kk]] <- data.frame(scenario,model,rank,columns=ncol(M),df,status="ESTIMATED",contrast,tested=nrow(tt),fdr05=sum(tt$FDR<.05),panel_direction=if(contrast=="avg") sum(direction) else NA,panel_fdr_direction=if(contrast=="avg") sum(direction & p$FDR<.05) else NA)
+                write.table(data.frame(gene_id=rownames(tt),tt),gzfile(paste0("evidence/",kk,".tsv.gz")),sep="\t",row.names=FALSE,quote=FALSE)
+              }
+            }
+          }
+          res <- do.call(rbind,manifest); pan <- do.call(rbind,panel)
+          write.table(res,"evidence/summary.tsv",sep="\t",row.names=FALSE,quote=FALSE)
+          write.table(pan,"evidence/fixed21.tsv",sep="\t",row.names=FALSE,quote=FALSE)
+          capture.output(sessionInfo(),file="evidence/sessionInfo.txt")
+          stopifnot(sum(res$status=="ESTIMATED")==39,sum(res$status=="HOLD_NONESTIMABLE")==1,nrow(pan)==819,nrow(do.call(rbind,replay))==6)
+          writeLines("TECHNICAL_PASS; SCIENTIFIC_HOLD; post hoc same-data sensitivity, fixed universe, subset TMM recalculated; rank-deficient fit not attempted","evidence/status.txt")
+          RS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-bovine-pair-ql-20261206
+          path: evidence/
+          if-no-files-found: error
