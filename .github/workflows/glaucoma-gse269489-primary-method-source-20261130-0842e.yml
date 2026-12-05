@@ -1,0 +1,85 @@
+name: glaucoma-gse269489-primary-method-source-20261130-0842e
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/glaucoma-gse269489-primary-method-source-20261130-0842e.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,math,os,pathlib,re,statistics,urllib.request,urllib.parse,zipfile,subprocess,xml.etree.ElementTree as ET
+          out=pathlib.Path('evidence');out.mkdir()
+          r={'task_id':'GLAU-EXT-28','prior_run':46327697502,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap,sha=None):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0'}),timeout=90) as f:b=f.read(cap+1)
+              h=hashlib.sha256(b).hexdigest();r['sources'][label]={'bytes':len(b),'sha256':h}
+              if len(b)>cap or (sha and h!=sha):raise ValueError(label+' source contract')
+              return b
+          def artifact(aid,label,sha=None):
+              p=pathlib.Path(label+'.zip')
+              subprocess.run(['curl','-fLsS','--max-time','90','--max-filesize','4000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/'+str(aid)+'/zip','-o',str(p)],check=True)
+              b=p.read_bytes();h=hashlib.sha256(b).hexdigest();r['sources'][label]={'id':aid,'bytes':len(b),'sha256':h}
+              if sha and h!=sha:raise ValueError(label+' digest')
+              return zipfile.ZipFile(io.BytesIO(b))
+          def member(z,n):
+              m=[x for x in z.infolist() if pathlib.PurePosixPath(x.filename).name==n and x.file_size<4000000]
+              if len(m)!=1:raise ValueError('artifact member '+n)
+              return z.read(m[0])
+          try:
+              b=get('https://ftp.ncbi.nlm.nih.gov/geo/series/GSE269nnn/GSE269489/matrix/GSE269489_series_matrix.txt.gz','matrix',1000000,'1fc76ba497430707e3e7670b2da1bb8b99f260e78f0086351ce122c0ab41723e')
+              m=[next(csv.reader([l],delimiter='\t')) for l in gzip.decompress(b).decode().splitlines() if l.startswith('!Series_')]
+              ids=sorted({x for row in m if row[0]=='!Series_pubmed_id' for x in row[1:] if re.fullmatch('[0-9]+',x)})
+              r['linked_pmids']=ids;r['primary_records']=[]
+              if not ids:
+                  q=urllib.parse.urlencode({'query':'"GSE269489"','format':'json','resultType':'core','pageSize':25})
+                  d=json.loads(get('https://www.ebi.ac.uk/europepmc/webservices/rest/search?'+q,'exact_accession_search',4000000))
+                  r['exact_accession_hits']=d['hitCount'];r['accession_candidates']=[]
+                  for v in d['resultList']['result']:
+                      a={k:v.get(k) for k in ('pmid','pmcid','title','doi')}
+                      if not v.get('pmcid'):continue
+                      try:
+                          raw=get('https://www.ebi.ac.uk/europepmc/webservices/rest/'+v['pmcid']+'/fullTextXML','accession_xml_'+v['pmcid'],20000000)
+                          a['explicit_accession_in_fulltext']=bool(re.search(rb'\bGSE269489\b',raw))
+                          if a['explicit_accession_in_fulltext'] and v.get('pmid'):ids.append(v['pmid'])
+                      except Exception as e:a['access_status']=type(e).__name__+': '+str(e)[:100]
+                      r['accession_candidates'].append(a)
+                  ids=sorted(set(ids))
+              if len(ids)>5:raise ValueError('publication cap')
+              for pmid in ids:
+                  q=urllib.parse.urlencode({'query':'EXT_ID:'+pmid+' AND SRC:MED','format':'json','resultType':'core'})
+                  x=json.loads(get('https://www.ebi.ac.uk/europepmc/webservices/rest/search?'+q,'paper_'+pmid,4000000))
+                  matches=[v for v in x['resultList']['result'] if v.get('pmid')==pmid]
+                  if len(matches)!=1:continue
+                  v=matches[0];a={k:v.get(k) for k in ('pmid','pmcid','title','doi')};r['primary_records'].append(a)
+                  if not v.get('pmcid'):continue
+                  try:
+                      z=ET.fromstring(get('https://www.ebi.ac.uk/europepmc/webservices/rest/'+v['pmcid']+'/fullTextXML','xml_'+pmid,20000000))
+                      a['method_clauses']=[]
+                      for sec in z.iter('sec'):
+                          title=' '.join(sec.findtext('title','').split())
+                          if not re.search(r'method|cell culture|cell isolation|RNA.seq|sample|experimental design',title,re.I):continue
+                          for p in sec.findall('p'):
+                              for sent in re.split(r'(?<=[.!?])\s+',' '.join(''.join(p.itertext()).split())):
+                                  if re.search(r'donor|passage|biological replicate|technical replicate|independent experiment|primary trabecular|cell line|purchased',sent,re.I) and len(a['method_clauses'])<20:a['method_clauses'].append(sent[:350])
+                  except Exception as e:a['access_status']=type(e).__name__+': '+str(e)[:120]
+              r['technical_status']='TECHNICAL_PASS_LINKED_PRIMARY_METHOD_AUDIT' if r['primary_records'] else 'HOLD_NO_LINKED_PRIMARY_RECORD'
+              r['limits']='Official linked publication IDs or exact accession confirmed in article fulltext, explicit method clauses; no inferred donor, no independent replicate assertion or DE.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:180])
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glaucoma-gse269489-primary-method-source-20261130-0842e
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
