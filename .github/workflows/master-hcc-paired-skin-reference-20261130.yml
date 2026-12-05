@@ -1,0 +1,176 @@
+name: MASTER fixed HCC paired effects and skin reference alleles
+on:
+  pull_request:
+    paths: ['.github/workflows/master-hcc-paired-skin-reference-20261130.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        track: [hcc, skin]
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install openpyxl==3.1.5 scipy==1.15.3
+      - env:
+          TRACK: ${{ matrix.track }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import os,json,io,zipfile,hashlib,urllib.request,urllib.error,re,math,statistics,collections,subprocess
+          from pathlib import Path
+          import openpyxl
+          from scipy.stats import ttest_1samp,t,binomtest
+          track=os.environ['TRACK'];p=Path('evidence');p.mkdir()
+          r={'task_id':{'hcc':'HCC-NOVELTY-17-R1','skin':'SKIN-OUTCOME-75-R1'}[track],'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def require(x,msg):
+              if not x:raise ValueError(msg)
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def get(url,label,cap=20000000,pin=None):
+              rec={'url':url};r['sources'][label]=rec
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'MASTER-research/1.0','Accept':'application/json' if 'rest.ensembl' in url else '*/*'}),timeout=60) as f:
+                      b=f.read(cap+1);rec['http_status']=f.status
+              except urllib.error.HTTPError as e:
+                  rec['http_status']=e.code;raise
+              require(0<len(b)<=cap,'source cap')
+              rec.update(bytes=len(b),sha256=sha(b))
+              if pin:require(sha(b)==pin,'source checksum')
+              return b
+          def artifact(aid,pin,expected):
+              dest=Path(str(aid)+'.zip')
+              subprocess.run(['curl','-fLsS','--max-time','90','--max-filesize','4000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/'+str(aid)+'/zip','-o',str(dest)],check=True)
+              raw=dest.read_bytes();require(sha(raw)==pin,'artifact digest')
+              r['sources'][str(aid)]={'artifact_id':aid,'sha256':sha(raw)}
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  hits=[x for x in z.infolist() if Path(x.filename).name=='result.json' and x.file_size<4000000]
+                  require(len(hits)==1,'unique result member');j=json.loads(z.read(hits[0]))
+              require(j['task_id']==expected,'task identity');return j
+          def finite(v):return isinstance(v,(int,float)) and not isinstance(v,bool) and math.isfinite(v)
+          try:
+              if track=='hcc':
+                  r['prior_run']=46376931733
+                  prior=artifact(15356592287,'ffb89877029b9ccbae0468677ee17924cc34d913720f5816b60808b0fda41612','HCC-NOVELTY-16-R1')
+                  require(prior['explicit_pair_comparison']['exact_complete_cross_table_pair_agreement'],'prior pair gate')
+                  raw=get('https://pmc-oa-opendata.s3.amazonaws.com/PMC13705115.1/ijms-27-08977-s001.zip','supplement',pin='fd748d618ce222ef9ee6a2eecfd7a730a4934522cf2484216f3465bc31138972')
+                  with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                      hits=[x for x in z.infolist() if Path(x.filename).name=='Supplementary Table.xlsx' and x.file_size<20000000]
+                      require(len(hits)==1,'workbook member');b=z.read(hits[0])
+                  require(sha(b)=='9b36d450e24cf758b723ae20ce5082e504999442ac21df925702e831588aaf43','workbook digest')
+                  r['workbook_sha256']=sha(b)
+                  w=openpyxl.load_workbook(io.BytesIO(b),read_only=True,data_only=True)
+                  def cols(s):
+                      h=list(next(w[s].iter_rows(min_row=2,max_row=2,values_only=True)));pairs=collections.defaultdict(dict)
+                      for i,v in enumerate(h):
+                          if isinstance(v,str) and (m:=re.fullmatch(r'Pair(\d+)_(CTRL|HCC)_(.+)_log2',v)):
+                              require(m[2] not in pairs[int(m[1])],'duplicate arm')
+                              pairs[int(m[1])][m[2]]=(i,m[3])
+                      require(set(pairs)==set(range(1,6)) and all(set(v)=={'CTRL','HCC'} for v in pairs.values()),'five author pairs')
+                      return h,pairs
+                  h,pairs=cols('Table S2');h4,p4=cols('Table S4')
+                  require({n:{k:v[1] for k,v in a.items()} for n,a in pairs.items()}=={n:{k:v[1] for k,v in a.items()} for n,a in p4.items()},'cross table pair agreement')
+                  require(h.count('Accession')==1,'accession field');ai=h.index('Accession')
+                  targets={'SQLE':'Q14534','ACACA':'Q13085'};found={g:[] for g in targets}
+                  for row in w['Table S2'].iter_rows(min_row=3,values_only=True):
+                      for g,acc in targets.items():
+                          if row[ai]==acc:found[g].append(row)
+                  r['protein_results']={}
+                  fixed_aliases={'SQLE':{'Q14534','Q9UEK6','Q9UNR6'},'ACACA':{'Q13085','B2RP68','B2ZZ90','Q6KEV6','Q6XDA8','Q7Z2G8','Q7Z561','Q7Z563','Q7Z564','Q86WB2','Q86WB3'}}
+                  r['candidate_membership_diagnostic']={}
+                  for sheet,start in [('Table S1',19),('Table S2',None)]:
+                      ws=w[sheet]
+                      hdr=list(next(ws.iter_rows(min_row=2,max_row=2,values_only=True)))
+                      indices=list(range(start-1)) if start else [i for i,k in enumerate(hdr) if isinstance(k,str) and re.search(r'accession|gene|protein description',k,re.I)]
+                      evidence={g:{'exact_primary_token_rows':0,'approved_accession_token_rows':0,'exact_symbol_token_rows':0,'primary_only_accession_cell_rows':0} for g in targets}
+                      for row in ws.iter_rows(min_row=3,values_only=True):
+                          toks={t for i in indices if i<len(row) and row[i] is not None for t in re.findall(r'[A-Za-z0-9]+',str(row[i]))}
+                          for g,acc in targets.items():
+                              z=evidence[g]
+                              z['exact_primary_token_rows']+=int(acc in toks)
+                              z['approved_accession_token_rows']+=int(bool(toks&fixed_aliases[g]))
+                              z['exact_symbol_token_rows']+=int(g in toks)
+                              z['primary_only_accession_cell_rows']+=int(any(hdr[i]=='Accession' and row[i]==acc for i in indices))
+                      r['candidate_membership_diagnostic'][sheet]=evidence
+                  r['diagnostic_limits']='Token or synonym evidence is not a unique quantification row; no replacement candidates or imputed effects.'
+                  pvals={}
+                  for g,acc in targets.items():
+                      rows=found[g];rec={'accession':acc,'exact_rows':len(rows),'planned_pairs':5};r['protein_results'][g]=rec
+                      if len(rows)!=1:rec['status']='HOLD_MISSING_OR_DUPLICATE';continue
+                      row=rows[0];d=[]
+                      for n in range(1,6):
+                          a,b=row[pairs[n]['CTRL'][0]],row[pairs[n]['HCC'][0]]
+                          if finite(a) and finite(b):d.append(float(b)-float(a))
+                      rec['complete_pairs']=len(d)
+                      if len(d)!=5:rec['status']='HOLD_INCOMPLETE_PAIRS';continue
+                      mu=statistics.mean(d);sd=statistics.stdev(d)
+                      if sd<=0:rec['status']='HOLD_ZERO_VARIANCE';continue
+                      se=sd/math.sqrt(5);crit=float(t.ppf(.975,4));pv=float(ttest_1samp(d,0).pvalue)
+                      lopo=[statistics.mean(d[:i]+d[i+1:]) for i in range(5)]
+                      nz=sum(v!=0 for v in d);positive=sum(v>0 for v in d)
+                      rec.update(status='PAIRED_EFFECT_RECALCULATED',mean_log2_difference=mu,ci95=[mu-crit*se,mu+crit*se],paired_t_p=pv,cohens_dz=mu/sd,positive_pairs=positive,negative_pairs=sum(v<0 for v in d),sign_test_p=float(binomtest(positive,nz).pvalue) if nz else 1.0,leave_one_pair_out_range=[min(lopo),max(lopo)],lopo_direction_stable=all(v*mu>0 for v in lopo))
+                      if 'log2FC_HCC_vs_Control_corrected_pairs' in h:
+                          published=row[h.index('log2FC_HCC_vs_Control_corrected_pairs')]
+                          rec['published_log2fc']=float(published) if finite(published) else None
+                          rec['published_fc_abs_difference']=abs(mu-published) if finite(published) else None
+                      pvals[g]=pv
+                  ordered=sorted((pvals.get(g,1.0),g) for g in targets);prev=0
+                  for i,(pv,g) in enumerate(ordered):
+                      prev=max(prev,min(1,(2-i)*pv))
+                      if g in pvals:r['protein_results'][g]['holm_fixed_two']=prev
+                  # Explicit probabilities only; never mistake Sequest DeltaScore for Ascore.
+                  s3=list(next(w['Table S3'].iter_rows(min_row=2,max_row=2,values_only=True)))
+                  r['explicit_site_probability_fields']=[v for v in s3 if isinstance(v,str) and re.search(r'locali[sz]ation.*probab|site.*probab|\b(?:Ascore|phosphoRS|ptmRS)\b',v,re.I)]
+                  r['technical_status']='TECHNICAL_PASS_FIXED_PAIRED_TABLE_ANALYSIS' if pvals else 'HOLD_NO_ELIGIBLE_FIXED_PROTEIN'
+                  r['gate']='HOLD_IMPUTATION_PROVENANCE_AND_EXTERNAL_INDEPENDENCE'
+                  r['limits']='Author processed LFQ S2 log2 values; five author-defined pairs, possible KNN imputation not independently reconstructed. Fixed two-protein Holm family; no raw PDC pairing, phosphosite inference or individual values.'
+              else:
+                  r['prior_run']=46376931733
+                  inputs=[('GCST90094903',15356188629,'5de4edce8fee6e5bc87365a36184bbf004ddf647c21b78c645628631903e681f'),('GCST90094904',15357046056,'8cc3725851ae89afefd847a310d1aff7ab165325ccc16ccfa5f381dd058653f1')]
+                  data={}
+                  targets=['rs6542772','rs322458','rs2066853','rs11979919']
+                  for acc,aid,pin in inputs:
+                      j=artifact(aid,pin,'SKIN-OUTCOME-74');require(j['accession']==acc and j['technical_status']=='TECHNICAL_PASS_COMPLETE_FIXED_RSID_SCAN' and j['targets']==targets and j['rows_scanned']==4950621,'prior GWAS identity');data[acc]=j['target_rows']
+                  r['variants']={}
+                  for rs in targets:
+                      rec={'outcomes':{}};r['variants'][rs]=rec
+                      try:
+                          j=json.loads(get('https://rest.ensembl.org/variation/human/'+rs+'?content-type=application/json',rs,2000000))
+                          require(j.get('name')==rs,'exact reference rsID')
+                          maps=[m for m in j.get('mappings',[]) if m.get('assembly_name')=='GRCh38' and str(m.get('seq_region_name')) in [str(x) for x in range(1,23)] and m.get('start')==m.get('end') and m.get('strand')==1]
+                          require(len(maps)==1,'unique primary mapping')
+                          m=maps[0];alleles=m['allele_string'].split('/')
+                          rec['reference_mapping_diagnostic']={'chrom':str(m['seq_region_name']),'pos':m['start'],'allele_string':m['allele_string'],'allele_count':len(alleles),'strand':m['strand'],'source_rows_by_outcome':{acc:len(data[acc][rs]) for acc in data}}
+                          require(len(alleles)==2 and all(len(a)==1 and a in 'ACGT' for a in alleles),'strict biallelic SNV gate; no split allele rescue')
+                          require(set(alleles) not in ({'A','T'},{'C','G'}),'palindromic')
+                          rec['reference']={'chrom':str(m['seq_region_name']),'pos':m['start'],'ref':alleles[0],'alt':alleles[1]}
+                          for acc in data:
+                              v=data[acc][rs]
+                              if len(v)!=1:rec['outcomes'][acc]={'status':'HOLD_MISSING_OR_DUPLICATE','rows':len(v)};continue
+                              x=v[0]
+                              if x['status']!='SIGNED_SOURCE_ROW_NOT_HARMONIZED' or x['chrom']!=str(m['seq_region_name']) or int(x['pos'])!=m['start'] or {x['effect_allele'],x['other_allele']}!=set(alleles):rec['outcomes'][acc]={'status':'HOLD_ALLELE_OR_POSITION'};continue
+                              b=float(x['beta']) if x['effect_allele']==alleles[1] else -float(x['beta'])
+                              rec['outcomes'][acc]={'status':'PASS_REFERENCE_ALT_ORIENTATION','beta_alt':b,'se':x['se'],'p_value':x['p_value']}
+                          both=list(rec['outcomes'].values())
+                          if len(both)==2 and all(x['status']=='PASS_REFERENCE_ALT_ORIENTATION' for x in both):rec['direction_concordant']=both[0]['beta_alt']*both[1]['beta_alt']>0
+                      except Exception as e:rec.update(status='HOLD_REFERENCE',reason=str(e)[:130])
+                  r['reference_oriented_rows']=sum(x['status']=='PASS_REFERENCE_ALT_ORIENTATION' for v in r['variants'].values() for x in v['outcomes'].values())
+                  r['technical_status']='TECHNICAL_PASS_REFERENCE_ORIENTATION_AUDIT' if r['reference_oriented_rows']==6 else 'HOLD_REFERENCE_ORIENTATION'
+                  r['gate']='HOLD_EXPOSURE_INSTRUMENTS_AND_OUTCOME_INDEPENDENCE'
+                  r['limits']='Reference ALT orientation only; same publication distinct wrinkle phenotypes; no exposure alignment, independent replication, pooling or MR. Missing row not null association.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',reason=str(e)[:160])
+          (p/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-paired-reference-${{ matrix.track }}
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
