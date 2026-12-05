@@ -1,0 +1,164 @@
+name: MASTER non-IS B05 public evidence
+on:
+  push:
+    branches: [research/master-non-is-b05-public-evidence-20261205]
+    paths: ['.github/workflows/master-non-is-b05-public-evidence.yml']
+permissions:
+  contents: read
+concurrency:
+  group: master-non-is-b05-public-evidence
+  cancel-in-progress: false
+jobs:
+  public-audit:
+    if: github.repository == 'kimtk94/IS_Analysis_V3' && github.ref == 'refs/heads/research/master-non-is-b05-public-evidence-20261205'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [ckd-atlas, human-tm, ocular-rat]
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Audit pinned public evidence
+        shell: python
+        env:
+          TASK: ${{ matrix.task }}
+        run: |
+          import os, sys, pathlib, tempfile, urllib.request, hashlib, gzip, csv, json, re, collections, math, zipfile, io, subprocess
+          task = os.environ["TASK"]
+          out = pathlib.Path("evidence")
+          out.mkdir(exist_ok=True)
+          result = {"task": task, "technical_status": "HOLD", "scientific_status": "HOLD", "sources": []}
+          def require(ok, msg):
+              if not ok: raise ValueError(msg)
+          def fetch(url, path, expected, md5=None, etag=None):
+              h, m, total = hashlib.sha256(), hashlib.md5(), 0
+              req = urllib.request.Request(url, headers={"User-Agent":"public-research-audit/1.0","Accept-Encoding":"identity"})
+              with urllib.request.urlopen(req, timeout=75) as response, open(path,"wb") as f:
+                  require(response.status==200,"HTTP response")
+                  tag=response.headers.get("ETag","").strip('"')
+                  if etag: require(tag==etag,"object version ETag")
+                  for block in iter(lambda:response.read(1024*1024),b""):
+                      total+=len(block)
+                      require(total<=expected,"source exceeds pinned size")
+                      h.update(block);m.update(block);f.write(block)
+              require(total==expected,"source size")
+              if md5: require(m.hexdigest()==md5,"publisher MD5")
+              result["sources"].append({"url":url,"bytes":total,"sha256":h.hexdigest(),"md5":m.hexdigest(),"etag":tag})
+          def aptamer(v):
+              a=re.fullmatch(r"(?:seq[.])?(\d+)[.-](\d+)",str(v).strip(),re.I)
+              return ".".join(a.groups()) if a else None
+          def ckd(root):
+              file=root/"atlas.gz"
+              fetch("https://zenodo.org/api/records/21503247/files/CKB_SomaScan_MR_coloc.gz/content",file,117545071,md5="a694b23d87bc5297ce09eccdb062e1f6")
+              targets={"FAP":"5029.3","INHBB":"13676.46","AGER":"4125.52"}
+              renal=re.compile(r"egfr|glomerular filtration|blood urea nitrogen|\bBUN\b|chronic kidney|kidney disease|renal|creatinine|cystatin",re.I)
+              required="aptamer gene_symbol uniprot trait biobank category trait_type cis_trans lead_SNP proxy_SNP proxy_r2 EA OA EAF.exposure EAF.outcome BETA.exposure BETA.outcome SE.exposure SE.outcome P.exposure P.outcome Wald_BETA Wald_SE Wald_P F_stat nsnps_coloc PP.H4.abf PP.H4.susie susie_signal".split()
+              n=0;counts=collections.Counter();reagents=collections.defaultdict(set);labels=collections.Counter();selected=[]
+              with gzip.open(file,"rt",encoding="utf-8-sig",newline="") as f:
+                  reader=csv.DictReader(f)
+                  require(reader.fieldnames and len(set(reader.fieldnames))==len(reader.fieldnames) and set(required)<=set(reader.fieldnames),"header")
+                  result["header"]=reader.fieldnames
+                  for row in reader:
+                      n+=1
+                      require(None not in row and all(v is not None for v in row.values()),"CSV row width")
+                      g=row["gene_symbol"].strip()
+                      if g not in targets:continue
+                      counts[g]+=1;reagents[g].add(row["aptamer"])
+                      if not renal.search(row["trait"]):continue
+                      labels[(g,row["trait"],row["biobank"])]+=1
+                      require(len(selected)<2000,"bounded result export")
+                      selected.append({**{k:row[k] for k in required},"exact_prior_reagent_candidate":aptamer(row["aptamer"])==targets[g]})
+              require(n>0,"empty source")
+              result.update(rows_scanned=n,gzip_full_read=True,counts_by_gene={g:counts[g] for g in targets},aptamers={g:sorted(reagents[g]) for g in targets},renal_label_counts=[{"gene":g,"trait":t,"biobank":b,"rows":n} for (g,t,b),n in sorted(labels.items())],renal_lexical_rows=selected,technical_status="PASS_PUBLIC_AUTHOR_RESULT_INVENTORY")
+              result["limitations"]=["Author-derived results, not full regional SNP statistics or newly executed coloc.","Lexical renal trait and reagent candidates require phenotype, reagent and population checks; no independent replication, causal or novelty claim."]
+          panel={"ENSG00000004799":("PDK4",1),"ENSG00000071242":("RPS6KA2",1),"ENSG00000082497":("SERTAD4",-1),"ENSG00000106483":("SFRP4",-1),"ENSG00000143382":("ADAMTSL4",1),"ENSG00000145675":("PIK3R1",1),"ENSG00000152217":("SETBP1",1),"ENSG00000157514":("TSC22D3",1),"ENSG00000163884":("KLF15",1),"ENSG00000183876":("ARSI",-1),"ENSG00000189221":("MAOA",1),"ENSG00000198431":("TXNRD1",1),"ENSG00000198947":("DMD",1)}
+          def workbook_library():
+              subprocess.run([sys.executable,"-m","pip","install","--disable-pip-version-check","openpyxl==3.1.5"],check=True,timeout=120)
+              import openpyxl
+              return openpyxl
+          def norm(v):return re.sub(r"[^a-z0-9]","",str(v or "").lower())
+          def num(v):
+              try:
+                  x=float(v);return x if math.isfinite(x) else None
+              except (TypeError,ValueError):return None
+          def human(root):
+              openpyxl=workbook_library()
+              file=root/"published.xlsx"
+              fetch("https://pmc-oa-opendata.s3.amazonaws.com/PMC12882097.1/iovs-67-2-13_s003.xlsx",file,16686303,etag="d66966ad36b1723c7cb0ee85b04f6f5d-2")
+              with zipfile.ZipFile(file) as z:require(z.testzip() is None,"workbook CRC")
+              wb=openpyxl.load_workbook(file,read_only=True,data_only=True)
+              result["sheets"]=wb.sheetnames
+              sheets=[s for s in wb.sheetnames if re.fullmatch(r"(?:supplementary[\s_-]*)?(?:table[\s_-]*)?s[\s_.-]*4(?:[\s_.:-].*)?",s.strip(),re.I)]
+              if len(sheets)!=1:
+                  result["technical_status"]="HOLD_EXACT_S4_SHEET_IDENTITY";wb.close();return
+              ws=wb[sheets[0]];result["selected_sheet"]=ws.title
+              idcols={"geneid","ensemblgeneid","ensemblid","ensembl","gene","genesymbol","symbol","genename","hgncsymbol"}
+              lfccols={"log2foldchange","log2fc","logfc","lfc","log2foldchangeestimate"}
+              fdrcols={"padj","adjustedpvalue","adjpvalue","fdr","qvalue","pvalueadjusted","adjustedp"}
+              headers=[];result["header_inventory"]=[]
+              for j,row in enumerate(ws.iter_rows(min_row=1,max_row=15,max_col=min(ws.max_column or 100,100),values_only=True),1):
+                  h=[norm(v) for v in row]
+                  result["header_inventory"].append([str(v)[:100] if v is not None else None for v in row[:25]])
+                  ic=[i for i,x in enumerate(h) if x in idcols];lc=[i for i,x in enumerate(h) if x in lfccols];pc=[i for i,x in enumerate(h) if x in fdrcols]
+                  if ic and len(lc)==1 and len(pc)==1:headers.append((j,ic,lc[0],pc[0],len(h)))
+              if len(headers)!=1:
+                  result["technical_status"]="HOLD_EXACT_S4_HEADER";wb.close();return
+              j,ic,lc,pc,width=headers[0];found=collections.defaultdict(list);symbols={v[0]:k for k,v in panel.items()};n=0
+              for row in ws.iter_rows(min_row=j+1,max_col=width,values_only=True):
+                  n+=1;require(n<=250000,"row cap")
+                  a=set();b=set()
+                  for i in ic:
+                      v=str(row[i] or "").strip();base=v.split(".")[0]
+                      if base in panel:a.add(base)
+                      if v in symbols:b.add(symbols[v])
+                  keys=a|b
+                  if not keys:continue
+                  require(len(keys)==1,"conflicting identifiers")
+                  key=next(iter(keys));fc,p=num(row[lc]),num(row[pc])
+                  found[key].append({"match":"stable_id" if key in a else "symbol_only","log2fc":fc,"fdr":p,"direction_agrees":None if fc is None or fc==0 else (1 if fc>0 else -1)==panel[key][1]})
+              wb.close()
+              result.update(rows_scanned=n,panel_rows=[{"gene_id":k,"symbol":v[0],"rows":found[k],"status":"UNIQUE" if len(found[k])==1 else ("MISSING" if not found[k] else "AMBIGUOUS")} for k,v in panel.items()],unique_candidates=sum(len(found[k])==1 for k in panel),technical_status="PASS_S4_FIXED_PANEL_INVENTORY")
+              result["limitations"]=["Published two-day TM results; no responder interaction.","Donor overlap not excluded; symbol-only rows require identity checks."]
+          def rat(root):
+              openpyxl=workbook_library()
+              result["archive_inventory"]=[]
+              for name,size,etag in [("mmc2.zip",10326185,"45cb92b76b264a1e9766edb4eda4bd9b-2"),("mmc3.zip",3411501,None)]:
+                  file=root/name
+                  fetch("https://pmc-oa-opendata.s3.amazonaws.com/PMC13019496.1/"+name,file,size,etag=etag)
+                  with zipfile.ZipFile(file) as z:
+                      require(len(z.infolist())<=500 and sum(i.file_size for i in z.infolist())<=250000000,"archive bounds")
+                      require(z.testzip() is None,"archive CRC")
+                      inventory=[]
+                      for item in z.infolist():
+                          entry={"member":item.filename,"bytes":item.file_size}
+                          if item.filename.lower().endswith(".xlsx") and item.file_size<=30000000:
+                              try:
+                                  b=z.read(item)
+                                  with zipfile.ZipFile(io.BytesIO(b)) as nested:require(nested.testzip() is None,"nested workbook CRC")
+                                  wb=openpyxl.load_workbook(io.BytesIO(b),read_only=True,data_only=True)
+                                  entry["sheets"]=[{"name":s.title,"rows":s.max_row,"columns":s.max_column,"header":[str(v)[:100] if v is not None else None for v in next(s.iter_rows(min_row=1,max_row=1,max_col=min(s.max_column or 40,40),values_only=True),())]} for s in wb]
+                                  wb.close()
+                              except Exception as exc:entry["workbook_status"]="HOLD";entry["error"]=type(exc).__name__
+                          inventory.append(entry)
+                      result["archive_inventory"].append({"archive":name,"crc":"PASS","members":inventory})
+              result["technical_status"]="PASS_SUPPLEMENT_CONTAINER_INVENTORY"
+              result["limitations"]=["No inferred dose, time, animal identity or sample independence.","Container and header inventory only; no differential expression or raw sample export."]
+          try:
+              require(aptamer("seq.5029.3")=="5029.3" and aptamer("5029-3")=="5029.3" and aptamer("x5029-3") is None,"reagent selftest")
+              require(len(panel)==13,"panel size")
+              with tempfile.TemporaryDirectory() as tmp:{"ckd-atlas":ckd,"human-tm":human,"ocular-rat":rat}[task](pathlib.Path(tmp))
+          except Exception as exc:
+              result["technical_status"]="FAIL_OR_HOLD";result["error"]=type(exc).__name__+": "+str(exc)[:250]
+              raise
+          finally:
+              (out/"result.json").write_text(json.dumps(result,indent=2,ensure_ascii=True,default=str)+"\n",encoding="utf-8")
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-b05-${{ matrix.task }}
+          path: evidence/result.json
+          if-no-files-found: error
+          retention-days: 90
