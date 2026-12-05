@@ -1,0 +1,117 @@
+name: IS UKB LD strict regional variant coverage
+on:
+  push:
+    branches: [research/is-ukb-external-ld-source-gate-20261201]
+    paths: [.github/workflows/is-ukb-external-ld-coverage-20261201.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install numpy==1.26.4 zarr==2.18.7 numcodecs==0.15.1 pyliftover==0.4.1
+      - name: Decode public variant metadata and compare frozen GWAS keys
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import csv,hashlib,io,json,math,subprocess,urllib.request,zipfile,gzip
+          from pathlib import Path
+          from collections import defaultdict,Counter
+          import numpy as np
+          import zarr
+          from pyliftover import LiftOver
+          out=Path('evidence');out.mkdir()
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def pin(aid,d,cap):
+              b=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{aid}/zip'],timeout=90)
+              assert len(b)<=cap and sha(b)==d
+              z=zipfile.ZipFile(io.BytesIO(b));assert z.testzip() is None
+              return z
+          def get(url,cap):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'IS-research-public-source/1.0','Accept-Encoding':'identity'}),timeout=60) as r:
+                  assert r.status==200
+                  b=r.read(cap+1)
+              assert 0<len(b)<=cap
+              return b
+          gate=pin(15487728282,'c8a1f9496f6e56d63118ccba3a3b6d2dfd5246deb1fc63c7420c6e6fe198e464',20000)
+          previous=json.loads(gate.read('ukb_ld_gate.json'))
+          gz=pin(15459861840,'907a16b60dd7afbf39e8d585ad67708f8515bb89533885b735ebebb406de6e38',2000000)
+          g=json.loads(gz.read('audit.json'))
+          assert g['status']=='GWAS_ONLY_REGION_READBACK'
+          chain=get('https://hgdownload.soe.ucsc.edu/goldenPath/hg19/liftOver/hg19ToHg38.over.chain.gz',2000000)
+          assert hashlib.md5(chain).hexdigest()=='35887f73fe5e2231656504d1f6430900'
+          Path('chain').write_bytes(gzip.decompress(chain));lo=LiftOver('chain')
+          report={'scientific_status':'HOLD','source_gwas_artifact':15459861840,'source_ld_gate':15487728282,'chain_sha256':sha(chain),'populations':{},'limits':['Unique plus-strand forward liftOver and exact unordered alleles plus rsID; no reciprocal or FASTA REF certification','HapMap3+ metadata coverage only, no signed matrix or inferred missing correlation','Block indices from published spectral metadata checked against index boundaries; no PIP or colocalization','External UKB LD is not GIGASTROKE cohort-matched LD']}
+          keys_by_pop={}
+          for pop,n,refn,digest,size in [('EAS',3528,60548,'6ecd835ddcc6198c2257141bb241f62c96e7eba3ddd3728e881cffac4cd0e5c2',14801528),('EUR',3602,74761,'a6c513c9fec98028f5027c845ea63ef4818156f66200896e7f7fafaadf0908fd',16971359)]:
+              raw=gz.read(pop+'_LAS_strict.tsv')
+              assert sha(raw)==g['studies'][pop+'_LAS']['table_sha256']
+              rows=list(csv.DictReader(io.StringIO(raw.decode()),delimiter='\t'))
+              assert len(rows)==n and sum(r['in_prior_1099']=='True' for r in rows)==1099
+              p=previous['populations'][pop]; assert p['sha256']==digest and p['bytes']==size
+              b=get(p['url'],size)
+              assert len(b)==size and sha(b)==digest
+              f=Path(pop+'.zip');f.write_bytes(b)
+              with zipfile.ZipFile(f) as z:assert z.testzip() is None
+              with zarr.ZipStore(str(f),mode='r') as store:
+                  root=zarr.open_group(store=store,mode='r',path='chr_10')
+                  assert root.attrs['Genome build']=='GRCh37' and root.attrs['Ancestry']==pop
+                  a=root['metadata']
+                  snps,a1,a2,bp,maf=[a[k][:] for k in ('snps','a1','a2','bp','maf')]
+                  assert all(len(x)==refn for x in (snps,a1,a2,bp,maf))
+                  assert np.all(np.diff(bp)>=0) and np.all(np.isfinite(maf)) and np.all((maf>=0)&(maf<=1))
+                  sp=root.attrs['Spectral properties']['Eigenvalues per block']
+                  starts,ends=list(sp['block_start']),list(sp['block_end'])
+                  assert starts[0]==0 and ends[-1]==refn and starts[1:]==ends[:-1] and all(x<y for x,y in zip(starts,ends))
+                  ind=root['matrix/indptr'][:]
+                  assert len(ind)==refn+1 and ind[0]==0 and ind[-1]==root['matrix/data'].shape[0] and np.all(np.diff(ind)>=0)
+                  block_by_idx=np.searchsorted(ends,np.arange(refn),side='right')
+                  # Validate strict upper-triangle row geometry without reading LD values.
+                  expected=np.array(ends)[block_by_idx]-np.arange(refn)-1
+                  assert np.array_equal(np.diff(ind),expected),'unexpected matrix index geometry'
+                  bykey=defaultdict(list);byrs=defaultdict(list)
+                  for i,(rs,aa,bb,pos,m) in enumerate(zip(snps,a1,a2,bp,maf)):
+                      rs=str(rs).lower(); aa=str(aa).upper(); bb=str(bb).upper()
+                      if not (len(aa)==len(bb)==1 and aa in 'ACGT' and bb in 'ACGT' and aa!=bb):continue
+                      byrs[rs].append(i)
+                      mapped=lo.convert_coordinate('chr10',int(pos)-1) or []
+                      if len(mapped)!=1 or mapped[0][0]!='chr10' or mapped[0][2]!='+':continue
+                      pos38=int(mapped[0][1])+1
+                      if not 34317740<=pos38<=36567620:continue
+                      key=(pos38,*sorted((aa,bb)))
+                      bykey[key].append(i)
+                  rec=[];matched={}
+                  for r in rows:
+                      k=(int(r['pos38']),r['allele1'],r['allele2']);rs=r['rsid'].lower()
+                      candidates=bykey.get(k,[])
+                      state='MATCHED' if len(candidates)==1 and str(snps[candidates[0]]).lower()==rs and len(byrs[rs])==1 else 'AMBIGUOUS_KEY' if len(candidates)>1 else 'RSID_CONFLICT' if candidates else 'RSID_PRESENT_KEY_MISMATCH' if rs in byrs else 'ABSENT'
+                      i=candidates[0] if state=='MATCHED' else None
+                      if i is not None and not 0<float(maf[i])<1:state='NONPOLYMORPHIC';i=None
+                      if i is not None:matched[k]=int(block_by_idx[i])
+                      rec.append(dict(pos38=k[0],allele1=k[1],allele2=k[2],rsid=rs,prior1099=r['in_prior_1099'],status=state,ref_pos37=int(bp[i]) if i is not None else '',ref_a1=str(a1[i]) if i is not None else '',ref_a2=str(a2[i]) if i is not None else '',source_maf=float(maf[i]) if i is not None else '',block=int(block_by_idx[i]) if i is not None else '',ref_index=int(i) if i is not None else ''))
+                  with (out/(pop+'_coverage.tsv')).open('w',newline='') as f:
+                      w=csv.DictWriter(f,fieldnames=list(rec[0]),delimiter='\t');w.writeheader();w.writerows(rec)
+                  old=[r for r in rec if r['prior1099']=='True']
+                  anchors={rs:[r for r in rec if r['rsid']==rs] for rs in ('rs2767060','rs994544','rs875656','rs2767061','rs9418151')}
+                  ac=anchors['rs2767060'];ab=ac[0]['block'] if len(ac)==1 and ac[0]['status']=='MATCHED' else None
+                  report['populations'][pop]={'reference_n':root.attrs['Sample size'],'reference_snp_count':refn,'full_counts':dict(Counter(r['status'] for r in rec)),'prior1099_counts':dict(Counter(r['status'] for r in old)),'matched_blocks':dict(Counter(matched.values())),'anchor_block_matches':sum(r['status']=='MATCHED' and r['block']==ab for r in rec) if ab is not None else None,'anchor_block_prior1099':sum(r['status']=='MATCHED' and r['block']==ab for r in old) if ab is not None else None,'anchors':anchors,'source_sha256':digest,'table_sha256':sha((out/(pop+'_coverage.tsv')).read_bytes())}
+                  keys_by_pop[pop]=matched
+          common=set(keys_by_pop['EAS'])&set(keys_by_pop['EUR'])
+          report['common_strict_keys']=len(common)
+          oldkeys={(int(r['pos38']),r['allele1'],r['allele2']) for r in rows if r['in_prior_1099']=='True'}
+          report['common_prior1099']=len(common&oldkeys)
+          report['status']='METADATA_COVERAGE_READ'
+          (out/'coverage.json').write_text(json.dumps(report,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-ukb-external-ld-coverage
+          path: evidence/
+          if-no-files-found: error
