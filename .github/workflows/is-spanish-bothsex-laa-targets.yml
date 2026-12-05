@@ -1,0 +1,158 @@
+name: IS Spanish both-sex LAA target evidence
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-spanish-bothsex-laa-targets.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-spanish-bothsex-laa-targets-20261201'
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Read only the pinned both-sex LAA member
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import csv,gzip,hashlib,io,json,math,re,subprocess,time,urllib.request,urllib.parse,zipfile,traceback
+          from pathlib import Path
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def pin(aid,h):
+              b=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{aid}/zip'],timeout=90)
+              assert sha(b)==h
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  assert z.testzip() is None
+                  return json.loads(z.read('audit.json'))
+          out={'status':'HOLD','family':192,'evaluable':158,'formal_replication':'HOLD','ancestry':'EUR','independence':'NOT_ESTABLISHED','rows':[]}
+          allowed={'api.kpndataregistry.org','dig-data-registry.s3.amazonaws.com'}
+          class Redirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,req,fp,code,msg,headers,newurl):
+                  p=urllib.parse.urlsplit(newurl)
+                  if p.scheme!='https' or p.hostname not in allowed or p.username or p.password:raise ValueError('redirect gate')
+                  return super().redirect_request(req,fp,code,msg,headers,newurl)
+          op=urllib.request.build_opener(Redirect())
+          def get(url,headers):
+              p=urllib.parse.urlsplit(url);assert p.scheme=='https' and p.hostname in allowed
+              f=op.open(urllib.request.Request(url,headers=headers),timeout=45)
+              p=urllib.parse.urlsplit(f.geturl());assert p.scheme=='https' and p.hostname in allowed
+              return f
+          class RemoteZip(io.RawIOBase):
+              def __init__(self,url):
+                  self.url=url;self.pos=0;self.total=0;self.calls=0;self.start=time.monotonic();self.cache=None
+                  with get(url,{'Range':'bytes=0-0'}) as f:
+                      m=re.fullmatch(r'bytes 0-0/([0-9]+)',f.headers.get('Content-Range',''))
+                      assert f.status==206 and m
+                      self.size=int(m.group(1));assert len(f.read(2))==1
+                      self.url=f.geturl()
+              def readable(self):return True
+              def seekable(self):return True
+              def tell(self):return self.pos
+              def seek(self,n,w=0):
+                  self.pos=n if w==0 else self.pos+n if w==1 else self.size+n
+                  assert 0<=self.pos<=self.size
+                  return self.pos
+              def read(self,n=-1):
+                  n=self.size-self.pos if n<0 else min(n,self.size-self.pos)
+                  assert 0<=n<=16_777_216
+                  parts=[]
+                  while n:
+                      if not self.cache or not self.cache[0]<=self.pos<self.cache[0]+len(self.cache[1]):
+                          a=self.pos;b=min(self.size-1,a+4*1024*1024-1)
+                          if self.total+b-a+1>230_000_000 or self.calls>=100 or time.monotonic()-self.start>780:raise ValueError('range budget')
+                          with get(self.url,{'Range':f'bytes={a}-{b}'}) as f:
+                              assert f.status==206 and f.headers.get('Content-Range')==f'bytes {a}-{b}/{self.size}'
+                              data=f.read(b-a+2)
+                          assert len(data)==b-a+1
+                          self.cache=(a,data);self.total+=len(data);self.calls+=1
+                      a,data=self.cache;k=self.pos-a;m=min(n,len(data)-k)
+                      assert m>0
+                      parts.append(data[k:k+m]);self.pos+=m;n-=m
+                  return b''.join(parts)
+          r=None
+          try:
+              out['stage']='prior_failure_pin'
+              fail=pin(15445163033,'4fd548b35091706de15341599779d4bd5a41e8a409ac08b42ba2da78f9f6bcd4')
+              assert fail['status']=='HOLD' and fail['error']['type']=='AssertionError'
+              out['stage']='latest_header_failure_pin'
+              observed=pin(15445174239,'3a485c7811d9da816524917af3260f2fd869cd057e41c5911a8e49bd9fedc1bc')
+              expected=['SNP','ID','CHR','POS','A1','A2','AF1','BETA','SE','P','N_ca','N_co','N','Neff']
+              assert observed['status']=='HOLD' and observed['stage']=='member_header' and observed['observed_header']==expected
+              out['stage']='source_metadata_pin'
+              p=pin(15446106759,'c9d78d27ce9c9d47f0899d8409d7b01590416f0c07fab0b3f951e8cd77779795')
+              q=pin(15445740953,'3d06e47987030aeeaef2e13749acff0d42af531f067a4a46beb49434862a0102')
+              assert p['status']=='SPANISH_ARCHIVE_INVENTORY_COMPLETE'
+              name='CarcelMarquezStroke2024_bothsexes_LAA.tsv.gz'
+              assert name in p['archive']['laa_candidates']
+              assert p['readme']['sha256']=='36834f2721074fdd0204af8362a6ed5717591ac5127d40c4e6430a142c14ba55'
+              readme=p['readme']['text']
+              for token in ['GRCh37/hg19','A1=effect allele','BETA=Estimated regression coefficient for the effect allele from a linear regression model',name+'; N_cases = 521 ; N_controls = 5588']:
+                  assert token in readme
+              out.update(build='GRCh37',effect_allele='A1',estimand='REPORTED_LINEAR_REGRESSION_COEFFICIENT',study_cases=521,study_controls=5588)
+              targets={m['rsid']:m for m in q['mappings'] if m['assembly']=='GRCh37'}
+              assert set(targets)=={'rs2767060','rs2767061','rs994544'}
+              pos={m['pos']:rs for rs,m in targets.items()}
+              out['stage']='remote_zip_open'
+              r=RemoteZip('https://api.kpndataregistry.org/api/d/6mK4o2')
+              assert r.size==p['archive']['bytes']==2733182300
+              with zipfile.ZipFile(r) as z:
+                  out['stage']='member_metadata'
+                  i=z.getinfo(name);out['member_observed']={'compressed':i.compress_size,'size':i.file_size,'crc32':i.CRC}
+                  assert (i.compress_size,i.file_size,i.CRC)==(185559841,185503301,1363611554), 'member pin mismatch'
+                  out['stage']='member_header'
+                  with z.open(i) as member,gzip.GzipFile(fileobj=member) as source:
+                      h=hashlib.sha256();header=source.readline(65537);h.update(header)
+                      fields=header.decode('utf-8-sig').split()
+                      out['observed_header']=fields
+                      assert fields==expected, 'header differs from pinned observed source'
+                      assert len(fields)==len(set(fields)), 'duplicate header'
+                      documented=['CHR','POS','A1','A2','SNP','ID','AF1','BETA','SE','P','N_ca','N_co','N','Neff']
+                      assert set(documented)==set(fields), 'source fields mismatch'
+                      out['header_alias']={'readme':'N_eff','source':'Neff','interpretation':'raw source value only; no inferred effective sample size'}
+                      idx={k:fields.index(k) for k in documented}
+                      out['stage']='member_full_scan'
+                      n=0;total=len(header)
+                      for line in source:
+                          n+=1;total+=len(line);h.update(line)
+                          if len(line)>65536 or total>4_000_000_000 or n>40_000_000:raise ValueError('expanded cap')
+                          if n%100000==0 and time.monotonic()-r.start>780:raise TimeoutError('scan cap')
+                          vals=line.split()
+                          if len(vals)!=len(fields):
+                              out['row_width_error']={'row':n,'expected':len(fields),'observed':len(vals)}
+                              raise ValueError('row width')
+                          chrom=vals[idx['CHR']];rs=vals[idx['ID']].decode()
+                          if chrom not in (b'10',b'chr10') and rs not in targets:continue
+                          bp=int(vals[idx['POS']])
+                          if rs not in targets and bp not in pos:continue
+                          f=dict(zip(fields,[v.decode() for v in vals]));candidate=targets.get(rs) or targets[pos[bp]]
+                          exact=(rs==candidate['rsid'] and chrom in (b'10',b'chr10') and bp==candidate['pos'] and {f['A1'],f['A2']}==set(candidate['alleles'].split('/')))
+                          out['rows'].append({'candidate_rsid':candidate['rsid'],'exact_key':exact,'raw':f})
+                          assert len(out['rows'])<=50
+                      out.update(member=name,rows_scanned=n,expanded_bytes=total,uncompressed_sha256=h.hexdigest(),header=fields)
+              for rs in targets:
+                  matches=[x for x in out['rows'] if x['candidate_rsid']==rs and x['exact_key']]
+                  assert len(matches)<=1
+              out['exact_count']=sum(x['exact_key'] for x in out['rows'])
+              out['status']='SPANISH_BOTHSEX_LAA_SCAN_COMPLETE'
+              out['stage']='complete'
+          except Exception as e:
+              frame=traceback.extract_tb(e.__traceback__)[-1]
+              out['error']={'type':type(e).__name__,'http_code':getattr(e,'code',None),'line':frame.lineno,'function':frame.name,'stage':out.get('stage')}
+          finally:
+              if r:out.update(range_bytes=r.total,range_calls=r.calls)
+          out['limits']='Linear-regression beta is not a log odds ratio. No transformation, meta-analysis, effect-size heterogeneity test, inferred nonoverlap, EAS replication or new association. Both-sex LAA selected a priori for phenotype and sex-stratum compatibility, not association significance. No signed URL queries saved.'
+          Path('audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          if out['status']=='HOLD':raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: is-spanish-bothsex-laa-targets
+          path: audit.json
+          if-no-files-found: error
