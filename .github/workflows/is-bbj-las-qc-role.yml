@@ -1,0 +1,82 @@
+name: IS BBJ LAS QC role audit
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-bbj-las-qc-role.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-bbj-las-qc-role-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install openpyxl==3.1.5
+      - name: Read fixed BBJ QC cells and cohort role text
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import hashlib,io,json,zipfile,subprocess,urllib.request,csv
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          from openpyxl import load_workbook
+          sha=lambda b:hashlib.sha256(b).hexdigest()
+          norm=lambda v:' '.join(str(v if v is not None else '').split())
+          out={'status':'HOLD','family':192,'evaluable':158,'alias':'HOLD_UNCERTIFIED','scientific_validation':False,'conditional_association':'HOLD'}
+          try:
+              raw=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/15319295491/zip'],timeout=60)
+              assert sha(raw)=='5c40fc20fc552fa535ea223bebd2e33443598940eb84c9d95ffb82e9aa251e1d'
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  names=[n for n in z.namelist() if Path(n).name=='bbj_las_role.json'];assert len(names)==1
+                  prior=json.loads(z.read(names[0]))
+              assert prior['status']=='BBJ_SOURCE_ROLE_EVIDENCE_READ' and prior['table1']['las']==1331
+              prefix='https://static-content.springer.com/esm/art%3A10.1038%2Fs41586-022-05165-3/MediaObjects/41586_2022_5165_'
+              def get(name,n,digest):
+                  with urllib.request.urlopen(prefix+name,timeout=45) as f: b=f.read(n+1)
+                  assert len(b)==n and sha(b)==digest,'source byte drift'
+                  return b
+              w=get('MOESM4_ESM.xlsx',756910,prior['source_sha256']['workbook'])
+              d=get('MOESM1_ESM.docx',429899,prior['source_sha256']['methods'])
+              wb=load_workbook(io.BytesIO(w),read_only=True,data_only=True)
+              a,b=wb['Suppl.Table1'],wb['Suppl.Table2']
+              assert norm(a.cell(62,2).value)=='BIOBANK_JAPAN*'
+              assert [int(a.cell(62,c).value) for c in (11,14,16)]==[17651,1331,159610]
+              headers=[norm(b.cell(3,c).value) for c in range(1,18)]
+              rows=[]
+              for rr in prior['table2']:
+                  i=rr['row']; values=[norm(b.cell(i,c).value) for c in range(1,18)]
+                  assert values[1]==rr['study'] and values[13]==rr['regression']
+                  rows.append({'row':i,'study':values[1],'explicit_pgs_label':rr['explicit_pgs_label'],'fields':[{'column':j+1,'header':h,'value':v} for j,(h,v) in enumerate(zip(headers,values))]})
+              assert [r['row'] for r in rows]==[78,79,80]
+              with zipfile.ZipFile(io.BytesIO(d)) as z:
+                  assert z.getinfo('word/document.xml').file_size<32*1024*1024
+                  doc=ET.fromstring(z.read('word/document.xml'))
+              ns={'w':'http://schemas.openxmlformats.org/wordprocessingml/2006/main'}
+              paras=[' '.join(''.join(t.text or '' for t in e.findall('.//w:t',ns)).split()) for e in doc.findall('.//w:p',ns)]
+              assert len(paras)==1321 and sha(paras[89].encode())=='f17c2e226bdc26a28e1595ca10e809fbe46d70586986fc831540445b99fceb13'
+              Path('bbj-methods-context.txt').write_text('\n'.join(f'{i}: {paras[i-1]}' for i in range(88,94))+'\n')
+              with open('bbj-qc-fields.tsv','w') as f:
+                  writer=csv.writer(f,delimiter='\t');writer.writerow(['row','study','pgs_label','column','header','value'])
+                  for r in rows:
+                      for v in r['fields']:writer.writerow([r['row'],r['study'],r['explicit_pgs_label'],v['column'],v['header'],v['value']])
+              out.update(status='BBJ_FIXED_QC_ROLE_FIELDS_READ',rows=rows,field_rows=51,discovery_counts={'AIS':17651,'LAS':1331,'controls':159610,'AIS_plus_controls':17651+159610},paragraph90_contains_total='177,261' in paras[89] or '177261' in paras[89],files={p:sha(Path(p).read_bytes()) for p in ('bbj-methods-context.txt','bbj-qc-fields.tsv')})
+              wb.close()
+          except Exception as e:out['error']=repr(e)[:300]
+          out['limits']='Counts and source labels do not automatically certify phenotype-specific model, alias or SNP-level QC. PGS rows are not used as discovery. No independent replication or association tests.'
+          Path('audit.json').write_text(json.dumps(out,indent=2)+'\n');print(json.dumps(out,indent=2))
+          if out['status']!='BBJ_FIXED_QC_ROLE_FIELDS_READ':raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: is-bbj-las-qc-role
+          path: |
+            audit.json
+            bbj-methods-context.txt
+            bbj-qc-fields.tsv
+          if-no-files-found: error
