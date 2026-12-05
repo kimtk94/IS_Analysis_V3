@@ -1,0 +1,131 @@
+name: IS HGDP public sample and index provenance
+on:
+  push:
+    branches: [research/is-hgdp-topld-reference-20261201]
+    paths: [.github/workflows/is-hgdp-sample-index-gate-20261201.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Verify exact README, CSI and bounded BCF header; aggregate metadata only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import base64,csv,gzip,hashlib,io,json,re,struct,subprocess,urllib.request,urllib.parse,zipfile,zlib
+          from pathlib import Path
+          from collections import Counter
+          from tempfile import TemporaryDirectory
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def read(url,cap,headers=None):
+              req=urllib.request.Request(url,headers={'User-Agent':'IS-public-reference-audit/1.0','Accept-Encoding':'identity',**(headers or {})})
+              with urllib.request.urlopen(req,timeout=35) as r:
+                  b=r.read(cap+1)
+                  assert 0<len(b)<=cap
+                  return b,r.status,dict(r.headers)
+          def obj(x):
+              return 'https://storage.googleapis.com/download/storage/v1/b/gcp-public-data--gnomad/o/'+urllib.parse.quote(x['name'],safe='')+'?alt=media&generation='+x['generation']
+          def md5(b):return base64.b64encode(hashlib.md5(b).digest()).decode()
+          result={'scientific_status':'HOLD','stages':{},'limits':['Public header and sample metadata only; no genotype records decoded or emitted','No sample identifiers or individual metadata exported','Project membership is not independent ancestry or unrelatedness certification','No target SNP coverage or LD claim']}
+          stage='pin'
+          try:
+              b=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/15490200009/zip'],timeout=60)
+              assert len(b)==2613 and sha(b)=='9d093ed8eb14debca6a35b5e1ef5ce5569c86f8bf25c07d8a8b2c211c5670fea'
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  assert z.testzip() is None
+                  h=json.loads(z.read('reference_gate.json'))['public_sources']['HGDP_1KG']
+              assert h['complete_page'] and h['returned_objects']==52
+              rd=next(x for x in h['metadata_candidates'] if x['name'].endswith('/README.md'))
+              csi=next(x for x in h['chr10_candidates'] if x['name'].endswith('.csi'))
+              bcf=next(x for x in h['chr10_candidates'] if x['name'].endswith('.bcf'))
+              stage='README'
+              raw,s,_=read(obj(rd),4096)
+              assert s==200 and len(raw)==int(rd['size']) and md5(raw)==rd['md5Hash']
+              result['stages'][stage]={'status':'PASS','sha256':sha(raw),'bytes':len(raw),'revision_notes':['Two contaminated samples removed; population labels revised; KING-robust relatedness used; variants filtered after sample filtering. Public source text not reproduced.']}
+              stage='CSI'
+              raw,s,_=read(obj(csi),200000)
+              assert s==200 and len(raw)==int(csi['size']) and md5(raw)==csi['md5Hash']
+              ix=gzip.decompress(raw) if raw[:2]==b'\x1f\x8b' else raw
+              assert ix[:4]==b'CSI\x01' and len(ix)>=16
+              min_shift,depth,l_aux=struct.unpack_from('<iii',ix,4)
+              assert 0<=l_aux<=len(ix)-20
+              n_ref=struct.unpack_from('<i',ix,16+l_aux)[0]
+              result['stages'][stage]={'status':'PASS','bytes':len(raw),'sha256':sha(raw),'min_shift':min_shift,'depth':depth,'n_ref':n_ref}
+              stage='BCF_HEADER'
+              # Read at most 256 KiB of compressed bytes. Stop decompression once header length is available.
+              cap=262144
+              raw,s,heads=read(obj(bcf),cap,{'Range':f'bytes=0-{cap-1}'})
+              hr={k.lower():v for k,v in heads.items()}
+              assert sha(raw)=='9f9573ff34c9d79637fbe6d97eb0553fce3acf1a118265db1b82f6f82d9db05a'
+              assert s==206 and hr.get('content-range')==f'bytes 0-{cap-1}/{bcf["size"]}' and len(raw)==cap
+              decoded=bytearray();off=0;needed=None
+              while off+18<=len(raw):
+                  assert raw[off:off+4]==b'\x1f\x8b\x08\x04'
+                  xlen=struct.unpack_from('<H',raw,off+10)[0];j=off+12;end=j+xlen;bs=None
+                  while j+4<=end:
+                      tag=raw[j:j+2];n=struct.unpack_from('<H',raw,j+2)[0]
+                      if tag==b'BC' and n==2:bs=struct.unpack_from('<H',raw,j+4)[0]+1
+                      j+=4+n
+                  assert bs and bs<=65536
+                  if off+bs>len(raw):break
+                  decoded.extend(gzip.decompress(raw[off:off+bs]));off+=bs
+                  if len(decoded)>=9:
+                      assert decoded[:5]==b'BCF\x02\x02'
+                      needed=9+struct.unpack_from('<I',decoded,5)[0]
+                      assert needed<=2_000_000
+                      if len(decoded)>=needed:break
+              assert needed and len(decoded)>=needed
+              header=bytes(decoded[9:needed]).rstrip(b'\x00').decode()
+              lines=header.splitlines()
+              col=next(x for x in lines if x.startswith('#CHROM\t')).split('\t')
+              assert col[:9]==['#CHROM','POS','ID','REF','ALT','QUAL','FILTER','INFO','FORMAT']
+              samples=col[9:];assert len(samples)==len(set(samples)) and len(samples)>0
+              result['stages'][stage]={'status':'PASS','range_bytes':len(raw),'range_sha256':sha(raw),'header_bytes':needed,'sample_count':len(samples),'reference_lines':[x for x in lines if x.startswith('##reference=')],'chr10_contig_lines':[x for x in lines if re.match(r'##contig=<ID=(chr)?10[,>]',x)]}
+              stage='SAMPLE_METADATA'
+              url='https://storage.googleapis.com/gcp-public-data--gnomad/release/3.1/secondary_analyses/hgdp_1kg_v2/metadata_and_qc/gnomad_meta_updated.tsv'
+              raw,s,_=read(url,32*1024*1024);assert s==200 and sha(raw)=='e18e7a29d0567b8063edc1a714bd31e57dc422823ba51af2c63fecef0dbc3cf1'
+              reader=csv.DictReader(io.StringIO(raw.decode('utf-8-sig')),delimiter='\t')
+              fields=reader.fieldnames or []
+              rows=list(reader)
+              assert fields and len(set(fields))==len(fields) and rows and all(None not in x and all(v is not None for v in x.values()) for x in rows)
+              info={'status':'SCHEMA_READ','url':url,'bytes':len(raw),'sha256':sha(raw),'columns':fields,'row_count':len(rows)}
+              result['stages'][stage]=info
+              # Identify a unique exact identifier field using full BCF-header coverage, not naming conventions.
+              ss=set(samples)
+              candidates=[f for f in fields if len({x[f] for x in rows})==len(rows) and ss<=set(x[f] for x in rows)]
+              info['full_unique_header_match_fields']=candidates
+              assert set(candidates)=={'s','project_meta.sample_id'}
+              assert all(x['s']==x['project_meta.sample_id'] for x in rows),'identifier columns differ row-wise'
+              matched=[x for x in rows if x['s'] in ss]
+              assert len(matched)==len(samples)==4091
+              info['status']='HEADER_METADATA_MATCH'
+              info['matched_count']=len(matched)
+              info['identifier_columns_equal']=True
+              fields_agg=['subsets.hgdp','subsets.tgp','hgdp_tgp_meta.Project','hgdp_tgp_meta.Genetic.region','high_quality','release','sample_filters.hard_filtered','sample_filters.release_related','sample_filters.all_samples_related']
+              assert all(f in fields for f in fields_agg)
+              def safe_counts(records,cols):
+                  count=Counter(tuple(x[k] for k in cols) for x in records)
+                  assert len(count)<=100 and all(all(len(y)<=80 and re.fullmatch(r'[A-Za-z0-9_ .+/-]*',y) for y in k) for k in count)
+                  # Suppress small cells rather than publish sparse participant-level combinations.
+                  return {'columns':cols,'cells':[{'labels':list(k),'n':n} for k,n in sorted(count.items()) if n>=5],'suppressed_n':sum(n for n in count.values() if n<5)}
+              info['project_region_counts']=safe_counts(matched,fields_agg[:4])
+              info['qc_marginals']={f:safe_counts(matched,[f]) for f in fields_agg[4:]}
+              info['status']='HEADER_METADATA_MATCH'
+              info['note']='Exact source membership/region counts only; legacy gnomAD QC flags are not necessarily phased v2 KING-robust eligibility. No sample-level values emitted.'
+              result['status']='METADATA_READBACK'
+          except Exception as e:
+              result['status']='HOLD';result['failure_stage']=stage;result['error_type']=type(e).__name__
+              # Avoid exception payloads containing sample IDs.
+          Path('sample_index_gate.json').write_text(json.dumps(result,indent=2,allow_nan=False)+'\n')
+          print(json.dumps({k:v for k,v in result.items() if k!='stages'}))
+          print({k:v.get('status') for k,v in result['stages'].items()})
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-hgdp-sample-index-gate
+          path: sample_index_gate.json
+          if-no-files-found: error

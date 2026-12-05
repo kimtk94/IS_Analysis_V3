@@ -1,0 +1,84 @@
+name: IS HGDP anchor dbSNP and reference identity
+on:
+  push:
+    branches: [research/is-hgdp-topld-reference-20261201]
+    paths: [.github/workflows/is-hgdp-dbsnp-ref-gate-20261201.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  identity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Cross-check fixed five public variant records
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import gzip,hashlib,io,json,subprocess,urllib.request,urllib.parse,zipfile
+          from pathlib import Path
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def get(url,cap):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'IS-public-reference-audit/1.0','Accept-Encoding':'identity'}),timeout=45) as r:
+                  assert r.status==200 and urllib.parse.urlsplit(r.geturl()).scheme=='https'
+                  b=r.read(cap+1)
+              assert 0<len(b)<=cap
+              return b
+          result={'scientific_status':'HOLD','variants':{},'limits':['dbSNP current primary assembly placement and UCSC FASTA reference bases only','No genotype or sample membership analysis, no LD, no colocalization','BCF header does not declare reference build; concordance at five sites is not whole-file build certification']}
+          try:
+              raw=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/15489897360/zip'],timeout=60)
+              assert len(raw)==1227 and sha(raw)=='51aa4cf898c8cc834a9bcc6208631b5902c138c61ce203d2d8444791bb0bd277'
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  assert z.testzip() is None
+                  a=json.loads(z.read('hgdp_anchor_gate.json'))
+              assert a['status']=='SITE_INVENTORY_READ' and len(a['targets'])==5
+              expected={'rs2767060':(35833363,'C','T'),'rs994544':(36110736,'A','G'),'rs2767061':(35832984,'A','G'),'rs875656':(35740255,'G','T'),'rs9418151':(35860554,'T','C')}
+              assert set(a['targets'])==set(expected)
+              for rs,(pos,ref,alt) in expected.items():
+                  assert a['targets'][rs]==[pos,*sorted([ref,alt])]
+                  q=a['site_results'][rs]
+                  assert q['exact_count']==1 and any(x['ref']==ref and x['alts']==[alt] for x in q['same_position_records'])
+              fasta=None
+              try:
+                  b=get('https://hgdownload.soe.ucsc.edu/goldenPath/hg38/chromosomes/chr10.fa.gz',56000000)
+                  assert hashlib.md5(b).hexdigest()=='b7d478cb06a84400f74a8932cd5fad0d'
+                  f=gzip.decompress(b).splitlines()
+                  assert f[0].split()[0]==b'>chr10'
+                  fasta=b''.join(f[1:]).upper()
+                  assert len(fasta)==133797422
+                  result['fasta']={'status':'PASS','sha256':sha(b),'bytes':len(b),'sequence_length':len(fasta)}
+              except Exception as e:result['fasta']={'status':'HOLD','error_type':type(e).__name__,'error':str(e)[:100]}
+              for rs,(pos,ref,alt) in expected.items():
+                  rec={'pos38':pos,'ref':ref,'alt':alt,'fasta_ref':chr(fasta[pos-1]) if fasta else None,'status':'HOLD'}
+                  result['variants'][rs]=rec
+                  try:
+                      q=get('https://api.ncbi.nlm.nih.gov/variation/v0/refsnp/'+rs[2:],2000000)
+                      data=json.loads(q)
+                      assert str(data['refsnp_id'])==rs[2:]
+                      placements=[]
+                      for p in data['primary_snapshot_data']['placements_with_allele']:
+                          ann=p['placement_annot']
+                          if not p.get('is_ptlp') or not any(t.get('assembly_name','').startswith('GRCh38') and t.get('is_top_level') and t.get('is_chromosome') for t in ann.get('seq_id_traits_by_assembly',[])):continue
+                          s=[v['allele']['spdi'] for v in p['alleles']]
+                          if not s or any(v['seq_id']!='NC_000010.11' for v in s):continue
+                          placements.append(s)
+                      assert len(placements)==1
+                      sp=placements[0]
+                      assert all(v['position']==pos-1 and v['deleted_sequence']==ref and len(v['inserted_sequence'])==1 for v in sp)
+                      alleles=sorted(set(v['inserted_sequence'] for v in sp))
+                      assert alleles==sorted([ref,alt])
+                      rec.update(dbsnp_sha256=sha(q),dbsnp_alleles=alleles,dbsnp_status='EXACT_PRIMARY_PLACEMENT')
+                      if rec['fasta_ref']==ref:rec['status']='EXACT_DBSNP_FASTA_BCF'
+                  except Exception as e:rec.update(error_type=type(e).__name__,error=str(e)[:100])
+              result['exact_count']=sum(x['status']=='EXACT_DBSNP_FASTA_BCF' for x in result['variants'].values())
+              result['status']='IDENTITY_READBACK' if result['exact_count']==5 else 'HOLD'
+          except Exception as e:result.update(status='HOLD',error_type=type(e).__name__,error=str(e)[:150])
+          Path('hgdp_dbsnp_ref_gate.json').write_text(json.dumps(result,indent=2)+'\n')
+          print(json.dumps(result,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-hgdp-dbsnp-ref-gate
+          path: hgdp_dbsnp_ref_gate.json
+          if-no-files-found: error

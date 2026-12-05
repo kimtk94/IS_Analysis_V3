@@ -1,0 +1,145 @@
+name: IS HGDP exact unrelated column membership join
+on:
+  push:
+    branches: [research/is-hgdp-topld-reference-20261201]
+    paths: [.github/workflows/is-hgdp-unrelated-column-join-20261201.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  join:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '11'
+      - name: Install version matching publisher Hail metadata
+        run: python -m pip install 'hail==0.2.130'
+      - name: Decode only Hail column table and join header metadata in temporary storage
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SPARK_LOCAL_IP: 127.0.0.1
+        run: |
+          python - <<'PY'
+          import base64,csv,gzip,hashlib,io,json,os,struct,subprocess,urllib.request,urllib.parse,zipfile
+          from pathlib import Path
+          from collections import Counter
+          from tempfile import TemporaryDirectory
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def get(url,cap,headers=None):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'IS-public-reference-audit/1.0','Accept-Encoding':'identity',**(headers or {})}),timeout=45) as r:
+                  assert urllib.parse.urlsplit(r.geturl()).scheme=='https'
+                  b=r.read(cap+1);assert len(b)<=cap
+                  return b,r.status,dict(r.headers)
+          def pin(i,d,n):
+              b=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{i}/zip'],timeout=60)
+              assert len(b)==n and sha(b)==d
+              z=zipfile.ZipFile(io.BytesIO(b));assert z.testzip() is None;return z
+          def obj(x):
+              return 'https://storage.googleapis.com/download/storage/v1/b/gcp-public-data--gnomad/o/'+urllib.parse.quote(x['name'],safe='')+'?alt=media&generation='+x['generation']
+          def exact(o):
+              b,s,_=get(obj(o),int(o['size']))
+              assert s==200 and len(b)==int(o['size']) and base64.b64encode(hashlib.md5(b).digest()).decode()==o['md5Hash']
+              return b
+          report={'scientific_status':'HOLD','status':'HOLD','limits':['Column membership only; no matrix variant rows or entries','Only aggregate counts, never sample identifiers, metadata records or Hail logs','Publisher unrelated selection is for its source MatrixTable; intersect with actual phased BCF, not a new KING calculation','No GWAS cohort independence, EAF, LD or coloc']}
+          stage='pin'
+          try:
+              z=pin(15491510173,'d09fef6abd61208cfed767f7d1ca81a27e323b49ec2b8777f9b8566b85c731ba',1856)
+              d=json.loads(z.read('column_schema_gate.json'))
+              assert d['status']=='COLUMN_SCHEMA_INVENTORY_READ'
+              assert d['cols_metadata']['spec']['name']=='TableSpec' and d['cols_metadata']['spec']['components']['partition_counts']['counts']==[3400]
+              assert d['cols_metadata']['spec']['components']['globals']['rel_path']=='../globals/rows'
+              assert d['cols_metadata']['spec']['references_rel_path']=='../references'
+              prefix=d['root']
+              with TemporaryDirectory(prefix='hgdp-cols-') as temp:
+                  root=Path(temp)/'column_only';root.mkdir()
+                  (root/'references').mkdir()
+                  stage='column_files'
+                  objects=[d['cols_metadata']['source_object']]+[x for x in d['column_parts']['objects'] if int(x['size'])>0]+[x for x in d['globals_inventory']['objects'] if x['name'].startswith(prefix+'globals/rows/') and int(x['size'])>0]
+                  assert len(objects)==5 and sum(int(x['size']) for x in objects)<5*1024*1024
+                  evidence=[]
+                  for o in objects:
+                      rel=o['name'][len(prefix):]
+                      assert rel.startswith(('cols/','globals/rows/')) and '..' not in Path(rel).parts
+                      q=exact(o)
+                      p=root/rel;p.parent.mkdir(parents=True,exist_ok=True);p.write_bytes(q)
+                      evidence.append({'path':rel,'bytes':len(q),'sha256':sha(q)})
+                  (root/'cols'/'_SUCCESS').touch()
+                  report['column_files']=evidence
+                  stage='hail_column_decode'
+                  # Read TableSpec directly. The local tree contains no variant rows/entries.
+                  # Avoid emitting Hail diagnostic messages/individual rows in workflow logs.
+                  import hail as hl
+                  import contextlib
+                  with open(os.devnull,'w') as sink, contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+                      hl.init(master='local[2]',quiet=True,log=str(Path(temp)/'hail.log'),tmp_dir=str(Path(temp)/'tmp'))
+                      ht=hl.read_table(str(root/'cols'))
+                      assert 's' in ht.row.dtype.fields and ht.s.dtype==hl.tstr
+                      ids=ht.s.collect()
+                      hl.stop()
+                  assert len(ids)==len(set(ids))==3400 and all(isinstance(x,str) and x for x in ids)
+                  unrelated=set(ids)
+                  report['decoded_unrelated_count']=len(unrelated)
+                  stage='bcf_header'
+                  z=pin(15490200009,'9d093ed8eb14debca6a35b5e1ef5ce5569c86f8bf25c07d8a8b2c211c5670fea',2613)
+                  bc=next(x for x in json.loads(z.read('reference_gate.json'))['public_sources']['HGDP_1KG']['chr10_candidates'] if x['name'].endswith('.bcf'))
+                  q,s,h=get(obj(bc),262144,{'Range':'bytes=0-262143'})
+                  assert s==206 and {k.lower():v for k,v in h.items()}.get('content-range')==f'bytes 0-262143/{bc["size"]}'
+                  assert len(q)==262144 and sha(q)=='9f9573ff34c9d79637fbe6d97eb0553fce3acf1a118265db1b82f6f82d9db05a'
+                  dec=bytearray();off=0;need=None
+                  while off+18<=len(q):
+                      assert q[off:off+4]==b'\x1f\x8b\x08\x04'
+                      xl=struct.unpack_from('<H',q,off+10)[0];j=off+12;end=j+xl;bs=None
+                      while j+4<=end:
+                          tag=q[j:j+2];n=struct.unpack_from('<H',q,j+2)[0]
+                          if tag==b'BC' and n==2:bs=struct.unpack_from('<H',q,j+4)[0]+1
+                          j+=4+n
+                      assert bs and bs<=65536
+                      if off+bs>len(q):break
+                      dec.extend(gzip.decompress(q[off:off+bs]));off+=bs
+                      if len(dec)>=9:
+                          assert dec[:5]==b'BCF\x02\x02'
+                          need=9+struct.unpack_from('<I',dec,5)[0]
+                          assert need<=2000000
+                          if len(dec)>=need:break
+                  assert need and len(dec)>=need
+                  head=bytes(dec[9:need]).rstrip(b'\x00').decode()
+                  samples=next(x for x in head.splitlines() if x.startswith('#CHROM\t')).split('\t')[9:]
+                  assert len(samples)==len(set(samples))==4091
+                  ss=set(samples)
+                  stage='metadata_join'
+                  q,s,_=get('https://storage.googleapis.com/gcp-public-data--gnomad/release/3.1/secondary_analyses/hgdp_1kg_v2/metadata_and_qc/gnomad_meta_updated.tsv',7000000)
+                  assert s==200 and len(q)==6158624 and sha(q)=='e18e7a29d0567b8063edc1a714bd31e57dc422823ba51af2c63fecef0dbc3cf1'
+                  rr=list(csv.DictReader(io.StringIO(q.decode('utf-8-sig')),delimiter='\t'))
+                  assert len(rr)==4150 and len({r['s'] for r in rr})==4150 and all(r['s']==r['project_meta.sample_id'] for r in rr)
+                  m={r['s']:r for r in rr}
+                  assert ss<=set(m)
+                  joined=unrelated&ss
+                  # Exact published flags/labels only. Never print individual records.
+                  counts=Counter();prior=Counter()
+                  for i in ss:
+                      r=m[i];project=r['hgdp_tgp_meta.Project'];region=r['hgdp_tgp_meta.Genetic.region']
+                      assert (r['subsets.hgdp'],r['subsets.tgp'],project) in [('true','false','HGDP'),('false','true','1000 Genomes')]
+                      assert region in ('AFR','AMR','CSA','EAS','EUR','MID','OCE')
+                      prior[(project,region)]+=1
+                      if i in joined:counts[(project,region)]+=1
+                  assert (prior['HGDP','EAS'],prior['HGDP','EUR'])==(233,153)
+                  report['counts']={'source_unrelated':len(unrelated),'phased_bcf':len(ss),'intersection':len(joined),'source_only':len(unrelated-ss),'bcf_only':len(ss-unrelated),'unrelated_in_metadata':len(unrelated&set(m))}
+                  report['project_region']=[{'project':p,'region':a,'bcf_n':n,'source_unrelated_in_bcf_n':counts[p,a]} for (p,a),n in sorted(prior.items()) if counts[p,a]>=5]
+                  report['suppressed_unrelated_n']=sum(n for n in counts.values() if n<5)
+                  report['status']='EXACT_COLUMN_MEMBERSHIP_JOIN'
+          except Exception as e:report.update(status='HOLD',failure_stage=stage,error_type=type(e).__name__)
+          Path('unrelated_join.json').write_text(json.dumps(report,indent=2)+'\n')
+          print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-hgdp-unrelated-column-join
+          path: unrelated_join.json
+          if-no-files-found: error

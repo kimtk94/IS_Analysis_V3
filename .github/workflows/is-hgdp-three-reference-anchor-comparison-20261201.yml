@@ -1,0 +1,77 @@
+name: IS HGDP Phase3 30x fixed anchor comparison
+on:
+  push:
+    branches: [research/is-hgdp-topld-reference-20261201]
+    paths: [.github/workflows/is-hgdp-three-reference-anchor-comparison-20261201.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install numpy==2.2.6
+      - name: Harmonize four fixed anchors to ALT and compare actual aggregate references
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import csv,hashlib,io,json,math,subprocess,zipfile,itertools
+          from pathlib import Path
+          import numpy as np
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def pin(i,d,cap):
+              b=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{i}/zip'],timeout=120)
+              assert len(b)<=cap and sha(b)==d
+              z=zipfile.ZipFile(io.BytesIO(b));assert z.testzip() is None;return z
+          def rows(b):return list(csv.DictReader(io.StringIO(b.decode()),delimiter='\t'))
+          h=pin(15490951455,'88c82a38d43d5b148b1ad4fb6a38bd663eebee59efa480d19ea2866cb4f7985c',3000)
+          d=json.loads(h.read('unrelated_anchor_ld.json'))
+          assert d['status']=='FIXED_ANCHOR_AGGREGATES_READ' and len(d['allele_frequency'])==8 and len(d['ld_pairs'])==12
+          anchors={'rs2767060':(35833363,'C','T'),'rs994544':(36110736,'A','G'),'rs2767061':(35832984,'A','G'),'rs875656':(35740255,'G','T')}
+          refs={'phase3':(15462953783,'b1f3ed7d1442256cda432b3cef8a429f45befdc944db5424f19df7560725dd49'),'30x':(15460741507,'07ff69b1de7fdd4737d72c4501f9870402b89c92f1b0ef7c8b0bb29184c098ef')}
+          sets={k:pin(*v,100000000) for k,v in refs.items()}
+          af=[];ld=[]
+          for pop in ('EAS','EUR'):
+              a={x['rsid']:x for x in d['allele_frequency'] if x['ancestry']==pop}
+              assert len(a)==4 and all(x['missing_n']==0 for x in a.values())
+              pp={(x['snp1'],x['snp2']):x for x in d['ld_pairs'] if x['ancestry']==pop}
+              for rel,z in sets.items():
+                  j=json.loads(z.read('regional-audit.json'))
+                  assert j['status']=='ANCESTRY_SPECIFIC_REFERENCE_LD_READBACK'
+                  o=z.read(pop+'-variant-order.tsv');m=z.read(pop+'-reference-ld.npz');q=j['matrix_qc'][pop]
+                  assert sha(o)==q['order_sha256'] and sha(m)==q['matrix_sha256']
+                  rr=rows(o)
+                  with np.load(io.BytesIO(m),allow_pickle=False) as f:R=f['R']
+                  assert R.shape==(len(rr),len(rr))
+                  hits={}
+                  for rs,(pos,ref,alt) in anchors.items():
+                      cand=[(i,v) for i,v in enumerate(rr) if int(v['pos38'])==pos and v['rsid']==rs and {v['effect_allele'],v['other_allele']}=={ref,alt}]
+                      assert len(cand)<=1
+                      if cand:
+                          i,v=cand[0];sg=1 if v['effect_allele']==alt else -1
+                          e=float(v['reference_eaf']);assert 0<e<1
+                          e=e if sg==1 else 1-e
+                          hits[rs]=(i,sg)
+                      else:e=None
+                      af.append(dict(ancestry=pop,reference=rel,rsid=rs,alt=alt,hgdp_alt_frequency=a[rs]['alt_frequency'],reference_alt_frequency=e,delta_hgdp_minus_reference=a[rs]['alt_frequency']-e if e is not None else None,status='MATCHED' if e is not None else 'REFERENCE_NOT_ELIGIBLE_OR_ABSENT'))
+                  for x,y in itertools.combinations(anchors,2):
+                      h=pp[x,y]['dosage_r'];v=None
+                      if x in hits and y in hits:
+                          i,s=hits[x];k,t=hits[y];v=float(R[i,k])*s*t
+                          assert math.isfinite(v) and abs(v)<=1+1e-10
+                      ld.append(dict(ancestry=pop,reference=rel,snp1=x,snp2=y,hgdp_dosage_r=h,reference_dosage_r=v,delta_hgdp_minus_reference=h-v if h is not None and v is not None else None,hgdp_phased_r=pp[x,y]['phased_r'],status='COMPARABLE' if h is not None and v is not None else 'HOLD_MISSING_OR_MONOMORPHIC'))
+          assert len(af)==16 and len(ld)==24
+          out={'status':'THREE_REFERENCE_AGGREGATE_COMPARISON','scientific_status':'HOLD','af':af,'ld':ld,'comparable_ld':sum(x['status']=='COMPARABLE' for x in ld),'limits':['ALT-oriented dosage vs dosage; no tests or confidence intervals','Phase3 and 30x share participants; HGDP project-only membership does not certify discovery independence; phasing may use combined panel','Reference eligibility and GWAS inclusion differ; missing values not zero','No full matrix, LBF, PIP, formal coloc, causal association or independent LAS replication']}
+          Path('comparison.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-hgdp-three-reference-comparison
+          path: comparison.json
+          if-no-files-found: error

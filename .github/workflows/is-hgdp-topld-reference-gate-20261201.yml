@@ -1,0 +1,61 @@
+name: IS HGDP and TOP-LD public reference source gate
+on:
+  push:
+    branches: [research/is-hgdp-topld-reference-20261201]
+    paths: [.github/workflows/is-hgdp-topld-reference-gate-20261201.yml]
+permissions:
+  contents: read
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Bounded official public metadata only
+        run: |
+          python - <<'PY'
+          import urllib.request,urllib.parse,urllib.error,json,hashlib,re
+          from pathlib import Path
+          result={'scientific_status':'HOLD','public_sources':{},'limits':['No participant-level data retrieved, no LD computed, no GWAS LBF or replication','HGDP-only membership and unrelated sample filter need authoritative metadata; combined panel overlaps 1000G','TOP-LD thresholded squared correlations cannot substitute complete signed LD']}
+          def fetch(url,cap):
+              req=urllib.request.Request(url,headers={'User-Agent':'IS-research-public-metadata/1.0','Accept-Encoding':'identity'})
+              with urllib.request.urlopen(req,timeout=25) as r:
+                  assert urllib.parse.urlsplit(r.geturl()).scheme=='https'
+                  b=r.read(cap+1)
+                  assert 0<len(b)<=cap
+                  return b,{'http_status':r.status,'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest(),'final_host':urllib.parse.urlsplit(r.geturl()).hostname}
+          top={'url':'https://topld.genetics.unc.edu/','doi':'10.1016/j.ajhg.2022.04.006','status':'HOLD'}
+          result['public_sources']['TOP_LD']=top
+          try:
+              b,m=fetch(top['url'],1000000)
+              top.update(m)
+              text=b.decode('utf-8',errors='replace')
+              top['status']='PUBLIC_PAGE_READ'
+              top['title']=re.search(r'<title[^>]*>(.*?)</title>',text,re.I|re.S).group(1).strip()[:180] if re.search(r'<title[^>]*>(.*?)</title>',text,re.I|re.S) else None
+              top['target_query_executed']=False
+          except Exception as e:top.update(error_type=type(e).__name__,error=str(e)[:250])
+          prefix='resources/hgdp_1kg/phased_haplotypes_v2/'
+          bucket='gcp-public-data--gnomad'
+          hg={'source_publication':'10.1101/gr.278378.123','prefix':prefix,'status':'HOLD'}
+          result['public_sources']['HGDP_1KG']=hg
+          try:
+              url='https://storage.googleapis.com/storage/v1/b/'+bucket+'/o?'+urllib.parse.urlencode({'prefix':prefix,'maxResults':100,'fields':'nextPageToken,items(name,size,md5Hash,contentType,generation)'})
+              hg['url']=url
+              b,m=fetch(url,1000000);hg.update(m)
+              data=json.loads(b)
+              assert isinstance(data.get('items'),list)
+              assert all(x['name'].startswith(prefix) for x in data['items'])
+              hg['objects']=data['items']
+              hg['returned_objects']=len(data['items'])
+              hg['complete_page']=not bool(data.get('nextPageToken'))
+              hg['chr10_candidates']=[x for x in data['items'] if re.search(r'(?:chr|chromosome)[_\-.]?10(?:[._/\-]|$)',x['name'],re.I)]
+              hg['metadata_candidates']=[x for x in data['items'] if re.search(r'meta|sample|panel|readme',x['name'],re.I)]
+              hg['status']='PUBLIC_OBJECT_INVENTORY'
+          except Exception as e:hg.update(error_type=type(e).__name__,error=str(e)[:250])
+          Path('reference_gate.json').write_text(json.dumps(result,indent=2)+'\n')
+          print(json.dumps(result,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-hgdp-topld-reference-gate
+          path: reference_gate.json
+          if-no-files-found: error

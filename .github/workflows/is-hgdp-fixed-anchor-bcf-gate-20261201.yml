@@ -1,0 +1,151 @@
+name: IS HGDP fixed anchor BCF inventory
+on:
+  push:
+    branches: [research/is-hgdp-topld-reference-20261201]
+    paths: [.github/workflows/is-hgdp-fixed-anchor-bcf-gate-20261201.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install pysam==0.23.3
+      - name: Pinned public index and sparse byte-range variant identity only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import csv,gzip,hashlib,io,json,struct,subprocess,urllib.request,urllib.parse,zipfile,xml.etree.ElementTree as ET
+          from pathlib import Path
+          import pysam
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def pin(i,d,cap):
+              b=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{i}/zip'],timeout=60)
+              assert len(b)<=cap and sha(b)==d
+              z=zipfile.ZipFile(io.BytesIO(b));assert z.testzip() is None;return z
+          def read(url,cap,lo=None,hi=None,total=None):
+              h={'User-Agent':'IS-public-reference-audit/1.0','Accept-Encoding':'identity'}
+              if lo is not None:h['Range']=f'bytes={lo}-{hi}'
+              with urllib.request.urlopen(urllib.request.Request(url,headers=h),timeout=35) as r:
+                  assert urllib.parse.urlsplit(r.geturl()).scheme=='https'
+                  if lo is not None:assert r.status==206 and r.headers.get('Content-Range')==f'bytes {lo}-{hi}/{total}'
+                  else:assert r.status==200
+                  b=r.read(cap+1)
+              assert 0<len(b)<=cap
+              if lo is not None:assert len(b)==hi-lo+1
+              return b
+          def obj(x):return 'https://storage.googleapis.com/download/storage/v1/b/gcp-public-data--gnomad/o/'+urllib.parse.quote(x['name'],safe='')+'?alt=media&generation='+x['generation']
+          report={'scientific_status':'HOLD','limits':['Site identity only; no genotypes decoded by analysis or sample IDs exported','No unrelated subset certified; no LD or association','Coordinates queried using documented project GRCh38 convention; missing header length retained explicitly; REF FASTA not checked'],'status':'HOLD'}
+          stage='source'
+          try:
+              g=pin(15490200009,'9d093ed8eb14debca6a35b5e1ef5ce5569c86f8bf25c07d8a8b2c211c5670fea',3000)
+              x=json.loads(g.read('reference_gate.json'))['public_sources']['HGDP_1KG']['chr10_candidates']
+              bcf=next(y for y in x if y['name'].endswith('.bcf'));ix=next(y for y in x if y['name'].endswith('.csi'))
+              prior=pin(15488782060,'a18a201928a3363c2444d1d173d061bb7d37e1542c003bc1f0e8d95a4fafddd8',4000)
+              p=json.loads(prior.read('sample_index_gate.json'))
+              assert p['stages']['BCF_HEADER']['sample_count']==4091
+              gz=pin(15459861840,'907a16b60dd7afbf39e8d585ad67708f8515bb89533885b735ebebb406de6e38',2000000)
+              targets={}
+              for pop in ('EAS','EUR'):
+                  for row in csv.DictReader(io.StringIO(gz.read(pop+'_LAS_strict.tsv').decode()),delimiter='\t'):
+                      rs=row['rsid']
+                      if rs in ('rs2767060','rs994544','rs2767061','rs875656','rs9418151'):
+                          k=(int(row['pos38']),row['allele1'],row['allele2'])
+                          if rs in targets:assert targets[rs]==k
+                          targets[rs]=k
+              assert set(targets)=={'rs2767060','rs994544','rs2767061','rs875656','rs9418151'}
+              report['targets']={k:list(v) for k,v in targets.items()}
+              stage='index'
+              raw=read(obj(ix),200000);assert sha(raw)=='3d6a6d84e463e40af777ccc39a5ca362cb1f9cba83553771b07c1f89c23cca46'
+              data=gzip.decompress(raw) if raw[:2]==b'\x1f\x8b' else raw
+              assert data[:4]==b'CSI\x01'
+              ms,depth,aux=struct.unpack_from('<iii',data,4);off=16+aux
+              nref,nbin=struct.unpack_from('<ii',data,off);off+=8
+              assert (ms,depth,nref)==(14,6,1)
+              bins={}
+              for _ in range(nbin):
+                  bn,loco,nc=struct.unpack_from('<IQi',data,off);off+=16
+                  assert 0<=nc<=100000
+                  chunks=[struct.unpack_from('<QQ',data,off+16*j) for j in range(nc)];off+=16*nc
+                  bins[bn]=chunks
+              total=int(bcf['size'])
+              stage='range_plan'
+              intervals=[]
+              for pos,*_ in targets.values():
+                  beg=pos-1;end=pos
+                  for lev in range(depth+1):
+                      shift=ms+3*(depth-lev);base=((1<<(3*lev))-1)//7
+                      for bn in range(base+(beg>>shift),base+((end-1)>>shift)+1):
+                          for a,b in bins.get(bn,[]):
+                              assert a<=b
+                              intervals.append((a>>16,min(total-1,(b>>16)+65535)))
+              intervals.append((0,262143))
+              ranges=[]
+              for a,b in sorted(intervals):
+                  assert 0<=a<=b<total
+                  if ranges and a<=ranges[-1][1]+1:ranges[-1][1]=max(b,ranges[-1][1])
+                  else:ranges.append([a,b])
+              assert len(ranges)<=40 and sum(b-a+1 for a,b in ranges)<=24*1024*1024
+              report['range_plan']=ranges
+              stage='range_read'
+              head=read(obj(bcf),262144,0,262143,total)
+              assert sha(head)=='9f9573ff34c9d79637fbe6d97eb0553fce3acf1a118265db1b82f6f82d9db05a'
+              path=Path('sparse.bcf');Path('sparse.bcf.csi').write_bytes(raw)
+              hashes=[]
+              with path.open('wb') as f:
+                  f.truncate(total)
+                  for a,b in ranges:
+                      q=head if (a,b)==(0,262143) else read(obj(bcf),b-a+1,a,b,total)
+                      if a==0:assert q[:262144]==head
+                      expected={(0,262143):'9f9573ff34c9d79637fbe6d97eb0553fce3acf1a118265db1b82f6f82d9db05a',(284114455,284333643):'134040b70677f3ff5f69980451932c22df7fefea6255fd3dd21a3f103b0c6b09',(284713374,285024700):'536a374ab894af002724491afb55c5f394a2027ece1e84266736c3ef45249035',(286658004,286888734):'c10df55dd5a872d3124d2ac45511d8aad76df776e5faa708d58543d171c62034'}
+                      assert (a,b) in expected and sha(q)==expected[(a,b)]
+                      f.seek(a);f.write(q);hashes.append({'start':a,'end':b,'sha256':sha(q)})
+                  # Append only original EOF bytes, never synthetic genotypes.
+                  eof=read(obj(bcf),28,total-28,total-1,total);f.seek(total-28);f.write(eof)
+              report['range_hashes']=hashes
+              stage='site_identity'
+              with pysam.VariantFile(str(path),'rb',drop_samples=True) as vf:
+                  assert list(vf.header.contigs)==['chr10']
+                  length=vf.header.contigs['chr10'].length
+                  assert length in (None,133797422),'conflicting chr10 length'
+                  report['build_certification']='HEADER_LENGTH_UNSPECIFIED; source project uses GRCh38, exact build/REF not independently certified' if length is None else 'CHR10_LENGTH_CONSISTENT_WITH_GRCH38; REF not certified'
+                  report['contig_length']=length
+                  out={}
+                  for rs,(pos,a,b) in targets.items():
+                      records=[]
+                      for row in vf.fetch('chr10',pos-1,pos):
+                          if row.pos!=pos:continue
+                          records.append({'pos38':row.pos,'id':row.id,'ref':row.ref,'alts':list(row.alts or ()),'filters':list(row.filter.keys())})
+                          assert len(records)<=100
+                      exact=[q for q in records if len(q['alts'])==1 and sorted([q['ref'],q['alts'][0]])==[a,b]]
+                      out[rs]={'status':'EXACT_BIALLELIC_COORD_ALLELE' if len(exact)==1 else 'ABSENT_OR_AMBIGUOUS','same_position_records':records,'exact_count':len(exact),'rsid_verified':len(exact)==1 and rs in (exact[0]['id'] or '').split(';')}
+                  report['site_results']=out
+              path.unlink();Path('sparse.bcf.csi').unlink()
+              report['status']='SITE_INVENTORY_READ'
+          except Exception as e:
+              report.update(status='HOLD',stage=stage,error_type=type(e).__name__,error=str(e)[:150] if stage!='site_identity' else 'site query failed; see stage')
+          try:
+              q=read('https://www.ebi.ac.uk/europepmc/webservices/rest/PMC11216312/fullTextXML',4000000)
+              t=ET.fromstring(q)
+              items=[]
+              for node in t.iter():
+                  if node.tag.split('}')[-1]=='supplementary-material':
+                      text=' '.join(' '.join(node.itertext()).split())
+                      if 'Table S3' in text:
+                          links=[v for n in node.iter() for k,v in n.attrib.items() if k.endswith('href')]
+                          items.append({'label':'Supplemental Table S3','links':links})
+              report['unrelated_source']={'xml_sha256':sha(q),'table_s3_inventory':items,'membership_verified':False}
+          except Exception as e:report['unrelated_source']={'status':'HOLD','error_type':type(e).__name__}
+          Path('hgdp_anchor_gate.json').write_text(json.dumps(report,indent=2)+'\n')
+          print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-hgdp-fixed-anchor-gate
+          path: hgdp_anchor_gate.json
+          if-no-files-found: error
