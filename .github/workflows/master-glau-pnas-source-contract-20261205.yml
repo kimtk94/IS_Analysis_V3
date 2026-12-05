@@ -1,0 +1,77 @@
+name: MASTER glaucoma PNAS publication source contract
+on:
+  push:
+    branches: ['research/glau-pnas-source-contract-20261205']
+    paths: ['.github/workflows/master-glau-pnas-source-contract-20261205.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  publication:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Verify prior expression source and inspect official publication archive
+        shell: python
+        run: |
+          import hashlib, io, json, pathlib, re, subprocess, urllib.request, urllib.parse, urllib.error, xml.etree.ElementTree as ET, zipfile
+          out=pathlib.Path("evidence");out.mkdir()
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def need(x,m):
+              if not x:raise ValueError(m)
+          report={"scientific_status":"HOLD","technical_status":"HOLD","prior_artifact":15910664680,"publication":{},"limitations":["Same GSE301525 study; no independent replication","No inference of changed candidate identities from abstract counts","No new differential expression or causal claim"]}
+          def save():
+              (out/"report.json").write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          try:
+              b=subprocess.check_output(["gh","api","repos/kimtk94/IS_Analysis_V3/actions/artifacts/15910664680/zip"],timeout=120)
+              need(sha(b)=="a37ba23029966cc9d312214f8dd83fe05c8535191423f0884dc08fe36028e78c","prior digest")
+              z=zipfile.ZipFile(io.BytesIO(b));need(z.testzip() is None,"prior CRC")
+              h=json.loads(z.read("source_header.json"))
+              need(len(h["header"])==24,"prior expression columns")
+              report["prior_expression"]={"sha256":h["sha256"],"source_columns":len(h["header"]),"contrast_columns":14,"strain_count":3}
+              host="pmc-oa-opendata.s3.amazonaws.com";base="https://"+host+"/"
+              def get(url,cap):
+                  with urllib.request.urlopen(urllib.request.Request(url,headers={"Accept-Encoding":"identity"}),timeout=40) as f:
+                      need(f.status==200 and urllib.parse.urlsplit(f.geturl()).hostname==host,"source host")
+                      b=f.read(cap+1)
+                  need(0<len(b)<=cap,"size cap");return b
+              pmc="PMC13778663";doi="10.1073/pnas.2609070123"
+              ns={"s":"http://s3.amazonaws.com/doc/2006-03-01/"}
+              root=ET.fromstring(get(base+"?"+urllib.parse.urlencode({"list-type":"2","prefix":pmc+".","delimiter":"/","max-keys":"100"}),1000000))
+              versions=[x.text for x in root.findall("s:CommonPrefixes/s:Prefix",ns) if x.text and re.fullmatch(pmc+r"\.\d+/",x.text)]
+              need(root.findtext("s:IsTruncated",namespaces=ns)=="false" and versions,"version unavailable")
+              prefix=max(versions,key=lambda x:int(x.rstrip("/").split(".")[-1]))
+              meta=json.loads(get(base+prefix+prefix.rstrip("/")+".json",3000000))
+              need(meta.get("pmcid")==pmc and str(meta.get("doi","")).lower()==doi and meta.get("is_pmc_openaccess") is True and meta.get("is_retracted") is False,"article identity/OA")
+              p=report["publication"];p.update(version=prefix,doi=doi,license=meta.get("license_code"),objects=[])
+              def obj(uri,cap):
+                  u=urllib.parse.urlsplit(uri);md=urllib.parse.parse_qs(u.query).get("md5",[])
+                  need(u.scheme=="s3" and u.netloc=="pmc-oa-opendata" and u.path.lstrip("/").startswith(prefix),"object identity")
+                  need(len(md)==1 and re.fullmatch("[0-9a-fA-F]{32}",md[0]),"MD5 metadata")
+                  b=get(base+urllib.parse.quote(urllib.parse.unquote(u.path.lstrip("/")),safe="/"),cap)
+                  need(hashlib.md5(b).hexdigest()==md[0].lower(),"source MD5")
+                  p["objects"].append({"name":u.path.split("/")[-1],"bytes":len(b),"sha256":sha(b)})
+                  return b
+              xml=obj(meta["xml_url"],12000000);a=ET.fromstring(xml)
+              text=" ".join(a.itertext())
+              need("GSE301525" in text,"GEO accession missing")
+              p["same_superseries"]=True
+              p["supplement_refs"]=sorted({v for n in a.iter("supplementary-material") for c in n.iter() for k,v in c.attrib.items() if k.endswith("}href")})
+              p["media_inventory"]=[urllib.parse.urlsplit(u).path.split("/")[-1] for u in meta.get("media_urls",[])]
+              # Locate explicit candidate dataset references from article paragraphs; record identifiers only, not source prose.
+              p["candidate_dataset_refs"]=sorted({m.group(0) for n in a.iter("p") if re.search(r"\b(?:IOP|POAG)\b"," ".join(n.itertext())) and re.search(r"\b(?:67|29|57)\b"," ".join(n.itertext())) for m in re.finditer(r"Dataset\s+S\d+"," ".join(n.itertext()),re.I)})
+              p["candidate_table_verified"]=False
+              report["technical_status"]="PASS_PUBLICATION_SOURCE_CONTRACT"
+          except Exception as e:
+              report["reason"]=type(e).__name__+": "+str(e)[:180]
+              save();raise
+          save()
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-pnas-source-contract
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 90
