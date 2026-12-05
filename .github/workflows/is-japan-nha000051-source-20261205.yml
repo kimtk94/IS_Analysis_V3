@@ -1,0 +1,92 @@
+name: IS Japanese immune eQTL public archive qualification
+on:
+  push:
+    branches: [research/is-maeea-eqtl-source-20261130]
+    paths: ['.github/workflows/is-japan-nha000051-source-20261205.yml']
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Inspect official public dataset and bounded ZIP inventory
+        shell: bash
+        run: |
+          mkdir -p evidence
+          python - <<'PY'
+          import urllib.request as u, urllib.parse as p, re, html, json, hashlib, io, zipfile
+          from pathlib import Path
+          out=Path('evidence')
+          pages=['https://humandbs-production.ddbj.nig.ac.jp/en/dataset/NHA000051','https://humandbs.dbcls.jp/en/research/hum0099/v1']
+          name='hum0099.v1.eqtl.v1.zip'
+          report={'dataset':'NHA000051','pages':[],'candidates':[],'status':'HOLD','byte_cap':32*1024**2,'source_bytes':0}
+          urls=set()
+          def safe(url):
+              v=p.urlsplit(url)
+              return v.scheme=='https' and (v.hostname or '').endswith(('.ddbj.nig.ac.jp','.dbcls.jp','.biosciencedbc.jp'))
+          def get(url,limit,headers={}):
+              if not safe(url): raise ValueError('not official HTTPS')
+              with u.urlopen(u.Request(url,headers=headers),timeout=25) as r:
+                  if not safe(r.geturl()): raise ValueError('nonofficial redirect')
+                  b=r.read(limit+1)
+                  if len(b)>limit: raise ValueError('response cap')
+                  return r.status,dict(r.headers),b
+          for i,page in enumerate(pages):
+              try:
+                  status,h,b=get(page,4*1024**2)
+                  (out/f'official_{i}.html').write_bytes(b)
+                  report['pages'].append({'url':page,'status':status,'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()})
+                  s=html.unescape(b.decode('utf-8','replace')).replace(r'\/','/').replace(r'\u002F','/')
+                  for m in re.findall(r'https://[^\s"<>\\]+?'+re.escape(name),s,re.I):
+                      if safe(m): urls.add(m)
+                  for m in re.findall(r'''(?:href|data-url|src)=["']([^"']+)["']''',s,re.I):
+                      if name in m:
+                          v=p.urljoin(page,m)
+                          if safe(v): urls.add(v)
+              except Exception as e: report['pages'].append({'url':page,'error':str(e)})
+          class Remote(io.RawIOBase):
+              def __init__(self,url,n): self.url=url;self.n=n;self.pos=0
+              def readable(self):return True
+              def seekable(self):return True
+              def tell(self):return self.pos
+              def seek(self,off,whence=0):
+                  self.pos={0:off,1:self.pos+off,2:self.n+off}[whence]
+                  if self.pos<0:raise ValueError('negative seek')
+                  return self.pos
+              def read(self,n=-1):
+                  if n<0:n=self.n-self.pos
+                  n=min(n,self.n-self.pos)
+                  if n<=0:return b''
+                  if n>8*1024**2 or report['source_bytes']+n>report['byte_cap']:raise ValueError('range budget')
+                  end=self.pos+n-1
+                  status,h,b=get(self.url,n,{'Range':f'bytes={self.pos}-{end}','Accept-Encoding':'identity'})
+                  if status!=206 or h.get('Content-Range',h.get('content-range',''))!=f'bytes {self.pos}-{end}/{self.n}' or len(b)!=n:raise ValueError('range not verified')
+                  self.pos+=n;report['source_bytes']+=n
+                  return b
+          for url in sorted(urls)[:2]:
+              rec={'url':url};report['candidates'].append(rec)
+              try:
+                  status,h,b=get(url,1,{'Range':'bytes=0-0','Accept-Encoding':'identity'})
+                  cr=h.get('Content-Range',h.get('content-range',''))
+                  if status!=206 or not re.fullmatch(r'bytes 0-0/\d+',cr):raise ValueError('server does not support verified byte ranges')
+                  n=int(cr.split('/')[-1]);rec['size']=n;report['source_bytes']+=1
+                  with zipfile.ZipFile(Remote(url,n)) as z:
+                      members=[{'name':x.filename,'size':x.file_size,'compressed_size':x.compress_size,'crc32':f'{x.CRC:08x}'} for x in z.infolist()]
+                      (out/'zip_inventory.json').write_text(json.dumps(members,indent=2))
+                      rec['members']=len(members);report['status']='INVENTORY_ONLY'
+                      selected=[x for x in z.infolist() if x.file_size<=256*1024 and not x.is_dir() and (re.search(r'readme|dictionary|CCNY|FZD8|ENSG00000271335|ENSG00000108100|ENSG00000177283',x.filename,re.I))]
+                      for j,x in enumerate(selected[:12]):
+                          b=z.read(x);(out/f'member_{j}.bin').write_bytes(b)
+                          rec.setdefault('read_members',[]).append({'name':x.filename,'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()})
+                  break
+              except Exception as e:rec['error']=str(e)
+          (out/'report.json').write_text(json.dumps(report,indent=2))
+          print(json.dumps(report,indent=2))
+          PY
+      - name: Preserve bounded audit
+        uses: actions/upload-artifact@v4
+        with:
+          name: is-japan-nha000051-source-inventory
+          path: evidence/
+          retention-days: 30

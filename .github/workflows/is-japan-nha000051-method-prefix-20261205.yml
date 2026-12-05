@@ -1,0 +1,97 @@
+name: IS Japanese eQTL method and gene archive prefix
+on:
+  push:
+    branches: [research/is-maeea-eqtl-source-20261130]
+    paths: ['.github/workflows/is-japan-nha000051-method-prefix-20261205.yml']
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Retrieve method and inspect bounded gene archive prefix
+        shell: bash
+        run: |
+          mkdir -p evidence
+          python - <<'PY'
+          import urllib.request as u, urllib.parse as p, io, zipfile, struct, json, hashlib, tarfile, gzip, xml.etree.ElementTree as ET
+          from pathlib import Path
+          out=Path('evidence')
+          url='https://humandbs-production.ddbj.nig.ac.jp/files/hum0099/hum0099.v1.eqtl.v1.zip'
+          total=1821609369
+          report={'dataset':'NHA000051','status':'HOLD','bytes_received':0,'full_source_crc_verified':False,'errors':[]}
+          def get(start,n):
+              if n<=0 or report['bytes_received']+n>20*1024**2: raise ValueError('budget')
+              end=start+n-1
+              with u.urlopen(u.Request(url,headers={'Range':f'bytes={start}-{end}','Accept-Encoding':'identity'}),timeout=35) as r:
+                  host=p.urlsplit(r.geturl()).hostname or ''
+                  if not host.endswith(('.ddbj.nig.ac.jp','.dbcls.jp','.biosciencedbc.jp')): raise ValueError('unexpected redirect')
+                  if r.status!=206 or r.headers.get('Content-Range')!=f'bytes {start}-{end}/{total}':raise ValueError('unverified range')
+                  b=r.read(n+1)
+              if len(b)!=n:raise ValueError('range length mismatch')
+              report['bytes_received']+=n
+              return b
+          class Remote(io.RawIOBase):
+              def __init__(self):self.pos=0
+              def readable(self):return True
+              def seekable(self):return True
+              def tell(self):return self.pos
+              def seek(self,x,w=0):
+                  self.pos={0:x,1:self.pos+x,2:total+x}[w];return self.pos
+              def read(self,n=-1):
+                  n=min(total-self.pos,n if n>=0 else total-self.pos)
+                  if n<=0:return b''
+                  b=get(self.pos,n);self.pos+=n;return b
+          try:
+              with zipfile.ZipFile(Remote()) as z:
+                  prefix='hum0099.v1.eqtl.v1/'
+                  doc=z.getinfo(prefix+'eQTL_method_riken_ishigaki.docx')
+                  assert doc.file_size==25294 and doc.CRC==0x13792ff5
+                  b=z.read(doc)
+                  (out/'eQTL_method_riken_ishigaki.docx').write_bytes(b)
+                  with zipfile.ZipFile(io.BytesIO(b)) as dz:
+                      ns={'w':'http://schemas.openxmlformats.org/wordprocessingml/2006/main'}
+                      root=ET.fromstring(dz.read('word/document.xml'))
+                      t='\n'.join(''.join(x.itertext()) for x in root.findall('.//w:p',ns))
+                      (out/'method.txt').write_text(t)
+                  report['method']={'sha256':hashlib.sha256(b).hexdigest(),'crc_pass':True}
+                  gene=z.getinfo(prefix+'eQTL_gene_level.tar.gz')
+                  assert gene.file_size==1172995769 and gene.CRC==0xb7e404df and gene.compress_type==zipfile.ZIP_STORED
+                  h=get(gene.header_offset,30)
+                  assert h[:4]==b'PK\x03\x04'
+                  name_len,extra_len=struct.unpack_from('<HH',h,26)
+                  start=gene.header_offset+30+name_len+extra_len
+                  report['gene_data_offset']=start
+                  b=get(start,16*1024**2)
+                  report['gene_prefix_sha256']=hashlib.sha256(b).hexdigest()
+                  members=[]
+                  try:
+                      with tarfile.open(fileobj=io.BytesIO(b),mode='r|gz') as tar:
+                          for i,m in enumerate(tar):
+                              members.append({'name':m.name,'size':m.size,'type':str(m.type)})
+                              if m.isfile() and 'sample_member' not in report:
+                                  f=tar.extractfile(m)
+                                  sample=f.read(min(65536,m.size))
+                                  if m.name.endswith('.gz'):
+                                      try:
+                                          with gzip.GzipFile(fileobj=io.BytesIO(sample)) as g:sample=g.read(16384)
+                                      except Exception:pass
+                                  (out/'sample_prefix.bin').write_bytes(sample)
+                                  report['sample_member']=m.name
+                              if i>=199:break
+                  except (EOFError,tarfile.ReadError,OSError) as e:
+                      report['prefix_end']=str(e)
+                  (out/'prefix_members.json').write_text(json.dumps(members,indent=2))
+                  report['prefix_member_count']=len(members)
+                  report['status']='METHOD_AND_PREFIX_ONLY'
+          except Exception as e: report['errors'].append(str(e))
+          (out/'report.json').write_text(json.dumps(report,indent=2))
+          print(json.dumps(report,indent=2))
+          PY
+      - name: Preserve bounded evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: is-japan-nha000051-method-prefix
+          path: evidence/
+          retention-days: 30

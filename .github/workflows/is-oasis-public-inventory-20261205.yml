@@ -1,0 +1,97 @@
+name: IS OASIS public nominal QTL archive qualification
+on:
+  push:
+    branches: [research/is-maeea-eqtl-source-20261130]
+    paths: ['.github/workflows/is-oasis-public-inventory-20261205.yml']
+permissions:
+  contents: read
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - name: Verify publisher metadata and inspect ZIP64 and TAR prefix
+        shell: bash
+        run: |
+          mkdir -p evidence
+          python - <<'PY'
+          import urllib.request as u, urllib.parse as p, io, zipfile, tarfile, struct, json, hashlib, zlib, gzip, re
+          from pathlib import Path
+          base='https://ddbj.nig.ac.jp/public/ddbj_database/gea/experiment/E-GEAD-1000/E-GEAD-1054/'
+          url=base+'E-GEAD-1054.processed.zip'
+          total=39271327981
+          out=Path('evidence')
+          report={'status':'HOLD','range_bytes':0,'budget':24*1024**2,'full_archive_md5_verified':False,'errors':[]}
+          def request(url,cap,headers={}):
+              with u.urlopen(u.Request(url,headers=headers),timeout=30) as r:
+                  q=p.urlsplit(r.geturl())
+                  if q.scheme!='https' or not (q.hostname=='ddbj.nig.ac.jp' or (q.hostname or '').endswith('.ddbj.nig.ac.jp')):raise ValueError('unexpected redirect host '+str(q.hostname))
+                  b=r.read(cap+1)
+                  if len(b)>cap:raise ValueError('byte cap')
+                  return r.status,r.headers,b
+          def get(start,n):
+              if n<=0 or report['range_bytes']+n>report['budget']:raise ValueError('range budget')
+              end=start+n-1
+              s,h,b=request(url,n,{'Range':f'bytes={start}-{end}','Accept-Encoding':'identity'})
+              if s!=206 or h.get('Content-Range')!=f'bytes {start}-{end}/{total}' or len(b)!=n:raise ValueError('invalid byte range')
+              report['range_bytes']+=n
+              return b
+          class Remote(io.RawIOBase):
+              def __init__(self):self.pos=0
+              def readable(self):return True
+              def seekable(self):return True
+              def tell(self):return self.pos
+              def seek(self,x,w=0):
+                  self.pos={0:x,1:self.pos+x,2:total+x}[w];return self.pos
+              def read(self,n=-1):
+                  n=min(total-self.pos,n if n>=0 else total-self.pos)
+                  if n<=0:return b''
+                  b=get(self.pos,n);self.pos+=n;return b
+          try:
+              for f,md5 in [('E-GEAD-1054.idf.txt','2c59d7e89b3239b86fa696509419a104'),('E-GEAD-1054.sdrf.txt','509e21b17a5101d995e5ef996a610774'),('E-GEAD-1054.filelist.txt',None)]:
+                  s,h,b=request(base+f,65536)
+                  if s!=200:raise ValueError('metadata status')
+                  if md5 and hashlib.md5(b).hexdigest()!=md5:raise ValueError('metadata MD5 mismatch')
+                  (out/f).write_bytes(b)
+              with zipfile.ZipFile(Remote()) as z:
+                  inv=[{'name':m.filename,'size':m.file_size,'compressed_size':m.compress_size,'compression':m.compress_type,'crc32':f'{m.CRC:08x}'} for m in z.infolist()]
+                  (out/'zip_inventory.json').write_text(json.dumps(inv,indent=2))
+                  matches=[m for m in z.infolist() if m.filename.endswith('eQTL_summary_statistics.tar')]
+                  if len(matches)!=1:raise ValueError('ambiguous tar')
+                  m=matches[0]
+                  if m.file_size!=39259422720:raise ValueError('tar size differs from publisher')
+                  h=get(m.header_offset,30)
+                  if h[:4]!=b'PK\x03\x04':raise ValueError('bad local header')
+                  a,b=struct.unpack_from('<HH',h,26);start=m.header_offset+30+a+b
+                  report['tar_offset']=start;report['zip_compression']=m.compress_type
+                  raw=get(start,8*1024**2)
+                  if m.compress_type==0:prefix=raw
+                  elif m.compress_type==8:prefix=zlib.decompressobj(-15).decompress(raw,64*1024**2)
+                  else:raise ValueError('unsupported compression')
+                  members=[]
+                  try:
+                      with tarfile.open(fileobj=io.BytesIO(prefix),mode='r|') as tar:
+                          for i,t in enumerate(tar):
+                              members.append({'name':t.name,'size':t.size})
+                              if t.isfile() and 'sample' not in report:
+                                  chunk=tar.extractfile(t).read(min(131072,t.size))
+                                  if t.name.endswith('.gz'):
+                                      try:chunk=gzip.GzipFile(fileobj=io.BytesIO(chunk)).read(32768)
+                                      except (EOFError,OSError):pass
+                                  (out/'sample_prefix.bin').write_bytes(chunk)
+                                  report['sample']=t.name
+                              if i>=100:break
+                  except (EOFError,tarfile.ReadError,OSError) as e:report['prefix_end']=str(e)
+                  (out/'prefix_members.json').write_text(json.dumps(members,indent=2))
+                  report['prefix_members']=len(members)
+                  report['status']='PREFIX_ONLY'
+          except Exception as e:report['errors'].append(str(e))
+          (out/'report.json').write_text(json.dumps(report,indent=2))
+          print(json.dumps(report,indent=2))
+          PY
+      - name: Preserve source qualification evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: is-oasis-eg1054-source-inventory
+          path: evidence/
+          retention-days: 30
