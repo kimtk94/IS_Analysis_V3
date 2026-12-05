@@ -1,0 +1,81 @@
+name: IS LAS cohort QC field inventory
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-las-cohort-qc-fields.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-las-cohort-qc-fields-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install openpyxl==3.1.5
+      - name: Read pinned LAS cohort rows and all source QC cells
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import hashlib,io,json,zipfile,subprocess,urllib.request,collections,csv,re
+          from pathlib import Path
+          from openpyxl import load_workbook
+          sha=lambda b:hashlib.sha256(b).hexdigest()
+          norm=lambda x:' '.join(str(x if x is not None else '').split())
+          out={'status':'HOLD','family':192,'evaluable':158,'scientific_validation':False,'conditional_association':'HOLD','fine_mapping':'HOLD'}
+          try:
+              raw=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/15322791040/zip'],timeout=60)
+              assert sha(raw)=='7acc84f34dd2bb464d824f496b197f67a89416bf677befb24f56bcc09cff7dbf'
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  names=[n for n in z.namelist() if Path(n).name=='all_subtype_model_coverage.json']
+                  assert len(names)==1
+                  prior=json.loads(z.read(names[0]))
+              assert prior['status']=='ALL_SUBTYPE_SOURCE_INVENTORY_PASS' and len(prior['rows'])==71
+              url='https://static-content.springer.com/esm/art%3A10.1038%2Fs41586-022-05165-3/MediaObjects/41586_2022_5165_MOESM4_ESM.xlsx'
+              with urllib.request.urlopen(url,timeout=45) as r: w=r.read(756911)
+              assert len(w)==756910 and sha(w)=='7c688f864c73ec2e9624bde9f53ac48a9880a6a08e59f5e1266690e243618ba4'
+              wb=load_workbook(io.BytesIO(w),read_only=True,data_only=True)
+              b=wb['Suppl.Table2']
+              assert (b.max_row,b.max_column)==(114,17)
+              table=list(b.values)
+              headers=[norm(v) for v in table[2]]
+              assert [headers[i] for i in (0,1,13)]==['Ancestry','Study','Regression (cox/logistic)']
+              rows=[]
+              for r in prior['rows']:
+                  j=r['table2_row']
+                  values=[norm(v) for v in table[j-1]] if j is not None else ['']*17
+                  if j is not None:assert values[1]==r['table2_study']
+                  rows.append({'ancestry':r['ancestry'],'table1_row':r['table1_row'],'study':r['study'],'LAS_cases':r['combined_cases']['LAS'],'table2_row':j,'match':r['match'],'fields':[{'column':i+1,'header':h,'value':v} for i,(h,v) in enumerate(zip(headers,values))]})
+              assert len(rows)==71 and len({r['table1_row'] for r in rows})==71
+              summary={}
+              for g,target in [('EAS',1735),('EUR',6399)]:
+                  rr=[r for r in rows if r['ancestry']==g and (r['LAS_cases'] or 0)>0]
+                  assert sum(r['LAS_cases'] for r in rr)==target
+                  counts=[]
+                  for i,h in enumerate(headers):
+                      n=sum(r['LAS_cases'] for r in rr if r['table2_row'] is not None and r['fields'][i]['value'] not in ('','NA','N/A','-','.'))
+                      counts.append({'column':i+1,'header':h,'nonblank_labeled_case_count':n})
+                  summary[g]={'LAS_cases':target,'positive_rows':len(rr),'literal_matched_cases':sum(r['LAS_cases'] for r in rr if r['table2_row'] is not None),'field_coverage':counts}
+              with open('cohort-fields.tsv','w') as f:
+                  writer=csv.writer(f,delimiter='\t');writer.writerow(['ancestry','table1_row','study','LAS_cases','table2_row','match','column','header','value'])
+                  for r in rows:
+                      for v in r['fields']:writer.writerow([r[k] for k in ('ancestry','table1_row','study','LAS_cases','table2_row','match')]+[v[k] for k in ('column','header','value')])
+              out.update(status='LAS_COHORT_QC_FIELD_INVENTORY_COMPLETE',workbook_sha256=sha(w),prior_zip_sha256=sha(raw),rows=len(rows),field_rows=len(rows)*17,headers=headers,summary=summary,table_sha256=sha(Path('cohort-fields.tsv').read_bytes()))
+              wb.close()
+          except Exception as e:out['error']=repr(e)[:300]
+          out['limits']='Literal source cell coverage only; not variant-specific QC, per-SNP information, meta-analysis weights or proof of cohort identity. No alias promotion or new tests.'
+          Path('audit.json').write_text(json.dumps(out,indent=2)+'\n');print(json.dumps(out,indent=2))
+          if out['status']!='LAS_COHORT_QC_FIELD_INVENTORY_COMPLETE':raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: is-las-cohort-qc-fields
+          path: |
+            audit.json
+            cohort-fields.tsv
+          if-no-files-found: error
