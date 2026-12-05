@@ -1,0 +1,142 @@
+name: ocular-fixed241-scale-sensitivity-20261130-0842
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/ocular-fixed241-scale-sensitivity-20261130-0842.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,statistics,math,collections as C,tarfile
+          out=pathlib.Path('evidence');out.mkdir()
+          def get(url,label,cap=20_000_000,sha=None):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0'}),timeout=90) as f:b=f.read(cap+1)
+              h=hashlib.sha256(b).hexdigest();r['sources'][label]={'bytes':len(b),'sha256':h}
+              if len(b)>cap or (sha and h!=sha):raise ValueError(label+' contract')
+              return b
+          def geo(acc,sha=None):
+              base='https://ftp.ncbi.nlm.nih.gov/geo/series/'+acc[:-3]+'nnn/'+acc+'/'
+              b=get(base+'matrix/'+acc+'_series_matrix.txt.gz',acc,20_000_000,sha)
+              raw=gzip.decompress(b).decode('utf-8-sig')
+              m=[next(csv.reader([l],delimiter='\t')) for l in raw.splitlines() if l.startswith('!Sample_')]
+              ids=next(x[1:] for x in m if x[0]=='!Sample_geo_accession')
+              titles=next(x[1:] for x in m if x[0]=='!Sample_title')
+              if len(set(ids))!=len(ids) or len(titles)!=len(ids):raise ValueError('sample keys')
+              attrs=[C.defaultdict(set) for x in ids]
+              for x in m:
+                  if x[0]!='!Sample_characteristics_ch1':continue
+                  if len(x)!=len(ids)+1:raise ValueError('metadata width')
+                  for d,v in zip(attrs,x[1:]):
+                      k,s,v=v.partition(':')
+                      if s:d[k.strip().lower()].add(v.strip())
+              return base,raw,m,ids,titles,attrs
+          r={'task_id':'OCU-DESIGN-26','prior_run':46308814882,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          try:
+              base,raw,m,ids,titles,attrs=geo('GSE269489','1fc76ba497430707e3e7670b2da1bb8b99f260e78f0086351ce122c0ab41723e')
+              if len(ids)!=6:raise ValueError('cohort')
+              group=[next(iter(a['treatment'])) if len(a['treatment'])==1 else None for a in attrs]
+              r['source_treatment_counts']=dict(C.Counter(group))
+              b=get(base+'suppl/GSE269489_All.ReadsCount.txt.gz','count_table',30_000_000,'370f35b5b00f993c2f33550153ec85e1081a20b5b4a2655ce9f041ba4c6359cd')
+              it=csv.reader(io.StringIO(gzip.decompress(b).decode('utf-8-sig')),delimiter='\t');h=next(it)
+              # Explicit format documented by preceding source audit, full bijection required.
+              ix=[]
+              for t,g in zip(titles,group):
+                  mt=re.fullmatch(r'HTMCs, (DMSO|DEX)-([123])',t)
+                  if not mt or mt[1]!=g:raise ValueError('source title contract')
+                  col=mt[1]+'_'+mt[2]
+                  hit=[i for i,x in enumerate(h) if x==col]
+                  if len(hit)!=1:raise ValueError('header link')
+                  ix.append(hit[0])
+              if len(set(ix))!=6 or sorted(group)!=['DEX']*3+['DMSO']*3:raise ValueError('bijection')
+              # AccID may be a symbol or accession; use explicit stable Ensembl identifiers from source.
+              gi=h.index('EnsemblID');counts=C.Counter();ens=C.Counter();both=C.Counter();invalid=0;missing=0;nonstable=0;rows_by_ens=C.defaultdict(list);n=0
+              for row in it:
+                  n+=1
+                  if n>100000 or len(row)!=len(h):raise ValueError('row contract')
+                  acc=row[0].strip();g=row[gi].strip().split('.')[0];counts[acc]+=1;ens[g]+=1;both[(acc,g)]+=1
+                  if not g:missing+=1
+                  elif not re.fullmatch(r'ENSG[0-9]+',g):nonstable+=1
+                  try:vv=tuple(float(row[i]) for i in ix)
+                  except ValueError:vv=()
+                  if len(vv)!=6 or not all(math.isfinite(v) and v>=0 for v in vv):invalid+=1;continue
+                  if re.fullmatch(r'ENSG[0-9]+',g):rows_by_ens[g].append(vv)
+              r['row_inventory']={'rows':n,'duplicate_accession_extra_rows':sum(v-1 for v in counts.values()),'duplicate_ensembl_extra_rows':sum(v-1 for k,v in ens.items() if re.fullmatch(r'ENSG[0-9]+',k)),'missing_ensembl_rows':missing,'nonstable_ensembl_rows':nonstable,'invalid_numeric_rows':invalid,'duplicate_acc_ensembl_pairs_extra_rows':sum(v-1 for v in both.values()),'stable_unique_genes':sum(len(v)==1 for v in rows_by_ens.values()),'stable_multimapped_genes':sum(len(v)>1 for v in rows_by_ens.values()),'stable_duplicate_identical_values':sum(len(v)>1 and len(set(v))==1 for v in rows_by_ens.values()),'stable_duplicate_conflicting_values':sum(len(v)>1 and len(set(v))>1 for v in rows_by_ens.values())}
+              # Source protocol text; only data processing / series description, no contacts or sample-level values.
+              lines=[l for l in raw.splitlines() if l.startswith(('!Sample_data_processing','!Series_summary','!Series_overall_design'))]
+              fields=[]
+              for l in lines:
+                  a=next(csv.reader([l],delimiter='\t'))
+                  fields.extend(a[1:])
+              texts=sorted(set(x for x in fields if x))
+              patterns={'featurecounts':r'featureCounts','htseq':r'HTSeq','rsem':r'RSEM','kallisto':r'kallisto','salmon':r'Salmon','raw_count':r'raw (?:read )?counts?','read_count':r'reads? counts?','fpkm':r'FPKM','tpm':r'\bTPM\b','deseq2':r'DESeq2','normaliz':r'normaliz','hisat':r'HISAT','star':r'\bSTAR\b','stringtie':r'StringTie'}
+              r['processing_evidence']={k:sum(bool(re.search(v,t,re.I)) for t in texts) for k,v in patterns.items()}
+              r['processing_text_count']=len(texts)
+              r['stable_gene_values']={'noninteger_values':sum(not x.is_integer() for v in rows_by_ens.values() for vv in v for x in vv),'zero_values':sum(x==0 for v in rows_by_ens.values() for vv in v for x in vv),'stable_gene_rows':sum(len(v) for v in rows_by_ens.values())}
+              # File-specific protocol evidence; export short matched clauses only, no contacts.
+              r['file_specific_processing']=[]
+              for t in texts:
+                  for sentence in re.split(r'(?<=[.!?])\s+|;\s+',t):
+                      if re.search(r'read.?count|TPM|HISAT|featureCounts|HTSeq|ReadsCount',sentence,re.I):
+                          r['file_specific_processing'].append(sentence[:500])
+              r['explicit_file_unit']=any(re.search(r'All\.ReadsCount\.txt',t,re.I) and re.search(r'raw|read.?count',t,re.I) for t in texts)
+              # Integer stable-ID matrix readiness only, not a claim of raw count identity.
+              vv=[v[0] for v in rows_by_ens.values() if len(v)==1]
+              lib=[sum(x[i] for x in vv) for i in range(6)]
+              r['candidate_gene_matrix']={'genes':len(vv),'samples':6,'library_totals':lib,'all_zero_genes':sum(all(x==0 for x in v) for v in vv),'at_least_10_in_3_samples':sum(sum(x>=10 for x in v)>=3 for v in vv),'noninteger':sum(not x.is_integer() for v in vv for x in v),'excluded_nonstable_rows':nonstable}
+              r['normalization_gate']='HOLD_SOURCE_COUNT_CONTRACT'
+              import subprocess,zipfile
+              subprocess.run(['curl','-fLsS','--max-time','90','--max-filesize','4000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/14912728421/zip','-o','panel.zip'],check=True)
+              pb=pathlib.Path('panel.zip').read_bytes()
+              if hashlib.sha256(pb).hexdigest()!='5ad39d6fb293130492e66c713ff7d155d03d752f31cac84c98f78c42671bd606':raise ValueError('panel digest')
+              r['sources']['panel']={'bytes':len(pb),'sha256':hashlib.sha256(pb).hexdigest()}
+              with zipfile.ZipFile(io.BytesIO(pb)) as z:
+                  def table(n):
+                      a=[x for x in z.infolist() if pathlib.PurePosixPath(x.filename).name==n and x.file_size<4000000]
+                      if len(a)!=1:raise ValueError('panel member')
+                      return list(csv.DictReader(io.StringIO(z.read(a[0]).decode()),delimiter='\t'))
+                  pp=table('strong_241.tsv');tt=table('reactome_all_terms.tsv')
+              P={x['gene_id']:x['donor_symbol'] for x in pp};direction={x['gene_id']:float(x['donor_log2fc']) for x in pp}
+              if len(P)!=241:raise ValueError('panel count')
+              # Fixed 241 genes, no replacement or outcome-selected subset. Descriptive normalization sensitivity only.
+              unique_rows=[v[0] for v in rows_by_ens.values() if len(v)==1 and all(x>0 for x in v[0])]
+              if not unique_rows:raise ValueError('no positive stable rows')
+              ratios=[[] for _ in range(6)]
+              for v in unique_rows:
+                  gm=math.exp(statistics.mean(math.log(x) for x in v))
+                  for i,x in enumerate(v):ratios[i].append(x/gm)
+              sf=[statistics.median(x) for x in ratios]
+              if any(not math.isfinite(x) or x<=0 for x in sf):raise ValueError('size factor')
+              rec=[]
+              for gene in sorted(P):
+                  if len(rows_by_ens.get(gene,[]))!=1:continue
+                  v=rows_by_ens[gene][0]
+                  def effect(factors):
+                      z=[math.log2(x/f+.5) for x,f in zip(v,factors)]
+                      return statistics.mean(x for x,k in zip(z,group) if k=='DEX')-statistics.mean(x for x,k in zip(z,group) if k=='DMSO')
+                  a=effect([1]*6);b=effect(sf)
+                  rec.append({'gene':P[gene],'unscaled_effect':a,'conditional_median_ratio_effect':b,'unscaled_aligned':a*direction[gene]>0,'scaled_aligned':b*direction[gene]>0})
+              r['fixed_panel']={'requested':len(P),'covered':len(rec),'missing':len(P)-len(rec),'unscaled_aligned':sum(x['unscaled_aligned'] for x in rec),'scaled_aligned':sum(x['scaled_aligned'] for x in rec),'direction_class_changed':sum(x['unscaled_aligned']!=x['scaled_aligned'] for x in rec),'size_factors':sf,'positive_unique_background_genes':len(unique_rows),'genes':rec}
+              r['technical_status']='TECHNICAL_PASS_FIXED241_SCALE_SENSITIVITY' if rec else 'HOLD_PANEL_COVERAGE'
+              r['limits']='Conditional median-ratio scale sensitivity on author table, not certified raw counts or DE, no p-values or independent replication. Fixed panel including discordant/missing genes.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:160])
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if r['technical_status'].startswith('HOLD'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ocular-fixed241-scale-sensitivity-20261130-0842
+          path: evidence/result.json
+          if-no-files-found: error
+          retention-days: 30
