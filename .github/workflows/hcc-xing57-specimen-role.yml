@@ -1,0 +1,305 @@
+name: HCC Xing57 explicit specimen metadata role audit
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/hcc-xing57-specimen-role.yml'
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install pinned workbook reader
+        run: python -m pip install openpyxl==3.1.5 et-xmlfile==2.0.0 rdata==1.1.0 numpy==2.2.6 pandas==2.2.3 xarray==2025.1.2
+      - name: Audit exact source metadata roles
+        shell: bash
+        run: |
+          python -u - <<'PY'
+          import hashlib,io,json,re,stat,urllib.request,urllib.parse,urllib.error,http.client,time,zipfile,gzip,tempfile,xml.etree.ElementTree as ET
+          from pathlib import Path,PurePosixPath
+          from collections import Counter
+          import openpyxl,rdata
+          from rdata.parser import RObjectType as T
+          def deref(x):
+              for _ in range(16):
+                  if x is None or x.info.type!=T.REF:
+                      return x
+                  x=x.referenced_object
+              raise ValueError('reference_depth')
+          def symbol(x):
+              x=deref(x)
+              if x is not None and x.info.type==T.SYM:
+                  y=deref(x.value)
+                  if y is not None and y.info.type==T.CHAR and isinstance(y.value,bytes):
+                      return y.value
+              return b''
+          def pairs(x):
+              seen=set()
+              while x is not None:
+                  x=deref(x)
+                  if x is None or x.info.type in (T.NIL,T.NILVALUE):
+                      break
+                  if x.info.type!=T.LIST or id(x) in seen or len(seen)>=100000:
+                      raise ValueError('unexpected_pairlist')
+                  seen.add(id(x))
+                  a,b=x.value
+                  yield symbol(x.tag),deref(a)
+                  x=b
+          def string_values(x):
+              x=deref(x)
+              if x is None or x.info.type!=T.STR:
+                  return None
+              out=[]
+              for q in x.value:
+                  v=deref(q)
+                  out.append(v.value if v is not None and v.info.type==T.CHAR and isinstance(v.value,bytes) else None)
+              return out
+          
+          def check_url(u):
+              p=urllib.parse.urlsplit(u)
+              if p.scheme!='https' or p.hostname not in {'www.ebi.ac.uk','europepmc.org','www.europepmc.org','pmc.ncbi.nlm.nih.gov','ftp.ebi.ac.uk','zenodo.org'} or p.username or p.password:
+                  raise ValueError('unexpected_host')
+          class Redirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  check_url(newurl)
+                  return super().redirect_request(req,fp,code,msg,headers,newurl)
+          opener=urllib.request.build_opener(Redirect())
+          def retry_delay(code,attempt,retry_after=None):
+              if code not in (408,429,500,502,503,504) or attempt>=3:
+                  return None
+              if retry_after is not None:
+                  if not re.fullmatch(r'[0-9]{1,6}',retry_after):
+                      return None
+                  delay=int(retry_after)
+                  return delay if delay<=60 else None
+              return (5,15)[attempt-1]
+          def fetch(u,cap):
+              check_url(u)
+              label=report['stage']
+              for attempt in range(1,4):
+                  try:
+                      with opener.open(urllib.request.Request(u,headers={'User-Agent':'HCC-public-supplement-audit/1.0','Accept-Encoding':'identity'},),timeout=120) as r:
+                          b=r.read(cap+1)
+                      if not b or len(b)>cap:
+                          raise ValueError('source_size_cap')
+                      report.setdefault('transfer_log',[]).append({'stage':label,'attempt':attempt,'bytes':len(b),'status':'success'})
+                      return b
+                  except urllib.error.HTTPError as e:
+                      delay=retry_delay(e.code,attempt,e.headers.get('Retry-After') if e.headers else None)
+                      report.setdefault('transfer_log',[]).append({'stage':label,'attempt':attempt,'http_status':e.code,'retry_delay_seconds':delay})
+                      e.close()
+                      if delay is None: raise
+                  except (urllib.error.URLError,TimeoutError,ConnectionResetError,http.client.IncompleteRead) as e:
+                      delay=(5,15)[attempt-1] if attempt<3 else None
+                      report.setdefault('transfer_log',[]).append({'stage':label,'attempt':attempt,'transport_error':type(e).__name__,'retry_delay_seconds':delay})
+                      if delay is None: raise
+                  time.sleep(delay)
+          def safe_members(z,cap):
+              seen=set()
+              total=0
+              for x in z.infolist():
+                  p=PurePosixPath(x.filename)
+                  if p.is_absolute() or '..' in p.parts or '\\' in x.filename or re.match(r'^[A-Za-z]:',x.filename) or x.filename in seen or x.flag_bits&1 or stat.S_ISLNK(x.external_attr>>16):
+                      raise ValueError('unsafe_member')
+                  seen.add(x.filename)
+                  total+=x.file_size
+                  if total>cap or len(seen)>20000:
+                      raise ValueError('zip_cap')
+              return [x for x in z.infolist() if not x.is_dir()]
+          def digest(b):
+              return hashlib.sha256(b).hexdigest()
+          def locate(xml):
+              root=ET.fromstring(xml)
+              ids={}
+              for x in root.findall('./front/article-meta/article-id'):
+                  ids.setdefault(x.get('pub-id-type',''),set()).add(''.join(x.itertext()).strip())
+              if {v.lower() for v in ids.get('doi',set())}!={'10.1016/j.xcrm.2023.101315'} or {v.upper().removeprefix('PMC') for v in ids.get('pmc',set())|ids.get('pmcid',set())}!={'10783603'}:
+                  raise ValueError('article_identity')
+              out={}
+              for x in root.iter():
+                  for k,v in x.attrib.items():
+                      if k.rsplit('}',1)[-1]!='href':
+                          continue
+                      name=PurePosixPath(v).name
+                      for i in (2,3):
+                          if re.fullmatch(r'(?:[^/]+-)?mmc'+str(i)+r'\.xlsx',name,re.I):
+                              out.setdefault(i,set()).add(name)
+              if set(out)!={2,3} or any(len(v)!=1 for v in out.values()):
+                  raise ValueError('supplement_link_ambiguity')
+              return {i:next(iter(v)) for i,v in out.items()}
+          def physical_bounds(z, path):
+              from openpyxl.utils.cell import coordinate_from_string,column_index_from_string
+              ns='{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'
+              count=0; populated=0; lastrow=0; lastcol=0
+              with z.open(path) as stream:
+                  for event,el in ET.iterparse(stream,events=('end',)):
+                      if el.tag==ns+'c':
+                          count+=1
+                          if count>8_000_000:
+                              raise ValueError('physical_cell_cap')
+                          content=any(ch.tag in (ns+'v',ns+'is',ns+'f') for ch in el)
+                          if content:
+                              col,row=coordinate_from_string(el.attrib['r'])
+                              col=column_index_from_string(col)
+                              populated+=1;lastrow=max(lastrow,row);lastcol=max(lastcol,col)
+                          el.clear()
+                      elif el.tag==ns+'row':
+                          el.clear()
+              if lastrow>200000 or lastcol>12000 or lastrow*lastcol>8_000_000:
+                  raise ValueError('populated_rectangle_cap')
+              return {'physical_cells':count,'content_cells':populated,'last_content_row':lastrow,'last_content_column':lastcol}
+          
+          
+          report={'status':'HOLD','stage':'fixtures','prior_run':46460327125,'prior_artifact':15398287046,'limits':'Exact public workbook metadata roles and key intersections only. No patient labels, clinical values, matrix values, inferred ID grammar or controlled RNA access.'}
+          def require(ok,reason):
+              if not ok: raise ValueError(reason)
+          def role(v):
+              return re.sub(r'[^a-z0-9]','',v.lower()) if isinstance(v,str) else ''
+          def key(v):
+              return v if isinstance(v,str) and v and not v.startswith('=') else None
+          def tissue(v):
+              r=role(v)
+              if r in {'tumor','tumour','tumortissue','tumourtissue'}: return 'tumor_explicit'
+              if r in {'normal','nontumor','nontumour','adjacentnormal','adjacentnontumor','adjacentnontumourtissue','normaladjacenttissue','nontumortissue','nontumourtissue'}: return 'nontumor_explicit'
+              return 'unclassified'
+          def index(values):
+              out={}
+              for i,v in enumerate(values):
+                  k=key(v)
+                  if k is not None: out.setdefault(k,[]).append(i)
+              return out
+          def intersection(values,keys):
+              a=index(values)
+              shared=set(a)&set(keys)
+              return {'nonempty_text_keys':sum(len(v) for v in a.values()),'unique_text_keys':len(a),'duplicate_key_count':sum(len(v)>1 for v in a.values()),'exact_s2_overlap':len(shared),'duplicate_overlap_keys':sum(len(a[k])>1 for k in shared)}
+          def workbook_bytes(raw,targets,i,sha):
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  ms=[m for m in safe_members(z,450_000_000) if PurePosixPath(m.filename).name==targets[i]]
+                  require(len(ms)==1 and ms[0].file_size<=30_000_000,'workbook_member')
+                  b=z.read(ms[0])
+              require(digest(b)==sha,'workbook_sha256')
+              return b
+          
+          try:
+              assert tissue('Non-tumor')=='nontumor_explicit' and tissue('Tumor')=='tumor_explicit'
+              assert tissue('T')=='unclassified' and tissue('N')=='unclassified'
+              assert intersection(['P1','P1','P2'],{'P1','P3'})['duplicate_overlap_keys']==1
+              assert intersection(['P01'],{'P1'})['exact_s2_overlap']==0
+              assert intersection([1,'1'],{'1'})['nonempty_text_keys']==1
+              assert retry_delay(500,1)==5 and retry_delay(403,1) is None
+              assert all(len(index(['sampleA','annotation','sampleB'])[k])==1 for k in ('sampleA','sampleB'))
+              assert len(index(['sampleA','sampleA'])['sampleA'])==2
+              report['synthetic_checks']=8
+              report['stage']='publisher_article_xml'
+              base='https://www.ebi.ac.uk/europepmc/webservices/rest/PMC10783603/'
+              xml=fetch(base+'fullTextXML',4_000_000)
+              require(digest(xml)=='785b1fe7c2a2eef8345637833a42c2102e3b744bb2c14d87411e317561fb9aaa','article_drift')
+              targets=locate(xml)
+              report['stage']='publisher_supplement_bundle'
+              raw=fetch(base+'supplementaryFiles',180_000_000)
+              report['stage']='workbook_identity'
+              s1=workbook_bytes(raw,targets,2,'38e409ee57eae5621176bfd6a5538c1ff94751725f550f5472997b4cca08826b')
+              s2=workbook_bytes(raw,targets,3,'7da732a933eba7a84936b8033d37564fd27125e29d059f9d7e306cf456965e17')
+              del raw
+              report['s1_sha256']=digest(s1);report['s2_sha256']=digest(s2)
+              report['stage']='s2_header_role'
+              w=openpyxl.load_workbook(io.BytesIO(s2),read_only=True,data_only=False,keep_links=False)
+              require(len(w.worksheets)==5,'s2_sheet_count')
+              ws=w.worksheets[1]
+              require(digest(ws.title.encode())=='72bbfc2394c9f873e1f893c2fe158b7dde8c9641f5f8cdb8957bcf0377be1fc5','s2_sheet_identity')
+              h1,h2=list(ws.iter_rows(min_row=1,max_row=2,min_col=1,max_col=307,values_only=True))
+              w.close()
+              # Recover the exact R3 column universe, not a guessed annotation exclusion.
+              annotation={'uniprotid','genesymbol','proteinname','description','genename','protein','proteinid'}
+              report['previous_header_filter_count']=sum(key(v) is not None and role(v) not in annotation for v in h2)
+              report['stage']='author_archive'
+              report['stage']='zenodo_metadata'
+              metadata=fetch('https://zenodo.org/api/records/10053446',4_000_000)
+              require(digest(metadata)=='4fc87055932e6744314e6d86d5d88ca0259a0a9800bb52bb800147c551fa2c4d','zenodo_metadata_drift')
+              d=json.loads(metadata);require(str(d['id'])=='10053446' and len(d['files'])==1,'record_contract')
+              f=d['files'][0];require(f['size']==190115758 and re.fullmatch(r'md5:[a-fA-F0-9]{32}',f['checksum']),'archive_contract')
+              url=f['links']['self'];require(urllib.parse.urlsplit(url).hostname=='zenodo.org','archive_host')
+              report['stage']='zenodo_archive_transfer'
+              raw=fetch(url,190115758)
+              require(len(raw)==190115758 and hashlib.md5(raw).hexdigest()==f['checksum'][4:].lower() and digest(raw)=='05f1e1851f35c3c620a52a06b733764803aeb4097fe7b818d42922f1409c422d','archive_integrity')
+              report['archive_sha256']=digest(raw)
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  ms=[m for m in safe_members(z,2_000_000_000) if digest(m.filename.encode())=='0d0a444d672e92983d42d60d0dca99a11c04653eea25071e0d2dc0ad2050f45d']
+                  require(len(ms)==1 and ms[0].file_size<=120_000_000,'workspace_member')
+                  with tempfile.TemporaryDirectory() as td:
+                      p=Path(td)/'data.rda';h=hashlib.sha256();n=0
+                      with z.open(ms[0]) as a,gzip.GzipFile(fileobj=a) as b,p.open('wb') as o:
+                          while True:
+                              q=b.read(1024*1024)
+                              if not q: break
+                              n+=len(q);require(n<=600_000_000,'workspace_cap');h.update(q);o.write(q)
+                      require(h.hexdigest()=='ccaa9c94d5782094072c80cc6e0a72815393da86f131255f33653e56582c550b','workspace_drift')
+                      report['workspace_sha256']=h.hexdigest()
+                      data=rdata.parser.parse_file(p,expand_altrep=False)
+              del raw
+              report['stage']='exact_labels'
+              objs=[x for name,x in pairs(data.object) if digest(name)=='162d676254b4130a169933854fff18eacaa656bff7944082d8a71d528d0ea979']
+              require(len(objs)==1,'object_identity')
+              obj=objs[0];attrs=dict(pairs(obj.attributes));rn=string_values(attrs.get(b'row.names'));cn=string_values(attrs.get(b'names'))
+              require(rn is not None and cn is not None and len(rn)==6512 and len(cn)==304 and None not in rn and None not in cn,'rdata_schema')
+              rr=[v.decode('utf-8',errors='strict') for v in rn];cc=[v.decode('utf-8',errors='strict') for v in cn]
+              require(len(set(rr))==6512 and len(set(cc))==304,'rdata_duplicate')
+              cols=[deref(q) for q in obj.value]
+              require(len(cols)==304 and all(q.info.type==T.REAL and len(q.value)==6512 for q in cols),'rdata_numeric_schema')
+              header_index=index(h2)
+              require(all(k in header_index and len(header_index[k])==1 for k in cc),'exact_r3_header_mismatch')
+              cols=[header_index[k][0] for k in cc]
+              keys=list(cc)
+              report['r3_exact_header_overlap']=len(keys)
+              report['non_r3_header_column_count']=len(h2)-len(cols)
+              report['non_r3_header_recognized_roles']=dict(Counter(role(h2[i]) if role(h2[i]) in annotation else 'unclassified' for i in range(len(h2)) if i not in cols))
+              del data,objs,obj,attrs,rn,cn,rr
+              # Row1 metadata role counts, no forward filling or suffix parsing.
+              report['s2_row1_explicit_tissue_tokens']=dict(Counter(tissue(h1[i]) for i in cols))
+              report['s2_specimen_candidate_count']=len(keys)
+              report['stage']='s1_explicit_key_roles'
+              w=openpyxl.load_workbook(io.BytesIO(s1),read_only=True,data_only=False,keep_links=False)
+              require(len(w.worksheets)==4,'s1_sheet_count')
+              roles={'patient','patientid','sample','sampleid','specimen','specimenid','caseid','tissue','tissuetype','condition','proteomicsid','rnaid'}
+              out=[]
+              for i,ws in enumerate(w.worksheets,1):
+                  require(ws.max_column<=33 and ws.max_row<=163,'s1_schema')
+                  rows=list(ws.iter_rows(values_only=True))
+                  for j,row in enumerate(rows[:12],1):
+                      for c,v in enumerate(row):
+                          r=role(v)
+                          if r not in roles: continue
+                          vals=[row[c] for row in rows[j:]]
+                          entry={'sheet':i,'header_row':j,'column':c+1,'role':r}
+                          if r in {'tissue','tissuetype','condition'}:
+                              entry['explicit_tissue_token_counts']=dict(Counter(tissue(x) for x in vals if x is not None))
+                          else:
+                              entry.update(intersection(vals,keys))
+                          out.append(entry)
+              w.close()
+              report['s1_explicit_column_profiles']=out
+              report['patient_pairing']='UNKNOWN_NOT_CERTIFIED'
+              report['tissue_pairing']='UNKNOWN_NOT_CERTIFIED'
+              report['scale']='UNKNOWN_NOT_CERTIFIED'
+              report['stage']='complete';report['technical_audit']='PASS'
+          except Exception as e:
+              report['error_type']=type(e).__name__
+              allowed={'article_drift','workbook_member','workbook_sha256','s2_sheet_count','s2_sheet_identity','header_geometry_not_304','header_duplicate','s1_sheet_count','s1_schema','unexpected_host','source_size_cap','unsafe_member','zip_cap','article_identity','supplement_link_ambiguity','zenodo_metadata_drift','record_contract','archive_contract','archive_host','archive_integrity','workspace_member','workspace_cap','workspace_drift','object_identity','rdata_schema','rdata_duplicate','rdata_numeric_schema','exact_r3_header_mismatch'}
+              report['reason']=str(e) if str(e) in allowed else 'unclassified'
+          finally:
+              Path('hcc-xing57-specimen-role.json').write_text(json.dumps(report,indent=2,sort_keys=True))
+              print(json.dumps(report,indent=2,sort_keys=True))
+          if report['stage']!='complete': raise SystemExit(1)
+          PY
+      - name: Upload aggregate audit
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hcc-xing57-specimen-role
+          path: hcc-xing57-specimen-role.json
+          if-no-files-found: error
+          retention-days: 30
