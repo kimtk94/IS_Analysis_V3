@@ -70,7 +70,7 @@ Historical crosswalk above remains unchanged. Use the following local crosswalk 
 | 14 | Descriptive data | Partial | 34,38,42 | 26–39,119,131 | Aggregate counts and missingness; genotype/covariate distribution unavailable. |
 | 15 | Outcome data | Partial | 34,42 | 28–39,69 | Reported disease counts; variant-specific and genotype-stratified counts unavailable. |
 | 16 | Main estimates | Reported | 34,62 | 43,81 | Coefficient difference, conditional adjusted P and interval; no independent interaction estimate. |
-| 17 | Additional analyses | Reported | 38–50,64 | 46–67,86–135,157–168 | Exploratory and negative observations retained, including S37 and S38; S38 is an overlapping EUR early-onset sensitivity, not independent replication. |
+| 17 | Additional analyses | Reported | 38–50,64 | 46–67,86–135,157–168 | Exploratory and negative observations retained, including S37 and S38; S38 is an overlapping EUR early-onset sensitivity, not independent replication. S38 lines refer to the [updated supplement](https://github.com/kimtk94/IS_Analysis_V3/blob/fb6bc04ece46b3f33429512d1aa5fedcf24af31c/docs/research/is_brief_report_submission_candidate_20261205_supplement.md) (blob 81680ac954bba0e10b06b9125e719909945ac197), not the historical S37 snapshot above. |
 | 18 | Key results | Reported | 54–58 | 74–78,133 | Bounded contribution relative to objective. |
 | 19 | Limitations | Reported | 54–58 | 69,74–78,127–133 | Historical selection, estimands, missingness, molecular coverage and LD limitations. |
 | 20 | Interpretation | Reported | 54–58 | 74–78,133 | No causal or clinical inference. |
