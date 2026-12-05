@@ -1,0 +1,74 @@
+name: IS HELIOS bounded source inventory
+on:
+  push:
+    branches: [research/is-helios-qtl-source-20261205]
+    paths: [.github/workflows/is-helios-qtl-source-20261205.yml]
+permissions:
+  contents: read
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify and inventory selected public aggregate QTL
+        run: |
+          python3 - <<'PY'
+          import urllib.request, hashlib, gzip, re, json, collections, pathlib, sys
+          url = 'https://raw.githubusercontent.com/HELIOS-SG100K-LKC/HELIOS-Study-design-and-baseline-characteristics/7a518903d345645eeaa6180047cd85ba68862cea/Data-Blobs/HELIOS-ciseQTLs-novel.txt.gz'
+          size = 10609939
+          expected = 'ececb35fa6e001b38fb3bec61bef45c6cd5424ee'
+          genes = {'CCNY':r'(?:CCNY|ENSG00000108100(?:\.\d+)?)','CCNY-AS1':r'(?:CCNY-AS1|ENSG00000271335(?:\.\d+)?)','FZD8':r'(?:FZD8|ENSG00000177283(?:\.\d+)?)'}
+          anchors = {x:x for x in ['rs2767060','rs2767061','rs994544']}
+          patterns = {k:re.compile(r'(?<![A-Za-z0-9-])'+v+r'(?![A-Za-z0-9-])') for k,v in {**genes,**anchors}.items()}
+          out = pathlib.Path('helios-result')
+          out.mkdir(exist_ok=True)
+          result = {'source':url,'expected_size':size,'expected_git_blob_sha1':expected,'status':'HOLD','scope':'selected novel cis-eQTL; literal inventory only, not full regional statistics or formal coloc'}
+          try:
+              with urllib.request.urlopen(url,timeout=45) as response:
+                  result['http_status']=response.status
+                  raw=response.read(size+1)
+              result['bytes']=len(raw)
+              result['sha256']=hashlib.sha256(raw).hexdigest()
+              result['git_blob_sha1']=hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\x00'+raw).hexdigest()
+              if len(raw)!=size or result['git_blob_sha1']!=expected:
+                  raise ValueError('source pin mismatch')
+              import io
+              counts=collections.Counter({k:0 for k in patterns})
+              columns={k:collections.Counter() for k in patterns}
+              widths=collections.Counter()
+              total=0
+              uncompressed=0
+              with gzip.GzipFile(fileobj=io.BytesIO(raw)) as gz:
+                  first=gz.readline(65537)
+                  if len(first)>65536: raise ValueError('header too long')
+                  header=first.decode('utf-8-sig').strip()
+                  delim='\t' if '\t' in header else (',' if ',' in header else None)
+                  fields=header.split(delim)
+                  result['header']=fields
+                  for line in gz:
+                      uncompressed+=len(line)
+                      if uncompressed>500_000_000 or len(line)>65536: raise ValueError('decompression bound')
+                      vals=line.decode('utf-8').strip().split(delim)
+                      total+=1
+                      widths[len(vals)]+=1
+                      for k,pattern in patterns.items():
+                          hits=[i for i,val in enumerate(vals) if pattern.search(val)]
+                          if hits:
+                              counts[k]+=1
+                              columns[k].update(fields[i] if i<len(fields) else 'OUTSIDE_HEADER' for i in hits)
+              if not total: raise ValueError('empty data')
+              result.update(status='INVENTORY_PASS',gzip_crc='PASS',rows=total,uncompressed_data_bytes=uncompressed,field_count_histogram=dict(widths),literal_row_counts=dict(counts),matching_columns={k:dict(v) for k,v in columns.items()},scientific_status='HOLD')
+          except Exception as exc:
+              result['error']=type(exc).__name__+': '+str(exc)
+          (out/'inventory.json').write_text(json.dumps(result,indent=2)+'\n')
+          print(json.dumps(result,indent=2))
+          sys.exit(0 if result['status']=='INVENTORY_PASS' else 1)
+          PY
+      - name: Preserve inventory
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: is-helios-qtl-source-inventory
+          path: helios-result/inventory.json
+          if-no-files-found: error
+          retention-days: 30
