@@ -1,0 +1,214 @@
+name: HCC Jiang official proteomics manifest qualification
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/hcc-jiang-pride-manifest.yml'
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Verify public source manifests only
+        shell: bash
+        run: |
+          python -u - <<'PY'
+          import csv,gzip,io,hashlib,json,re,urllib.request,urllib.parse,urllib.error,html.parser
+          from collections import Counter
+          from pathlib import Path
+          report={'task':'HCC-JIANG-SDRF-05','verified_schema_run':46470049221,'verified_run':46468175341,'status':'HOLD','stage':'fixtures','prior_run':46467635881,'limits':'Community-curated SDRF, not verified PRIDE original, and pinned GEO metadata only. Aggregate evidence, no identifiers, clinical values, raw spectra, inferred joins or patient-level claims.'}
+          sources={'PXD006512':'https://ftp.pride.ebi.ac.uk/pride/data/archive/2019/05/PXD006512/','PXD008373':'https://ftp.pride.ebi.ac.uk/pride/data/archive/2019/03/PXD008373/'}
+          def require(ok,reason):
+              if not ok:raise ValueError(reason)
+          def check(u):
+              p=urllib.parse.urlsplit(u)
+              require(p.scheme=='https' and ((p.hostname=='ftp.pride.ebi.ac.uk' and p.path.startswith('/pride/data/archive/')) or (p.hostname=='ftp.ncbi.nlm.nih.gov' and p.path.startswith('/geo/')) or (p.hostname=='www.ebi.ac.uk' and p.path.startswith('/pride/ws/archive/v2/')) or (p.hostname=='raw.githubusercontent.com' and p.path=='/bigbio/sdrf-annotated-datasets/main/datasets/PXD006512/PXD006512.sdrf.tsv')) and not p.username and not p.password,'host')
+          class Redirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,req,fp,code,msg,headers,newurl):
+                  check(newurl)
+                  return super().redirect_request(req,fp,code,msg,headers,newurl)
+          opener=urllib.request.build_opener(Redirect())
+          class Links(html.parser.HTMLParser):
+              def __init__(self):
+                  super().__init__();self.href=[]
+              def handle_starttag(self,t,attrs):
+                  if t=='a':
+                      self.href.extend(v for k,v in attrs if k=='href' and v)
+          def listed_names(text,url):
+              p=Links();p.feed(text);base=urllib.parse.urlsplit(url).path
+              names=set()
+              for h in p.href:
+                  if h in ('../','./') or h.startswith(('#','?')):continue
+                  u=urllib.parse.urlsplit(urllib.parse.urljoin(url,h))
+                  if u.scheme!='https' or u.hostname!='ftp.pride.ebi.ac.uk' or u.query or u.fragment:continue
+                  name=urllib.parse.unquote(u.path.removeprefix(base))
+                  if not u.path.startswith(base) or not name or '/' in name or '\\' in name or name in ('.','..'):continue
+                  names.add(name)
+              return names
+          def inventory(text,url):
+              names=listed_names(text,url)
+              counts=Counter(); roles=Counter()
+              for n in names:
+                  k=n.lower()
+                  ext=k.rsplit('.',1)[-1] if '.' in k else ''
+                  counts[ext if ext in {'raw','txt','tsv','csv','xlsx','xls','zip','gz','xml','pdf','mzid','mzml','mgf','dat','fasta'} else 'other']+=1
+                  if k.endswith('.raw'):continue
+                  if re.search(r'(^|[._-])sdrf([._-]|$)',k):roles['sdrf_name']+=1
+                  if re.search(r'(^|[._-])idf([._-]|$)',k):roles['idf_name']+=1
+                  if re.search(r'manifest|sample|specimen|patient|clinical|metadata|mapping|annotation',k):roles['metadata_name_candidate']+=1
+                  if re.search(r'protein|peptide|phospho|quant|intensity|expression',k):roles['quant_name_candidate']+=1
+                  if k.endswith(('.txt','.tsv','.csv','.xlsx','.xls')):roles['table_extension']+=1
+              require(len(names)>0,'empty_inventory')
+              return {'unique_files':len(names),'extension_counts':dict(counts),'lexical_role_counts':dict(roles)}
+          def fetch(url,cap):
+              check(url)
+              with opener.open(urllib.request.Request(url,headers={'User-Agent':'HCC-public-manifest-audit/1.0','Accept-Encoding':'identity'}),timeout=60) as r:
+                  n=r.headers.get('Content-Length');n=int(n) if n and n.isdecimal() else None
+                  require(n is None or 0<n<=cap,'size')
+                  b=r.read(cap+1)
+                  require(0<len(b)<=cap and (n is None or len(b)==n),'size')
+                  return b,{'http':r.status,'bytes':len(b),'declared_bytes':n,'sha256':hashlib.sha256(b).hexdigest()}
+          def norm(v):return re.sub(r'[^a-z0-9]','',v.lower())
+          def geo_keys(b):
+              require(hashlib.sha256(b).hexdigest()=='b38f3760685f18c97dfe7571c33837ea5fe2661db822ca97c941d4878bb0352b','geo_drift')
+              with gzip.GzipFile(fileobj=io.BytesIO(b)) as z:d=z.read(5000001)
+              require(len(d)<=5000000,'size')
+              rows=list(csv.reader(io.StringIO(d.decode('utf-8-sig')),delimiter='\t'))
+              out={}
+              for k in ('!Sample_geo_accession','!Sample_title','!Sample_source_name_ch1'):
+                  a=[r[1:] for r in rows if r and r[0]==k]
+                  require(len(a)==1 and len(a[0])==70 and len(set(a[0]))==70,'geo_contract')
+                  out[k]=set(a[0])
+              return out
+          def profile(b,names,geo):
+              rows=csv.reader(io.StringIO(b.decode('utf-8-sig')),delimiter='\t')
+              h=next(rows)
+              keys=[norm(v) for v in h];freq=Counter(keys)
+              diag={'columns':len(h),'exact_duplicate_excess':len(h)-len(set(h)),'normalized_duplicate_excess':len(h)-len(freq),'blank_headers':sum(not v.strip() for v in h)}
+              if report['stage']=='sdrf_profile':report['header_diagnostics']=diag
+              require(2<=len(h)<=300,'sdrf_header_width')
+              require(all(v.strip() and k for v,k in zip(h,keys)),'sdrf_blank_header')
+              raw={n for n in names if n.lower().endswith('.raw')}
+              recognized={'sourcename','assayname','commentdatafile','commenttechnicalreplicate','characteristicsbiologicalreplicate','characteristicspatientid','characteristicssubjectid','characteristicsindividualid','characteristicsdonorid','characteristicsdisease','characteristicsorganismpart','characteristicssamplename','characteristicsspecimenid','characteristicssampleid','characteristicsbiologicalsex','factorvaluedisease','commentlabel'}
+              patient={'characteristicspatientid','characteristicssubjectid','characteristicsindividualid','characteristicsdonorid'}
+              candidate={'sourcename','assayname','characteristicssamplename','characteristicsspecimenid','characteristicssampleid'}|patient
+              vals=[set() for _ in h];nonempty=Counter();count=0;rawhits=Counter()
+              for row in rows:
+                  require(len(row)==len(h),'sdrf_width');count+=1;require(count<=100000,'row_cap')
+                  for i,v in enumerate(row):
+                      v=v.strip()
+                      if v.lower() in {'','not available','not applicable','not provided','unknown','na','n/a','none','null'}:continue
+                      nonempty[i]+=1
+                      if keys[i] in recognized:vals[i].add(v)
+                      if keys[i]=='commentdatafile' and v in raw:rawhits[i]+=1
+              require(count>0,'sdrf_empty')
+              cols=[]
+              for i,k in enumerate(keys):
+                  if k not in recognized:continue
+                  c={'role':k,'column_ordinal':i+1,'role_multiplicity':freq[k],'nonempty_rows':nonempty[i],'distinct_values':len(vals[i])}
+                  if k in candidate:
+                      c['exact_geo_overlap']={x:len(vals[i]&y) for x,y in geo.items()} if freq[k]==1 else None
+                  if k=='commentdatafile':c.update({'exact_raw_rows':rawhits[i],'exact_unique_raw':len(vals[i]&raw)})
+                  cols.append(c)
+              return {'rows':count,'columns':len(h),'header_diagnostics':diag,'recognized_roles':cols,'explicit_patient_columns':sum(k in patient for k in keys),'ambiguous_candidate_columns':sum(k in candidate and freq[k]>1 for k in keys),'unrecognized_columns':sum(k not in recognized for k in keys)}
+          def full_role_audit(b,geo):
+              rows=csv.reader(io.StringIO(b.decode('utf-8-sig')),delimiter='\t')
+              h=next(rows);keys=[norm(v) for v in h];freq=Counter(keys)
+              require(2<=len(h)<=300 and all(v.strip() for v in h),'sdrf_header_width')
+              vals=[set() for _ in h];nonempty=Counter();n=0
+              for row in rows:
+                  require(len(row)==len(h),'sdrf_width')
+                  n+=1;require(n<=100000,'row_cap')
+                  for i,v in enumerate(row):
+                      v=v.strip()
+                      if v.lower() in {'','not available','not applicable','not provided','unknown','na','n/a','none','null'}:continue
+                      vals[i].add(v);nonempty[i]+=1
+              out=[]
+              for i,k in enumerate(keys):
+                  match=re.fullmatch(r'(characteristics|comment|factor value)\[([a-zA-Z][a-zA-Z _-]{0,60})\]',h[i].lower())
+                  label=match.group(2) if match else ''
+                  id_hint=bool(re.search(r'(^| )(patient|subject|donor|individual|participant|case|specimen|sample|biosample|accession)( |$)',label.replace('_',' ').replace('-',' ')))
+                  role='identity_candidate' if id_hint else ('standard_annotation' if match else ('source_or_assay' if k in {'sourcename','assayname'} else 'other'))
+                  overlaps={x:len(vals[i]&y) for x,y in geo.items()}
+                  out.append({'ordinal':i+1,'role_class':role,'multiplicity':freq[k],'nonempty_rows':nonempty[i],'distinct_values':len(vals[i]),'lexical_exact_overlap':overlaps,'join_permitted':False})
+              return {'rows':n,'columns':len(h),'all_columns':out,'columns_with_any_exact_overlap':sum(any(c['lexical_exact_overlap'].values()) for c in out),'identity_candidate_columns':sum(c['role_class']=='identity_candidate' for c in out)}
+          def api_files(doc):
+              require(isinstance(doc,dict),'api_schema')
+              embedded=doc.get('_embedded',{})
+              require(isinstance(embedded,dict),'api_schema')
+              groups=[v for v in embedded.values() if isinstance(v,list)]
+              require(len(groups)==1,'api_schema')
+              rows=groups[0];page=doc.get('page',{})
+              require(isinstance(page,dict) and isinstance(page.get('totalPages'),int) and isinstance(page.get('totalElements'),int),'api_page')
+              return rows,page
+          def file_record(r):
+              require(isinstance(r,dict),'api_record')
+              name=r.get('fileName','')
+              require(isinstance(name,str) and name and '/' not in name and '\\' not in name and name not in {'.','..'},'api_name')
+              return name
+          try:
+              u=sources['PXD006512']
+              assert listed_names('<a href="../">x</a><a href="a.raw">x</a><a href="x.sdrf.tsv">z</a>',u)=={'a.raw','x.sdrf.tsv'}
+              g={'geo':{'GSM1'}}
+              q=profile(b'source name\tcomment[data file]\tcharacteristics[patient id]\nGSM1\ta.raw\tp1\n',{'a.raw'},g)
+              assert q['rows']==1 and q['explicit_patient_columns']==1 and q['recognized_roles'][0]['exact_geo_overlap']['geo']==1 and q['recognized_roles'][1]['exact_unique_raw']==1
+              q=profile(b'source name\tcomment[data file]\nGSM1-T\ta\n',{'a.raw'},g)
+              assert q['recognized_roles'][0]['exact_geo_overlap']['geo']==0 and q['recognized_roles'][1]['exact_raw_rows']==0
+              try:profile(b'source name\tcomment[data file]\nx\n',set(),g)
+              except ValueError as e:assert str(e)=='sdrf_width'
+              else:raise AssertionError('bad width accepted')
+              assert api_files({'_embedded':{'files':[{'fileName':'a.raw'}]},'page':{'totalPages':1,'totalElements':1}})[0]==[{'fileName':'a.raw'}]
+              try:file_record({'fileName':'../a.raw'})
+              except ValueError as e:assert str(e)=='api_name'
+              else:raise AssertionError('path accepted')
+              q=profile(b'source name\tsource name\tcomment[label]\tcomment[label]\nGSM1\tother\ta\tb\n',set(),g)
+              assert q['header_diagnostics']['exact_duplicate_excess']==2 and q['ambiguous_candidate_columns']==2 and all(c['exact_geo_overlap'] is None for c in q['recognized_roles'] if c['role']=='sourcename')
+              try:profile(b'source name\t\nGSM1\tx\n',set(),g)
+              except ValueError as e:assert str(e)=='sdrf_blank_header'
+              else:raise AssertionError('blank header accepted')
+              z=full_role_audit(b'source name\tcharacteristics[patient identifier]\tcomment[other]\nGSM1\tp\tGSM1\n',g)
+              assert z['identity_candidate_columns']==1 and z['columns_with_any_exact_overlap']==2 and not any(c['join_permitted'] for c in z['all_columns'])
+              z=full_role_audit(b'characteristics[sample id]\tcharacteristics[sample id]\nGSM1\tGSM1\n',g)
+              assert len(z['all_columns'])==2 and all(c['multiplicity']==2 and not c['join_permitted'] for c in z['all_columns'])
+              report['synthetic_checks']=10
+              report['stage']='community_sdrf_blob'
+              u='https://raw.githubusercontent.com/bigbio/sdrf-annotated-datasets/main/datasets/PXD006512/PXD006512.sdrf.tsv'
+              data,meta=fetch(u,2000000);report['community_sdrf_source']=meta
+              require(len(data)==1287898,'community_size_drift')
+              digest=hashlib.sha1(('blob '+str(len(data))+'\0').encode()+data).hexdigest()
+              report['community_git_blob_sha1']=digest
+              require(digest=='c4ea4cd9b4321ec90710c65ebb91ba8c19a1e273' and meta['sha256']=='398079b00ad5272db258c539d63ec1ba120f9e8c5725825cb579a1e5fe48320c','community_blob_drift')
+              report['stage']='pinned_geo_metadata'
+              b,meta=fetch('https://ftp.ncbi.nlm.nih.gov/geo/series/GSE124nnn/GSE124535/matrix/GSE124535_series_matrix.txt.gz',1000000)
+              report['geo_source']=meta;geo=geo_keys(b)
+              report['stage']='sdrf_profile'
+              report['profile']=profile(data,set(),geo)
+              for c in report['profile']['recognized_roles']:
+                  if c['role']=='commentdatafile':
+                      c.pop('exact_raw_rows',None);c.pop('exact_unique_raw',None)
+              p=report['profile']
+              require(p['rows']==1488 and p['columns']==31 and p['header_diagnostics']['exact_duplicate_excess']==4 and p['unrecognized_columns']==23,'schema_replay_drift')
+              report['full_role_audit']=full_role_audit(data,geo)
+              report['raw_manifest_overlap']=None
+              report['source_class']='community_curated_not_pride_byte_equivalence'
+              report['stage']='complete';report['technical_status']='PASS_COMMUNITY_SDRF_SCHEMA_ONLY'
+          except Exception as e:
+              report['error_type']=type(e).__name__
+              if isinstance(e,urllib.error.HTTPError):report['http_status']=e.code
+              report['reason']=str(e) if str(e) in {'host','size','geo_drift','geo_contract','directory_drift','directory_contract','sdrf_candidate_contract','sdrf_header','sdrf_header_width','sdrf_blank_header','sdrf_width','sdrf_empty','row_cap','api_schema','api_page','api_record','api_name','api_duplicate','api_count','api_location','community_size_drift','community_blob_drift','schema_replay_drift'} else 'unclassified'
+          finally:
+              Path('hcc-jiang-pride-manifest.json').write_text(json.dumps(report,indent=2,sort_keys=True))
+              print(json.dumps(report,indent=2,sort_keys=True))
+          if report['stage']!='complete':raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hcc-jiang-pride-manifest
+          path: hcc-jiang-pride-manifest.json
+          if-no-files-found: error
+          retention-days: 30
