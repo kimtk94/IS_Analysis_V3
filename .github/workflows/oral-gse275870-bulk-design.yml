@@ -1,0 +1,123 @@
+name: Oral GSE275870 paired bulk design qualification
+on:
+  push:
+    branches: [research/oral-gse275870-bulk-20261130]
+    paths: ['.github/workflows/oral-gse275870-bulk-design.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Audit fixed public count matrix and explicit patient and tissue labels
+        run: |
+          python -u - <<'PY'
+          import collections,csv,gzip,hashlib,io,json,math,pathlib,re,urllib.request
+          out=pathlib.Path("evidence");out.mkdir(exist_ok=True)
+          r={"accession":"GSE275870","pmid":"39778089","scientific_status":"HOLD_TISSUE_LEVEL_EFFECT_AND_CELL_SPECIFICITY","technical_status":"HOLD","sources":{}}
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          def fetch(name,url,cap,expanded_cap):
+              with urllib.request.urlopen(url,timeout=75) as f:raw=f.read(cap+1)
+              need(0<len(raw)<=cap and raw[:2]==b"\x1f\x8b","gzip source "+name)
+              with gzip.GzipFile(fileobj=io.BytesIO(raw)) as g:plain=g.read(expanded_cap+1)
+              need(len(plain)<=expanded_cap,"expanded cap")
+              r["sources"][name]={"url":url,"bytes":len(raw),"sha256":hashlib.sha256(raw).hexdigest(),"expanded_bytes":len(plain)}
+              return plain.decode("utf-8-sig")
+          base="https://ftp.ncbi.nlm.nih.gov/geo/series/GSE275nnn/GSE275870/"
+          try:
+              soft=fetch("family_soft",base+"soft/GSE275870_family.soft.gz",4_000_000,15_000_000)
+              need("!Series_geo_accession = GSE275870" in soft,"GEO accession")
+              rec={}
+              for block in re.split(r"(?m)^\^SAMPLE = ",soft)[1:]:
+                  gsm=block.splitlines()[0].strip()
+                  title=re.findall(r"(?m)^!Sample_title = (.*)$",block)
+                  need(len(title)==1 and gsm not in rec,"sample identity")
+                  chars=collections.defaultdict(list)
+                  for line in re.findall(r"(?m)^!Sample_characteristics_ch1 = (.*)$",block):
+                      k,sep,val=line.partition(":")
+                      if sep:chars[k.strip().lower()].append(val.strip())
+                  m=re.fullmatch(r"patient (\d{3}) (primary tumor sample|metastasis)(?: (\d+))?",title[0].strip())
+                  if m is None:
+                      r["unexpected_title_pattern"]=re.sub(r"\d+","[number]",title[0].strip())
+                      raise ValueError("unexpected public sample title pattern")
+                  need(chars["disease"]==["OSCC"],"exact disease label")
+                  need(len(chars["tissue"])==1,"unique tissue label")
+                  stage="primary" if m[2]=="primary tumor sample" else "node"
+                  rec[gsm]={"title":title[0].strip(),"patient":m[1],"stage":stage,"tissue":chars["tissue"][0],"sample_number":m[3]}
+              need(set(rec)=={f"GSM{i}" for i in range(8486850,8486958)},"fixed sample set")
+              need(collections.Counter(x["stage"] for x in rec.values())=={"primary":87,"node":21},"sample totals")
+              patient=collections.defaultdict(collections.Counter)
+              for x in rec.values():patient[x["patient"]][x["stage"]]+=1
+              need(len(patient)==72,"author patient labels")
+              r["tissue_labels"]=[{"arm":k[0],"tissue":k[1],"n":n} for k,n in sorted(collections.Counter((x["stage"],x["tissue"]) for x in rec.values()).items())]
+              r["patient_count"]=len(patient)
+              r["patient_arm_counts"]=dict(collections.Counter("paired" if x["primary"] and x["node"] else "primary_only" if x["primary"] else "node_only" for x in patient.values()))
+              r["paired_arm_multiplicities"]=[{"primary":k[0],"node":k[1],"patients":n} for k,n in sorted(collections.Counter((x["primary"],x["node"]) for x in patient.values() if x["primary"] and x["node"]).items())]
+              r["sample_arm_counts"]={"primary":87,"node":21}
+              counts=fetch("counts",base+"suppl/GSE275870_counts.csv.gz",12_000_000,100_000_000)
+              cr=csv.reader(io.StringIO(counts));head=next(cr)
+              r["matrix_columns"]=len(head)
+              r["first_column_header"]=head[0]
+              r["header_patterns"]=[re.sub(r"\d+","[number]",x) for x in head[1:6]]
+              need(r["sources"]["family_soft"]["sha256"]=="5dec89518fc8456f951f926e2988534fed074bed7ca44e661870490662f9a97e","pinned SOFT")
+              need(r["sources"]["counts"]["sha256"]=="d60ee36d2a459d563a7ea820b5242b47e6d694d9c74d3afb06a82f69e44974ed","pinned count")
+              need(head[:5]==["gene","geneID","chr","bioType","length"],"exact observed annotation columns")
+              need(len(head)==113 and len(set(head[5:]))==108,"matrix header cardinality")
+              # Explicit author patient / specimen labels; do not infer column order.
+              r["header_grammar_counts"]=dict(collections.Counter(re.sub(r"\d+","[number]",x) for x in head[5:]))
+              r["metadata_title_grammar_counts"]=dict(collections.Counter(re.sub(r"\d+","[number]",x["title"]) for x in rec.values()))
+              r["matrix_patient_arms"]={}
+              for name in head[5:]:
+                  m=re.fullmatch(r"P(\d+)([A-Za-z]+)(\d*)",name)
+                  if m:
+                      arm=m[2]
+                      r["matrix_patient_arms"][arm]=r["matrix_patient_arms"].get(arm,0)+1
+              # Source title number to explicit P/Me token requires exact contract and full bijection.
+              candidates={}
+              for g,x in rec.items():
+                  n=x["sample_number"]
+                  for label in ([f"P{x['patient']}Me{n or ''}"] if x["stage"]=="node" else [f"P{x['patient']}Tm{n or ''}"]):
+                      candidates.setdefault(label,[]).append(g)
+              matches=[candidates.get(x,[]) for x in head[5:]]
+              r["candidate_me_tm_matches"]=sum(len(x)==1 for x in matches)
+              r["exact_column_bijection"]=all(len(x)==1 for x in matches) and len({x[0] for x in matches if len(x)==1})==108
+              seen=set();duplicate=0;invalid=0;n=0;lib=[0]*108;anchors={}
+              for row in cr:
+                  if not row:continue
+                  n+=1
+                  need(len(row)==113,"count row width")
+                  key=row[1].strip()
+                  if not key or key in seen:duplicate+=1
+                  seen.add(key)
+                  try:
+                      vals=[float(x) for x in row[5:]]
+                      need(all(math.isfinite(x) and x>=0 and x.is_integer() for x in vals),"raw count contract")
+                  except ValueError:invalid+=1;continue
+                  lib=[x+y for x,y in zip(lib,vals)]
+                  if row[0] in {"SPP1","CXCR4"}:anchors.setdefault(row[0],[]).append(key)
+              r.update(count_rows=n,duplicate_or_empty_gene_rows=duplicate,invalid_count_rows=invalid,positive_library_columns=sum(x>0 for x in lib),exact_anchor_rows=anchors)
+              r["gene_id_type_counts"]=dict(collections.Counter("ensembl" if re.fullmatch(r"ENSG[0-9]+(?:\.[0-9]+)?",x) else "other" for x in seen))
+              need(n>1000 and invalid==0 and all(x>0 for x in lib),"count QC")
+              r["technical_status"]="TECHNICAL_PASS_SOURCE_AND_DESIGN_INVENTORY"
+              r["column_linkage_status"]="PASS_CANDIDATE_TOKEN_BIJECTION" if r["exact_column_bijection"] else "HOLD_SOURCE_COLUMN_LABEL_MAPPING"
+              need(r["exact_column_bijection"],"exact observed token bijection")
+              need(r["exact_anchor_rows"]=={"SPP1":["ENSG00000118785"],"CXCR4":["ENSG00000121966"]},"fixed candidate gene identities")
+              r["limits"]="Author patient title labels only; repeated tissue specimens must not count as independent patients. Exact column mapping and gene crosswalk required before paired analysis. No expression testing, cell-type-specific inference, patient-level output or independent replication claim."
+          except Exception as e:r["error"]=str(e);raise
+          finally:
+              (out/"summary.json").write_text(json.dumps(r,indent=2)+"\n")
+              print(json.dumps(r,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-gse275870-bulk-design
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
