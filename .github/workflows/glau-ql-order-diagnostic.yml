@@ -1,0 +1,84 @@
+name: MASTER glaucoma QL numerical discrepancy order diagnostic
+on:
+  push:
+    branches: ['research/glau-discovery-filter-audit-20261205']
+    paths: ['.github/workflows/glau-ql-order-diagnostic.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Verify original pinned input archives
+        shell: python
+        run: |
+          import hashlib,io,json,pathlib,subprocess,zipfile
+          p=pathlib.Path("evidence");p.mkdir()
+          def get(i,h,n):
+              b=subprocess.check_output(["gh","api",f"repos/kimtk94/IS_Analysis_V3/actions/artifacts/{i}/zip"],timeout=120)
+              assert len(b)==n and hashlib.sha256(b).hexdigest()==h
+              z=zipfile.ZipFile(io.BytesIO(b));assert z.testzip() is None
+              return z
+          with get(15804921082,"f7d9cd42ba62cfcff0036f5995ff33f576fcb49e3fb60bd8c34dc324755be0a0",13904513) as z:
+              for n in ("gene_lengthscaled_counts.tsv","ena_public_sample_metadata.tsv","gene_matrix_qc.tsv"):pathlib.Path(n).write_bytes(z.read(n))
+          with get(15819865143,"3999d3cbec87f9ac8351e4f6800c343ae792c89bfbb1acaaad52f3c9462652f2",810985) as z:
+              pathlib.Path("reference.tsv").write_bytes(z.read("paired_ql.tsv"))
+              gate=json.loads(z.read("source_gate.json"));assert gate["donor_certification"]=="HOLD_EXACT_16_SOURCE_LINKAGE"
+          (p/"scope.json").write_text(json.dumps({"source_artifacts":[15804921082,15819865143],"scope":"Paired original-matrix versus archived-reference row order; same mask, data, design, environment and thresholds; no model selection","scientific_status":"HOLD"},indent=2))
+      - name: Install archived-compatible distribution edgeR
+        shell: bash {0}
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends r-base-core r-bioc-edger r-cran-statmod
+      - name: Compare two orders in otherwise identical models
+        shell: bash {0}
+        run: |
+          Rscript --vanilla - <<'RS'
+          library(edgeR)
+          x<-as.matrix(read.delim("gene_lengthscaled_counts.tsv",row.names=1,check.names=FALSE))
+          m<-read.delim("ena_public_sample_metadata.tsv",check.names=FALSE)
+          q<-read.delim("reference.tsv",check.names=FALSE)
+          stopifnot(nrow(x)==41130,ncol(x)==16,nrow(q)==17420,!anyDuplicated(q$gene_id),setequal(colnames(x),m$run_accession),all(is.finite(x)),all(x>=0),all(m$sample_alias==m$library_name),all(grepl("^[0-9]{2}-[0-9]{2}(DEX|ETH)$",m$sample_alias)))
+          x<-x[,m$run_accession,drop=FALSE]
+          m$pair<-factor(substr(m$sample_alias,1,5));m$arm<-substring(m$sample_alias,6)
+          m$R<-ifelse(m$experiment_title=="NextSeq 500 sequencing: GC-Responder",1,ifelse(m$experiment_title=="NextSeq 500 sequencing: GC-nonResponder",0,NA))
+          stopifnot(!anyNA(m$R),nlevels(m$pair)==8,all(table(m$pair,m$arm)==1),all(tapply(m$R,m$pair,function(v)length(unique(v)))==1),sum(m$R)==8)
+          m$dex<-as.numeric(m$arm=="DEX");m$interaction<-m$dex*m$R
+          des<-model.matrix(~0+pair+dex+interaction,m)
+          stopifnot(qr(des)$rank==10,nrow(des)-ncol(des)==6)
+          keep<-filterByExpr(x,group=interaction(m$R,m$arm),lib.size=colSums(x))
+          stopifnot(sum(keep)==17420,setequal(rownames(x)[keep],q$gene_id))
+          xx<-x[keep,,drop=FALSE]
+          stopifnot(identical(xx[q$gene_id,,drop=FALSE],x[q$gene_id,,drop=FALSE]))
+          fitone<-function(ids,nm){
+            y<-calcNormFactors(DGEList(counts=x[ids,,drop=FALSE]),method="TMM")
+            y<-estimateDisp(y,des,robust=TRUE)
+            f<-glmQLFit(y,des,robust=TRUE)
+            a<-topTags(glmQLFTest(f,contrast=c(rep(0,8),1,.5)),n=Inf,sort.by="none")$table[q$gene_id,,drop=FALSE]
+            b<-topTags(glmQLFTest(f,contrast=c(rep(0,9),1)),n=Inf,sort.by="none")$table[q$gene_id,,drop=FALSE]
+            list(a=a,b=b,lib=y$samples$lib.size,tmm=y$samples$norm.factors,common=y$common.dispersion,tag=y$tagwise.dispersion[match(q$gene_id,ids)],trend=y$trended.dispersion[match(q$gene_id,ids)])
+          }
+          ids<-list(matrix_order=rownames(xx),archive_order=q$gene_id)
+          fits<-lapply(names(ids),function(n)fitone(ids[[n]],n));names(fits)<-names(ids)
+          s<-do.call(rbind,lapply(names(fits),function(n)do.call(rbind,lapply(c("DEX","interaction"),function(k){
+            z<-if(k=="DEX")fits[[n]]$a else fits[[n]]$b
+            ref<-q[[paste0(k,"_FDR")]];lf<-q[[paste0(k,"_logFC")]]
+            data.frame(order=n,contrast=k,n=nrow(z),fdr05=sum(z$FDR<.05),membership_mismatch=sum((ref<.05)!=(z$FDR<.05)),max_logFC_diff=max(abs(z$logFC-lf)),max_FDR_diff=max(abs(z$FDR-ref)),direction_mismatch=sum(sign(z$logFC)!=sign(lf)))
+          }))))
+          write.table(s,"evidence/order_summary.tsv",sep="\t",row.names=FALSE,quote=FALSE)
+          a<-fits[[1]];b<-fits[[2]]
+          d<-data.frame(same_row_order=identical(ids[[1]],ids[[2]]),max_lib_diff=max(abs(a$lib-b$lib)),max_TMM_diff=max(abs(a$tmm-b$tmm)),common_dispersion_diff=abs(a$common-b$common),max_tagwise_diff=max(abs(a$tag-b$tag)),max_trended_diff=max(abs(a$trend-b$trend)),max_DEX_logFC_diff=max(abs(a$a$logFC-b$a$logFC)),max_DEX_FDR_diff=max(abs(a$a$FDR-b$a$FDR)),max_interaction_logFC_diff=max(abs(a$b$logFC-b$b$logFC)))
+          write.table(d,"evidence/between_orders.tsv",sep="\t",row.names=FALSE,quote=FALSE)
+          capture.output(sessionInfo(),file="evidence/sessionInfo.txt")
+          print(s,row.names=FALSE);print(d,row.names=FALSE)
+          cat("TECHNICAL_DIAGNOSTIC_COMPLETE; numerical equivalence and historical provenance assessed separately; scientific HOLD.\n")
+          RS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-ql-order-diagnostic
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 90
