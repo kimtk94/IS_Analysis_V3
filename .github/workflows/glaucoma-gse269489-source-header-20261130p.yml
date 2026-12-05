@@ -1,0 +1,74 @@
+name: glaucoma-gse269489-source-header-20261130p
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/glaucoma-gse269489-source-header-20261130p.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,statistics,math,collections as C,tarfile
+          out=pathlib.Path('evidence');out.mkdir()
+          def get(url,label,cap=20_000_000,sha=None):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0'}),timeout=90) as f:b=f.read(cap+1)
+              h=hashlib.sha256(b).hexdigest();r['sources'][label]={'bytes':len(b),'sha256':h}
+              if len(b)>cap or (sha and h!=sha):raise ValueError(label+' contract')
+              return b
+          def geo(acc,sha=None):
+              base='https://ftp.ncbi.nlm.nih.gov/geo/series/'+acc[:-3]+'nnn/'+acc+'/'
+              b=get(base+'matrix/'+acc+'_series_matrix.txt.gz',acc,20_000_000,sha)
+              raw=gzip.decompress(b).decode('utf-8-sig')
+              m=[next(csv.reader([l],delimiter='\t')) for l in raw.splitlines() if l.startswith('!Sample_')]
+              ids=next(x[1:] for x in m if x[0]=='!Sample_geo_accession')
+              titles=next(x[1:] for x in m if x[0]=='!Sample_title')
+              if len(set(ids))!=len(ids) or len(titles)!=len(ids):raise ValueError('sample keys')
+              attrs=[C.defaultdict(set) for x in ids]
+              for x in m:
+                  if x[0]!='!Sample_characteristics_ch1':continue
+                  if len(x)!=len(ids)+1:raise ValueError('metadata width')
+                  for d,v in zip(attrs,x[1:]):
+                      k,s,v=v.partition(':')
+                      if s:d[k.strip().lower()].add(v.strip())
+              return base,raw,m,ids,titles,attrs
+          r={'task_id':'GLAU-EXT-16','prior_run':46304638896,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          try:
+              base,raw,m,ids,titles,attrs=geo('GSE269489','1fc76ba497430707e3e7670b2da1bb8b99f260e78f0086351ce122c0ab41723e')
+              if len(ids)!=6:raise ValueError('cohort')
+              group=[next(iter(a['treatment'])) if len(a['treatment'])==1 else None for a in attrs]
+              r['source_treatment_counts']=dict(C.Counter(group))
+              b=get(base+'suppl/GSE269489_All.ReadsCount.txt.gz','count_table',30_000_000,'370f35b5b00f993c2f33550153ec85e1081a20b5b4a2655ce9f041ba4c6359cd')
+              it=csv.reader(io.StringIO(gzip.decompress(b).decode('utf-8-sig')),delimiter='\t');h=next(it)
+              r['count_header']=h
+              r['geo_sample_titles']=titles
+              r['geo_field_names']=[x[0] for x in m]
+              # Public source sample titles and count labels only, no individual donor identifiers.
+              from html.parser import HTMLParser
+              import urllib.parse
+              class Links(HTMLParser):
+                  def __init__(self):super().__init__();self.links=[]
+                  def handle_starttag(self,t,a):
+                      if t=='a':self.links.extend(v for k,v in a if k=='href' and v)
+              p=Links();p.feed(get(base+'suppl/','supplement_listing',1_000_000).decode())
+              r['supplement_names']=sorted({urllib.parse.unquote(v) for v in p.links if re.fullmatch(r'GSE269489[^/]*\.(?:gz|tar|zip|txt|xlsx|csv|tsv)',urllib.parse.unquote(v))})
+              r['explicit_treatment_header_counts']={g:sum(bool(re.search(r'(?<![A-Za-z])'+re.escape(g)+r'(?![A-Za-z])',v,re.I)) for v in h) for g in sorted(set(group))}
+              r['technical_status']='TECHNICAL_PASS_SOURCE_HEADER_PROVENANCE'
+              r['limits']='Public source labels only; no donor inference, no treatment assignment based on strings, no expression fit.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:160])
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if r['technical_status'].startswith('HOLD'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glaucoma-gse269489-source-header-20261130p
+          path: evidence/result.json
+          if-no-files-found: error
+          retention-days: 30
