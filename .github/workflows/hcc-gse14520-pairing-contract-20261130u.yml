@@ -1,0 +1,93 @@
+name: hcc-gse14520-pairing-contract-20261130u
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/hcc-gse14520-pairing-contract-20261130u.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import hashlib,json,os,pathlib,re,urllib.request,urllib.parse,csv,io,gzip,collections as C,math,statistics
+          out=pathlib.Path('evidence');out.mkdir()
+          def get(url,label,cap):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0'}),timeout=90) as f:b=f.read(cap+1)
+              r['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              if len(b)>cap:raise ValueError('cap')
+              return b
+          r={'task_id':'HCC-EXT-21','prior_run':46307272769,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          try:
+              fixed={'SQLE':['209218_at','213562_s_at','213577_at'],'ACACA':['212186_at','214358_at']}
+              base='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE14nnn/GSE14520/matrix/'
+              r['platforms']={}
+              for platform,expected in [('GPL3921',445),('GPL571',43)]:
+                  file='GSE14520-'+platform+'_series_matrix.txt.gz'
+                  b=get(base+file,platform,100000000)
+                  with gzip.GzipFile(fileobj=io.BytesIO(b)) as g:
+                      raw=g.read(220000001)
+                  if len(raw)>220000000:raise ValueError('expanded cap')
+                  s=raw.decode('utf-8-sig')
+                  m=[next(csv.reader([x],delimiter='\t')) for x in s.splitlines() if x.startswith('!Sample_')]
+                  ids=next(x[1:] for x in m if x[0]=='!Sample_geo_accession')
+                  if len(ids)!=expected or len(set(ids))!=expected:raise ValueError('cohort')
+                  attrs=[{} for _ in ids]
+                  for row in m:
+                      if row[0]!='!Sample_characteristics_ch1':continue
+                      for a,v in zip(attrs,row[1:]):
+                          k,sep,x=v.partition(':')
+                          if sep:a.setdefault(k.strip().lower(),set()).add(x.strip().lower())
+                  groups={}
+                  for i,a in enumerate(attrs):
+                      t=a.get('tissue',set())
+                      if t=={'liver tumor tissue'}:groups[ids[i]]='tumor'
+                      elif t=={'liver non-tumor tissue'}:groups[ids[i]]='normal'
+                  begin=s.index('!series_matrix_table_begin');end=s.index('!series_matrix_table_end',begin)
+                  it=csv.reader(io.StringIO(s[begin:end].split('\n',1)[1]),delimiter='\t');h=next(it)
+                  if len(h)!=len(ids)+1 or set(h[1:])!=set(ids):raise ValueError('sample join')
+                  targets={x for p in fixed.values() for x in p};found={};rows=0
+                  for a in it:
+                      if not a:continue
+                      rows+=1
+                      if a[0] not in targets:continue
+                      if a[0] in found or len(a)!=len(h):raise ValueError('target width/duplicate')
+                      values=[float(v) for v in a[1:]]
+                      if not all(math.isfinite(x) for x in values):raise ValueError('nonfinite target')
+                      found[a[0]]={g:[v for sid,v in zip(h[1:],values) if groups.get(sid)==g] for g in ('tumor','normal')}
+                  if set(found)!=targets:raise ValueError('missing fixed probes')
+                  p={'rows':rows,'group_counts':dict(C.Counter(groups.values())),'unassigned':len(ids)-len(groups),'probes':{},'processing_terms':{k:sum(bool(re.search(v,x,re.I)) for x in s.splitlines() if x.startswith('!Sample_data_processing')) for k,v in {'rma':r'\bRMA\b','log2':r'log.?2','mas5':r'MAS.?5','normalization':r'normaliz'}.items()}}
+                  individual=[next(iter(a['individual'])) if len(a.get('individual',set()))==1 else '' for a in attrs]
+                  indiv=C.defaultdict(C.Counter)
+                  for sid,v in zip(ids,individual):
+                      if v and sid in groups:indiv[v][groups[sid]]+=1
+                  p['pairing_contract']={'exact_individual_keys':len(indiv),'complete_pairs':sum(v['tumor']==1 and v['normal']==1 for v in indiv.values()),'ambiguous_keys':sum(max(v.values())>1 for v in indiv.values()),'missing_individual':sum(not v for sid,v in zip(ids,individual) if sid in groups)}
+                  # Source titles are audited for explicit sample pairing nomenclature, never strip arbitrary suffixes.
+                  titles=next(x[1:] for x in m if x[0]=='!Sample_title')
+                  p['title_pattern_inventory']=dict(C.Counter(re.sub(r'[0-9]+','<n>',t)[:120] for t in titles))
+                  p['processing_source_clauses']=sorted({v[:400] for x in m if x[0]=='!Sample_data_processing' for v in x[1:] if re.search(r'RMA|log.?2|normaliz',v,re.I)})[:10]
+                  for gene,probes in fixed.items():
+                      p['probes'][gene]=[]
+                      for pr in probes:
+                          t=found[pr]['tumor'];n=found[pr]['normal']
+                          delta=statistics.mean(t)-statistics.mean(n)
+                          p['probes'][gene].append({'id':pr,'tumor_n':len(t),'normal_n':len(n),'tumor_mean':statistics.mean(t),'normal_mean':statistics.mean(n),'author_scale_mean_difference':delta,'tumor_median':statistics.median(t),'normal_median':statistics.median(n)})
+                  r['platforms'][platform]=p
+              r['technical_status']='TECHNICAL_PASS_PAIRING_CONTRACT'
+              r['limits']='Exact official individual labels only, no inferred pairing from suffixes, no inferential test when source pairing is uncertified.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:160])
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if r['technical_status'].startswith('HOLD'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hcc-gse14520-pairing-contract-20261130u
+          path: evidence/result.json
+          if-no-files-found: error
+          retention-days: 30
