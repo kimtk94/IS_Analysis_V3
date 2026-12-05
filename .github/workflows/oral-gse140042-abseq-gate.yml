@@ -1,0 +1,126 @@
+name: Oral GSE140042 paired AbSeq source gate
+on:
+  push:
+    branches: [research/oral-gse140042-abseq-gate-20261201]
+    paths: ['.github/workflows/oral-gse140042-abseq-gate.yml']
+permissions:
+  contents: read
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install numpy==2.1.3 h5py==3.12.1
+      - name: Validate fixed paired RNA and antibody data
+        run: |
+          python - <<'PY'
+          import csv, gzip, hashlib, json, pathlib, re, urllib.request
+          import h5py, numpy as np
+          out = pathlib.Path("oral_abseq_gate")
+          out.mkdir()
+          result = {"scientific_status":"HOLD", "sample_count":2, "paired_donor_count":1,
+                    "clinical_oral_HPV_confirmed":False, "source_files":[], "samples":[]}
+          def download(url, name, max_bytes):
+              target = out / name
+              h = hashlib.sha256()
+              total = 0
+              with urllib.request.urlopen(url, timeout=45) as r, target.open("wb") as f:
+                  if r.status != 200:
+                      raise ValueError("not full HTTP 200")
+                  while chunk := r.read(65536):
+                      total += len(chunk)
+                      if total > max_bytes:
+                          raise ValueError("byte cap exceeded")
+                      h.update(chunk)
+                      f.write(chunk)
+              digest=h.hexdigest()
+              pins={"panel.gz":"191dd1c2b4b1fbd8d686e7529f98f44635961ad71fcbdc18e117e892b30d9d76",
+                    "GSM4151981_cellranger_36-plex_7239_M_filtered_feature_bc_matrix.h5":"be26becdeeec1aa4f63d9c487082e3e64189ff7bba898efb552f027adc4e44e5",
+                    "GSM4151981_AbSeq_36-plex_7239_M_filteredMolsPerCell.csv.gz":"a7e5cb74534c449d0a7eeb5188e0c2f269b194bbd1df6df192d72c1ab5a75653"}
+              if name in pins and digest!=pins[name]:
+                  raise ValueError("previous source digest changed")
+              result["source_files"].append({"file":name,"bytes":total,"sha256":digest})
+              return target
+          def require(condition, msg):
+              if not condition:
+                  raise ValueError(msg)
+          def keys(x):
+              return [v.decode("utf-8") if isinstance(v, bytes) else str(v) for v in x]
+          try:
+              root = "https://ftp.ncbi.nlm.nih.gov/geo/"
+              panel = download(root+"series/GSE140nnn/GSE140042/suppl/GSE140042_panel_36-plex.txt.gz","panel.gz",65536)
+              with gzip.open(panel,"rt") as f:
+                  panel_text = f.read(65536)
+              markers = ["CD45","CD3","CD4","CD8","CD19","CD56","CD14","CD16","CD11b","CD11c","CD64","CD163","CD206","CD68","HLA-DR"]
+              result["panel_candidate_tokens"] = {m:bool(re.search(r"(?<![A-Za-z0-9])"+re.escape(m)+r"(?![A-Za-z0-9])",panel_text,re.I)) for m in markers}
+              result["panel_nonempty_lines"] = len([x for x in panel_text.splitlines() if x.strip()])
+              for gsm, suffix, site in [("GSM4151981","7239_M","primary"),("GSM4151983","7239B_M","metastasis")]:
+                  base = root+"samples/GSM4151nnn/"+gsm+"/suppl/"
+                  rn = gsm+"_cellranger_36-plex_"+suffix+"_filtered_feature_bc_matrix.h5"
+                  an = gsm+"_AbSeq_36-plex_"+suffix+"_filteredMolsPerCell.csv.gz"
+                  hp = download(base+rn, rn, 25000000)
+                  ap = download(base+an, an, 5000000)
+                  with h5py.File(hp) as f:
+                      g=f["matrix"]
+                      bc=keys(g["barcodes"][:])
+                      vals=g["data"][:]
+                      shape=g["shape"][:].tolist()
+                      ptr=g["indptr"][:]
+                      idx=g["indices"][:]
+                      require(len(shape)==2 and shape[1]==len(bc) and len(bc)>0 and len(bc)==len(set(bc)),"RNA barcode contract")
+                      require(len(ptr)==shape[1]+1 and ptr[0]==0 and ptr[-1]==len(vals) and np.all(np.diff(ptr.astype(np.int64))>=0),"RNA CSC pointer contract")
+                      require(len(idx)==len(vals) and np.all(idx>=0) and np.all(idx<shape[0]),"RNA CSC index contract")
+                      require(np.all(np.isfinite(vals)) and np.all(vals>=0),"RNA value contract")
+                      integer=bool(np.all(vals==np.floor(vals)))
+                  with gzip.open(ap,"rt",newline="") as f:
+                      rows=list(csv.reader(f))
+                  require(len(rows)>1 and len(rows[0])>1 and all(len(x)==len(rows[0]) for x in rows),"AbSeq rectangular CSV contract")
+                  # Accept only exact barcode identity, with no suffix rewriting.
+                  cellrows=[x[0] for x in rows[1:]]
+                  cellcols=rows[0][1:]
+                  rmatch=len(set(cellrows)&set(bc))
+                  cmatch=len(set(cellcols)&set(bc))
+                  info={"gsm":gsm,"site":site,"RNA_cells":len(bc),"RNA_features":shape[0],
+                        "RNA_integer_values":integer,"AbSeq_row_exact_matches":rmatch,"AbSeq_col_exact_matches":cmatch}
+                  result["samples"].append(info)
+                  row_ok=len(cellrows)==len(set(cellrows))==len(bc) and rmatch==len(bc)
+                  col_ok=len(cellcols)==len(set(cellcols))==len(bc) and cmatch==len(bc)
+                  require(row_ok != col_ok,"AbSeq exact barcode bijection absent or ambiguous")
+                  feature_names=rows[0][1:] if row_ok else [r[0] for r in rows[1:]]
+                  require(len(set(feature_names))==len(feature_names),"AbSeq feature identity ambiguous")
+                  raw=np.asarray([r[1:] for r in rows[1:]],dtype=str)
+                  missing=raw==""
+                  observed=raw[~missing].astype(float)
+                  require(observed.size>0 and np.all(np.isfinite(observed)) and np.all(observed>=0),"AbSeq observed value contract")
+                  feature_axis=0 if row_ok else 1
+                  cell_axis=1 if row_ok else 0
+                  missing_per_feature=missing.sum(axis=feature_axis)
+                  missing_per_cell=missing.sum(axis=cell_axis)
+                  info.update({"barcode_exact_bijection":True,"AbSeq_features":len(feature_names),
+                               "AbSeq_missing_entries":int(missing.sum()),
+                               "AbSeq_total_entries":int(raw.size),
+                               "AbSeq_explicit_zero_entries":int((observed==0).sum()),
+                               "AbSeq_cells_with_missing":int((missing_per_cell>0).sum()),
+                               "AbSeq_missing_by_feature":{k:int(v) for k,v in zip(feature_names,missing_per_feature)},
+                               "AbSeq_observed_integer_values":bool(np.all(observed==np.floor(observed))),
+                               "candidate_marker_tokens":{m:any(re.search(r"(?<![A-Za-z0-9])"+re.escape(m)+r"(?![A-Za-z0-9])",v,re.I) for v in feature_names) for m in markers}})
+              result["technical_status"]="SOURCE_GATE_HOLD_MISSING_SEMANTICS" if any(x["AbSeq_missing_entries"] for x in result["samples"]) else "SOURCE_GATE_PASS"
+              if result["technical_status"]!="SOURCE_GATE_PASS":
+                  raise ValueError("AbSeq blank values unresolved; no zero imputation")
+          except Exception as exc:
+              result["technical_status"]="SOURCE_GATE_HOLD"
+              result["error_type"]=type(exc).__name__
+              result["error"]=str(exc)[:300]
+              raise
+          finally:
+              pathlib.Path("oral-abseq-gate.json").write_text(json.dumps(result,indent=2)+"\n")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-gse140042-abseq-source-gate
+          path: oral-abseq-gate.json
+          if-no-files-found: error
