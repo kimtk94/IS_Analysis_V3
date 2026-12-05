@@ -1,0 +1,127 @@
+name: MASTER glaucoma fixed82 pathway enrichment
+on:
+  push:
+    branches: [research/glau-fixed82-pathway-20261205]
+    paths: [.github/workflows/master-glau-fixed82-pathway.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  enrich:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Reconstruct frozen lists and test GO Reactome
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          import os, pathlib, subprocess, sys, hashlib, zipfile, json, urllib.request, re, csv, datetime
+          p=pathlib.Path("evidence"); p.mkdir()
+          inp=pathlib.Path("input"); inp.mkdir()
+          subprocess.run([sys.executable,"-m","pip","install","--disable-pip-version-check","pandas==2.2.3","scipy==1.15.3"],check=True)
+          import numpy as np
+          import pandas as pd
+          from scipy.stats import hypergeom
+          def sha(b): return hashlib.sha256(b).hexdigest()
+          pins={15819865143:"3999d3cbec87f9ac8351e4f6800c343ae792c89bfbb1acaaad52f3c9462652f2",15856442592:"04f731c98964edf13f58d49f6d25c116b070a5065104f98354dea0ae7f8e3fe5",15867406897:"a0abe3d19a79af913387d08669d20fbe2f8defcb567df9924013fbaa7dae1f83",15910664680:"a37ba23029966cc9d312214f8dd83fe05c8535191423f0884dc08fe36028e78c"}
+          archives={}
+          for k,h in pins.items():
+              dest=inp/f"{k}.zip"
+              subprocess.run(["curl","--fail","--silent","--show-error","--location","--max-time","120","--header","Authorization: Bearer "+os.environ["GH_TOKEN"],"--header","Accept: application/vnd.github+json","--output",str(dest),f"https://api.github.com/repos/{os.environ['REPO']}/actions/artifacts/{k}/zip"],check=True)
+              assert sha(dest.read_bytes())==h, f"artifact SHA mismatch {k}"
+              z=zipfile.ZipFile(dest); assert z.testzip() is None
+              archives[k]=z
+          def read(k,n): return pd.read_csv(archives[k].open(n),sep="\t")
+          q=read(15819865143,"paired_ql.tsv"); q["id"]=q.gene_id.str.split(".").str[0]; q=q.set_index("id",verify_integrity=True)
+          d=read(15856442592,"discrepancy_gene_results.tsv"); d["id"]=d.gene_id.str.split(".").str[0]
+          i=read(15867406897,"external_tm48h.tsv").set_index("id",verify_integrity=True)
+          g=read(15910664680,"effects.tsv").set_index("id",verify_integrity=True)
+          assert len(q)==17420 and np.isfinite(q[["DEX_logFC","DEX_FDR"]]).all().all()
+          v=q.DEX_logFC
+          A=set(q.index[q.DEX_FDR<.05]); D=set(A)
+          assert set(d.scenario)=={"code_conflict","joint","read_outliers"}
+          for _,s in d.groupby("scenario"):
+              s=s.set_index("id",verify_integrity=True)
+              assert set(s.index)==set(q.index) and np.isfinite(s[["DEX_logFC","DEX_FDR"]]).all().all()
+              D &= set(s.index[(s.DEX_FDR<.05)&(np.sign(s.DEX_logFC)==np.sign(v.reindex(s.index)))])
+          B=set(i.index[np.isfinite(i.external_fdr)&np.isfinite(i.external_lfc)])
+          C=set(g.index[(~g.all_zero)&np.isfinite(g.human_QL_logFC)])
+          U=set(q.index)&B&C
+          assert np.allclose(g.loc[list(U),"human_QL_logFC"],v.loc[list(U)],rtol=1e-10,atol=1e-10)
+          I=set(i.index[(i.external_fdr<.05)&(np.sign(i.external_lfc)==np.sign(v.reindex(i.index)))])
+          G=set(C)
+          for pc in ["0.1","1","5"]:
+              cols=[f"{t}_pc{pc}" for t in ["TM62","TM70","TM72"]]
+              x=g[cols]; sign=np.sign(v.reindex(g.index))
+              for idx in [[0,1,2],[0,1],[0,2],[1,2]]:
+                  valid=np.isfinite(x.iloc[:,idx]).all(axis=1)
+                  G &= set(g.index[valid&(np.sign(x.iloc[:,idx].mean(axis=1))==sign)])
+          F=D&I&G; E=A&U
+          assert (len(A),len(D),len(A&I),len(A&G),len(F),len(U),len(E))==(1438,302,223,1092,82,11913,1163)
+          assert F<=E<=U
+          expected={"fixed82":"fbb3d809a18992396e4e72626b53fe30ed066e29d05220153a482a00f00e2fec","common_universe":"cb3980b6e697e79dbec02f58dd7042ca561e3cd36246d42bc5b621e1f1e76403","eligible_fixed1438":"0a5133808294f8d41b9b980ccc66698f5507dd815180bbecf3880fffa8808cbc"}
+          for name,ids in {"fixed82":F,"common_universe":U,"eligible_fixed1438":E}.items():
+              raw=("\n".join(sorted(ids))+"\n").encode(); assert sha(raw)==expected[name]
+              (p/(name+".txt")).write_bytes(raw)
+          (p/"input_scope.json").write_text(json.dumps({"pins":pins,"list_sha256":expected,"fixed1438":1438,"common_universe":11913,"eligible_fixed1438":1163,"fixed82":82,"term_size_bounds":[10,500],"correction":"BH across every eligible term including zero overlaps, independently per query and background","primary":"common eligible universe; all genes","sensitivity":"GO and Reactome separately, annotated genes only","retention":"fixed82 vs eligible discovery DEG, descriptive post hoc"},indent=2))
+          # Public annotation download only; research gene lists are not transmitted.
+          url="https://biit.cs.ut.ee/gprofiler/static/gprofiler_full_hsapiens.ENSG.gmt"
+          req=urllib.request.Request(url,headers={"User-Agent":"master-research-annotation/1.0"})
+          with urllib.request.urlopen(req,timeout=120) as r:
+              raw=r.read(160000001); hdr=dict(r.headers.items()); final_url=r.geturl()
+          assert 100000<len(raw)<=160000000
+          (p/"source_gprofiler_hsapiens.ENSG.gmt").write_bytes(raw)
+          (p/"annotation_provenance.json").write_text(json.dumps({"url":url,"final_url":final_url,"sha256":sha(raw),"bytes":len(raw),"retrieved_utc":datetime.datetime.now(datetime.timezone.utc).isoformat(),"last_modified":hdr.get("Last-Modified"),"etag":hdr.get("ETag"),"version_status":"current snapshot; digest recorded on first retrieval, not prior release pin"},indent=2))
+          terms={}
+          for line in raw.decode("utf-8").splitlines():
+              parts=line.split("\t")
+              if len(parts)<3: continue
+              key=re.search(r"(GO:\d{7}|R-HSA-\d+)", "\t".join(parts[:2]))
+              if not key: continue
+              tid=key.group(1); fam="GO" if tid.startswith("GO:") else "REAC"
+              genes={x for x in parts[2:] if re.fullmatch(r"ENSG\d{11}",x)}
+              if not genes: continue
+              if tid in terms:
+                  assert terms[tid][0]==fam
+                  terms[tid][2].update(genes)
+              else: terms[tid]=[fam," | ".join(parts[:2]),genes]
+          assert sum(t[0]=="GO" for t in terms.values())>1000 and sum(t[0]=="REAC" for t in terms.values())>500, "unexpected GMT namespace/format"
+          annotated={fam:set().union(*(t[2] for t in terms.values() if t[0]==fam)) for fam in ["GO","REAC"]}
+          def bh(values):
+              v=np.asarray(values,float); o=np.argsort(v); out=np.empty(len(v)); out[o]=np.minimum(1,np.minimum.accumulate((v[o]*len(v)/np.arange(1,len(v)+1))[::-1])[::-1]); return out
+          outputs=[]; summaries=[]
+          def ora(label, query, bg, family=None):
+              query=query&bg; rows=[]
+              assert query and len(bg)>len(query)
+              for tid,(fam,name,genes) in terms.items():
+                  if family and fam!=family: continue
+                  K=len(genes&bg)
+                  if not 10<=K<=500: continue
+                  hits=sorted(genes&query); k=len(hits); n=len(query); N=len(bg)
+                  prob=float(hypergeom.sf(k-1,N,K,n)) if k else 1.
+                  rows.append(dict(analysis=label,source=fam,term_id=tid,name=name,N=N,n=n,K=K,k=k,p=prob,fold=(k/n)/(K/N),genes=";".join(hits)))
+              assert rows and np.isfinite([r["p"] for r in rows]).all()
+              for row,qval in zip(rows,bh([r["p"] for r in rows])): row["fdr"]=float(qval)
+              outputs.extend(rows)
+              summaries.append(dict(analysis=label,N=len(bg),n=len(query),tests=len(rows),fdr05=sum(r["fdr"]<.05 for r in rows),go_fdr05=sum(r["fdr"]<.05 and r["source"]=="GO" for r in rows),reactome_fdr05=sum(r["fdr"]<.05 and r["source"]=="REAC" for r in rows)))
+          ora("fixed82_common",F,U)
+          ora("fixed1438_eligible_common",E,U)
+          ora("fixed82_retention_within_DEG",F,E)
+          for fam in ["GO","REAC"]:
+              ora("fixed82_annotated_"+fam,F,U&annotated[fam],fam)
+              ora("fixed1438_eligible_annotated_"+fam,E,U&annotated[fam],fam)
+          out=pd.DataFrame(outputs); out.to_csv(p/"all_terms.tsv",sep="\t",index=False)
+          out.loc[out.fdr<.05].to_csv(p/"significant_terms.tsv",sep="\t",index=False)
+          pd.DataFrame(summaries).to_csv(p/"summary.tsv",sep="\t",index=False)
+          (p/"annotation_coverage.json").write_text(json.dumps({fam:{"background":len(U&ids),"fixed82":len(F&ids),"eligible_fixed1438":len(E&ids)} for fam,ids in annotated.items()},indent=2))
+          print(pd.DataFrame(summaries).to_string(index=False))
+      - name: Preserve evidence including failures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: glau-fixed82-pathway
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 90
