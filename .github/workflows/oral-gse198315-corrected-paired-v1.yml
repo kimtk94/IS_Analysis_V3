@@ -1,0 +1,231 @@
+name: Oral GSE198315 fixed corrected-matrix ten-pair exploratory study
+on:
+  push:
+    branches: [research/oral-gse198315-corrected-paired-v1-20261201]
+    paths: ['.github/workflows/oral-gse198315-corrected-paired-v1.yml']
+permissions:
+  contents: read
+jobs:
+  pilot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy==2.2.6
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: '4.5.1'
+          use-public-rspm: true
+      - name: Initialize failure evidence
+        run: mkdir -p evidence
+      - name: Install SingleR and HPCA reference dependencies
+        run: |
+          Rscript - <<'RS'
+          dir.create("evidence",showWarnings=FALSE)
+          tryCatch({
+            install.packages(c("BiocManager","digest"))
+            stopifnot(getRversion() >= "4.5.0",getRversion() < "4.6.0")
+            print(BiocManager::version())
+            BiocManager::install(c("SingleR","celldex","BiocParallel"),version="3.22",ask=FALSE,update=FALSE,Ncpus=2)
+            stopifnot(as.character(BiocManager::version())=="3.22",requireNamespace("SingleR",quietly=TRUE),requireNamespace("celldex",quietly=TRUE),requireNamespace("BiocParallel",quietly=TRUE),requireNamespace("SummarizedExperiment",quietly=TRUE),requireNamespace("digest",quietly=TRUE))
+            library(SingleR)
+            library(celldex)
+            library(SummarizedExperiment)
+            library(digest)
+            ref <- HumanPrimaryCellAtlasData()
+            stopifnot(!anyDuplicated(rownames(ref)),all(!is.na(ref$label.main)), "logcounts" %in% assayNames(ref), "T_cells" %in% as.character(ref$label.main))
+            ref <- ref[!rownames(ref) %in% c("SPP1","CXCR4"),]
+            refhash <- digest::digest(list(rownames(ref),as.character(ref$label.main),assay(ref,"logcounts")),algo="sha256")
+            saveRDS(ref,"hpca-preflight.rds")
+            writeLines(c(paste0("reference_serialized_sha256=",refhash),capture.output(sessionInfo())),"evidence/reference-session.txt")
+            writeLines("PASS_BIOC_3_22_HPCA_DIGEST","evidence/dependency-status.txt")
+          },error=function(e){
+            writeLines(conditionMessage(e),"evidence/dependency-status.txt")
+            stop(e)
+          },finally={
+            writeLines(capture.output(sessionInfo()),"evidence/install-session-info.txt")
+          })
+          RS
+      - name: Verify source-bound ten-pair corrected matrices
+        run: |
+          python -u - <<'PY'
+          import csv,gzip,hashlib,json,pathlib,urllib.request,urllib.parse,warnings,re,collections
+          import numpy as np
+          out=pathlib.Path("evidence");out.mkdir(exist_ok=True)
+          work=pathlib.Path("paired");work.mkdir()
+          report={"technical_status":"HOLD","scientific_status":"HOLD_EXPLORATORY_ANNOTATION_AND_INDEPENDENCE","sources":[]}
+          base="https://ftp.ncbi.nlm.nih.gov/geo/series/GSE198nnn/GSE198315/"
+          EP={"SPP1","CXCR4"}
+          def need(ok,msg):
+              if not ok: raise ValueError(msg)
+          def get(url,dest,cap,pin=None):
+              h=hashlib.sha256();n=0
+              with urllib.request.urlopen(urllib.request.Request(url,headers={"Accept-Encoding":"identity"}),timeout=90) as f,dest.open("wb") as w:
+                  need(f.status==200 and urllib.parse.urlparse(f.geturl()).hostname=="ftp.ncbi.nlm.nih.gov","HTTP source")
+                  for b in iter(lambda:f.read(1048576),b""):
+                      n+=len(b);need(n<=cap,"transfer cap");h.update(b);w.write(b)
+              digest=h.hexdigest();need(pin is None or digest==pin,"source pin")
+              return n,digest
+          def one(values):
+              need(len(values)==1,"ambiguous metadata")
+              return next(iter(values))
+          def parse_design(rows):
+              ids=next(x[1:] for x in rows if x[0]=="!Sample_geo_accession")
+              titles=next(x[1:] for x in rows if x[0]=="!Sample_title")
+              need(len(ids)==len(titles)==len(set(ids))==len(set(titles))==36,"inventory")
+              design=collections.defaultdict(dict)
+              for i,(gsm,title) in enumerate(zip(ids,titles)):
+                  attrs=collections.defaultdict(set)
+                  for row in rows:
+                      if row[0]=="!Sample_characteristics_ch1":
+                          need(len(row)==37,"metadata width")
+                          k,sep,v=row[i+1].partition(":")
+                          if sep:attrs[re.sub(r"[^a-z0-9]","",k.lower())].add(v.strip())
+                  donor=one(attrs["patientid"]);tissue=one(attrs["tissue"])
+                  site={"Tumor core of OSCC":"primary","Lymph node metastasis of OSCC":"node"}.get(tissue)
+                  if site is None:continue
+                  need(site not in design[donor],"duplicate donor site")
+                  need(re.fullmatch(r"GSM[0-9]+",gsm) and re.fullmatch(r"[A-Za-z0-9_-]+",title),"source key syntax")
+                  num=int(gsm[3:]);folder="GSM"+str(num//1000)+"nnn"
+                  name=f"{gsm}_{title}_UMI_count_matrix.txt.gz"
+                  # Exact author filename convention previously verified in #889. Identity is established by pinned metadata and barcode bijection, not filename alone.
+                  url=f"https://ftp.ncbi.nlm.nih.gov/geo/samples/{folder}/{gsm}/suppl/{name}"
+                  design[donor][site]=(gsm,title,url)
+              need(len(design)==10 and all(set(x)=={"primary","node"} for x in design.values()),"fixed ten paired donors")
+              return design
+          try:
+              p=work/"series.gz"
+              get(base+"matrix/GSE198315_series_matrix.txt.gz",p,4000000,"0c1fc954d1abc4d942a2e1facb8dc0c32f8bfbc5268db377d0b51e6ce1086339")
+              with gzip.open(p,"rt",encoding="utf-8-sig") as f: rows=[next(csv.reader([s],delimiter="\t")) for s in f if s.startswith("!Sample_")]
+              design=parse_design(rows)
+              # Fail-closed synthetic duplicate donor-site test on the same metadata schema, no identifiers printed.
+              bad=[x.copy() for x in rows]
+              ids=next(x for x in bad if x[0]=="!Sample_geo_accession")
+              ids[2]=ids[1]
+              try:parse_design(bad)
+              except ValueError:pass
+              else:raise ValueError("duplicate inventory test failed")
+              p=work/"barcodes.gz"
+              get(base+"suppl/GSE198315_barcodes.tsv.gz",p,4000000,"1ee3b0f85f983524b1b4d49fe04032f212029ecde0038ec96ffd4dfc441cdf44")
+              with gzip.open(p,"rt") as f:bars=f.read().splitlines()
+              need(len(bars)==len(set(bars))==268131,"barcode inventory")
+              total_bytes=0
+              prior={"GSM5944923":"a5d32a9bd2213703f9b4b1eccaf63a0c0fc833fb823e2e87b498ed3f8f1d71c8","GSM5944924":"254c5659d9f13d154889bb7504a431788e2210b861d3adc7784acadc43fce2d5"}
+              # Verified artifact 15491680297 SHA256 96b43752b1e99c73d0815922c06c3539eb02ce5fb6bb367fe14c8c8cbc96a4f2; pinned metadata fixes pair order.
+              replay_pins=["a5d32a9bd2213703f9b4b1eccaf63a0c0fc833fb823e2e87b498ed3f8f1d71c8","254c5659d9f13d154889bb7504a431788e2210b861d3adc7784acadc43fce2d5","c1083f3fdfdb282f1ffb70bba0bce2cd0f97a67a022e6db2a3b63fee1e01072e","6c6d0d1026a9736af0449d5ef45f1b5ee9c54ff7815024df05ec610b018777a5","be93935282f3d7dd3fcc3575120b69016fcb7a0460b4593b6498c2fd87fdd89b","89996766fae11b879dfc2f66c0f3b10b20f007c86a896dc58777650eba2ac317","bd6f2a2fee81c56fa811c5d37d258cf48865131e5bcc9ec7b7cad11ae7ad08ab","b6e7e23fda2a9b63a906944111bf2ef930f0b7d546184ccb5978abc31ef39fd0","c3daf2359fafd3becbdf2c0a16b48fd4de831f42055c09f1393905931d512d1b","9cdc3ad1417e430fbcbb48cc65ddf850ef84a1f6468944fd1fc598ba12498852","e1a8d0666e32be214c91cdea186a33eab5febed5a93f7cd29fe0c1c46ee045ee","359dfa1403ecff73aec0a861f9e0be771d7bf357deb40e3340d77d7244eeffe4","7009ae89939f94460b6b8ecb202cd76779008efc29813759722a46a87566bbca","e3d5915ac6ef63c37d26c2642f1b1e63524c16cd79647b64ad275f8334aaf5a1","fbd64343eed4a98a54b5abbb2f8f88e960bd5e49f80c469a873451a80748e382","fa5e5d6e63e8d15bdb85d8dd80237a4a03da06e1ee407bae3c3b8343cf0e7765","702c2481cb9e6ad5bb7fe9fe9e6f91a92a9f941efca01cbc06421a4d4221d56a","0250045782be2045410558c3e28d598a370e92ed39b7b1b2f1252b7bcc6a9cdf","c72d15831ae4243898b848e93b4451d7b23f4885a02811d3951368cd0d9c9187","d565228d3760b0173f460072ddbf69d12f7c2a1c35b576b43fbedb8f79ac15b2"]
+              for pair,donor in enumerate(sorted(design),1):
+                  for site in ("primary","node"):
+                      gsm,title,url=design[donor][site]
+                      stem=f"pair{pair:02d}-{site}"
+                      expected={k for k in bars if k.startswith(title+"_")}
+                      need(len(expected)>0,"no exact barcode namespace")
+                      ncell=len(expected);p=work/"source.gz"
+                      replay_pin=replay_pins[2*(pair-1)+(site=="node")]
+                      need(gsm not in prior or prior[gsm]==replay_pin,"prior anchor conflict")
+                      n,digest=get(url,p,min(600000000,8000000000-total_bytes),replay_pin);total_bytes+=n
+                      def read_rows():
+                          with gzip.open(p,"rb") as f:
+                              h=f.readline(2000001);need(len(h)<=2000000,"header cap")
+                              keys=next(csv.reader([h.decode().rstrip("\r\n")],delimiter="\t"))
+                              need(keys[0]=="Gene_Symbol" and len(keys)==ncell+1 and len(set(keys[1:]))==ncell and set(keys[1:])==expected,"exact barcode bijection")
+                              yield keys[1:],None
+                              total=len(h);seen=set()
+                              for raw in f:
+                                  total+=len(raw);need(total<=5000000000 and len(raw)<=2000000,"expanded cap")
+                                  if not raw.strip():continue
+                                  g,sep,b=raw.rstrip(b"\r\n").partition(b"\t")
+                                  gene=g.decode().strip('"');need(sep and gene and gene not in seen and b.count(b"\t")==ncell-1,"gene schema");seen.add(gene)
+                                  with warnings.catch_warnings():
+                                      warnings.simplefilter("error");x=np.fromstring(b.decode("ascii"),sep="\t")
+                                  need(x.size==ncell and np.isfinite(x).all() and (x>=0).all(),"numeric domain")
+                                  yield gene,x
+                              need(len(seen)==33694 and EP<=seen,"gene inventory")
+                      it=read_rows();keys,_=next(it)
+                      tot=np.zeros(ncell);mt=np.zeros(ncell);det=np.zeros(ncell,dtype=int);endpoint=None
+                      for g,x in it:
+                          if g=="CXCR4":endpoint=x.copy()
+                          if g in EP:continue
+                          tot+=x;det+=x>0
+                          if g.startswith("MT-"):mt+=x
+                      need(endpoint is not None,"CXCR4 missing")
+                      eligible=np.flatnonzero((det>=200)&(tot>=500)&(mt/np.maximum(tot,1)<.10))
+                      need(len(eligible)>=512,"minimum fixed QC sampling")
+                      sel=np.array(sorted(eligible,key=lambda i:hashlib.sha256(("ORAL-SINGLER-V1:"+keys[i]).encode()).digest())[:2048])
+                      it=read_rows();next(it)
+                      with gzip.open(work/(stem+".tsv.gz"),"wt") as f:
+                          f.write("gene\t"+"\t".join("c"+str(j) for j in range(len(sel)))+"\n")
+                          for g,x in it:
+                              if g in EP:continue
+                              f.write(g+"\t"+"\t".join(format(v,".12g") for v in x[sel])+"\n")
+                      np.savetxt(work/(stem+".endpoint.txt"),np.log1p(10000*endpoint[sel]/tot[sel]),fmt="%.15g")
+                      p.unlink()
+                      report["sources"].append({"pair_index":pair,"site":site,"sha256":digest,"bytes":n,"barcode_matches":ncell,"qc_eligible":int(len(eligible)),"selected":int(len(sel))})
+                      print("specimen completed",len(report["sources"]),"/20",flush=True)
+              need(len(report["sources"])==20,"full source cohort")
+              report["technical_status"]="TECHNICAL_PASS_CORRECTED_INPUT_20"
+          finally:
+              (out/"input.json").write_text(json.dumps(report,indent=2)+"\n")
+              print("completed specimens",len(report["sources"]),"status",report["technical_status"],flush=True)
+          PY
+      - name: Fixed endpoint-excluded SingleR and paired exploratory endpoints
+        run: |
+          Rscript - <<'RS'
+          library(SingleR)
+          library(celldex)
+          library(SummarizedExperiment)
+          library(digest)
+          ref <- readRDS("hpca-preflight.rds")
+          stopifnot(!anyDuplicated(rownames(ref)),all(!is.na(ref$label.main)), "logcounts" %in% assayNames(ref),!any(rownames(ref)%in%c("SPP1","CXCR4")))
+          refhash <- digest::digest(list(rownames(ref),as.character(ref$label.main),assay(ref,"logcounts")),algo="sha256")
+          stopifnot(identical(readLines("evidence/reference-session.txt",n=1),paste0("reference_serialized_sha256=",refhash)))
+          common0 <- NULL
+          summary <- matrix(NA_real_,10,4)
+          colnames(summary)<-c("primary_prop","node_prop","primary_CXCR4","node_CXCR4")
+          tcells <- matrix(NA_integer_,10,2)
+          for(i in seq_len(10)) {
+            for(j in seq_len(2)) {
+              site <- c("primary","node")[j]
+              stem <- sprintf("paired/pair%02d-%s",i,site)
+              x <- as.matrix(read.delim(gzfile(paste0(stem,".tsv.gz")),row.names=1,check.names=FALSE))
+              ep <- scan(paste0(stem,".endpoint.txt"),quiet=TRUE)
+              stopifnot(ncol(x)>=512,ncol(x)<=2048,nrow(x)==33692,!anyDuplicated(rownames(x)),all(is.finite(x)),all(x>=0),!any(rownames(x)%in%c("CXCR4","SPP1")),length(ep)==ncol(x),all(is.finite(ep)),all(ep>=0))
+              common <- sort(intersect(rownames(x),rownames(ref)))
+              stopifnot(length(common)==17908)
+              if(is.null(common0)) common0<-common else stopifnot(identical(common,common0))
+              pred <- SingleR(test=x[common,,drop=FALSE],ref=ref[common,],labels=ref$label.main,prune=TRUE,BPPARAM=BiocParallel::SerialParam())
+              stopifnot(identical(rownames(pred),colnames(x)))
+              labels<-as.character(pred$pruned.labels)
+              isT<-!is.na(labels)&labels=="T_cells"
+              tcells[i,j]<-sum(isT)
+              summary[i,j]<-mean(isT)
+              if(sum(isT)>=50) summary[i,j+2]<-mean(ep[isT])
+              rm(x,pred,ep);gc()
+              cat("classified specimen", (i-1)*2+j, "/20\n")
+            }
+          }
+          stopifnot(all(is.finite(summary[,1:2])))
+          writeLines(digest::digest(common0,algo="sha256"),"evidence/common-gene-sha256.txt")
+          stat <- function(x,min_pairs) {
+            x<-x[is.finite(x)];n<-length(x);p<-sum(x>0);q<-sum(x<0)
+            pv<-if(n>=min_pairs && p+q>0) binom.test(p,p+q,p=.5)$p.value else NA_real_
+            data.frame(pairs=n,positive=p,negative=q,ties=n-p-q,mean=if(n)mean(x) else NA_real_,median=if(n)median(x) else NA_real_,sign_p=pv)
+          }
+          stopifnot(abs(stat(rep(1,10),10)$sign_p-0.001953125)<1e-12,is.na(stat(rep(1,7),8)$sign_p))
+          comp<-summary[,2]-summary[,1]
+          expr<-summary[,4]-summary[,3]
+          res<-rbind(T_cell_fraction=stat(comp,10),CXCR4_T_mean_log1p=stat(expr,8))
+          res$holm_two<-p.adjust(res$sign_p,method="holm",n=2)
+          write.table(res,"evidence/aggregate.tsv",sep="\t",quote=FALSE)
+          writeLines(c("technical_status=TECHNICAL_PASS_FIXED_CORRECTED_PAIR_ANALYSIS","scientific_status=HOLD_EXPLORATORY_ANNOTATION_AND_INDEPENDENCE",paste0("pairs_both_T_ge50=",sum(tcells[,1]>=50 & tcells[,2]>=50)),"All selected QC cells including unclassified in composition denominator; deterministic up to 2048 per specimen; fixed 50 T-cell cutoff in each tissue and 8 evaluable pairs for CXCR4. Mean log1p corrected expression scaled by endpoint-excluded library total, not raw count NB inference. Two exploratory endpoints Holm. No individual effect export, no causal or independent replication claim."),"evidence/status.txt")
+          print(res)
+          print(readLines("evidence/status.txt"))
+          RS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-gse198315-corrected-paired-v1
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 30
