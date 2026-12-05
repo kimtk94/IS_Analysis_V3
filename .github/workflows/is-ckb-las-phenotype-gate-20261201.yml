@@ -1,0 +1,70 @@
+name: IS CKB public LAS phenotype gate
+on:
+  push:
+    branches: [research/is-ckb-las-phenotype-gate-20261201]
+    paths: [.github/workflows/is-ckb-las-phenotype-gate-20261201.yml]
+permissions:
+  contents: read
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Bounded public phenotype inventory only
+        shell: bash
+        run: |
+          python - <<'PY'
+          import csv, hashlib, io, json, re, urllib.request
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          url = "https://pheweb.ckbiobank.org/download/phenotypes.tsv"
+          out = Path("ckb_gate.json")
+          result = {"source": url, "status": "HOLD", "scope": "public inventory only; no individual data or target association", "publication_doi": "10.1177/17474930231162265", "published_clinical_laa": 2395, "genotype_linkage": "unverified", "independence": "unverified; CKB participated in GIGASTROKE", "discovery_positive_las_rows": ["BIOBANK_JAPAN", "HISAYAMA_FSR", "INTERSTROKE_ASN"]}
+          try:
+              with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "IS-research-public-metadata/1.0"}), timeout=25) as resp:
+                  if urlsplit(resp.geturl()).hostname != "pheweb.ckbiobank.org":
+                      raise ValueError("unexpected final host")
+                  data = resp.read(4*1024*1024+1)
+                  result.update(http_status=resp.status, final_url=resp.geturl(), bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+              if len(data)>4*1024*1024 or not data:
+                  raise ValueError("size gate")
+              if result["sha256"] != "6c026e7f1744bd4c684cc7e760705354dd2d44c79c626726aff929a469f7624e" or len(data)!=196258:
+                  raise ValueError("source snapshot changed; review separately")
+              reader = csv.DictReader(io.StringIO(data.decode("utf-8-sig")), delimiter="\t")
+              fields = reader.fieldnames or []
+              result["columns"] = fields
+              if not fields or len(set(fields))!=len(fields):
+                  raise ValueError("missing or duplicate headers")
+              norm = lambda s: re.sub(r"[^a-z0-9]", "", s.casefold())
+              def field(aliases, required=True):
+                  hits = [h for h in fields if norm(h) in aliases]
+                  if len(hits)>1 or (required and len(hits)!=1):
+                      raise ValueError("ambiguous or absent explicit header: "+str(sorted(aliases)))
+                  return hits[0] if hits else None
+              code = field({"phenocode","phenotypecode","pheno","phenotypeid","phenotype"})
+              label = field({"phenostring","phenotypename","phenotypedescription","phenodescription","description","trait","traitname","phenolabel","phenotypelabel"})
+              if code == label:
+                  raise ValueError("same code and label column")
+              result["column_mapping"]={"code":code,"label":label}
+              rows = list(reader)
+              if not rows or any(None in row or any(v is None for v in row.values()) or not row[code].strip() or not row[label].strip() for row in rows):
+                  raise ValueError("invalid inventory")
+              if len({row[code] for row in rows})!=len(rows):
+                  raise ValueError("duplicate phenotype codes")
+              exact = re.compile(r"\b(?:large[- ]+(?:artery|vessel)[- ]+(?:atherosclerotic |atherosclerosis )?(?:isch[a e]*mic )?stroke|large[- ]+artery atherosclerosis|atherothrombotic (?:stroke|infarct))\b", re.I)
+              broad = re.compile(r"stroke|cerebral infarct|cerebrovascular|cerebral arter|carotid|ischemi[ac]|ischaemi[ac]|\b(?:LAA|LAS|TOAST|CCS|SAO|I63(?:\.[0-9]+)?)\b|large[- ]+(?:artery|vessel)", re.I)
+              optional = [h for h in fields if norm(h) in {"category","numcases","numcontrols","numsamples","ncases","ncontrols","nsamples","cases","controls","samples"} and h not in (code,label)]
+              def slim(row):
+                  return {"phenocode":row[code],"phenostring":row[label],**{k:row[k] for k in optional}}
+              result.update(status="INVENTORY_READ", row_count=len(rows), candidate_laa_rows=[slim(x) for x in rows if exact.search(x[label])], broad_stroke_rows=[slim(x) for x in rows if broad.search(x[label]) or broad.search(x[code])])
+              result["interpretation"]="lexical candidate inventory only; phenotype definition and independence require separate evidence"
+          except Exception as e:
+              result.update(status="HOLD", error=type(e).__name__ + ": " + str(e)[:250])
+          out.write_text(json.dumps(result, indent=2, ensure_ascii=False)+"\n", encoding="utf-8")
+          print("Public source inventory:", result["status"], "rows:", result.get("row_count"), "LAA candidates:", len(result.get("candidate_laa_rows",[])), "Scientific HOLD")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-ckb-las-public-phenotype-gate
+          path: ckb_gate.json
+          if-no-files-found: error
