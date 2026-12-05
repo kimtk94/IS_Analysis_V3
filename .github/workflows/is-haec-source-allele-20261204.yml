@@ -1,0 +1,56 @@
+name: IS HAEC source allele metadata qualification
+on:
+  push:
+    branches: [research/is-ckb-haec-source-20261204]
+    paths: ['.github/workflows/is-haec-source-allele-20261204.yml']
+permissions:
+  contents: read
+jobs:
+  source:
+    if: github.repository == 'kimtk94/IS_Analysis_V3' && github.ref == 'refs/heads/research/is-ckb-haec-source-20261204'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Bounded public source identity and methods
+        shell: python
+        run: |
+          import json,hashlib,urllib.request,re,xml.etree.ElementTree as ET
+          from pathlib import Path
+          from concurrent.futures import ThreadPoolExecutor
+          p=Path('haec-source-meta');p.mkdir()
+          queries={str(r):'https://api.ncbi.nlm.nih.gov/variation/v0/beta/refsnp/'+str(r) for r in (2767060,2767061,994544,2129981)}
+          queries['methods']='https://www.ebi.ac.uk/europepmc/webservices/rest/PMC7273528/fullTextXML'
+          def query(item):
+              name,url=item;d={'url':url,'status':'HOLD'}
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'IS research metadata audit'}),timeout=45) as r:
+                      b=r.read(12*1024*1024+1)
+                      assert len(b)<=12*1024*1024
+                      d.update(http=r.status,bytes=len(b),sha256=hashlib.sha256(b).hexdigest())
+                  if name=='methods':
+                      root=ET.fromstring(b); passages=[]
+                      for e in root.iter('p'):
+                          s=' '.join(' '.join(e.itertext()).split())
+                          if re.search(r'MatrixeQTL|genotype dosage|alternative allele|alternate allele|hg19|GRCh37|GRCh38',s,re.I):
+                              passages.append(s[:3500])
+                      d['relevant_paragraphs']=passages[:30]
+                  else:
+                      obj=json.loads(b); placements=[]
+                      for pl in obj['primary_snapshot_data']['placements_with_allele']:
+                          tr=pl.get('placement_annot',{}).get('seq_id_traits_by_assembly',[])
+                          if not any(x.get('assembly_name','').startswith(('GRCh37','GRCh38')) for x in tr):continue
+                          if not pl.get('seq_id','').startswith('NC_0000'):continue
+                          alleles=[a['allele']['spdi'] for a in pl.get('alleles',[]) if 'spdi' in a.get('allele',{})]
+                          placements.append({'seq_id':pl.get('seq_id'),'assemblies':tr,'alleles':alleles})
+                      d['placements']=placements;d['rsid']=obj.get('refsnp_id')
+                  d['status']='PASS'
+              except Exception as e:d['error']=type(e).__name__+': '+str(e)
+              return name,d
+          with ThreadPoolExecutor(max_workers=3) as pool: result=dict(pool.map(query,queries.items()))
+          result['scope']='Public source identity and methods only. No inferred effect allele, SE, per-variant N, LD or formal coloc.'
+          (p/'report.json').write_text(json.dumps(result,indent=2))
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-haec-source-allele-metadata
+          path: haec-source-meta/
+          if-no-files-found: error
