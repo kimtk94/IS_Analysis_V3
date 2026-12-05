@@ -1,0 +1,140 @@
+name: HCC CT41 official supplement provenance audit
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/hcc-rad-ct41-supplement.yml'
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Inspect public supplementary packages
+        shell: bash
+        run: |
+          python -u - <<'PY'
+          import urllib.request,urllib.parse,urllib.error,hashlib,zipfile,io,re,json,stat,time,xml.etree.ElementTree as ET
+          from pathlib import Path,PurePosixPath
+          from collections import Counter
+          report={'task':'RAD-EXT-CT41-02-R3','verified_head_run':46463227261,'verified_head_artifact':15400047333,'verified_docx_run':46462746493,'verified_docx_artifact':15398074993,'verified_docx_sha256':'bc1e5e7ae68f9c825e4f0ce6d8d6109c3e090d65030bc91e129a188b4ba9dc9b','prior_run':46462212989,'prior_artifact':15399202634,'status':'HOLD','stage':'fixtures','doi':'10.1186/s12967-025-07627-4','prior_author_commit':'0011f3c6d1ea994617563f1a14f1fcc2e71eb805','limits':'Public publisher supplements; aggregate textual and package evidence only, no identifiers or source text exported, no certified cohort membership or phase.'}
+          BASE='https://static-content.springer.com/esm/art%3A10.1186%2Fs12967-025-07627-4/MediaObjects/'
+          targets={'pptx':BASE+'12967_2025_7627_MOESM1_ESM.pptx','docx':BASE+'12967_2025_7627_MOESM2_ESM.docx'}
+          def require(ok,why):
+              if not ok: raise ValueError(why)
+          def check(u):
+              p=urllib.parse.urlsplit(u)
+              require(p.scheme=='https' and p.hostname=='static-content.springer.com' and not p.username and not p.password,'unexpected_host')
+          class Redirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,req,fp,code,msg,headers,newurl):
+                  check(newurl)
+                  return super().redirect_request(req,fp,code,msg,headers,newurl)
+          opener=urllib.request.build_opener(Redirect())
+          def fetch(u,kind):
+              check(u)
+              for attempt in range(1,4):
+                  try:
+                      with opener.open(urllib.request.Request(u,headers={'User-Agent':'HCC-public-supplement-audit/1.0','Accept-Encoding':'identity'}),timeout=90) as r:
+                          declared=r.headers.get('Content-Length')
+                          length=int(declared) if declared and re.fullmatch(r'[0-9]{1,15}',declared) else None
+                          obs={'kind':kind,'attempt':attempt,'http_status':r.status,'declared_content_length':length,'content_type':r.headers.get_content_type()}
+                          report.setdefault('transfers',[]).append(obs)
+                          require(length is None or length<=50000000,'declared_transfer_size_cap')
+                          b=r.read(50000001)
+                          obs['observed_bytes']=len(b)
+                          obs['size_capped']=len(b)>50000000
+                          obs['sha256_observed_bytes']=hashlib.sha256(b).hexdigest()
+                      require(len(b)>0,'empty_body')
+                      require(len(b)<=50000000,'transfer_size_cap')
+                      require(length is None or len(b)==length,'transfer_length_mismatch')
+                      return b
+                  except urllib.error.HTTPError as e:
+                      ra=e.headers.get('Retry-After') if e.headers else None
+                      delay=(5,15)[attempt-1] if attempt<3 and e.code in (408,429,500,502,503,504) else None
+                      if ra is not None and delay is not None:
+                          delay=int(ra) if re.fullmatch(r'[0-9]{1,2}',ra) and int(ra)<=60 else None
+                      report.setdefault('transfers',[]).append({'kind':kind,'attempt':attempt,'http_status':e.code,'retry_delay':delay})
+                      e.close()
+                      if delay is None: raise
+                      time.sleep(delay)
+                  except (urllib.error.URLError,TimeoutError,ConnectionResetError) as e:
+                      report.setdefault('transfers',[]).append({'kind':kind,'attempt':attempt,'transport_error':type(e).__name__})
+                      if attempt==3: raise
+                      time.sleep((5,15)[attempt-1])
+          PATTERNS={'tcia':r'\bTCIA\b|Cancer Imaging Archive','tcga':r'\bTCGA\b','case_membership':r'patient\s*(?:ID|identifier|list)|case\s*(?:ID|identifier|list)|sample\s*(?:ID|identifier|list)|barcode','roi':r'\bROI\b|segmentation|mask','phase':r'arterial|venous|portal|delayed','timing':r'pre[- ]?treatment|baseline|prior to treatment|acquisition time','cohort41':r'\b41\b','accession':r'\b(?:GSE\d+|PXD\d+|PRJNA\d+|TCGA-LIHC)\b','data_access':r'data availab|publicly available|request'}
+          BARCODE=r'(?<![A-Za-z0-9])TCGA-[A-Z0-9]{2}-[A-Z0-9]{4}(?![A-Za-z0-9])'
+          def profile(raw,kind):
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  seen=set();total=0
+                  for m in z.infolist():
+                      p=PurePosixPath(m.filename)
+                      require(not p.is_absolute() and '..' not in p.parts and '\\' not in m.filename and not re.match(r'^[A-Za-z]:',m.filename) and not stat.S_ISLNK(m.external_attr>>16) and m.filename not in seen and not m.flag_bits&1,'unsafe_package')
+                      seen.add(m.filename);total+=m.file_size
+                      require(len(seen)<=5000 and total<=250000000,'package_size_cap')
+                  require('[Content_Types].xml' in seen,'not_ooxml')
+                  candidates=sorted(n for n in seen if (kind=='docx' and re.fullmatch(r'word/(document|footnotes|endnotes|header\d+|footer\d+)\.xml',n)) or (kind=='pptx' and re.fullmatch(r'ppt/(slides/slide\d+|notesSlides/notesSlide\d+)\.xml',n)))
+                  require(bool(candidates),'no_text_parts')
+                  ids=set();hits=Counter();profiles=[]
+                  for i,n in enumerate(candidates,1):
+                      b=z.read(n);require(len(b)<=20000000,'xml_part_cap')
+                      require(b'<!DOCTYPE' not in b.upper() and b'<!ENTITY' not in b.upper(),'unsafe_xml')
+                      root=ET.fromstring(b)
+                      paras=[]
+                      for el in root.iter():
+                          if el.tag.rsplit('}',1)[-1]=='p':
+                              ts=[v.text or '' for v in el.iter() if v.tag.rsplit('}',1)[-1]=='t']
+                              if ts: paras.append(''.join(ts))
+                      for t in paras: ids.update(re.findall(BARCODE,t,re.I))
+                      c={k:sum(bool(re.search(p,t,re.I)) for t in paras) for k,p in PATTERNS.items()}
+                      hits.update(c);profiles.append({'part_ordinal':i,'paragraphs':len(paras),'term_paragraph_counts':c})
+                  return {'parts':len(candidates),'term_paragraph_counts':dict(hits),'distinct_tcga_barcode_candidates':len({v.upper() for v in ids}),'embedded_package_count':sum('/embeddings/' in n for n in seen),'media_count':sum('/media/' in n for n in seen),'part_profiles':profiles,'limits':'No OCR, no embedded spreadsheet parsing or semantics established from lexical counts; no IDs or text output.'}
+          def fixture(kind,content):
+              b=io.BytesIO()
+              with zipfile.ZipFile(b,'w') as z:
+                  z.writestr('[Content_Types].xml','<Types/>')
+                  z.writestr('word/document.xml' if kind=='docx' else 'ppt/slides/slide1.xml','<root><p><t>'+content+'</t></p></root>')
+              return b.getvalue()
+          try:
+              assert profile(fixture('docx','TCIA 41 TCGA-AA-0001'),'docx')['distinct_tcga_barcode_candidates']==1
+              assert profile(fixture('pptx','arterial ROI'),'pptx')['term_paragraph_counts']['phase']==1
+              assert profile(fixture('docx','ordinary text'),'docx')['term_paragraph_counts']['case_membership']==0
+              report['synthetic_checks']=3
+              report['files']={}
+              # Source-specific budget based on verified R2 HEAD, not a general cap increase.
+              report['stage']='publisher_pptx_exact_size'
+              u=targets['pptx'];check(u)
+              expected=134636708
+              with opener.open(urllib.request.Request(u,headers={'User-Agent':'HCC-public-supplement-audit/1.0','Accept-Encoding':'identity'}),timeout=180) as r:
+                  declared=r.headers.get('Content-Length')
+                  length=int(declared) if declared and re.fullmatch(r'[0-9]{1,15}',declared) else None
+                  obs={'http_status':r.status,'declared_content_length':length,'content_type':r.headers.get_content_type()}
+                  report['pptx_transfer']=obs
+                  require(r.status==200 and length==expected,'pptx_declared_size_drift')
+                  raw=r.read(expected+1)
+                  obs['observed_bytes']=len(raw)
+                  obs['sha256_observed_bytes']=hashlib.sha256(raw).hexdigest()
+              require(len(raw)==expected,'pptx_length_mismatch')
+              report['stage']='pptx_package'
+              report['files']['pptx']={'bytes':len(raw),'sha256':hashlib.sha256(raw).hexdigest(),'profile':profile(raw,'pptx')}
+              report['docx_status']='PRIOR_PASS_NOT_REDOWNLOADED'
+              report['stage']='complete';report['technical_status']='PASS_PPTX_ONLY'
+          except Exception as e:
+              report['error_type']=type(e).__name__
+              if isinstance(e,urllib.error.HTTPError):report['http_status']=e.code
+              allowed={'unexpected_host','transfer_size_cap','declared_transfer_size_cap','empty_body','transfer_length_mismatch','unsafe_package','package_size_cap','not_ooxml','no_text_parts','xml_part_cap','unsafe_xml','pptx_declared_size_drift','pptx_length_mismatch'}
+              report['reason']=str(e) if str(e) in allowed else 'unclassified'
+          finally:
+              Path('hcc-rad-ct41-supplement.json').write_text(json.dumps(report,indent=2,sort_keys=True))
+              print(json.dumps(report,indent=2,sort_keys=True))
+          if report['stage']!='complete':raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hcc-rad-ct41-supplement
+          path: hcc-rad-ct41-supplement.json
+          if-no-files-found: error
+          retention-days: 30
