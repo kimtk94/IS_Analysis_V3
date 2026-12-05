@@ -1,0 +1,95 @@
+name: IS Chinese LAS PubMed identity and OAI recovery
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-las-chinese-pubmed-oai-recovery.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-las-chinese-pubmed-oai-recovery-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Recover exact identifiers and one licensed OAI record
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import hashlib,io,json,zipfile,subprocess,urllib.request,xml.etree.ElementTree as ET,re,gzip,zlib
+          from pathlib import Path
+          sha=lambda b:hashlib.sha256(b).hexdigest()
+          out=Path('audit');out.mkdir()
+          report={'family':192,'evaluable':158,'scientific_validation':False,'independent_replication':'HOLD','identity':'HOLD','fulltext':'HOLD'}
+          expected={'36193932':('PMC9673712','10.1161/JAHA.122.025245'),'36847304':('PMC10374992','10.1177/17474930231162265')}
+          try:
+              raw=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/15375812263/zip'],timeout=45)
+              assert sha(raw)=='7a7d275580b2cd3611257c87e0054a5c143a9ddafb1a554559632c41eb6f135c','ZIP hash'
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  b=z.read('pubmed.xml')
+              assert sha(b)=='2a36d466500e5cb5e5e63533ab65dba8ca3c50c83acfced8f45d1072f8955623','XML hash'
+              records={}
+              for a in ET.fromstring(b).findall('./PubmedArticle'):
+                  pmid=a.findtext('MedlineCitation/PMID')
+                  ids=a.findall('PubmedData/ArticleIdList/ArticleId')
+                  assert len({x.get('IdType') for x in ids})==len(ids)
+                  d={x.get('IdType'):x.text for x in ids}
+                  assert pmid not in records and pmid==d['pubmed']
+                  assert (d['pmc'],d['doi'])==expected[pmid]
+                  records[pmid]={'ids':d,'nested_article_id_count':len(a.findall('.//ArticleId'))}
+              assert set(records)==set(expected)
+              report.update(identity='EXACT_TOP_LEVEL_IDS_VERIFIED',records=records)
+          except Exception as e:report.update(identity='HOLD_PRIOR',identity_error=repr(e)[:300])
+          if report['identity']=='EXACT_TOP_LEVEL_IDS_VERIFIED':
+              url='https://pmc.ncbi.nlm.nih.gov/api/oai/v1/mh/?verb=GetRecord&identifier=oai:pubmedcentral.nih.gov:9673712&metadataPrefix=pmc'
+              report['oai_url']=url
+              try:
+                  req=urllib.request.Request(url,headers={'Accept-Encoding':'gzip, deflate'})
+                  cap=4_000_000
+                  with urllib.request.urlopen(req,timeout=35) as r:
+                      assert r.status==200 and r.geturl().startswith('https://pmc.ncbi.nlm.nih.gov/'),'response gate'
+                      encoding=r.headers.get('Content-Encoding','').lower()
+                      wire=r.read(cap+1)
+                  assert len(wire)<=cap,'wire cap'
+                  if encoding=='gzip':
+                      with gzip.GzipFile(fileobj=io.BytesIO(wire)) as f:data=f.read(cap+1)
+                  elif encoding=='deflate':
+                      dec=zlib.decompressobj();data=dec.decompress(wire,cap+1)
+                      assert dec.eof and not dec.unconsumed_tail
+                  else:
+                      assert encoding in ('','identity')
+                      data=wire
+                  assert len(data)<=cap,'decoded cap'
+                  r=ET.fromstring(data)
+                  report.update(oai_bytes=len(data),oai_sha256=sha(data))
+                  ns={'o':'http://www.openarchives.org/OAI/2.0/'}
+                  errors=[{'code':e.get('code'),'text':e.text} for e in r.findall('o:error',ns)]
+                  if errors:report.update(fulltext='HOLD_OAI_REPORTED_ERROR',oai_errors=errors)
+                  else:
+                      rec=r.find('o:GetRecord/o:record',ns)
+                      assert rec is not None and rec.findtext('o:header/o:identifier',namespaces=ns)=='oai:pubmedcentral.nih.gov:9673712'
+                      meta=rec.find('o:metadata',ns);assert meta is not None and len(meta)==1
+                      article=meta[0]
+                      for e in article.iter():e.tag=e.tag.rsplit('}',1)[-1]
+                      ids={e.get('pub-id-type'):''.join(e.itertext()).strip() for e in article.findall('./front/article-meta/article-id')}
+                      assert ids.get('pmid')=='36193932' and ids.get('doi','').lower()==expected['36193932'][1].lower()
+                      assert any(ids.get(k,'').removeprefix('PMC')=='9673712' for k in ('pmc','pmcid'))
+                      body=article.find('body');assert body is not None
+                      text=' '.join(body.itertext())
+                      targets=sorted(set(re.findall(r'\brs(?:2767060|2767061|994544)\b',text,re.I)))
+                      supp=[{'tag':e.tag,'href':e.get('{http://www.w3.org/1999/xlink}href')} for e in article.iter() if e.tag in ('supplementary-material','media') and e.get('{http://www.w3.org/1999/xlink}href')]
+                      license_info=[{'type':e.get('license-type'),'href':e.get('{http://www.w3.org/1999/xlink}href')} for e in article.findall('./front/article-meta/permissions/license')]
+                      report.update(fulltext='OAI_ARTICLE_READ',article_ids=ids,target_tokens=targets,supplement_links=supp,license=license_info)
+              except Exception as e:report.update(fulltext='HOLD_OAI_SOURCE_OR_SCHEMA',oai_error=repr(e)[:300])
+          report['status']='IDENTITY_AND_OAI_READ' if report['fulltext']=='OAI_ARTICLE_READ' else 'HOLD_FULLTEXT'
+          report['limits']='Full text token absence does not exclude capture or tested SNP. No supplementary download, new association tests or certified independent LAS replication.'
+          (out/'audit.json').write_text(json.dumps(report,indent=2)+'\n');print(json.dumps(report,indent=2))
+          if report['status']!='IDENTITY_AND_OAI_READ':raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: is-las-chinese-pubmed-oai-recovery
+          path: audit/
+          if-no-files-found: error
