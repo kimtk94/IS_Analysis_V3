@@ -1,0 +1,100 @@
+name: HCC OPPTI public workbook schema audit
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/hcc-oppti-crosswalk-source.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install openpyxl==3.1.5
+      - name: Audit exact article-linked workbook
+        run: |
+          python -u - <<'PY'
+          import collections,hashlib,io,json,math,os,pathlib,re,urllib.request,zipfile,xml.etree.ElementTree as ET
+          import openpyxl
+          r={'task':'HCC-OPPTI-SOURCE-02','prior_run':46438726145,'prior_artifact':15387329574,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD_NO_CERTIFIED_CROSSWALK'}
+          def require(ok,msg):
+              if not ok: raise ValueError(msg)
+          def read(url,cap):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'HCC-public-source-audit/1.0'}),timeout=90) as f:
+                  raw=f.read(cap+1)
+              require(len(raw)<=cap,'response exceeds cap')
+              return raw
+          def member(raw):
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  require(len(z.infolist())<=100,'archive member cap')
+                  matches=[i for i in z.infolist() if not i.is_dir() and pathlib.PurePosixPath(i.filename).name=='DataSheet_1.xlsx']
+                  require(len(matches)==1,'exact workbook missing or ambiguous')
+                  require(matches[0].file_size<=30000000,'workbook size cap')
+                  return z.read(matches[0])
+          def profile(raw):
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  require(len(z.infolist())<=2000 and sum(i.file_size for i in z.infolist())<=150000000,'OOXML size cap')
+              w=openpyxl.load_workbook(io.BytesIO(raw),read_only=True,data_only=True,keep_links=False)
+              out=[]
+              pat={'patient':r'patient|subject|donor|case[ _-]?id','sample':r'sample|specimen|aliquot','rna':r'rna|transcript|mrna','protein':r'protein|proteom','effect':r'fold[ _-]?change|logfc|p[ _-]?value|fdr|adjusted','gene':r'gene|ensembl|uniprot'}
+              for sheet in w:
+                  require(sheet.max_row is not None and sheet.max_column is not None and sheet.max_row<=100000 and sheet.max_column<=1000 and sheet.max_row*sheet.max_column<=5000000,'worksheet size cap')
+                  counts=collections.Counter(); flags=collections.Counter(); rows=0
+                  for ix,row in enumerate(sheet.iter_rows(values_only=True)):
+                      nonempty=False
+                      for v in row:
+                          if v is None or v=='':continue
+                          nonempty=True
+                          if type(v) in (int,float) and math.isfinite(v):counts['finite_numeric']+=1
+                          elif isinstance(v,str):
+                              counts['text']+=1
+                              if ix<12:
+                                  for k,p in pat.items():
+                                      if re.search(p,v,re.I):flags[k]+=1
+                          else:counts['other']+=1
+                      rows+=nonempty
+                  out.append({'sheet_ordinal':len(out)+1,'declared_rows':sheet.max_row,'declared_columns':sheet.max_column,'nonempty_rows':rows,'cell_types':dict(counts),'first_12_rows_term_counts':dict(flags)})
+              w.close()
+              require(bool(out),'empty workbook')
+              return out
+          zbuf=io.BytesIO()
+          with zipfile.ZipFile(zbuf,'w') as z:z.writestr('DataSheet_1.xlsx',b'test')
+          assert member(zbuf.getvalue())==b'test'
+          try:member(b'invalid')
+          except zipfile.BadZipFile:pass
+          else:raise AssertionError('invalid ZIP accepted')
+          wb=openpyxl.Workbook();wb.active.append(['patient_id','RNA','protein']);wb.active.append(['synthetic',1,2]);buf=io.BytesIO();wb.save(buf)
+          assert profile(buf.getvalue())[0]['first_12_rows_term_counts']=={'patient':1,'rna':1,'protein':1}
+          r['synthetic_checks']=3
+          stage='article'
+          try:
+              xml=read('https://www.ebi.ac.uk/europepmc/webservices/rest/PMC9006883/fullTextXML',5000000)
+              require(hashlib.sha256(xml).hexdigest()=='6cf77d54406772c1b2de4d903b1b1fb624b461dc29a1c8acbf8c3e5a2eacb149','article source drift')
+              root=ET.fromstring(xml)
+              require(any(n.get('{http://www.w3.org/1999/xlink}href')=='DataSheet_1.xlsx' for e in root.iter('supplementary-material') for n in e.iter()),'supplement provenance missing')
+              stage='archive'
+              url='https://www.ebi.ac.uk/europepmc/webservices/rest/PMC9006883/supplementaryFiles'
+              archive=read(url,50000000)
+              r['archive']={'url':url,'bytes':len(archive),'sha256':hashlib.sha256(archive).hexdigest()}
+              raw=member(archive)
+              r['workbook']={'basename':'DataSheet_1.xlsx','bytes':len(raw),'sha256':hashlib.sha256(raw).hexdigest()}
+              stage='workbook'
+              r['sheet_profiles']=profile(raw)
+              r['technical_status']='TECHNICAL_PASS_WORKBOOK_PROFILE'
+          except Exception as e:
+              r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',failed_stage=stage,error_type=type(e).__name__,http_status=getattr(e,'code',None))
+          r['limits']='Aggregate schema only, first 12 rows lexical hints not semantic keys, no sample IDs, sheet names, clinical values, guessed joins or scientific promotion. No publisher checksum asserted; article digest pinned and retrieved archive/workbook hashes recorded.'
+          pathlib.Path('hcc-oppti-workbook.json').write_text(json.dumps(r,indent=2))
+          print(json.dumps(r,indent=2))
+          if r['technical_status']!='TECHNICAL_PASS_WORKBOOK_PROFILE':raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hcc-oppti-workbook-profile
+          path: hcc-oppti-workbook.json
+          if-no-files-found: error
+          retention-days: 30
