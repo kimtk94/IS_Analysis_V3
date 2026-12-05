@@ -1,0 +1,123 @@
+name: IS G0014 additional arterial nominal QTL
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-g0014-arterial-nominal-qtl.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-g0014-arterial-nominal-qtl-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: a1e73db8beda7c34e7311d58559c5d9ce304c678
+          persist-credentials: false
+      - name: Read two official tissue-specific regional nominal QTL sources
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import csv,hashlib,io,json,math,re,subprocess,time,zipfile
+          from collections import Counter
+          from pathlib import Path
+          from urllib.request import Request,urlopen
+          from urllib.parse import urlsplit
+          from urllib.error import HTTPError
+          from importlib import import_module
+          reader=import_module('scripts.is.qtl_original_indexed_http_range')
+          cols=import_module('scripts.is.audit_p3a_indexed_qtl_real_chr10').OFFICIAL_COLUMN_ORDER
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def pin(aid,h,name):
+              b=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{aid}/zip'],timeout=40)
+              assert len(b)<10000000 and sha(b)==h
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  assert z.testzip() is None and sum(x.file_size for x in z.infolist())<20000000
+                  return json.loads(z.read(name))
+          q=pin(15260872320,'87ee1eeca0a436ee8a08b70effea80a31d7627a9aef2dc76126becc90b124256','profiles.json')
+          g=pin(14998202102,'6553d594e883a5edc57a8533ff8e6b37432b3df8d6227e7838d22afd90874226','las-region.json')
+          genes={x['gene_id']:x['gene'] for x in q['cells']}
+          assert q['family']==27 and len(genes)==9 and g['exact_matched']==len(g['rows'])==1099
+          region={'start':35333363,'end':36333363}
+          def strict(a,b):return len(a)==len(b)==1 and a in 'ACGT' and b in 'ACGT' and a!=b and {a,b} not in ({'A','T'},{'C','G'})
+          def key(pos,a,b):return (int(pos),''.join(sorted(a+b)))
+          gw={key(x['pos'],x['effect_allele'],x['other_allele']):x for x in g['rows']}
+          assert len(gw)==1099 and gw[(35833363,'CT')]['rsid']=='rs2767060'
+          fixed={'QTD000136':('artery_coronary',213),'QTD000141':('artery_tibial',584)}
+          url='https://raw.githubusercontent.com/eQTL-Catalogue/eQTL-Catalogue-resources/db4ae125d83878fb2e7e714423a21dc1543107d4/tabix/tabix_ftp_paths.tsv'
+          with urlopen(Request(url,headers={'User-Agent':'IS-public-metadata/1.0'}),timeout=20) as f:
+              assert f.status==200 and urlsplit(f.geturl()).hostname=='raw.githubusercontent.com'
+              raw=f.read(4000001)
+          assert len(raw)<=4000000
+          meta=list(csv.DictReader(io.StringIO(raw.decode()),delimiter='\t'))
+          sources={}
+          for ds,(tissue,n) in fixed.items():
+              rr=[x for x in meta if x['dataset_id']==ds]
+              assert len(rr)==1
+              x=rr[0];assert (x['study_id'],x['study_label'],x['sample_group'],int(x['sample_size']),x['quant_method'])==('QTS000015','GTEx',tissue,n,'ge')
+              path=f'/pub/databases/spot/eQTL/sumstats/QTS000015/{ds}/{ds}.all.tsv.gz'
+              assert x['ftp_path']=='ftp://ftp.ebi.ac.uk'+path
+              sources[ds]='https://ftp.ebi.ac.uk'+path
+          # Explicitly extend the audited reader whitelist only for the two publisher-listed public files.
+          reader.ALLOWED_ORIGINAL_QTL_PATHS=frozenset(urlsplit(u).path for u in sources.values())
+          reader.MAX_BGZF_COMPRESSED_SPAN=16000000
+          reader.MAX_BGZF_UNCOMPRESSED=100000000
+          results=[];reports=[];denied=False
+          for ds,u in sources.items():
+              report={'dataset':ds,'sample_group':fixed[ds][0],'catalog_sample_size':fixed[ds][1],'url':u,'status':'HOLD_SOURCE'}
+              try:
+                  if denied:raise RuntimeError('NOT_RUN_ACCESS_DENIED')
+                  time.sleep(3)
+                  lines,m=reader.source_indexed_range(u,region)
+                  records={gid:{} for gid in genes};conflicts={gid:set() for gid in genes};total=Counter();excluded=Counter();regional=0
+                  for line in lines:
+                      if not line.strip() or line.startswith('#'):continue
+                      c=line.rstrip('\r\n').split('\t')
+                      if tuple(c)==cols:continue
+                      assert len(c)==len(cols)
+                      x=dict(zip(cols,c));pos=int(x['position'])
+                      if x['chromosome'].removeprefix('chr')!='10' or not region['start']<=pos<=region['end']:continue
+                      regional+=1;gid=x['gene_id'].split('.')[0]
+                      if gid not in genes:continue
+                      total[gid]+=1;a,b=x['ref'],x['alt']
+                      if not strict(a,b) or x['type']!='SNP' or x['variant']!=f'chr10_{pos}_{a}_{b}':
+                          excluded[gid]+=1;continue
+                      beta,se,p=map(float,(x['beta'],x['se'],x['pvalue']))
+                      assert all(math.isfinite(v) for v in (beta,se,p)) and se>0 and 0<=p<=1
+                      k=key(pos,a,b);v=(a,b,beta,se,p,x['rsid'])
+                      if k in records[gid] and records[gid][k]!=v:conflicts[gid].add(k)
+                      records[gid][k]=v
+                  assert regional>0
+                  local=[]
+                  for gid in genes:
+                      rec=records[gid]
+                      for k in conflicts[gid]:rec.pop(k,None)
+                      match=[k for k in rec.keys()&gw.keys() if rec[k][5]==gw[k]['rsid']]
+                      a=rec.get((35833363,'CT'))
+                      anchor=None
+                      if a is not None and a[5]=='rs2767060':
+                          anchor={'beta_T':a[2] if a[1]=='T' else -a[2],'se':a[3],'source_p':a[4]}
+                      lead=min(match,key=lambda k:(rec[k][4],rec[k][5])) if match else None
+                      local.append({'dataset':ds,'gene_id':gid,'gene':genes[gid],'status':'DESCRIPTIVE_COMMON_MATCH' if match else 'NO_MATCH_OR_NO_RECORD','regional_rows':total[gid],'strict_unique_pairs':len(rec),'conflicting_pairs':len(conflicts[gid]),'excluded_non_strict_rows':excluded[gid],'matched':len(match),'common_gwas_coverage':len(match)/1099,'qtl_coverage':len(match)/len(rec) if rec else None,'anchor':anchor,'lead_common_subset':rec[lead][5] if lead else None,'lead_source_p':rec[lead][4] if lead else None})
+                  results.extend(local)
+                  report.update(status='REGIONAL_NOMINAL_SOURCE_VERIFIED',regional_rows=regional,index_sha256=m['tabix_index_SHA256'],range_sha256=m['raw_source_metadata']['publisher_compressed_range_SHA256'])
+              except Exception as e:
+                  report.update(error_type=type(e).__name__,error=str(e)[:160])
+                  if isinstance(e,HTTPError) and e.code in (401,403,429):denied=True
+                  results=[x for x in results if x['dataset']!=ds]
+                  results.extend({'dataset':ds,'gene_id':gid,'gene':genes[gid],'status':'HOLD_SOURCE','matched':None,'anchor':None} for gid in genes)
+              reports.append(report)
+          assert len(results)==18 and len({(x['dataset'],x['gene_id']) for x in results})==18
+          out={'status':'ADDITIONAL_ARTERIAL_NOMINAL_REGION_VERIFIED' if all(x['status']=='REGIONAL_NOMINAL_SOURCE_VERIFIED' for x in reports) else 'HOLD_SOURCE','scientific_validation':False,'formal_coloc':0,'family':192,'evaluable':158,'prior_qtl_family':27,'additional_descriptive_cells':18,'regional_gwas_denominator':1099,'manifest_commit':'db4ae125d83878fb2e7e714423a21dc1543107d4','manifest_sha256':sha(raw),'reports':reports,'cells':results,'limits':['Two additional tissues chosen by anatomical relevance, separate descriptive family; no new hypothesis tests. Tissue sample counts are dataset metadata not per-variant N.','Shared GTEx donors possible; no independent replication or ancestry-specific molecular claim. Region is not full gene cis window; exact pair match is not FASTA or cohort-matched LD certification.','No PIP, formal coloc, causal gene or new association. Missing source or row not biological absence.']}
+          p=Path('evidence');p.mkdir()
+          (p/'audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-g0014-arterial-nominal-qtl
+          path: evidence/
+          if-no-files-found: error
