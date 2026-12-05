@@ -1,0 +1,202 @@
+name: ocular-ecm-standardized-effect-20261130t
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/ocular-ecm-standardized-effect-20261130t.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,statistics,math,collections as C,tarfile
+          out=pathlib.Path('evidence');out.mkdir()
+          def get(url,label,cap=20_000_000,sha=None):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0'}),timeout=90) as f:b=f.read(cap+1)
+              h=hashlib.sha256(b).hexdigest();r['sources'][label]={'bytes':len(b),'sha256':h}
+              if len(b)>cap or (sha and h!=sha):raise ValueError(label+' contract')
+              return b
+          def geo(acc,sha=None):
+              base='https://ftp.ncbi.nlm.nih.gov/geo/series/'+acc[:-3]+'nnn/'+acc+'/'
+              b=get(base+'matrix/'+acc+'_series_matrix.txt.gz',acc,20_000_000,sha)
+              raw=gzip.decompress(b).decode('utf-8-sig')
+              m=[next(csv.reader([l],delimiter='\t')) for l in raw.splitlines() if l.startswith('!Sample_')]
+              ids=next(x[1:] for x in m if x[0]=='!Sample_geo_accession')
+              titles=next(x[1:] for x in m if x[0]=='!Sample_title')
+              if len(set(ids))!=len(ids) or len(titles)!=len(ids):raise ValueError('sample keys')
+              attrs=[C.defaultdict(set) for x in ids]
+              for x in m:
+                  if x[0]!='!Sample_characteristics_ch1':continue
+                  if len(x)!=len(ids)+1:raise ValueError('metadata width')
+                  for d,v in zip(attrs,x[1:]):
+                      k,s,v=v.partition(':')
+                      if s:d[k.strip().lower()].add(v.strip())
+              return base,raw,m,ids,titles,attrs
+          r={'task_id':'OCU-DESIGN-22','prior_run':46306789212,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          try:
+              base,raw,m,ids,titles,attrs=geo('GSE16643','a1209f31f7ae3ec35377533057832b95411de6a76867fab07dec93bddd806fa6')
+              r['samples']=len(ids);r['attribute_keys']=sorted({k for a in attrs for k in a})
+              r['design']= {k:{'coverage':sum(len(a.get(k,set()))==1 for a in attrs),'distinct':len({v for a in attrs for v in a.get(k,set())})} for k in r['attribute_keys']}
+              r['source_processing_terms']={k:bool(re.search(v,raw,re.I)) for k,v in {'dexamethasone':r'dexamethasone','vehicle':r'vehicle','donor':r'donor','glucocorticoid':r'glucocorticoid','microarray':r'microarray'}.items()}
+              start=raw.find('!series_matrix_table_begin');end=raw.find('!series_matrix_table_end')
+              if start<0 or end<start:raise ValueError('matrix boundaries')
+              rows=list(csv.reader(io.StringIO(raw[start:end].split('\n',1)[1]),delimiter='\t'))
+              if not rows:raise ValueError('empty matrix')
+              h=rows[0];r['matrix_exact_sample_header']=sum(v in set(ids) for v in h[1:]);r['matrix_rows']=len(rows)-1
+              if len(rows)>100000:raise ValueError('row cap')
+              r['numeric_complete_rows']=0
+              for a in rows[1:]:
+                  if len(a)!=len(h):continue
+                  try:good=all(math.isfinite(float(x)) for x in a[1:])
+                  except ValueError:good=False
+                  r['numeric_complete_rows']+=good
+              import subprocess,zipfile
+              subprocess.run(['curl','-fLsS','--max-time','90','--max-filesize','4000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/14912728421/zip','-o','panel.zip'],check=True)
+              pb=pathlib.Path('panel.zip').read_bytes()
+              if hashlib.sha256(pb).hexdigest()!='5ad39d6fb293130492e66c713ff7d155d03d752f31cac84c98f78c42671bd606':raise ValueError('panel digest')
+              r['sources']['panel']={'bytes':len(pb),'sha256':hashlib.sha256(pb).hexdigest()}
+              with zipfile.ZipFile(io.BytesIO(pb)) as z:
+                  m2=[v for v in z.infolist() if pathlib.PurePosixPath(v.filename).name=='strong_241.tsv' and v.file_size<4_000_000]
+                  if len(m2)!=1:raise ValueError('panel')
+                  pp=list(csv.DictReader(io.StringIO(z.read(m2[0]).decode()),delimiter='\t'))
+              P={x['gene_id']:x['donor_symbol'] for x in pp}
+              if len(P)!=241:raise ValueError('panel count')
+              platforms={v for x in m if x[0]=='!Sample_platform_id' for v in x[1:]}
+              if len(platforms)!=1:raise ValueError('single platform required')
+              platform=next(iter(platforms))
+              if not re.fullmatch(r'GPL[0-9]+',platform):raise ValueError('platform')
+              gb='https://ftp.ncbi.nlm.nih.gov/geo/platforms/'+platform[:-3]+'nnn/'+platform+'/annot/'+platform+'.annot.gz'
+              # GPLs with fewer than 4 digits use GPLnnn.
+              p=get(gb,platform,40_000_000,'aacec81b2d95f183f0827b43e769388a92917811b81920c13ecc8fe148c5a3ab')
+              with gzip.GzipFile(fileobj=io.BytesIO(p)) as g:rawp=g.read(180_000_001)
+              if len(rawp)>180_000_000:raise ValueError('platform expansion')
+              a=rawp.decode('utf-8-sig',errors='strict');start=a.find('!platform_table_begin');end=a.find('!platform_table_end')
+              if start<0 or end<start:
+                  lines=[x for x in a.splitlines() if x and not x.startswith(('#','!','^'))]; table='\n'.join(lines)
+              else:table=a[start:end].split('\n',1)[1]
+              it=csv.reader(io.StringIO(table),delimiter='\t');hh=next(it)
+              norm=lambda v:re.sub('[^a-z0-9]','',v.lower())
+              ix=[i for i,k in enumerate(hh) if norm(k) in {'genesymbol','symbol','ensembl','ensemblgene','ensemblgeneid'}]
+              if not ix:raise ValueError('explicit gene annotation column')
+              sy=C.defaultdict(set)
+              for g,s in P.items():sy[s].add(g)
+              probes=C.defaultdict(set);matrix_probes={x[0] for x in rows[1:] if len(x)==len(h)}
+              for row in it:
+                  if len(row)!=len(hh) or row[0] not in matrix_probes:continue
+                  for i in ix:
+                      for token in re.split(r'\s*///\s*|\s*;\s*|\s*,\s*',row[i]):
+                          if token in P:probes[row[0]].add(token)
+                          if token in sy:probes[row[0]].update(sy[token])
+              one=C.Counter(next(iter(v)) for v in probes.values() if len(v)==1)
+              r['platform']=platform;r['explicit_annotation_columns']=[hh[i] for i in ix]
+              r['panel_coverage']={'unique_gene_probe_links':sum(one.values()),'panel_genes_with_unique_probes':len(one),'ambiguous_panel_probes':sum(len(v)>1 for v in probes.values()),'one_probe_genes':sum(v==1 for v in one.values())}
+              # Only explicit DEX and vehicle names in public sample titles; require a single cell-line grouping.
+              r['sample_titles']=titles
+              direction={x['gene_id']:float(x['donor_log2fc']) for x in pp}
+              groups=C.defaultdict(lambda:C.defaultdict(list))
+              for j,t in enumerate(titles):
+                  dex=bool(re.search(r'\bdexamethasone\b|\bdex\b',t,re.I));ctrl=bool(re.search(r'\bvehicle\b|\bcontrol\b|\buntreated\b|\bDMSO\b',t,re.I))
+                  cl=attrs[j].get('cell line',set())
+                  if dex==ctrl or len(cl)!=1:continue
+                  groups[next(iter(cl))]['DEX' if dex else 'control'].append(ids[j])
+              r['explicit_title_groups']={k:{g:len(v) for g,v in x.items()} for k,x in groups.items()}
+              col={v:i for i,v in enumerate(h)}
+              mat={}
+              for row in rows[1:]:
+                  if len(row)!=len(h) or row[0] not in probes or len(probes[row[0]])!=1:continue
+                  if row[0] in mat:raise ValueError('duplicate probe')
+                  try:vv=[float(x) for x in row[1:]]
+                  except ValueError:continue
+                  if all(math.isfinite(v) for v in vv):mat[row[0]]=row
+              r['fixed_panel_profiles']={};effects={}
+              for cell,gg in groups.items():
+                  if min(len(gg.get('DEX',[])),len(gg.get('control',[])))<2:continue
+                  by=C.defaultdict(list)
+                  for pr,v in probes.items():
+                      if pr not in mat or len(v)!=1:continue
+                      a=mat[pr];g=next(iter(v))
+                      effect=statistics.mean(float(a[col[x]]) for x in gg['DEX'])-statistics.mean(float(a[col[x]]) for x in gg['control'])
+                      by[g].append(effect)
+                  es={g:statistics.median(v) for g,v in by.items()};effects[cell]=es
+                  r['fixed_panel_profiles'][cell]={'genes':len(es),'same_direction':sum(v*direction[g]>0 for g,v in es.items()),'opposite_direction':sum(v*direction[g]<0 for g,v in es.items()),'ties':sum(v==0 for v in es.values())}
+              if set(effects)!={'TM 86','TM 93'}:raise ValueError('fixed lines')
+              common=set(effects['TM 86'])&set(effects['TM 93'])
+              if len(common)!=229:raise ValueError('fixed common coverage')
+              # Read exact frozen ECM16 pathway from same artifact, not select by external outcome.
+              with zipfile.ZipFile(io.BytesIO(pb)) as z:
+                  mm=[v for v in z.infolist() if pathlib.PurePosixPath(v.filename).name=='reactome_all_terms.tsv' and v.file_size<4_000_000]
+                  if len(mm)!=1:raise ValueError('pathway member')
+                  tt=list(csv.DictReader(io.StringIO(z.read(mm[0]).decode()),delimiter='\t'))
+              r['pathway_header']=list(tt[0]) if tt else []
+              # Source pathway schema must have explicit term and membership, use exact known Reactome name.
+              found=[]
+              for t in tt:
+                  if any(str(v).strip().casefold()=='extracellular matrix organization' or str(v).strip()=='R-HSA-1474244' for v in t.values()):
+                      for k,v in t.items():
+                          genes=set(re.findall(r'ENSG[0-9]+',v or ''))&set(P)
+                          if len(genes)==16:found.append(genes)
+                          syms=set(re.split(r'[,;| /]+',v or ''))
+                          gs={g for g,s in P.items() if s in syms}
+                          if len(gs)==16:found.append(gs)
+              unique={tuple(sorted(v)) for v in found}
+              ecm=set(next(iter(unique))) if len(unique)==1 else set()
+              def profile(genes):
+                  x=sorted(genes&common);a=effects['TM 86'];b=effects['TM 93']
+                  both=[g for g in x if a[g]*direction[g]>0 and b[g]*direction[g]>0]
+                  neither=[g for g in x if a[g]*direction[g]<0 and b[g]*direction[g]<0]
+                  return {'n':len(x),'both_aligned':len(both),'both_opposite':len(neither),'discordant_or_tie':len(x)-len(both)-len(neither),'both_aligned_symbols':sorted(P[g] for g in both),'both_opposite_symbols':sorted(P[g] for g in neither)}
+              r['common_panel']=profile(set(P));r['ecm_panel']=profile(ecm) if len(ecm)==16 else {'status':'HOLD_EXPLICIT_ECM16_MEMBERSHIP'}
+              if len(ecm)!=16 or not ecm<=common:raise ValueError('frozen ECM coverage')
+              r['ecm_effect_sensitivity']={}
+              for cell,gg in groups.items():
+                  by=C.defaultdict(list)
+                  for pr,v in probes.items():
+                      if pr not in mat or len(v)!=1:continue
+                      g=next(iter(v))
+                      if g not in ecm:continue
+                      a=mat[pr];t=[float(a[col[x]]) for x in gg['DEX']];n=[float(a[col[x]]) for x in gg['control']]
+                      by[g].append(statistics.mean(t)-statistics.mean(n))
+                  if set(by)!=ecm:raise ValueError('ECM coverage')
+                  rec=[]
+                  for g,v in sorted(by.items()):
+                      med=statistics.median(v);avg=statistics.mean(v)
+                      rec.append({'gene':P[g],'probes':len(v),'median_effect':med,'mean_effect':avg,'min_probe_effect':min(v),'max_probe_effect':max(v),'all_probes_aligned':all(x*direction[g]>0 for x in v),'median_aligned':med*direction[g]>0,'mean_aligned':avg*direction[g]>0,'aggregation_sign_agreement':med*avg>0})
+                  r['ecm_effect_sensitivity'][cell]={'genes':rec,'all_probes_aligned_genes':sum(x['all_probes_aligned'] for x in rec),'median_aligned':sum(x['median_aligned'] for x in rec),'mean_aligned':sum(x['mean_aligned'] for x in rec),'aggregation_sign_agreement':sum(x['aggregation_sign_agreement'] for x in rec)}
+              # Standardize within probe using pooled sample SD; aggregate probe effects, not independent observations.
+              r['ecm_standardized']={}
+              for cell,gg in groups.items():
+                  by=C.defaultdict(list);skipped=0
+                  if len(gg['DEX'])!=3 or len(gg['control'])!=3:raise ValueError('fixed group size')
+                  for pr,v in probes.items():
+                      if pr not in mat or len(v)!=1:continue
+                      g=next(iter(v))
+                      if g not in ecm:continue
+                      a=mat[pr];t=[float(a[col[x]]) for x in gg['DEX']];n=[float(a[col[x]]) for x in gg['control']]
+                      sd=math.sqrt((statistics.variance(t)+statistics.variance(n))/2)
+                      if sd==0:skipped+=1;continue
+                      # Exact small-sample Hedges correction for df=4.
+                      J=math.gamma(2)/(math.sqrt(2)*math.gamma(1.5))
+                      by[g].append(J*(statistics.mean(t)-statistics.mean(n))/sd)
+                  r['ecm_standardized'][cell]={'zero_variance_probes':skipped,'genes':[{'gene':P[g],'probes':len(v),'median_hedges_g':statistics.median(v),'min_g':min(v),'max_g':max(v)} for g,v in sorted(by.items())],'aligned':sum(statistics.median(v)*direction[g]>0 for g,v in by.items())}
+              r['matrix_processing_terms']={k:sum(bool(re.search(p,x,re.I)) for x in raw.splitlines() if x.startswith('!Sample_data_processing')) for k,p in {'log2':r'log.?2','normalization':r'normaliz','background':r'background','agilent':r'Agilent'}.items()}
+              r['technical_status']='TECHNICAL_PASS_ECM_STANDARDIZED_DESCRIPTIVE' if r['fixed_panel_profiles'] else 'HOLD_EXPLICIT_CONTRAST_LABELS';r['limits']='Descriptive Hedges g on author-scale values, pooled within-probe SD and median across probes. No confidence intervals or independence claim; matrix scale still source-dependent.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:160])
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if r['technical_status'].startswith('HOLD'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ocular-ecm-standardized-effect-20261130t
+          path: evidence/result.json
+          if-no-files-found: error
+          retention-days: 30
