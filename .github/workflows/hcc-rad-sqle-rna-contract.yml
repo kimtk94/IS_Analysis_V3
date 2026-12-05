@@ -1,0 +1,193 @@
+name: HCC radiomics fixed RNA specimen and clinical timing availability
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/hcc-rad-sqle-rna-contract.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install openpyxl==3.1.5
+      - name: Audit exact RNA sample and relative clinical timing fields
+        run: |
+          python -u - <<'PY'
+          import collections,csv,hashlib,io,json,math,os,pathlib,re,sys,urllib.parse,urllib.request,openpyxl
+          report={'task_id':'RAD-TIME-01','prior_run':46434926839,'prior_artifact':15386558023,'pending_eligibility_run':46433491720,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD_IMAGE_PHASE_TIMING_AND_SPECIMEN_ELIGIBILITY','sources':{}}
+          def require(ok,msg):
+              if not ok:raise ValueError(msg)
+          def day(v):
+              return type(v) is int and -365250<v<365250
+          def known(v):
+              return isinstance(v,str) and v.strip().lower() not in ('','unknown','not reported','not available','not applicable','[not available]','[not applicable]','[unknown]')
+          def sample_keys(sample):
+              keys={sample['submitter_id']}
+              for p in sample.get('portions',[]):
+                  for a in p.get('analytes',[]):
+                      keys.update(q['submitter_id'] for q in a.get('aliquots',[]))
+              return keys
+          assert day(0) and day(-1) and not day(True) and not day('0')
+          assert not known('Not Reported') and known('Diagnosis')
+          assert sample_keys({'submitter_id':'s','portions':[{'analytes':[{'aliquots':[{'submitter_id':'a'}]}]}]})=={'s','a'}
+          report['synthetic_checks']=3
+          def read(url, params, label, post=False):
+              if post:
+                  req = urllib.request.Request(url, data=json.dumps(params).encode(),
+                         headers={"Content-Type":"application/json","Accept":"application/json"})
+              else:
+                  req = urllib.request.Request(url+"?"+urllib.parse.urlencode(params),
+                         headers={"Accept":"application/json"})
+              with urllib.request.urlopen(req,timeout=90) as r:
+                  raw=r.read(20_000_001)
+              if len(raw)>20_000_000: raise ValueError("bounded API response exceeded")
+              report["sources"][label]={"url":url,"params":params,
+                  "bytes":len(raw),"sha256":hashlib.sha256(raw).hexdigest()}
+              return json.loads(raw)
+          def ids(rows):
+              found=set()
+              for row in rows:
+                  x=row.get("PatientId",row.get("PatientID"))
+                  if not isinstance(x,str) or not re.fullmatch(r"TCGA-[A-Z0-9]{2}-[A-Z0-9]{4}",x):
+                      raise ValueError("unexpected TCIA identifier; no fuzzy mapping")
+                  found.add(x)
+              return found
+          assert ids([{"PatientId":"TCGA-AA-1234"},{"PatientID":"TCGA-AA-1234"}])=={"TCGA-AA-1234"}
+          stage='cohort'
+          try:
+              base="https://services.cancerimagingarchive.net/nbia-api/services/v1/"
+              all_ids=ids(read(base+"getPatient",{"Collection":"TCGA-LIHC"},"tcia_all"))
+              mr=ids(read(base+"getPatientByCollectionAndModality",
+                     {"Collection":"TCGA-LIHC","Modality":"MR"},"tcia_mr"))
+              if not mr or not mr <= all_ids: raise ValueError("TCIA modality membership inconsistent")
+              def term(field,value): return {"op":"in","content":{"field":field,"value":value}}
+              filt={"op":"and","content":[term("cases.project.project_id",["TCGA-LIHC"]),
+                      term("data_type",["Gene Expression Quantification"]),
+                      term("analysis.workflow_type",["STAR - Counts"]),term("access",["open"])]}
+              res=read("https://api.gdc.cancer.gov/files",
+                   {"filters":filt,"format":"JSON","size":2000,
+                    "fields":"file_id,cases.submitter_id,cases.project.project_id,associated_entities.entity_submitter_id,associated_entities.entity_type"},
+                   "gdc_rna",True)["data"]
+              hits=res["hits"]
+              if not hits or len(hits)!=res["pagination"]["total"]: raise ValueError("incomplete GDC inventory")
+              case_res=read("https://api.gdc.cancer.gov/cases",
+                    {"filters":term("project.project_id",["TCGA-LIHC"]),"format":"JSON","size":2000,
+                     "fields":"submitter_id,samples.submitter_id,samples.sample_type,samples.portions.analytes.aliquots.submitter_id"},
+                     "gdc_samples",True)["data"]
+              if len(case_res["hits"])!=case_res["pagination"]["total"]: raise ValueError("incomplete case inventory")
+              entities={}
+              for c in case_res["hits"]:
+                  for s in c.get("samples",[]):
+                      keys=[s["submitter_id"]]
+                      for p in s.get("portions",[]):
+                          for a in p.get("analytes",[]):
+                              keys.extend(q["submitter_id"] for q in a.get("aliquots",[]))
+                      for k in keys:
+                          v=(c["submitter_id"],s["sample_type"])
+                          if k in entities and entities[k]!=v: raise ValueError("ambiguous GDC entity")
+                          entities[k]=v
+              file_ids=set()
+              linked=collections.defaultdict(set)
+              unresolved=0
+              for f in hits:
+                  fid=f["file_id"]
+                  if fid in file_ids: raise ValueError("duplicate file ID")
+                  file_ids.add(fid)
+                  cases={c["submitter_id"] for c in f.get("cases",[])}
+                  mappings={entities[e["entity_submitter_id"]] for e in f.get("associated_entities",[])
+                            if e.get("entity_submitter_id") in entities}
+                  if len(cases)!=1 or len(mappings)!=1 or {c for c,t in mappings}!=cases:
+                      unresolved+=1
+                      continue
+                  c,t=next(iter(mappings))
+                  linked[c,t].add(fid)
+              primary={c for c,t in linked if t=="Primary Tumor"}
+              normal={c for c,t in linked if t=="Solid Tissue Normal"}
+              exact=mr&primary
+              if len(exact)!=39: raise ValueError("prior exact MRI-RNA denominator drift")
+              metaurl="https://zenodo.org/records/8179129/files/LiverHccSeg_MetaData.xlsx?download=1"
+              with urllib.request.urlopen(metaurl,timeout=60) as response:
+                  meta=response.read(1_000_001)
+              if len(meta)>1_000_000 or hashlib.md5(meta).hexdigest()!="37806f09955aa198ab8e50e0e2929da7":raise ValueError("publisher metadata integrity")
+              report["sources"]["segmentation_metadata"]={"url":metaurl,"sha256":hashlib.sha256(meta).hexdigest(),"bytes":len(meta)}
+              book=openpyxl.load_workbook(io.BytesIO(meta),read_only=True,data_only=True)
+              ids={str(row[0]).strip() for row in book.worksheets[0].iter_rows(values_only=True) if row and re.fullmatch(r"TCGA-[A-Z0-9]{2}-[A-Z0-9]{4}",str(row[0]).strip())}
+              book.close()
+              if len(ids)!=17:raise ValueError("fixed segmentation cohort drift")
+              eligible=ids&exact
+              report["segmentation_cohort"]={"workbook_cases":len(ids),"exact_mri_rna_overlap":len(eligible)}
+              if len(eligible)!=17:raise ValueError("fixed 17-case cohort drift")
+              pins={'gdc_rna':'c043766c0c9290d684cdc193fa5b02ea1695320359e917b4ff5d6f45e9038c71','gdc_samples':'a28e626578a57764e2469f6d155e87304a3cd5d5b0dcd1dca296435b1b37d767','tcia_all':'2bc068a803566cce460eef8093bd94e77e23f448872721fd38f0b77418b34b2c','tcia_mr':'1ba3591554f383240b395ebc77355641435e2bef8689695aab9caa8f39ce52ab','segmentation_metadata':'c8e7ae9ca77e1c58f72f0da841b7ac0ba1a9dc88ce47fe454e1aa3715e2e0dc4'}
+              require(all(report['sources'][k]['sha256']==v for k,v in pins.items()),'frozen cohort source drift')
+              # Never select among multiple RNA files using expression or outcomes.
+              unique={c:next(iter(linked[c,'Primary Tumor'])) for c in eligible if len(linked[c,'Primary Tumor'])==1}
+              require(len(unique)==len(set(unique.values())),'file reused across patients')
+              report['counts']={'fixed_cohort':17,'unique_primary_file_cases':len(unique),'ambiguous_primary_file_cases':17-len(unique),'verified_source_files':0,'valid_sqle_tpm_cases':0}
+              require(len(unique)==17,'prior RNA unique denominator')
+              # Exact associated entity -> sample key, never infer barcode prefixes.
+              by_file={f['file_id']:f for f in hits}
+              selected_sample={}
+              for c in case_res['hits']:
+                  pid=c['submitter_id']
+                  if pid not in unique:continue
+                  entities2={e['entity_submitter_id'] for e in by_file[unique[pid]].get('associated_entities',[]) if e.get('entity_submitter_id') in entities}
+                  candidates=[sample['submitter_id'] for sample in c.get('samples',[]) if sample.get('sample_type')=='Primary Tumor' and entities2 and entities2<=sample_keys(sample)]
+                  if len(candidates)==1:selected_sample[pid]=candidates[0]
+              report['counts']={'fixed_cohort':17,'unique_primary_file_cases':len(unique),'exact_unique_RNA_sample_cases':len(selected_sample)}
+              stage='clinical'
+              fields='submitter_id,index_date,samples.submitter_id,samples.sample_type,samples.days_to_collection,samples.days_to_sample_procurement,samples.tissue_collection_type,samples.biospecimen_anatomic_site,diagnoses.diagnosis_id,diagnoses.days_to_diagnosis,diagnoses.treatments.treatment_or_therapy,diagnoses.treatments.days_to_treatment_start,diagnoses.treatments.treatment_type,diagnoses.treatments.pretreatment'
+              data=read('https://api.gdc.cancer.gov/cases',{'filters':term('project.project_id',['TCGA-LIHC']),'format':'JSON','size':2000,'fields':fields},'clinical_timing',True)['data']
+              records={c['submitter_id']:c for c in data['hits']}
+              require(len(data['hits'])==data['pagination']['total']==len(records) and eligible<=records.keys(),'clinical inventory')
+              counts=collections.Counter()
+              for pid in sorted(eligible):
+                  record=records[pid]
+                  d=record.get('diagnoses') or []
+                  treatments=[t for z in d for t in (z.get('treatments') or [])]
+                  yes=[t for t in treatments if str(t.get('treatment_or_therapy','')).strip().lower()=='yes']
+                  counts['index_date_diagnosis_label']+=str(record.get('index_date','')).strip().lower()=='diagnosis'
+                  counts['single_diagnosis_record']+=len(d)==1
+                  counts['any_diagnosis_day']+=any(day(z.get('days_to_diagnosis')) for z in d)
+                  counts['documented_treatment_yes']+=bool(yes)
+                  counts['any_treatment_start_day']+=any(day(t.get('days_to_treatment_start')) for t in yes)
+                  counts['all_documented_yes_treatment_start_days']+=bool(yes) and all(day(t.get('days_to_treatment_start')) for t in yes)
+                  counts['any_pretreatment_field']+=any(known(t.get('pretreatment')) or type(t.get('pretreatment')) is bool for t in treatments)
+                  samples=[x for x in record.get('samples',[]) if x.get('submitter_id')==selected_sample.get(pid) and pid in selected_sample]
+                  if len(samples)!=1:continue
+                  sample=samples[0]
+                  require(sample.get('sample_type')=='Primary Tumor','sample tissue drift')
+                  counts['clinical_exact_RNA_sample']+=1
+                  a=sample.get('days_to_collection');b=sample.get('days_to_sample_procurement')
+                  counts['RNA_sample_collection_day_present']+=day(a)
+                  counts['RNA_sample_procurement_day_present']+=day(b)
+                  counts['RNA_sample_both_days_present']+=day(a) and day(b)
+                  counts['RNA_sample_both_days_equal']+=day(a) and day(b) and a==b
+                  counts['RNA_sample_collection_type_present']+=known(sample.get('tissue_collection_type'))
+                  counts['RNA_sample_anatomic_site_present']+=known(sample.get('biospecimen_anatomic_site'))
+                  counts['RNA_sample_procurement_and_treatment_start_available']+=day(b) and any(day(t.get('days_to_treatment_start')) for t in yes)
+              keys=['index_date_diagnosis_label','single_diagnosis_record','any_diagnosis_day','documented_treatment_yes','any_treatment_start_day','all_documented_yes_treatment_start_days','any_pretreatment_field','clinical_exact_RNA_sample','RNA_sample_collection_day_present','RNA_sample_procurement_day_present','RNA_sample_both_days_present','RNA_sample_both_days_equal','RNA_sample_collection_type_present','RNA_sample_anatomic_site_present','RNA_sample_procurement_and_treatment_start_available']
+              report['timing_field_coverage']={k:counts[k] for k in keys}
+              report['confirmed_MRI_to_diagnosis_relative_day']=None
+              report['confirmed_MRI_before_treatment']=None
+              report['confirmed_MRI_to_RNA_sample_interval']=None
+              report['technical_status']='TECHNICAL_PASS_FIXED_TIMING_FIELD_AUDIT'
+          except Exception as exc:
+              report.update(technical_status='HOLD_SOURCE_OR_CONTRACT',failed_stage=stage,error_type=type(exc).__name__)
+          # The manifest request contains file identifiers; do not persist parameters.
+          for source in report['sources'].values():source.pop('params',None)
+          report['limits']='Field availability only; no inferred barcode prefixes, individual dates, values, identifiers or imaging association. TCIA offset dates cannot be compared to GDC diagnosis-relative days. No attempt to reverse anonymization. No claim of treatment completeness or same lesion. RNA file validation already recorded in prior run; no RNA redownload.'
+          pathlib.Path('rad-timing-availability.json').write_text(json.dumps(report,indent=2))
+          print(json.dumps(report,indent=2))
+          if report['technical_status']!='TECHNICAL_PASS_FIXED_TIMING_FIELD_AUDIT':sys.exit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hcc-rad-timing-availability
+          path: rad-timing-availability.json
+          if-no-files-found: error
+          retention-days: 30
