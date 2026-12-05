@@ -1,0 +1,112 @@
+name: IS LAS ancestry-specific regional recovery
+on:
+  push:
+    branches: [research/is-las-unilateral-coverage-20261205]
+    paths: ['.github/workflows/is-las-unilateral-coverage-20261205.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  recover:
+    if: github.repository == 'kimtk94/IS_Analysis_V3' && github.ref == 'refs/heads/research/is-las-unilateral-coverage-20261205'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        population: [EAS, EUR]
+    steps:
+      - name: Recover exact historical public regional range
+        shell: python
+        env:
+          POP: ${{ matrix.population }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import os,urllib.request,hashlib,struct,zlib,csv,io,json,zipfile,subprocess,math,collections
+          from pathlib import Path
+          pop=os.environ['POP']
+          p=Path('recovery');p.mkdir()
+          report={'population':pop,'status':'HOLD','scope':'Same GIGASTROKE discovery release; no independent replication, new association, full cis coverage or formal coloc.'}
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def get(url,start,end,total):
+              req=urllib.request.Request(url,headers={'Range':f'bytes={start}-{end}','Accept-Encoding':'identity'})
+              with urllib.request.urlopen(req,timeout=55) as r:
+                  assert r.status==206 and r.headers.get('Content-Range')==f'bytes {start}-{end}/{total}', 'range mismatch'
+                  b=r.read(end-start+2)
+              assert len(b)==end-start+1,'range length'
+              return b
+          def blocks(b):
+              i=0; out=[]
+              while i+18<=len(b):
+                  assert b[i:i+4]==b'\x1f\x8b\x08\x04','BGZF header'
+                  xlen=struct.unpack_from('<H',b,i+10)[0]
+                  if i+12+xlen>len(b):break
+                  extra=b[i+12:i+12+xlen]; j=0; size=None
+                  while j+4<=len(extra):
+                      n=struct.unpack_from('<H',extra,j+2)[0]
+                      assert j+4+n<=len(extra)
+                      if extra[j:j+2]==b'BC':
+                          assert n==2
+                          size=struct.unpack_from('<H',extra,j+4)[0]+1
+                      j+=4+n
+                  assert size is not None and 26<=size<=65536
+                  if i+size>len(b):break
+                  out.append(zlib.decompress(b[i:i+size],31));i+=size
+              assert out,'no complete blocks'
+              return b''.join(out)
+          try:
+              raw=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/14998202102/zip'],timeout=45)
+              assert sha(raw)=='6553d594e883a5edc57a8533ff8e6b37432b3df8d6227e7838d22afd90874226'
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  assert z.testzip() is None
+                  g=json.loads(z.read('las-region.json'))
+              s=g['sources'][pop+'_LAS'];u=s['source']['source'];total=s['source_total_bytes'];f=s['fields']
+              a,b=map(int,s['range']['range'].split()[1].split('/')[0].split('-'))
+              head=get(u,0,65535,total);h=blocks(head).splitlines()[0].decode('utf-8').split('\t')
+              assert len(set(h))==len(h) and all(k in h for k in f.values()),'schema mismatch'
+              report['header']=h;report['header_range_sha256']=sha(head)
+              assert sha(head)==s['source']['header_range_sha256'],'header pin mismatch'
+              body=get(u,a,b,total);report['range_sha256']=sha(body)
+              assert sha(body)==s['range']['sha256'],'historical range pin mismatch'
+              lines=blocks(body).split(b'\n')
+              rows=[];rejected=0
+              for line in lines:
+                  if not line:continue
+                  vals=line.decode('utf-8').rstrip('\r').split('\t')
+                  if len(vals)!=len(h):
+                      rejected+=1;continue
+                  r=dict(zip(h,vals))
+                  if r[f['chr']] not in ('10','chr10'):continue
+                  try:pos=int(r[f['pos']])
+                  except ValueError:continue
+                  if 35333363<=pos<=36333363:
+                      rows.append(r)
+              report.update(region_rows=len(rows),expected_region_rows=s['range']['in_region_rows'],partial_or_ragged_lines=rejected)
+              assert len(rows)==s['range']['in_region_rows'],'regional row count mismatch'
+              key=lambda r:(int(r[f['pos']]),r[f['rsid']],tuple(sorted((r[f['ea']],r[f['oa']]))))
+              index=collections.defaultdict(list)
+              for r in rows:index[key(r)].append(r)
+              frozen={(r['pos'],r['rsid'],tuple(sorted((r['effect_allele'],r['other_allele'])))):r for r in g['rows']}
+              assert len(frozen)==1099
+              for k,r in frozen.items():
+                  assert len(index[k])==1,('frozen key not unique',k)
+                  q=index[k][0];sgn=1 if q[f['ea']]==r['effect_allele'] else -1
+                  assert q[f['ea']] in (r['effect_allele'],r['other_allele'])
+                  for name,field,mul in [('beta','beta',sgn),('se','se',1),('p','p',1)]:
+                      assert math.isclose(float(q[f[field]])*mul,r[pop+'_'+name],rel_tol=1e-8,abs_tol=1e-12),(k,name)
+                  eaf=float(q[f['eaf']])
+                  assert math.isclose(eaf if sgn==1 else 1-eaf,r[pop+'_eaf'],abs_tol=1e-8),(k,'eaf')
+              # Preserve all source rows and source codes; do not promote unilateral records.
+              report.update(frozen_parity=1099,unique_exact_keys=len(index),source_hm_codes=dict(collections.Counter(r[f['code']] for r in rows)),outside_frozen_rows=sum(key(r) not in frozen for r in rows),status='PASS_SOURCE_RANGE_ONLY')
+              with (p/'regional_source.tsv').open('w',newline='',encoding='utf-8') as o:
+                  w=csv.DictWriter(o,fieldnames=h+['in_frozen_intersection'],delimiter='\t');w.writeheader()
+                  for r in rows:w.writerow(dict(r,in_frozen_intersection=int(key(r) in frozen)))
+          except Exception as e:
+              report.update(error=type(e).__name__+': '+str(e))
+          (p/'report.json').write_text(json.dumps(report,indent=2))
+          print(json.dumps(report,indent=2))
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-las-unilateral-${{ matrix.population }}
+          path: recovery/
+          if-no-files-found: error
