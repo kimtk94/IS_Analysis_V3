@@ -1,0 +1,74 @@
+name: IS Chinese targeted sequencing supplement audit
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-las-chinese-supplement-pdf.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-las-chinese-supplement-pdf-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Inspect official public PMC supplement
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import hashlib,io,json,zipfile,subprocess,urllib.request,xml.etree.ElementTree as ET,re
+          from pathlib import Path
+          sha=lambda b:hashlib.sha256(b).hexdigest()
+          out=Path('audit');out.mkdir()
+          report={'family':192,'evaluable':158,'scientific_validation':False,'independent_replication':'HOLD','capture_coverage':'HOLD','status':'HOLD_SOURCE','stage':'prior'}
+          try:
+              raw=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/15376067450/zip'],timeout=45)
+              assert sha(raw)=='1d9a9b3da96dc172bfff945b9451c6915c408ddb998330d8ca8d5560bf59ae9b','prior digest'
+              with zipfile.ZipFile(io.BytesIO(raw)) as z: prior=json.loads(z.read('audit.json'))
+              assert prior['status']=='IDENTITY_AND_OAI_READ' and prior['article_ids']['pmcid-ver']=='PMC9673712.1'
+              filename='JAH3-11-e025245-s001.pdf'
+              assert any(x['href']==filename for x in prior['supplement_links'])
+              base='https://pmc-oa-opendata.s3.amazonaws.com/'
+              def get(url,cap):
+                  with urllib.request.urlopen(url,timeout=35) as r:
+                      assert r.status==200 and r.geturl().startswith(base),'response gate'
+                      b=r.read(cap+1)
+                  assert len(b)<=cap,'size cap'
+                  return b
+              report['stage']='official_bucket_inventory'
+              listing=get(base+'?list-type=2&prefix=PMC9673712.1%2F&max-keys=100',262144)
+              (out/'listing.xml').write_bytes(listing)
+              root=ET.fromstring(listing);ns={'s':'http://s3.amazonaws.com/doc/2006-03-01/'}
+              assert root.findtext('s:IsTruncated',namespaces=ns)=='false','listing truncated'
+              entries=[{'key':e.findtext('s:Key',namespaces=ns),'bytes':int(e.findtext('s:Size',namespaces=ns))} for e in root.findall('s:Contents',ns)]
+              report.update(listing_sha256=sha(listing),entries=entries)
+              hits=[e for e in entries if e['key']=='PMC9673712.1/'+filename]
+              assert len(hits)==1,'exact supplement not listed'
+              report['stage']='supplement_download'
+              e=hits[0];assert 0<e['bytes']<=12_000_000
+              pdf=get(base+e['key'],e['bytes'])
+              assert len(pdf)==e['bytes'] and pdf.startswith(b'%PDF-'),'PDF identity'
+              p=out/filename;p.write_bytes(pdf)
+              report.update(pdf_bytes=len(pdf),pdf_sha256=sha(pdf))
+              report['stage']='pdf_text'
+              info=subprocess.check_output(['pdfinfo',str(p)],text=True,timeout=20)
+              pages=int(re.search(r'^Pages:\s+(\d+)',info,re.M).group(1));assert 0<pages<=200
+              txt=subprocess.check_output(['pdftotext','-layout',str(p),'-'],timeout=40).decode('utf-8')
+              parts=txt.split('\f');assert len(parts)>=pages
+              targets=['rs2767060','rs2767061','rs994544','rs2845914','rs495369','FZD8','CCNY','GJD4']
+              matches={t:[i+1 for i,s in enumerate(parts[:pages]) if re.search(r'(?<![A-Za-z0-9])'+re.escape(t)+r'(?![A-Za-z0-9])',s,re.I)] for t in targets}
+              table_headers=[{'page':i+1,'line':line.strip()[:180]} for i,s in enumerate(parts[:pages]) for line in s.splitlines() if re.match(r'^\s*Table\s+S\d+\b',line,re.I)]
+              report.update(status='SUPPLEMENT_TEXT_INVENTORY_COMPLETE',stage='complete',pages=pages,text_chars=len(txt),pages_with_text=sum(bool(s.strip()) for s in parts[:pages]),target_pages=matches,table_headers=table_headers[:100])
+              (out/'supplement-layout.txt').write_text(txt)
+          except Exception as e:report['error']=repr(e)[:300]
+          report['limits']='Literal PDF text inventory only. Gene list is not capture BED; absence in selected association tables is not absence from discovery sequencing. No target association, independent replication or new tests.'
+          (out/'audit.json').write_text(json.dumps(report,indent=2)+'\n');print(json.dumps(report,indent=2))
+          if report['status']!='SUPPLEMENT_TEXT_INVENTORY_COMPLETE':raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: is-las-chinese-supplement-pdf
+          path: audit/
+          if-no-files-found: error
