@@ -1,0 +1,116 @@
+name: IS EOSC coordinate target retrieval
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-eosc-coordinate-targets.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-eosc-coordinate-targets-20261201'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Resolve two assemblies and scan exact coordinate candidates
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import gzip,hashlib,io,json,re,subprocess,tempfile,time,urllib.request,urllib.parse,zipfile
+          from pathlib import Path
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def pin(aid,h):
+              b=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{aid}/zip'],timeout=90)
+              assert sha(b)==h
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  assert z.testzip() is None
+                  return json.loads(z.read('audit.json'))
+          prior=pin(15446000379,'5e7c45be7b8bf937748baa6bcb62288bf2943ed6b5346ab01f6c23fc78ac29cb')
+          old=pin(15443974864,'91b97df87f7dc9efaeada39d0e4dc443a7f9572fc8b83f844af828d2a50b60f3')
+          out={'status':'HOLD','family':192,'evaluable':158,'direct_EAS_replication':'HOLD','build':'UNCONFIRMED','effect_allele_definition':'UNCONFIRMED','mappings':[],'sources':{}}
+          allowed={'api.kpndataregistry.org','dig-data-registry.s3.amazonaws.com','rest.ensembl.org','grch37.rest.ensembl.org'}
+          class Redirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,req,fp,code,msg,headers,newurl):
+                  d=urllib.parse.urlsplit(newurl)
+                  if d.scheme!='https' or d.hostname not in allowed or d.username or d.password:raise ValueError('redirect gate')
+                  return super().redirect_request(req,fp,code,msg,headers,newurl)
+          op=urllib.request.build_opener(Redirect())
+          def err(e):return {'status':'HOLD','error_type':type(e).__name__,'http_code':getattr(e,'code',None),'gate':str(e) if isinstance(e,ValueError) else None}
+          def req(url):
+              f=op.open(urllib.request.Request(url,headers={'User-Agent':'IS-public-aggregate-research/1.0','Accept':'application/json'}),timeout=60)
+              d=urllib.parse.urlsplit(f.geturl());assert d.scheme=='https' and d.hostname in allowed and f.status==200
+              return f
+          try:
+              for t in prior['target_keys']:
+                  for build,host in [('GRCh37','grch37.rest.ensembl.org'),('GRCh38','rest.ensembl.org')]:
+                      url=f'https://{host}/variation/human/{t["rsid"]}?content-type=application/json'
+                      with req(url) as f:raw=f.read(2_000_001)
+                      assert len(raw)<=2_000_000
+                      a=json.loads(raw);assert a['name']==t['rsid']
+                      rows=[m for m in a['mappings'] if m['assembly_name']==build and m['seq_region_name']=='10' and m['start']==m['end'] and m['strand']==1 and set(m['allele_string'].split('/'))=={t['effect_allele'],t['other_allele']}]
+                      assert len(rows)==1
+                      p=rows[0]['start']
+                      if build=='GRCh38':assert p==t['pos']
+                      out['mappings'].append({'rsid':t['rsid'],'assembly':build,'pos':p,'alleles':rows[0]['allele_string'],'source_sha256':sha(raw)})
+              assert len(out['mappings'])==6
+          except Exception as e:
+              out['mapping_error']=err(e)
+          if len(out['mappings'])==6:
+              positions={str(m['pos']).encode() for m in out['mappings']}
+              pattern=re.compile(rb'^(?:chr10:|10-)([0-9]+)(?=[:\s])')
+              for pop in ('EUR','TRANS_ANCESTRY'):
+                  a={'status':'HOLD','rows':[]}
+                  try:
+                      n=0;h=hashlib.sha256();start=time.monotonic()
+                      expected=366294083 if pop=='EUR' else 788268341
+                      with tempfile.TemporaryFile() as tmp:
+                          with req(old['sources'][pop]['url']) as f:
+                              if f.headers.get('Content-Length'):assert int(f.headers['Content-Length'])==expected
+                              while True:
+                                  if time.monotonic()-start>420:raise TimeoutError('transfer cap')
+                                  chunk=f.read(1024*1024)
+                                  if not chunk:break
+                                  n+=len(chunk)
+                                  if n>expected:raise ValueError('compressed size cap')
+                                  h.update(chunk);tmp.write(chunk)
+                          assert n==expected
+                          a.update(bytes=n,sha256=h.hexdigest())
+                          if pop=='EUR':assert a['sha256']==old['sources']['EUR']['sha256']
+                          tmp.seek(0)
+                          assert sha(tmp.read(1048576))==prior['diagnostics'][pop]['read_sha256']
+                          tmp.seek(0);start=time.monotonic()
+                          with gzip.GzipFile(fileobj=tmp) as z:
+                              header=z.readline(65537);fields=header.decode().split()
+                              assert fields==prior['diagnostics'][pop]['header']
+                              count=0;total=len(header)
+                              for line in z:
+                                  count+=1;total+=len(line)
+                                  if total>8_000_000_000 or count>80_000_000 or len(line)>65536:raise ValueError('expanded cap')
+                                  if count%100000==0 and time.monotonic()-start>300:raise TimeoutError('parse cap')
+                                  # Match only complete coordinate identifiers, preserving both assembly candidates.
+                                  m=pattern.match(line)
+                                  if not m or m.group(1) not in positions:continue
+                                  vals=line.decode().split();assert len(vals)==len(fields)
+                                  pos=int(m.group(1))
+                                  a['rows'].append({'candidate_mappings':[x for x in out['mappings'] if x['pos']==pos],'fields':dict(zip(fields,vals))})
+                                  assert len(a['rows'])<=100
+                          a.update(status='FULL_COORDINATE_CANDIDATE_SCAN',data_rows=count,expanded_bytes=total,header=fields)
+                          if pop=='EUR':assert count==old['sources']['EUR']['data_rows']
+                  except Exception as e:a.update(err(e))
+                  out['sources'][pop]=a
+          out['status']='COORDINATE_CANDIDATE_SCAN_COMPLETE' if len(out['sources'])==2 and all(a['status']=='FULL_COORDINATE_CANDIDATE_SCAN' for a in out['sources'].values()) else 'HOLD_SOURCE'
+          out['limits']='Both assembly coordinates are queried as candidates only. Exact source build, effect allele semantics, OR SE scale and cohort overlap must be independently documented before interpreting effects. No effect orientation, p-value comparison, replication claim, new association or raw genotype access.'
+          Path('audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          if out['status']=='HOLD_SOURCE':raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: is-eosc-coordinate-targets
+          path: audit.json
+          if-no-files-found: error
