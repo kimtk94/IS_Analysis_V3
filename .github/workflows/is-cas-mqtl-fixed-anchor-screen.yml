@@ -1,0 +1,58 @@
+name: IS CAS methylation QTL fixed anchor screen
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-cas-mqtl-fixed-anchor-screen.yml']
+permissions:
+  contents: read
+jobs:
+  screen:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-cas-mqtl-fixed-anchor-screen-20261202'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Probe documented public HTTPS byte-range support after truncated response
+        shell: python
+        run: |
+          import hashlib,json,pathlib,urllib.request,urllib.parse,csv,io,re
+          source='https://download.cncb.ac.cn/OMIX/OMIX004116/OMIX004116-01.csv'
+          total=1625452709
+          a={'status':'HOLD','scientific_status':'HOLD','prior_artifact':15533112873,'source':source,'expected_total':total,'ranges':[],'limits':'Transport qualification only; no full download, no SNP absence, no formal coloc. No repeated full GET.'}
+          for start in (0,1048576):
+              end=start+65535
+              row={'start':start,'end':end,'status':'HOLD'}
+              a['ranges'].append(row)
+              try:
+                  req=urllib.request.Request(source,headers={'Range':f'bytes={start}-{end}','Accept-Encoding':'identity'})
+                  with urllib.request.urlopen(req,timeout=35) as r:
+                      u=urllib.parse.urlsplit(r.geturl())
+                      if u.scheme!='https' or u.hostname!='download.cncb.ac.cn':raise ValueError('unexpected redirect')
+                      row.update(http_status=r.status,content_range=r.headers.get('Content-Range'),content_length=r.headers.get('Content-Length'),etag=r.headers.get('ETag'),last_modified=r.headers.get('Last-Modified'),encoding=r.headers.get('Content-Encoding'))
+                      if r.status!=206:raise ValueError('range not honored')
+                      if row['content_range']!=f'bytes {start}-{end}/{total}':raise ValueError('range mismatch')
+                      if row['encoding'] not in (None,'identity'):raise ValueError('unexpected encoding')
+                      b=r.read(65537)
+                      row.update(bytes=len(b),sha256=hashlib.sha256(b).hexdigest())
+                      if len(b)!=65536:raise ValueError('partial body')
+                      if start==0:
+                          h=next(csv.reader(io.StringIO(b.split(b'\n',1)[0].decode('utf-8-sig'))))
+                          if len(h)<3 or len(h)>100 or len(set(h))!=len(h):raise ValueError('invalid CSV header')
+                          row['header']=h
+                      row['status']='RANGE_PASS'
+              except Exception as e:row['error']=type(e).__name__+': '+str(e)[:300]
+          rows=a['ranges']
+          if all(x['status']=='RANGE_PASS' for x in rows):
+              a['status']='RANGE_TRANSPORT_PASS'
+              a['stable_strong_etag']=bool(rows[0]['etag'] and not rows[0]['etag'].startswith('W/') and rows[0]['etag']==rows[1]['etag'])
+          out=pathlib.Path('results');out.mkdir(exist_ok=True);(out/'audit.json').write_text(json.dumps(a,indent=2))
+          print(json.dumps(a,indent=2))
+          if a['status']!='RANGE_TRANSPORT_PASS':raise SystemExit(1)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-cas-mqtl-range-qualification
+          path: results/audit.json
+          if-no-files-found: error
