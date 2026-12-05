@@ -1,0 +1,89 @@
+name: IS G0014 PFC published QTL pair inventory
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/is-g0014-pfc-qtl-published-pair-inventory.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        pop: [EAS, EUR]
+    steps:
+      - name: Retrieve pinned publisher repository inventory
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api repos/kimtk94/IS_Analysis_V3/actions/artifacts/15323766447/zip > prior.zip
+      - name: Scan exact public aggregate QTL file for frozen nine genes
+        env:
+          POP: ${{ matrix.pop }}
+        run: |
+          python - <<'PY'
+          import collections,gzip,hashlib,json,os,re,time,zipfile
+          from pathlib import Path
+          from urllib.request import Request,urlopen
+          from urllib.parse import urlsplit
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          need(sha(Path('prior.zip').read_bytes())=='756a1969a5658393cb4ddef283df62ce8f75439198ef71cc205a3d47c9bece47','Prior ZIP drift')
+          with zipfile.ZipFile('prior.zip') as z:
+              files=[i for i in z.infolist() if i.filename.endswith('.json')]
+              need(len(files)==1 and files[0].file_size<1000000,'Prior member')
+              p=json.loads(z.read(files[0]))
+          commit='7df0eb9112af0860c2ecb3bf7a5c61aed07bc876'
+          need(p['status']=='SOURCE_INVENTORY_ONLY' and p['source_commit']==commit and p['repo']=='liusihan/population-compare-pipeline','Prior source')
+          pop=os.environ['POP']
+          expected={'EAS':('3bec44a1a2d221c51ad415ff855783c346a6b7b4',37606307),'EUR':('8e2e64f55b0117b25f18a5b137899f2fa373365f',82581031)}
+          gene=dict(zip(('ENSG00000108100','ENSG00000177283','ENSG00000177291','ENSG00000226646','ENSG00000227313','ENSG00000227475','ENSG00000264780','ENSG00000271335','ENSG00000273312'),('CCNY','FZD8','GJD4','RP11-382K22.1','RP11-309N24.1','RP11-810B23.1','MIR4683','RP11-324I22.4','RP11-425A6.5')))
+          path='eQTL_results/'+pop+'nominal.sig.eQTL.full.txt.gz'
+          item=[x for x in p['candidate_files'] if x['path']==path]
+          need(len(item)==1 and (item[0]['blob_sha'],item[0]['size'])==expected[pop],'Pinned file mismatch')
+          blob,size=expected[pop];url='https://raw.githubusercontent.com/liusihan/population-compare-pipeline/'+commit+'/'+path
+          out={'status':'HOLD','scientific_validation':False,'population':pop,'source_commit':commit,'path':path,'source_url':url,'expected_bytes':size,'expected_git_blob_sha1':blob,'family':192,'fixed_qtl_genes':gene,'formal_coloc':0,'full_nominal_coverage':'HOLD','limits':['Publisher public aggregate summary statistics only; filename indicates significant pairs, not complete nominal data.','Exact stable gene token inventory only; no assumed column semantics, genome build, allele coding or effect direction. Missing anchor token is not absence of association.','PFC is not vascular tissue; Han Chinese donors do not represent all EAS populations. No causal or colocalization inference.']}
+          try:
+              h=hashlib.sha1();h.update(('blob '+str(size)+'\0').encode());h256=hashlib.sha256();n=0
+              with urlopen(Request(url,headers={'Accept-Encoding':'identity','User-Agent':'IS-PFC-QTL-audit/1.0'}),timeout=45) as r,Path('source.gz').open('wb') as f:
+                  need(r.status==200 and urlsplit(r.geturl()).hostname=='raw.githubusercontent.com','Endpoint or HTTP status')
+                  for b in iter(lambda:r.read(1024*1024),b''):
+                      n+=len(b);need(n<=size,'Compressed cap');h.update(b);h256.update(b);f.write(b)
+              need(n==size and h.hexdigest()==blob,'Full blob identity')
+              out.update(source_bytes=n,source_sha256=h256.hexdigest(),git_blob_verified=True)
+              counts={k:0 for k in gene};anchors={k:0 for k in gene};widths=collections.Counter();gene_columns=collections.Counter();anchor_columns=collections.Counter();rows=0;expanded=0;examples=[];first=None
+              pattern=re.compile(r'^ENSG[0-9]{11}(?:\.[0-9]+)?$')
+              with gzip.open('source.gz','rb') as f:
+                  for line in f:
+                      expanded+=len(line);rows+=1
+                      need(expanded<=2000000000 and rows<=20000000 and len(line)<=65536,'Expanded cap')
+                      fields=line.decode('utf-8').strip().split()
+                      if not fields:continue
+                      if first is None:first=fields
+                      widths[len(fields)]+=1
+                      matched=set()
+                      for i,v in enumerate(fields):
+                          if pattern.fullmatch(v) and v.split('.')[0] in gene:
+                              matched.add(v.split('.')[0]);gene_columns[i+1]+=1
+                      is_anchor=any(v=='rs2767060' for v in fields)
+                      if is_anchor:
+                          for i,v in enumerate(fields):
+                              if v=='rs2767060':anchor_columns[i+1]+=1
+                      for k in matched:
+                          counts[k]+=1
+                          if is_anchor:anchors[k]+=1
+                      if matched and is_anchor and len(examples)<20:examples.append(fields)
+              out.update(status='PUBLIC_AGGREGATE_TOKEN_INVENTORY_VERIFIED',rows=rows,expanded_bytes=expanded,column_width_counts=dict(widths),first_record=first,matched_gene_token_columns=dict(gene_columns),exact_anchor_token_columns=dict(anchor_columns),gene_pair_row_counts=counts,exact_anchor_gene_token_counts=anchors,anchor_examples=examples)
+          except (OSError,ValueError,TypeError,KeyError,UnicodeError,EOFError) as e:out['reason']=str(e)[:250]
+          Path('audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: is-g0014-pfc-qtl-pair-inventory-${{ matrix.pop }}
+          path: audit.json
+          if-no-files-found: error
