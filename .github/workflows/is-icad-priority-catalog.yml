@@ -1,0 +1,107 @@
+name: IS ICAD priority PubMed and Catalog inventory
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-icad-priority-catalog.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-icad-priority-catalog-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Bounded priority publication and Catalog inventory
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import hashlib,io,json,re,subprocess,zipfile,xml.etree.ElementTree as ET
+          from pathlib import Path
+          from urllib.request import Request,urlopen
+          from urllib.parse import urlencode,urlsplit
+          from urllib.error import HTTPError
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          out={'status':'HOLD_SOURCE','scientific_validation':False,'family':192,'evaluable':158,'direct_replication':'HOLD','rows':[]}
+          Path('evidence').mkdir()
+          fixed={'35701560':('10.1007/s12975-022-01049-w','ICAS_NOT_CLINICAL_LAS'),'34880113':('10.1136/svn-2021-001157','SYMPTOMATIC_ICAD_SEQUENCING'),'30367981':('10.1016/j.gene.2018.10.050','TARGETED_SUBTYPE')}
+          targets=['rs2767060','rs2767061','rs7203740','rs2129981','rs994544']
+          blocked=set()
+          def get(url,name,cap=3_000_000):
+              host=urlsplit(url).hostname
+              assert urlsplit(url).scheme=='https' and host in ('eutils.ncbi.nlm.nih.gov','www.ebi.ac.uk')
+              if host in blocked:raise ValueError('prior access block on host')
+              try:
+                  with urlopen(Request(url,headers={'User-Agent':'IS-public-source-audit/1.0','Accept-Encoding':'identity'}),timeout=25) as f:
+                      assert f.status==200 and urlsplit(f.geturl()).hostname==host
+                      b=f.read(cap+1)
+              except HTTPError as e:
+                  if e.code in (401,403,429):blocked.add(host)
+                  raise
+              assert 0<len(b)<=cap
+              Path('evidence',name).write_bytes(b)
+              return b
+          def text(e):return ' '.join(' '.join(e.itertext()).split()) if e is not None else ''
+          def hits(s,words):return {w:bool(re.search(r'(?<![A-Za-z0-9])'+re.escape(w)+r'(?![A-Za-z0-9])',s,re.I)) for w in words}
+          try:
+              b=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/15359888145/zip'],timeout=60)
+              assert len(b)<1_000_000 and sha(b)=='89cab9105581c87b1e2a7df232b784997978d9335ba77762c808320a3f8c0361'
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  m=[x for x in z.namelist() if Path(x).name=='audit.json'];assert len(m)==1 and z.getinfo(m[0]).file_size<1_000_000
+                  p=json.loads(z.read(m[0]))
+              assert p['status']=='HOLD_SOURCE' and len(p['rows'])==13 and (p['family'],p['evaluable'])==(192,158)
+              prior={x['pmid']:x['doi'] for x in p['rows']}
+              assert all(prior[k].lower()==v[0].lower() for k,v in fixed.items())
+              for k,(doi,role) in fixed.items():out['rows'].append({'pmid':k,'doi':doi,'role':role,'pubmed':'HOLD','catalog':'HOLD','target_summary_statistics':'NOT_ESTABLISHED','nonoverlap':'NOT_ESTABLISHED','direct_replication':'NOT_ESTABLISHED'})
+              url='https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?'+urlencode({'db':'pubmed','id':','.join(fixed),'retmode':'xml'})
+              try:
+                  raw=get(url,'pubmed.xml');out['pubmed_sha256']=sha(raw)
+                  a=ET.fromstring(raw)
+                  articles={text(x.find('./MedlineCitation/PMID')):x for x in a.findall('./PubmedArticle')}
+                  assert set(articles)==set(fixed)
+                  for row in out['rows']:
+                      x=articles[row['pmid']]
+                      ids={y.get('IdType'):text(y) for y in x.findall('./PubmedData/ArticleIdList/ArticleId')}
+                      assert ids.get('doi','').lower()==row['doi'].lower()
+                      abs_text=text(x.find('./MedlineCitation/Article/Abstract'))
+                      row.update(pubmed='EXACT_ID_VERIFIED',title=text(x.find('./MedlineCitation/Article/ArticleTitle')),pmcid=ids.get('pmc'),target_mentions=hits(abs_text,targets),abstract_indicators=hits(abs_text,['408','349','Biobank Japan','PheWAS','GWAS','rare','whole-genome','whole-exome','controls','TOAST','stroke','stenosis','Chinese','Japanese','Taiwan']))
+              except Exception as e:out['pubmed_error']=type(e).__name__+': '+str(e)[:200]
+              for row in out['rows']:
+                  pmid=row['pmid']
+                  url='https://www.ebi.ac.uk/gwas/rest/api/v2/studies?'+urlencode({'pubmed_id':pmid,'page':0,'size':100})
+                  row['catalog_url']=url
+                  try:
+                      raw=get(url,'catalog-'+pmid+'.json');v=json.loads(raw)
+                      row['catalog_sha256']=sha(raw)
+                      row['catalog_top_level_keys']=list(v) if isinstance(v,dict) else None
+                      # Preserve raw public response; only interpret explicit, recognized collection and pagination.
+                      rows=None;total=None
+                      if isinstance(v,dict):
+                          if isinstance(v.get('studies'),list):rows=v['studies']
+                          elif isinstance(v.get('_embedded'),dict) and isinstance(v['_embedded'].get('studies'),list):rows=v['_embedded']['studies']
+                          elif isinstance(v.get('content'),list):rows=v['content']
+                          elif isinstance(v.get('data'),list):rows=v['data']
+                          page=v.get('page',{})
+                          if isinstance(page,dict):total=page.get('totalElements')
+                          if total is None:total=v.get('totalElements',v.get('total'))
+                      if rows is not None:
+                          row['returned_count']=len(rows);row['explicit_total']=total
+                          row['study_fields']=[{k:x[k] for k in ('accession','accessionId','studyAccession','reportedTrait','trait','fullPvalueSet','summaryStatistics','summaryStatisticsAvailable','publicationInfo','publication','pubmedId','pubmed_id') if k in x} for x in rows if isinstance(x,dict)]
+                          row['catalog']='RESPONSE_COLLECTION_REVIEW_REQUIRED'
+                      else:row['catalog']='RESPONSE_SCHEMA_REVIEW_REQUIRED'
+                  except Exception as e:
+                      row['catalog_error']=type(e).__name__+': '+str(e)[:180]
+                      if 'www.ebi.ac.uk' in blocked:break
+              out['status']='PRIORITY_SOURCE_ATTEMPT_RECORDED'
+          except Exception as e:out['reason']=type(e).__name__+': '+str(e)[:180]
+          out['limits']=['Exact three cited studies only. A Catalog metadata response or absent returned study is not proof of absence from all repositories or target summary statistics. No ICAS-to-LAS phenotype substitution, no inferred nonoverlap, no association or independent replication. No controlled data, external requests, access bypass, main merge or changes to fixed192/158.']
+          Path('evidence/audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: is-icad-priority-catalog
+          path: evidence/
+          if-no-files-found: error
