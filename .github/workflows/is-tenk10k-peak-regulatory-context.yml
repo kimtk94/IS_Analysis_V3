@@ -1,0 +1,88 @@
+name: IS TenK10K peak regulatory context
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/is-tenk10k-peak-regulatory-context.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  annotate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Verify frozen peak evidence and retrieve regional annotations
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib,io,json,pathlib,re,subprocess,time,urllib.request,urllib.parse,zipfile
+          out=pathlib.Path("results");out.mkdir()
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def get(url,cap=4000000):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={"Accept":"application/json","User-Agent":"IS-peak-annotation/1.0"}),timeout=45) as r:
+                  b=r.read(cap+1)
+                  if len(b)>cap:raise ValueError("cap")
+                  return json.loads(b),sha(b)
+          def overlap(a,b,c,d):return max(0,min(b,d)-max(a,c))
+          assert overlap(10,20,20,30)==0 and overlap(10,20,15,25)==5
+          audit={"status":"HOLD","scientific_status":"HOLD","formal_coloc":"HOLD","source_artifact":15523646476,"peaks":[],"limits":"Annotation only; no significant caQTL, causal gene, or NK-specific activity inferred. Peak boundary convention sensitivity retained."}
+          try:
+              b=subprocess.check_output(["gh","api","repos/kimtk94/IS_Analysis_V3/actions/artifacts/15523646476/zip"],timeout=90)
+              assert len(b)<100000 and sha(b)=="adbf79a148200516ef833ced629c035c650473de821d59b5d5e657f506f325c2"
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  assert z.testzip() is None
+                  rows=json.loads(z.read("matches.json"))
+                  prev=json.loads(z.read("audit.json"))
+              assert len(rows)==3 and prev["status"]=="SELECTED_SCREEN_EXECUTED"
+              expected={("rs2767060","NK","chr10:35498352-35499342"),("rs994544","NK","chr10:35466204-35466555"),("rs994544","Plasmablast","chr10:35195370-35196592")}
+              assert {(x["rsid"],x["cell"],x["row"]["phenotype_id"]) for x in rows}==expected
+              for x in rows:
+                  r=x["row"];p=float(r["pval_nominal"]);q=float(r["qval"]);t=float(r["pval_nominal_threshold"])
+                  assert 0<t<p<=1 and .05<q<=1
+                  s,e=map(int,re.fullmatch(r"chr10:([0-9]+)-([0-9]+)",r["phenotype_id"]).groups())
+                  row={"rsid":x["rsid"],"cell":x["cell"],"peak":r["phenotype_id"],"p":p,"q":q,"threshold":t,"threshold_ratio":p/t,"significant":False,"tracks":[]}
+                  for track in ("encodeCcreCombined","cCREregistry"):
+                      entry={"track":track,"status":"HOLD"}
+                      try:
+                          url="https://api.genome.ucsc.edu/getData/track?"+urllib.parse.urlencode({"genome":"hg38","track":track,"chrom":"chr10","start":s-1,"end":e,"maxItemsOutput":10000})
+                          d,h=get(url);a=d[track];assert isinstance(a,list) and len(a)<10000
+                          assert d.get("itemsReturned",len(a))==len(a)
+                          for v in a:
+                              assert v["chrom"]=="chr10" and int(v["chromStart"])<int(v["chromEnd"])
+                          hits=[{"annotation":v,"overlap_if_bed":overlap(s,e,int(v["chromStart"]),int(v["chromEnd"])),"overlap_if_1based":overlap(s-1,e,int(v["chromStart"]),int(v["chromEnd"]))} for v in a]
+                          entry.update(status="ANNOTATION_READ",sha256=h,items=hits)
+                      except Exception as ex:entry.update(error=type(ex).__name__,detail=str(ex)[:150])
+                      row["tracks"].append(entry);time.sleep(1.1)
+                  try:
+                      url="https://rest.ensembl.org/overlap/region/human/10:"+str(s-100000)+"-"+str(e+100000)+"?feature=gene;content-type=application/json"
+                      d,h=get(url);assert isinstance(d,list)
+                      genes=[]
+                      for v in d:
+                          assert v["assembly_name"]=="GRCh38" and v["seq_region_name"]=="10"
+                          st,en=int(v["start"]),int(v["end"])
+                          genes.append({"id":v["id"],"name":v.get("external_name"),"biotype":v.get("biotype"),"start":st,"end":en,"distance_if_1based":max(0,st-e,s-en),"overlap_if_1based":max(0,min(e,en)-max(s,st)+1)})
+                      row["genes"]={"status":"PROXIMITY_ONLY","sha256":h,"items":genes}
+                  except Exception as ex:row["genes"]={"status":"HOLD","error":type(ex).__name__,"detail":str(ex)[:150]}
+                  audit["peaks"].append(row);time.sleep(1.1)
+              rev=prev["revision"]
+              try:
+                  d,h=get("https://huggingface.co/api/datasets/anglixue/TenK10K_multiome/revision/"+rev)
+                  assert d["sha"]==rev
+                  files=[x["rfilename"] for x in d["siblings"] if re.search(r"glue|peak.?gene|gene.?peak|peak.?annot",x["rfilename"],re.I)]
+                  audit["publisher_link_inventory"]={"status":"INVENTORY_ONLY","revision":rev,"sha256":h,"files":files}
+              except Exception as ex:audit["publisher_link_inventory"]={"status":"HOLD","error":type(ex).__name__}
+              audit["status"]="ANNOTATION_EXECUTED" if len(audit["peaks"])==3 and all(all(t["status"]=="ANNOTATION_READ" for t in x["tracks"]) and x["genes"]["status"]=="PROXIMITY_ONLY" for x in audit["peaks"]) else "PARTIAL_HOLD"
+          except Exception as ex:audit.update(error=type(ex).__name__,detail=str(ex)[:150])
+          (out/"audit.json").write_text(json.dumps(audit,indent=2))
+          print(json.dumps(audit))
+          if audit["status"]!="ANNOTATION_EXECUTED":raise SystemExit(1)
+          PY
+      - name: Preserve annotation audit
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: is-tenk10k-peak-regulatory-context
+          path: results/
+          if-no-files-found: error
