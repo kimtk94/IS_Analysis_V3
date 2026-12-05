@@ -1,0 +1,77 @@
+name: IS CCNY restricted ABF sensitivity
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-ccny-restricted-abf-sensitivity.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  sensitivity:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-ccny-restricted-abf-sensitivity-20261201'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Reproduce restricted conditional ABF scenarios
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/15456086574/zip" > nominal.zip
+          python - <<'PY'
+          import csv,io,json,math,hashlib,zipfile,itertools
+          from pathlib import Path
+          out=Path('results');out.mkdir()
+          expected='004bbd5c2c6781c81727e7edc4ca4aa7b213f9c177fbb1fa236ce3d301329998'
+          assert hashlib.sha256(Path('nominal.zip').read_bytes()).hexdigest()==expected
+          with zipfile.ZipFile('nominal.zip') as z:
+              assert z.testzip() is None
+              rows=list(csv.DictReader(io.StringIO(z.read('ancestry_specific_nominal_grid.tsv').decode()),delimiter='\t'))
+          assert len(rows)==11695
+          def lse(x):
+              m=max(x);return m+math.log(math.fsum(math.exp(v-m) for v in x))
+          def labf(b,s,prior):
+              assert math.isfinite(b) and math.isfinite(s) and s>0 and prior>0
+              v=s*s;w=prior*prior;r=w/(v+w)
+              return .5*(math.log(v/(v+w))+r*(b/s)**2)
+          def weights(a,b,p1,p2,p12):
+              sa,sb=lse(a),lse(b);shared=lse([x+y for x,y in zip(a,b)])
+              ov=math.fsum(math.exp(x+y-sa-sb) for x,y in zip(a,b))
+              assert 0<=ov<1 and abs(ov-math.exp(shared-sa-sb))<1e-12
+              distinct=sa+sb+math.log1p(-ov)
+              raw=[0,math.log(p1)+sa,math.log(p2)+sb,math.log(p1*p2)+distinct,math.log(p12)+shared]
+              den=lse(raw);pp=[math.exp(x-den) for x in raw]
+              assert abs(math.fsum(pp)-1)<1e-12
+              return pp,ov
+          q,o=weights([math.log(2),math.log(3)],[math.log(5),math.log(7)],.001,.002,.0001)
+          x=[1,.001*5,.002*12,.001*.002*(2*7+3*5),.0001*(2*5+3*7)]
+          assert max(abs(a-b/sum(x)) for a,b in zip(q,x))<1e-14
+          results=[]
+          for study,n in [('EAS_LAS',2802),('EUR_LAS',3231)]:
+              rr=[r for r in rows if r['event']=='10:35566185:35569054:clu_22991_+' and r['study']==study]
+              assert len(rr)==len({r['variant'] for r in rr})==n and all(r['nominal_status']=='MATCHED' for r in rr)
+              assert min(rr,key=lambda r:float(r['qtl_p']))['rsid']=='rs2013188'
+              for sd,cc,p12 in itertools.product([.7,.829831914852037,1.0],[.1,.2,.3],[1e-6,1e-5,5e-5]):
+                  a=[labf(float(r['gwas_beta_qtl_ALT']),float(r['gwas_se']),cc) for r in rr]
+                  b=[labf(float(r['qtl_beta_source']),float(r['qtl_se']),.15*sd) for r in rr]
+                  pp,ov=weights(a,b,1e-4,1e-4,p12)
+                  results.append(dict(study=study,n=n,assumed_qtl_sd=sd,gwas_prior_sd=cc,p1=1e-4,p2=1e-4,p12=p12,**{f'conditional_H{i}':v for i,v in enumerate(pp)},conditional_H4_given_H3_H4=pp[4]/(pp[3]+pp[4]),normalized_bf_overlap=ov))
+          assert len(results)==54
+          with (out/'ccny_restricted_abf_sensitivity.tsv').open('w',newline='') as f:
+              w=csv.DictWriter(f,fieldnames=list(results[0]),delimiter='\t');w.writeheader();w.writerows(results)
+          summ=[]
+          for s in ['EAS_LAS','EUR_LAS']:
+              rr=[r for r in results if r['study']==s];base=next(r for r in rr if r['assumed_qtl_sd']==.829831914852037 and r['gwas_prior_sd']==.2 and r['p12']==1e-5)
+              summ.append(dict(study=s,baseline=base,H4_min=min(r['conditional_H4'] for r in rr),H4_max=max(r['conditional_H4'] for r in rr),H4_ge_08=sum(r['conditional_H4']>=.8 for r in rr)))
+          assert all(abs(r['baseline']['conditional_H4']-v)<1e-12 for r,v in zip(summ,[.0005834930246527078,.015948273706738635]))
+          assert all(abs(r['H4_max']-v)<1e-12 for r,v in zip(summ,[.03100439184717438,.1273368537089256]))
+          audit=dict(status='RESTRICTED_MODEL_SENSITIVITY_COMPLETE',scientific_status='HOLD',formal_coloc='HOLD',source_artifact=15456086574,source_sha256=expected,scenarios=len(results),summary=summ,limitations=['Hypothetical single causal variant per trait in retained subset only; omitted variants may change result.','GWAS beta treated as log odds conditionally; QTL scale assumed, not validated. Independent study likelihood and transportability of GTEx QTL to EAS unresolved.','Approximate Bayes factor enumeration implemented directly, synthetic algebra check only; not an R coloc package execution.','No formal colocalization or causal exclusion, independent replication, or changes to Fixed192/158.'])
+          (out/'audit.json').write_text(json.dumps(audit,indent=2)+'\n');print(json.dumps(audit,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-ccny-restricted-abf-sensitivity
+          path: results/
+          if-no-files-found: error
