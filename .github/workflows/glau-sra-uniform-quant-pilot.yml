@@ -1,0 +1,171 @@
+name: Glaucoma fixed public SRA transcript quantification pilot
+on:
+  push:
+    branches: [research/glau-sra-uniform-quant-pilot-20261201]
+    paths: ['.github/workflows/glau-sra-uniform-quant-pilot.yml']
+permissions:
+  contents: read
+jobs:
+  pilot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Fixed extraction parity and transcript quantification
+        run: |
+          python -u - <<'PY'
+          import csv,math,gzip,hashlib,itertools,json,os,pathlib,re,shutil,subprocess,urllib.parse,urllib.request
+          out=pathlib.Path("evidence");out.mkdir(exist_ok=True)
+          work=pathlib.Path("glau-pilot");work.mkdir()
+          run="SRR14535088"
+          size=3014596413
+          etag='"05874fd4777692d8e22936ece2b66241-360"'
+          prefix="65d9be85319f80abb93a53db5462c0df820669f5fb75dcea3d323a33460d06ee"
+          host="sra-pub-run-odp.s3.amazonaws.com"
+          url=f"https://{host}/sra/{run}/{run}"
+          report={"project":"PRJNA729873","run":run,"technical_status":"HOLD","scientific_status":"HOLD_UNIFORM_16_RUN_QUANTIFICATION","stages":{}}
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          def save():
+              (out/"result.json").write_text(json.dumps(report,indent=2)+"\n")
+          def cmd(args,timeout):
+              subprocess.run(args,check=True,timeout=timeout)
+          def digest(path):
+              h=hashlib.sha256()
+              with path.open("rb") as f:
+                  for b in iter(lambda:f.read(1048576),b""):h.update(b)
+              return h.hexdigest()
+          def records(path):
+              with gzip.open(path,"rb") as f:
+                  while True:
+                      h=f.readline()
+                      if not h:break
+                      s,p,q=f.readline(),f.readline(),f.readline()
+                      need(h.startswith(b"@") and p.startswith(b"+") and s.endswith(b"\n") and q.endswith(b"\n"),"FASTQ record structure")
+                      s=s.rstrip(b"\r\n");q=q.rstrip(b"\r\n")
+                      need(len(s)>0 and len(s)==len(q),"FASTQ seq/qual length")
+                      key=h[1:].split()[0]
+                      need(bool(key),"FASTQ empty key")
+                      yield re.sub(rb"/[12]$",b"",key),len(s)
+          def paircheck(a,b):
+              n=ba=bb=0
+              for x,y in itertools.zip_longest(records(a),records(b)):
+                  need(x is not None and y is not None and x[0]==y[0],"paired read identity or length mismatch")
+                  n+=1;ba+=x[1];bb+=y[1]
+              need(n>0,"empty paired data")
+              return {"read_pairs":n,"r1_bases":ba,"r2_bases":bb}
+          try:
+              # Resolve the Ubuntu package version once and record it; no unreported toolkit substitution.
+              cmd(["sudo","apt-get","update","-qq"],600)
+              policy=subprocess.check_output(["apt-cache","policy","sra-toolkit"],text=True)
+              m=re.search(r"Candidate:\s+(\S+)",policy);need(m and m.group(1)!="(none)","toolkit package unavailable")
+              version="3.0.3+dfsg-6ubuntu5"
+              need(m.group(1)==version,"SRA toolkit candidate drift")
+              cmd(["sudo","apt-get","install","-y","--no-install-recommends","sra-toolkit="+version],900)
+              report["toolkit_package_version"]=subprocess.check_output(["dpkg-query","-W","-f=${Version}","sra-toolkit"],text=True).strip()
+              report["fasterq_version"]=subprocess.check_output(["fasterq-dump","--version"],text=True).strip()
+              # Fail before multi-GB transfer if the previously resolved quantifier is unavailable.
+              pol=subprocess.check_output(["apt-cache","policy","kallisto"],text=True)
+              km=re.search(r"Candidate:\s+(\S+)",pol);need(km and km.group(1)=="0.48.0+dfsg-4build1","kallisto candidate drift or unavailable")
+              cmd(["sudo","apt-get","-o","Acquire::Retries=2","install","-y","--no-install-recommends","kallisto="+km.group(1)],900)
+              report["kallisto_package_version"]=subprocess.check_output(["dpkg-query","-W","kallisto"],text=True).strip().split()[-1]
+              need(report["kallisto_package_version"]==km.group(1),"installed kallisto version drift")
+              report["kallisto_version"]=subprocess.check_output(["kallisto","version"],text=True).strip()
+              report["stages"]["quantifier_preflight"]="PASS";save()
+              free=shutil.disk_usage(work).free
+              report.update(runner_free_bytes=free,planning_required_bytes=17*size+5*1024**3)
+              need(free>=report["planning_required_bytes"],"disk planning gate")
+              report["stages"]["disk_gate"]="PASS";save()
+              with urllib.request.urlopen(urllib.request.Request(url,method="HEAD"),timeout=30) as f:
+                  need(f.status==200 and urllib.parse.urlsplit(f.geturl()).hostname==host and int(f.headers.get("Content-Length","0"))==size and f.headers.get("ETag")==etag,"HEAD pin drift")
+              report["stages"]["head"]="PASS";save()
+              src=work/(run+".sra")
+              h=hashlib.sha256();n=0
+              req=urllib.request.Request(url,headers={"If-Match":etag,"Accept-Encoding":"identity"})
+              with urllib.request.urlopen(req,timeout=90) as f,src.open("wb") as w:
+                  need(f.status==200 and urllib.parse.urlsplit(f.geturl()).hostname==host and f.headers.get("ETag")==etag and int(f.headers.get("Content-Length","0"))==size,"GET contract")
+                  first=f.read(65536);need(len(first)==65536 and hashlib.sha256(first).hexdigest()==prefix,"prefix pin drift")
+                  h.update(first);w.write(first);n+=len(first)
+                  for b in iter(lambda:f.read(1048576),b""):
+                      n+=len(b);need(n<=size,"download cap");h.update(b);w.write(b)
+              need(n==size and h.hexdigest()=="5df764ad55b348a25fdfd6eb92336c4a74a02b2ebb4dccaab0a541e406d14f86","source full-byte pin")
+              report["source"]={"bytes":n,"sha256":h.hexdigest(),"etag":etag,"prefix_sha256":prefix}
+              report["stages"]["full_transfer"]="PASS";save()
+              cmd(["vdb-validate",str(src)],1200)
+              report["stages"]["vdb_validate"]="PASS";save()
+              reads=work/"reads";reads.mkdir()
+              tmp=work/"scratch";tmp.mkdir()
+              cmd(["fasterq-dump",str(src),"--split-3","-e","4","-O",str(reads),"-t",str(tmp)],2700)
+              files=sorted(reads.glob("*.fastq"))
+              expected={run+"_1.fastq",run+"_2.fastq"}
+              names={p.name for p in files}
+              need(expected<=names and names<=(expected|{run+".fastq"}),"unexpected output roles")
+              report["stages"]["split3"]="PASS";save()
+              report["uncompressed_bytes"]={p.name:p.stat().st_size for p in files}
+              for p in files:cmd(["gzip","-1",str(p)],1200)
+              a=reads/(run+"_1.fastq.gz");b=reads/(run+"_2.fastq.gz")
+              report["paired"]=paircheck(a,b)
+              u=reads/(run+".fastq.gz")
+              report["unpaired_reads"]=sum(1 for _ in records(u)) if u.exists() else 0
+              report["compressed"]={p.name:{"bytes":p.stat().st_size,"sha256":digest(p)} for p in sorted(reads.glob("*.fastq.gz"))}
+              report["stages"]["full_gzip_fastq_pair_readback"]="PASS"
+              need(report["paired"]=={"read_pairs":24833135,"r1_bases":3636136516,"r2_bases":3639154768} and report["unpaired_reads"]==1250,"extraction aggregate parity")
+              report["stages"]["prior_run_parity"]="PASS";save()
+              ref=work/"Homo_sapiens.GRCh38.cdna.all.fa.gz"
+              rh=hashlib.sha256();rn=0
+              ref_url="https://ftp.ensembl.org/pub/release-113/fasta/homo_sapiens/cdna/"+ref.name
+              with urllib.request.urlopen(urllib.request.Request(ref_url,headers={"Accept-Encoding":"identity"}),timeout=90) as f,ref.open("wb") as w:
+                  need(f.status==200 and urllib.parse.urlsplit(f.geturl()).hostname=="ftp.ensembl.org","reference host")
+                  for chunk in iter(lambda:f.read(1048576),b""):
+                      rn+=len(chunk);need(rn<=600000000,"reference cap");rh.update(chunk);w.write(chunk)
+              need(rh.hexdigest()=="34f848e2dd9c2a4e30d6ff2c7918a3e06c51fe1716c1e955e71e0c36ce28d5ad","reference digest")
+              names=set()
+              with gzip.open(ref,"rb") as f:
+                  for line in f:
+                      if line.startswith(b">"):
+                          name=line[1:].split()[0].decode()
+                          need(name not in names,"duplicate transcript");names.add(name)
+              need(len(names)==207133,"reference transcript count")
+              report["reference"]={"release":113,"sha256":rh.hexdigest(),"bytes":rn,"transcripts":len(names)}
+              report["stages"]["reference"]="PASS";save()
+              idx=work/"transcripts.idx"
+              cmd(["kallisto","index","-i",str(idx),str(ref)],1800)
+              report["index"]={"bytes":idx.stat().st_size,"sha256":digest(idx)}
+              report["stages"]["index"]="PASS";save()
+              q=work/"quant"
+              cmd(["kallisto","quant","-i",str(idx),"-o",str(q),"-t","4","--plaintext",str(a),str(b)],2700)
+              info=json.loads((q/"run_info.json").read_text())
+              need(info["n_processed"]==24833135 and 0<info["n_pseudoaligned"]<=info["n_processed"],"read pair accounting")
+              seen=set();nonzero=0;tpm=0.;counts=0.
+              with (q/"abundance.tsv").open() as f:
+                  rd=csv.DictReader(f,delimiter="\t")
+                  need(rd.fieldnames==["target_id","length","eff_length","est_counts","tpm"],"quant schema")
+                  for row in rd:
+                      key=row["target_id"];need(key in names and key not in seen,"target identity");seen.add(key)
+                      x,y=float(row["est_counts"]),float(row["tpm"])
+                      need(math.isfinite(x) and math.isfinite(y) and min(x,y)>=0,"abundance numeric")
+                      nonzero+=x>0;tpm+=y;counts+=x
+              need(seen==names and info["n_targets"]==len(names) and abs(tpm-1000000)<=200,"target or TPM contract")
+              report["quantification"]={k:info.get(k) for k in ["n_targets","n_processed","n_pseudoaligned","n_unique","p_pseudoaligned","p_unique","kallisto_version","index_version"]}
+              report["quantification"].update(nonzero_targets=nonzero,tpm_sum=tpm,estimated_count_sum=counts)
+              shutil.copyfile(q/"abundance.tsv",out/"abundance.tsv")
+              shutil.copyfile(q/"run_info.json",out/"run_info.json")
+              report["stages"]["quantification"]="PASS"
+              report["technical_status"]="TECHNICAL_PASS_SINGLE_RUN_TRANSCRIPT_QUANT"
+          except Exception as e:
+              report["reason"]=type(e).__name__+": "+str(e)[:200]
+              raise
+          finally:
+              report["limits"]="Single fixed public run, exact source hash and extraction aggregate parity, fixed SRA toolkit and Ensembl 113 cDNA, kallisto package pinned to the prior resolved version and installed before source transfer. Transcript-only estimates, not integer raw counts or decoy-aware alignment; unpaired reads excluded; strandedness not established, no donor/treatment inference. No raw reads exported. Full 16-run uniform quantification remains HOLD."
+              save()
+              print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-sra-uniform-quant-pilot
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: warn
