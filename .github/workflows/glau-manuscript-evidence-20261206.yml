@@ -1,0 +1,81 @@
+name: MASTER glaucoma manuscript evidence archive
+on:
+  push:
+    branches: ['research/glau-manuscript-evidence-20261206']
+    paths: ['.github/workflows/glau-manuscript-evidence-20261206.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  archive:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Preserve pinned aggregate and gene-level evidence
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import hashlib, io, json, pathlib, subprocess, zipfile
+          p=pathlib.Path('evidence');p.mkdir()
+          pins=[
+            (15939420897,658159,'47a2c44444c292958d7195e5bf42df544b44b6a1fd8ac7f57cc9b36d263dcbe1','human_three_source',['summary.json','all_joint_genes.tsv']),
+            (15938844139,4688,'026f5db9aad2dee2a7bfc0c0a9f5da2f6297f9d5020ff8540e30fe93b0978256','ecm16_figure',['figure_ecm16.svg','ecm16_complete.tsv','figure_summary.json']),
+            (15938895935,2244,'2836b8b1b66f46172c0e54f0e46ca22c0524c9fb24c51a70358bdbe969c8a834','strain_score',['strain_scores.tsv','summary.json']),
+            (15938460589,1021,'88f1e18edeca95e71b8b0cc1ec84f11f6b397c1450b8cde905d3fe1912008179','fixed_effects',['summary.json']),
+            (15855358513,2174,'d292013e6661c81e2ab6cdfbb06dd76a4bd3ee63d16d57166ccb311bf4522767','single_cell_GH',['result.json']),
+            (15931111533,817,'dee598eb4242eaebd7933a7eed2de62780f83d1b6187181149eb421363758203','donor_linkage',None),
+            (15911005453,2628,'a67ef1f72541d6fe3092e878530f1d1b300f1877429701e0743ae379f00b3a35','bovine_failed_pilot',None),
+            (15930634533,789,'fead99955eaf9ca7631afaf00bd8373f8efdf7b2ee34d2e204a82e77328c0b2b','ecm47',None),
+            (15928984027,811576,'fb3aa9db4cb37978694f0f538edb5aea564849c14cf4890e6554bfbe77c0734d','human_reconstruction',['reconstruction_summary.tsv','scope.json','sessionInfo.txt'])
+          ]
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          manifest=[]
+          for aid,size,h,tag,names in pins:
+              b=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{aid}/zip'],timeout=90)
+              need(len(b)==size and sha(b)==h,'ZIP pin '+tag)
+              d=p/tag;d.mkdir()
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  need(z.testzip() is None,'CRC '+tag)
+                  available=[x for x in z.namelist() if not x.endswith('/')]
+                  if names is None:
+                      names=[x for x in available if x.endswith('.json')]
+                      need(len(names)==1,'expected one aggregate JSON '+tag)
+                  files=[]
+                  for n in names:
+                      need(n in available and pathlib.PurePosixPath(n).name==n,'member '+tag+' '+n)
+                      v=z.read(n);need(len(v)>0,'empty '+n)
+                      (d/n).write_bytes(v)
+                      need(sha((d/n).read_bytes())==sha(v),'readback '+n)
+                      files.append({'path':tag+'/'+n,'bytes':len(v),'sha256':sha(v)})
+                  manifest.append({'artifact_id':aid,'zip_bytes':size,'zip_sha256':h,'tag':tag,'files':files})
+          j=json.loads((p/'human_three_source'/'summary.json').read_text())
+          need(j['results']['ECM16']['n']==16 and j['results']['ECM16']['both_same']==13 and j['results']['ECM16']['neither_same']==3,'ECM invariant')
+          need(j['scientific_status']=='HOLD','scope')
+          f=json.loads((p/'ecm16_figure'/'figure_summary.json').read_text())
+          need({g['symbol'] for g in f['genes'] if not g['all_three_same']}=={'MMP11','BMP2','ACAN'},'discordance')
+          statement="""Working title: Cross-study reproducibility and heterogeneity of dexamethasone-associated extracellular matrix transcriptional responses in human trabecular meshwork cells.
+
+          Scope: retrospective descriptive cross-study comparison; not first discovery of ECM or steroid-response mechanisms, not a formal meta-analysis, not an independent confirmatory cohort, not a glaucoma causal or clinical prediction study.
+
+          Prior art: 2020 integrated human microarray and bovine RNA-seq (PMID 32305042); 2022 responder/nonresponder study (doi:10.3390/genes13050882); IOVS 2026 time course (doi:10.1167/iovs.67.2.13); 2026 PNAS chromatin/transcriptome/GWAS integration (PMID 43013538). IOVS erratum 2026-10-01 (doi:10.1167/iovs.67.12.34) identifies raw SRA PRJNA1243143 in the indexed notice; no numerical correction identified in that notice. Full publisher source verification pending.
+
+          Results: 13/16 fixed ECM genes agree across three human studies; 3 discordant (MMP11, BMP2, ACAN); external-external Spearman rho 0.871. GSE301517 strain-level conditional sign-flip p=0.25, Holm p=0.75 for all three panels; not confirmatory. Discovery pairing remains uncertified; interaction FDR significant=0. GSE313736 treatment-library confounding; bovine mixed orientation. No promotion of scientific status.
+
+          Next: donor linkage, confounding and independent replication gates; retain negative results. No external submission.
+          """
+          (p/'manuscript_scope.txt').write_text(statement)
+          report={'technical_status':'PASS_SELECTED_EVIDENCE_ARCHIVE','scientific_status':'HOLD','source_artifacts':manifest,'selected_files':sum(len(x['files']) for x in manifest),'scope':'Selected aggregate and gene-level files, not complete original archives or raw reads; no donor-level records copied; local byte readback only; no Drive certification'}
+          (p/'manifest.json').write_text(json.dumps(report,indent=2)+'\n')
+          print(json.dumps({'technical_status':report['technical_status'],'scientific_status':'HOLD','sources':len(manifest),'selected_files':report['selected_files'],'selected_bytes':sum(f['bytes'] for m in manifest for f in m['files'])},indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-manuscript-evidence
+          path: evidence/
+          retention-days: 90
+          if-no-files-found: error
