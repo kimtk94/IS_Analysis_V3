@@ -1,0 +1,78 @@
+name: IS HTRA1 missing credible-set source audit
+on:
+  push:
+    branches: [research/is-manuscript-v13-evidence-20261202]
+    paths: ['.github/workflows/is-htra1-cs-missing-source-audit.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.repository == 'kimtk94/IS_Analysis_V3' && github.ref == 'refs/heads/research/is-manuscript-v13-evidence-20261202'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Missing member raw evidence and public reference lookup
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import csv, json, hashlib, io, zipfile, subprocess, pathlib, urllib.request, time, re, collections
+          p=pathlib.Path("missing_cs");p.mkdir()
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def readzip(i,n,h):
+              b=subprocess.check_output(["gh","api",f"repos/kimtk94/IS_Analysis_V3/actions/artifacts/{i}/zip"],timeout=40)
+              assert len(b)==n and sha(b)==h
+              z=zipfile.ZipFile(io.BytesIO(b));assert z.testzip() is None
+              m=json.loads(z.read("manifest.json"));assert set(z.namelist())==set(m)|{"manifest.json"} and all(sha(z.read(k))==v for k,v in m.items())
+              return z
+          def rows(z,n):return list(csv.DictReader(io.StringIO(z.read(n).decode())))
+          audit={"scientific_status":"HOLD","reference":{},"archive_status":"HOLD","scope":"Raw source diagnostic only. No promotion, no strand inference, no left alignment, no H4."}
+          try:
+              with readzip(15545472734,3994,"871af9ea23f1c69f6abeba6fe5b732261ced0027702286f12203a370bc3b6de9") as z:
+                  members=rows(z,"members.csv")
+              with readzip(15543715992,116725,"36bbffbcf05f780a423dd1ff146e813af92fa8101f907665f1b26eb01455570c") as z:
+                  g={s:rows(z,s+".csv") for s in ("EAS_LAS","EUR_LAS")}
+              missing=[m for m in members if m["common_match"]=="False"]
+              assert len(members)==88 and len(missing)==19 and [len(g[s]) for s in g]==[1508,1334]
+              out=[]
+              for m in missing:
+                  _,pos,ref,alt=m["variant"].split("_");pos=int(pos);ids=set(m["rsids"].split(";"))
+                  for s,rr in g.items():
+                      hits=[r for r in rr if int(r["pos"])==pos or r["rsid"] in ids]
+                      out.append({"dataset":m["dataset"],"gene":m["gene"],"cs":m["cs"],"variant":m["variant"],"rsids":sorted(ids),"pip":m["pip"],"study":s,"same_position_count":sum(int(r["pos"])==pos for r in hits),"same_rsid_count":sum(r["rsid"] in ids for r in hits),"exact_pos_pair_count":sum(int(r["pos"])==pos and {r["ea"],r["oa"]}=={ref,alt} for r in hits),"candidate_rows":hits})
+              audit.update(archive_status="PASS",members=len(members),missing_members=len(missing),study_member_cells=len(out),exact_pair_cells=sum(r["exact_pos_pair_count"]>0 for r in out),same_rsid_cells=sum(r["same_rsid_count"]>0 for r in out))
+              (p/"raw_candidates.json").write_text(json.dumps(out,indent=2))
+          except Exception as e:audit["archive_error"]=type(e).__name__+": "+str(e)[:200]
+          def get(url):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={"Accept":"application/json","Content-Type":"application/json","User-Agent":"IS-research-source-audit/1.0"}),timeout=20) as r:
+                  b=r.read(4000001);assert r.status==200 and len(b)<=4000000
+              return json.loads(b),sha(b),len(b)
+          for rs in ("rs7073077","rs2672600"):
+              entry={};audit["reference"][rs]=entry
+              for source,url in (("dbSNP","https://api.ncbi.nlm.nih.gov/variation/v0/refsnp/"+rs[2:]),("Ensembl","https://rest.ensembl.org/variation/human/"+rs+"?pops=1")):
+                  try:
+                      d,h,n=get(url);v={"sha256":h,"bytes":n}
+                      if source=="dbSNP":
+                          assert str(d["refsnp_id"])==rs[2:]
+                          v["GRCh38_placements"]=[{"seq_id":x.get("seq_id"),"placement_annot":x.get("placement_annot"),"alleles":[a.get("allele",{}).get("spdi") for a in x.get("alleles",[])]} for x in d["primary_snapshot_data"]["placements_with_allele"] if x.get("seq_id")=="NC_000010.11"]
+                      else:
+                          assert d["name"]==rs
+                          v["GRCh38_mappings"]=[x for x in d.get("mappings",[]) if x.get("assembly_name")=="GRCh38" and x.get("seq_region_name")=="10"]
+                          v["phase3_population_frequency"]=[x for x in d.get("populations",[]) if x.get("population") in ("1000GENOMES:phase_3:EAS","1000GENOMES:phase_3:EUR")]
+                      entry[source]=v
+                  except Exception as e:entry[source]={"status":"HOLD","reason":type(e).__name__+": "+str(e)[:200]}
+                  time.sleep(2)
+          (p/"audit.json").write_text(json.dumps(audit,indent=2))
+          (p/"manifest.json").write_text(json.dumps({f.name:sha(f.read_bytes()) for f in p.iterdir()}))
+          print(json.dumps(audit,indent=2))
+          if audit["archive_status"]!="PASS":raise SystemExit(1)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-htra1-cs-missing-source-audit
+          path: missing_cs/
+          if-no-files-found: error

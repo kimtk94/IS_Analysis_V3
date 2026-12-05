@@ -1,0 +1,97 @@
+name: IS frozen indel source-equivalence scan
+on:
+  push:
+    branches:
+      - research/is-manuscript-v13-evidence-20261202
+    paths:
+      - '.github/workflows/is-las-frozen-indel-equivalence.yml'
+permissions:
+  contents: read
+jobs:
+  scan:
+    strategy:
+      fail-fast: false
+      matrix:
+        accession: [GCST90104542, GCST90104547]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Pinned source and sequence-equivalent indel scan
+        shell: python
+        env:
+          ACC: ${{ matrix.accession }}
+        run: |
+          import csv,gzip,hashlib,json,math,os,pathlib,re,urllib.request,urllib.parse
+          acc=os.environ["ACC"]
+          sources={"GCST90104542":(230156887,"71ea9fd7c06791a831861053b6a1cfbe","12ad4227512528a1e33862a3d6d9805e03f2d39bdaec0becfd8ebb2cec2e63ef",5784788),"GCST90104547":(243980204,"1174b1ff730f8857450b93c20728b7c0","e86d564fb23c1426c14b70a61c5bedba373dd362805a46e424ae061c3d1f4e03",5993005)}
+          targets=[["rs3215708",124130767,"CAT","C","ATA","A","b65c8b438df57ae4405c66ebbbc7004d0a18872bc7ced3df7bb1d54aa7991aaf"],["rs3037938",124148448,"ATTC","A","TTCT","T","7dc27204cf9ea680c4102ad83f13b91077eb3fed2d96a5572d5c8324a8308ceb"],["rs35968799",124149410,"CAA","C","AA","","bd06fa3bb00ad194f8a684fa6bb5c252d1b140e7a5438c3b0abca68e9654ee6b"],["rs5788549",124155598,"G","GT","TTTTT","TTTTTT","333878977c99fa4977f2042a248b57926ece4a5138bd4476913dbecca38e5f68"],["rs11335400",124157837,"CT","C","TTTT","TTT","8ec9cf0a2772550a9f7c90abe46065e308c1cc85f70f5f59047978a592e673e1"],["rs61544945",124214600,"G","GGT","GTG","GTGTG","ba5ea35e8b93998cce40d8307be189e29349c0d4b6edd0d9edb890a3b4cc1238"],["rs72511653",124216384,"C","CTA","T","TAT","d8253326d8db5dbbaf872f11f8c22a2ac6baa597007bfc3cfabde1322481994f"],["rs60243044",124217902,"A","AAGAG","AGA","AGAGAGA","57aec90e216fab4e0eb559ad6b7737a6da7545f999fe5e7216cd12fd7368d824"]]
+          sha=lambda b:hashlib.sha256(b).hexdigest()
+          out=pathlib.Path("indel_audit");out.mkdir()
+          audit={"accession":acc,"status":"HOLD","scientific_status":"HOLD","scope":"Frozen 8 indels, sequence-equivalent literal alleles within pinned local reference contexts only. No complement, D/I inference, H4, membership promotion or independent replication.","excluded":"chr10_122390826_C_CTGGA"}
+          tmp=pathlib.Path("source.tsv.gz")
+          try:
+              contexts=[]
+              for rs,p,ref,alt,deleted,inserted,h in targets:
+                  q=p-1; sp=p; lo=q-20; hi=max(q+len(ref),sp+len(deleted))+20
+                  url="https://api.genome.ucsc.edu/getData/sequence?"+urllib.parse.urlencode(dict(genome="hg19",chrom="chr10",start=lo,end=hi))
+                  with urllib.request.urlopen(url,timeout=20) as f: raw=f.read(10000)
+                  j=json.loads(raw); s=j["dna"].upper()
+                  assert (j["genome"],j["chrom"],j["start"],j["end"])==("hg19","chr10",lo,hi) and len(s)==hi-lo and sha(s.encode())==h
+                  a=q-lo; c=sp-lo
+                  assert s[a:a+len(ref)]==ref and s[c:c+len(deleted)]==deleted
+                  edited=s[:a]+alt+s[a+len(ref):]
+                  assert edited==s[:c]+inserted+s[c+len(deleted):]
+                  contexts.append(dict(rs=rs,pos37=p,ref=ref,alt=alt,lo=lo,hi=hi,sequence_sha256=h,sequence=s,edited=edited,rows=[]))
+              expected,md,hh,nrows=sources[acc]
+              root="https://ftp.ebi.ac.uk/pub/databases/gwas/summary_statistics/GCST90104001-GCST90105000/"+acc+"/"
+              url=root+acc+"_buildGRCh37.tsv.gz"
+              m=hashlib.md5(); h=hashlib.sha256(); n=0
+              with urllib.request.urlopen(url,timeout=60) as f,tmp.open("wb") as dest:
+                  while True:
+                      chunk=f.read(1048576)
+                      if not chunk: break
+                      n+=len(chunk); assert n<=expected
+                      m.update(chunk);h.update(chunk);dest.write(chunk)
+              assert (n,m.hexdigest(),h.hexdigest())==(expected,md,hh)
+              audit.update(bytes=n,md5=md,sha256=hh,source_integrity="PASS")
+              posmap={p:t for t in contexts for p in range(t["lo"]+1,t["hi"]+1)}
+              count=0
+              with gzip.open(tmp,"rt",encoding="utf-8",newline="") as f:
+                  rd=csv.DictReader(f,delimiter="\t")
+                  assert rd.fieldnames==["chromosome","base_pair_location","effect_allele_frequency","beta","standard_error","p_value","odds_ratio","ci_lower","ci_upper","effect_allele","other_allele"]
+                  for row in rd:
+                      count+=1; assert count<=nrows and None not in row and all(v is not None for v in row.values())
+                      if row["chromosome"]!="10": continue
+                      p=int(row["base_pair_location"])
+                      t=posmap.get(p)
+                      if t is None: continue
+                      a=p-1-t["lo"]; s=t["sequence"]; ea=row["effect_allele"].upper(); oa=row["other_allele"].upper()
+                      eq=[]
+                      for ref,alt,sign in [(oa,ea,1),(ea,oa,-1)]:
+                          if ref!=alt and re.fullmatch("[ACGT]+",ref) and re.fullmatch("[ACGT]+",alt) and a+len(ref)<=len(s) and s[a:a+len(ref)]==ref and s[:a]+alt+s[a+len(ref):]==t["edited"]:
+                              eq.append(sign)
+                      item=dict(raw=row,matching_directions=eq)
+                      if len(eq)==1:
+                          beta=float(row["beta"]); se=float(row["standard_error"]); eaf=float(row["effect_allele_frequency"]); pv=float(row["p_value"])
+                          assert math.isfinite(beta) and math.isfinite(se) and se>0 and 0<=eaf<=1 and 0<=pv<=1
+                          item.update(beta_alt=eq[0]*beta,se=se,eaf_alt=eaf if eq[0]==1 else 1-eaf,p=pv)
+                      t["rows"].append(item)
+              assert count==nrows
+              for t in contexts:
+                  hits=[x for x in t["rows"] if len(x["matching_directions"])==1]
+                  t["equivalent_hits"]=len(hits);t["status"]="SEQUENCE_EQUIVALENT_UNIQUE_CANDIDATE" if len(hits)==1 else "HOLD"
+                  del t["sequence"];del t["edited"]
+              audit.update(status="SCAN_COMPLETE",source_rows=count,targets=len(contexts),unique_candidates=sum(t["equivalent_hits"]==1 for t in contexts),targets_detail=contexts)
+          finally:
+              tmp.unlink(missing_ok=True)
+              p=out/"audit.json";p.write_text(json.dumps(audit,indent=2),encoding="utf-8")
+              (out/"manifest.json").write_text(json.dumps({"audit.json":sha(p.read_bytes())}),encoding="utf-8")
+              print(json.dumps({k:v for k,v in audit.items() if k!="targets_detail"},indent=2))
+              for t in audit.get("targets_detail",[]): print(t["rs"],t["status"],len(t["rows"]),t["equivalent_hits"])
+          
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-las-indel-equivalence-${{ matrix.accession }}
+          path: indel_audit/
+          if-no-files-found: error

@@ -1,0 +1,66 @@
+name: IS fixed24 ancestry phenotype profile
+on:
+  push:
+    branches: [research/is-manuscript-v13-evidence-20261202]
+    paths: ['.github/workflows/is-fixed24-ancestry-phenotype-profile.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  profile:
+    if: github.repository == 'kimtk94/IS_Analysis_V3' && github.ref == 'refs/heads/research/is-manuscript-v13-evidence-20261202'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reconstruct descriptive fixed panel
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import subprocess,zipfile,io,hashlib,json,csv,pathlib,collections,math
+          p=pathlib.Path("fixed24_profile");p.mkdir()
+          b=subprocess.check_output(["gh","api","repos/kimtk94/IS_Analysis_V3/actions/artifacts/14987743346/zip"],timeout=45)
+          assert len(b)==32761 and hashlib.sha256(b).hexdigest()=="41fc1002cf10b3ac7ab94c7af945822b73dbdd4072b04e549a28eba156f09690"
+          with zipfile.ZipFile(io.BytesIO(b)) as z:
+              assert z.testzip() is None
+              a=json.loads(z.read("contrasts.json"))
+          assert (a["family"],a["matched_cells"],a["matched_contrasts"])==(192,170,158)
+          r=[];summary={}
+          for ph in ("AIS","CES","LAS","SVS"):
+              es=a["studies"]["EAS_"+ph]["rows"];us=a["studies"]["EUR_"+ph]["rows"]
+              assert len(es)==len(us)==24 and set(es)==set(us)
+              for k,e in es.items():
+                  u=us[k];assert e["status"]=="MATCHED_HARMONISED_ROW"
+                  x=dict(region=k,rsid=e["rsid"],phenotype=ph,ALT=e["historical_ALT"],REF=e["historical_REF"],chr=e["GRCh38_chr"],pos=e["GRCh38_pos"])
+                  for pop,t in [("EAS",e),("EUR",u)]:
+                      x[pop+"_status"]=t["status"]
+                      for col in ("beta_alt","se","p","alt_eaf"):x[pop+"_"+col]=t.get(col)
+                  x.update(category="HOLD",same_sign=None,both_gws=None,max_p=None,delta=None,maxvar_adj=None)
+                  if u["status"]=="MATCHED_HARMONISED_ROW":
+                      assert all(e[c]==u[c] for c in ("rsid","historical_ALT","historical_REF","GRCh38_chr","GRCh38_pos"))
+                      be,bu=e["beta_alt"],u["beta_alt"];q,w=e["p"],u["p"]
+                      assert all(math.isfinite(v) for v in (be,bu,q,w)) and 0<=q<=1 and 0<=w<=1
+                      x["category"]="both_nominal_same" if max(q,w)<.05 and be*bu>0 else "both_nominal_opposite" if max(q,w)<.05 and be*bu<0 else "both_nominal_zero" if max(q,w)<.05 else "EAS_only_nominal" if q<.05<=w else "EUR_only_nominal" if w<.05<=q else "neither_nominal"
+                      x.update(same_sign=be*bu>0,both_gws=max(q,w)<5e-8 and be*bu>0,max_p=max(q,w),delta=be-bu,maxvar_adj=next(t["bonferroni_192_max"] for t in a["contrasts"] if t["region_id"]==k and t["first"]=="EAS_"+ph and t["second"]=="EUR_"+ph))
+                  r.append(x)
+              summary[ph]=dict(collections.Counter(x["category"] for x in r if x["phenotype"]==ph))
+          assert len(r)==len({(x["region"],x["phenotype"]) for x in r})==96
+          assert collections.Counter(x["category"] for x in r)=={"both_nominal_same":20,"EAS_only_nominal":23,"EUR_only_nominal":4,"neither_nominal":27,"HOLD":22}
+          las=[x for x in r if x["phenotype"]=="LAS" and x["category"]=="both_nominal_same"]
+          assert {x["rsid"] for x in las}=={"rs60401382","rs12610411","rs6021246"}
+          gws=[x for x in r if x["both_gws"]]
+          assert [(x["rsid"],x["phenotype"]) for x in gws]==[("rs2129981","CES")]
+          assert [(x["rsid"],x["phenotype"]) for x in r if x["maxvar_adj"] is not None and x["maxvar_adj"]<.05]==[("rs2767060","LAS")]
+          with (p/"profile96.csv").open("w",newline="",encoding="utf8") as f:
+              w=csv.DictWriter(f,fieldnames=list(r[0]));w.writeheader();w.writerows(r)
+          audit=dict(scientific_status="HOLD",source_artifact=14987743346,source_sha256=hashlib.sha256(b).hexdigest(),fixed_family=[192,158,34],summary=summary,las_candidates=las,both_gws=gws,scope="Post hoc descriptive categories using same discovery estimates, nominal P<.05, no independent replication, ancestry specificity, equivalence, new inferential family or causal claim. EAS-informed ascertainment; missing EUR cells retained, not zero.")
+          (p/"audit.json").write_text(json.dumps(audit,indent=2))
+          (p/"workflow.yml").write_bytes(pathlib.Path(".github/workflows/is-fixed24-ancestry-phenotype-profile.yml").read_bytes())
+          m={x.name:hashlib.sha256(x.read_bytes()).hexdigest() for x in p.iterdir()};(p/"manifest.json").write_text(json.dumps(m,indent=2))
+          print(json.dumps(audit,indent=2))
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-fixed24-ancestry-phenotype-profile
+          path: fixed24_profile/
+          if-no-files-found: error
