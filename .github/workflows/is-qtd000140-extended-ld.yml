@@ -1,0 +1,256 @@
+name: IS QTD000140 expanded common GWAS reference LD
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-qtd000140-extended-ld.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-qtd000140-extended-ld-20261201'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install numpy==2.2.6
+      - name: Read fixed 2681 variant union with pinned 2022 reference
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import csv,hashlib,io,json,math,re,subprocess,urllib.request,gzip,struct,zlib,zipfile,traceback
+          from pathlib import Path
+          from collections import Counter,defaultdict
+          import numpy as np
+          def get(url,cap=1000000):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept':'application/json'}),timeout=25) as res:raw=res.read(cap+1)
+              if len(raw)>cap:raise ValueError('response exceeds cap')
+              return raw
+          def sha(raw):return hashlib.sha256(raw).hexdigest()
+          def http_range(url,lo,hi,total):
+              assert 0<=lo<=hi<total and hi-lo+1<=12_000_000
+              req=urllib.request.Request(url,headers={'Range':f'bytes={lo}-{hi}','Accept-Encoding':'identity'})
+              with urllib.request.urlopen(req,timeout=45) as res:
+                  assert res.status==206 and res.headers.get('Content-Range')==f'bytes {lo}-{hi}/{total}'
+                  raw=res.read(hi-lo+2)
+              assert len(raw)==hi-lo+1
+              return raw
+          def bgzf(raw):
+              # Decode only complete BGZF blocks; final partial block is not consumed.
+              pos=0;blocks={}
+              while pos+18<=len(raw):
+                  assert raw[pos:pos+4]==b'\x1f\x8b\x08\x04'
+                  xlen=struct.unpack_from('<H',raw,pos+10)[0]
+                  if pos+12+xlen>len(raw):break
+                  extra=raw[pos+12:pos+12+xlen];i=0;size=None
+                  while i+4<=len(extra):
+                      n=struct.unpack_from('<H',extra,i+2)[0]
+                      assert i+4+n<=len(extra)
+                      if extra[i:i+2]==b'BC':
+                          assert n==2
+                          size=struct.unpack_from('<H',extra,i+4)[0]+1
+                      i+=4+n
+                  assert size is not None and 26<=size<=65536
+                  if pos+size>len(raw):break
+                  blocks[pos]=zlib.decompress(raw[pos:pos+size],wbits=31)
+                  assert len(blocks[pos])<=65536
+                  pos+=size
+              return blocks
+          def index_parse(raw):
+              raw=gzip.decompress(raw);assert raw[:4]==b'TBI\x01'
+              f=io.BytesIO(raw[4:])
+              def take(fmt):
+                  b=f.read(struct.calcsize(fmt));assert len(b)==struct.calcsize(fmt)
+                  return struct.unpack(fmt,b)
+              nref,fmt,seq,beg,end,meta,skip,ln=take('<8i')
+              assert nref>0 and fmt==2 and (seq,beg,end,meta)==(1,2,0,35)
+              names=f.read(ln).rstrip(b'\0').decode().split('\0');assert len(names)==nref
+              result={}
+              for name in names:
+                  bins={}
+                  for _ in range(take('<i')[0]):
+                      bin_id,n=take('<Ii')
+                      chunks=[take('<QQ') for _ in range(n)]
+                      if bin_id<37450:bins[bin_id]=chunks
+                  lin=[take('<Q')[0] for _ in range(take('<i')[0])]
+                  result[name]=(bins,lin)
+              return result
+          def region_chunks(index,chrom,pos,last=None):
+              b=pos-1;e=(last or pos)-1
+              bins,lin=index[chrom]
+              ids=[0]
+              for offset,shift in ((1,26),(9,23),(73,20),(585,17),(4681,14)):
+                  ids.extend(range(offset+(b>>shift),offset+(e>>shift)+1))
+              minoff=lin[b>>14] if b>>14<len(lin) else 0
+              cs=sorted((max(lo,minoff),hi) for i in ids for lo,hi in bins.get(i,[]) if hi>max(lo,minoff))
+              merged=[]
+              for lo,hi in cs:
+                  if merged and lo<=merged[-1][1]:merged[-1]=(merged[-1][0],max(merged[-1][1],hi))
+                  else:merged.append((lo,hi))
+              return merged
+          def indexed_query(index,url,total,chrom,pos,last_pos):
+              result=set();transferred=0
+              for lo,hi in region_chunks(index,chrom,pos,last_pos):
+                  start=lo>>16;end=hi>>16
+                  last=min(total-1,end+65535)
+                  transferred+=last-start+1
+                  assert transferred<=32_000_000,'regional range cap'
+                  blocks=bgzf(http_range(url,start,last,total))
+                  assert 0 in blocks
+                  data=[]
+                  for off,block in sorted(blocks.items()):
+                      absolute=start+off
+                      if absolute>end:break
+                      l=(lo&65535) if absolute==start else 0
+                      h=(hi&65535) if absolute==end else len(block)
+                      assert 0<=l<=h<=len(block)
+                      data.append(block[l:h])
+                  assert end-start in blocks or (hi&65535)==0 and end==total,'missing end block'
+                  for row in b''.join(data).splitlines():
+                      cols=row.split(b'\t',2)
+                      if len(cols)==3 and cols[0]==chrom.encode() and pos<=int(cols[1])<=last_pos:result.add(row)
+              return b'\n'.join(sorted(result)),transferred
+          assert bgzf(b'')=={}
+          assert region_chunks({'2':({4681:[(1,5),(4,8)]},[0])},'2',1)==[(1,8)]
+          def archive(aid,digest,member,cap):
+              raw=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{aid}/zip'],timeout=90)
+              assert len(raw)<=cap and sha(raw)==digest
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  hits=[n for n in z.namelist() if Path(n).name==member]
+                  assert len(hits)==1 and z.getinfo(hits[0]).file_size<=10_000_000
+                  return z.read(hits[0])
+          out={'status':'HOLD','formal_coloc':'HOLD','family':192,'evaluable':158,'stage':'pin','rows':[],'tiles':[]}
+          try:
+              grid=archive(15437253593,'4cca8489e90ae46dc893e16cd001712a6ac3553e9e49c47bffb25cf24196e5a0','qtl_las_coverage.tsv',2_000_000)
+              g=json.loads(archive(15437253593,'4cca8489e90ae46dc893e16cd001712a6ac3553e9e49c47bffb25cf24196e5a0','audit.json',2_000_000))
+              assert sha(grid)==g['grid_sha256'] and g['status']=='FULL_REGION_COVERAGE_READBACK'
+              data=list(csv.DictReader(io.StringIO(grid.decode()),delimiter='\t'));assert len(data)==24236
+              sets=defaultdict(dict)
+              for r in data:
+                  if r['status']!='MATCHED_COORD_ALLELE':continue
+                  k=(r['event'],r['study']);v=r['variant']
+                  assert v not in sets[k] and r['strict_nonpal']=='True'
+                  sets[k][v]=r
+              events=sorted(set(k[0] for k in sets))
+              common={e:set(sets[e,'EAS_LAS'])&set(sets[e,'EUR_LAS']) for e in events}
+              assert sorted(map(len,common.values()))==[2289,2480]
+              union=set.union(*common.values());assert len(union)==2681 and len(set.intersection(*common.values()))==2088
+              targets=[]
+              for v in union:
+                  chrom,pos,ref,alt=v.split('_');assert chrom=='chr10' and len(ref)==len(alt)==1 and {ref,alt} not in ({'A','T'},{'C','G'})
+                  es=[e for e in events if v in common[e]]
+                  rsids={sets[e,s][v]['gwas_rsid'] for e in es for s in ('EAS_LAS','EUR_LAS')}
+                  # Allele-key equality is not sufficient to promote conflicting GWAS rsIDs.
+                  assert len(rsids)==1 and re.fullmatch(r'rs[0-9]+',next(iter(rsids)))
+                  targets.append((int(pos),ref,alt,v,next(iter(rsids)),es))
+              targets.sort();assert len({(p,tuple(sorted((r,a)))) for p,r,a,*_ in targets})==2681
+              oldaid=15360021173;olddigest='445f956298faed0ba2a3267b12e876ea64152f0a815201134b7d1fa771cb9b83'
+              prev=json.loads(archive(oldaid,olddigest,'regional-audit.json',30_000_000))
+              oldorder=archive(oldaid,olddigest,'variant-order.tsv',30_000_000)
+              oldmat=archive(oldaid,olddigest,'reference30x-ld.npz',30_000_000)
+              assert prev['status']=='FIXED_COMMON1087_REFERENCE_SENSITIVITY_COMPLETE' and sha(oldorder)==prev['order_sha256'] and sha(oldmat)==prev['matrix_sha256']
+              prior=list(csv.DictReader(io.StringIO(oldorder.decode()),delimiter='\t'));assert len(prior)==1087
+              prior_keys={(int(r['pos38']),tuple(sorted((r['effect_allele'],r['other_allele'])))):i for i,r in enumerate(prior)}
+              out['stage']='reference'
+              url='https://ftp.1000genomes.ebi.ac.uk/vol1/ftp/data_collections/1000G_2504_high_coverage/working/20220422_3202_phased_SNV_INDEL_SV/1kGP_high_coverage_Illumina.chr10.filtered.SNV_INDEL_SV_phased_panel.vcf.gz'
+              total=1493904721
+              first=http_range(url,0,1048575,total);assert sha(first)=='020484f13d5d637844143c391e69bdd5d1a935d3383d2a77481fe7c4616df82f'
+              idx=get(url+'.tbi',20_000_000);assert sha(idx)=='e59464f9bcf7780f10e515c07094cdaf0f2a5f7af2f92f66238833f7dbe00b2e'
+              panelraw=get('https://ftp.1000genomes.ebi.ac.uk/vol1/ftp/release/20130502/integrated_call_samples_v3.20130502.ALL.panel')
+              assert sha(panelraw)=='b4023dc6ee2d62ee89c8d4d347db4d348e65518d66d346574cdae7a4bbd76858'
+              panel={r['sample']:r['pop'] for r in csv.DictReader(io.StringIO(panelraw.decode()),delimiter='\t')}
+              heads=[l for l in b''.join(bgzf(first).values()).splitlines() if l.startswith(b'#CHROM\t')]
+              assert len(heads)==1
+              samples=heads[0].decode().split('\t')[9:];assert len(samples)==len(set(samples))==3202 and len(panel)==2504 and set(panel)<=set(samples)
+              groups={'EAS':[i for i,s in enumerate(samples) if panel.get(s) in ('CHB','CHS','JPT','CDX','KHV')],'EUR':[i for i,s in enumerate(samples) if panel.get(s) in ('CEU','GBR','FIN','IBS','TSI')]}
+              assert [len(v) for v in groups.values()]==[504,503]
+              index=index_parse(idx);assert 'chr10' in index
+              out['source']={'url':url,'header_sha256':sha(first),'index_sha256':sha(idx),'panel_sha256':sha(panelraw),'n':{p:len(v) for p,v in groups.items()}}
+              out['stage']='tiles';dosages={p:[] for p in groups};eligible=[];transferred=0
+              for start in range(34317740,36567621,100000):
+                  end=min(start+99999,36567620)
+                  region,n=indexed_query(index,url,total,'chr10',start,end)
+                  transferred+=n;assert transferred<=200_000_000,'cumulative range cap'
+                  out['tiles'].append({'start':start,'end':end,'bytes':n,'sha256':sha(region)})
+                  selected=[x for x in targets if start<=x[0]<=end];positions={x[0] for x in selected};bypos=defaultdict(list)
+                  for line in region.splitlines():
+                      pos=int(line.split(b'\t',2)[1])
+                      if pos in positions:bypos[pos].append(line.decode().split('\t'))
+                  for pos,oa,ea,v,rs,es in selected:
+                      row={'variant':v,'rsid':rs,'pos38':pos,'effect_allele':ea,'other_allele':oa,'events':es,'status':'HOLD','groups':{}}
+                      out['rows'].append(row)
+                      recs=bypos[pos]
+                      cand=[z for z in recs if len(z[3])==len(z[4])==1 and {z[3],z[4]}=={ea,oa}]
+                      row['site_rows']=len(recs);row['candidate_rows']=len(cand)
+                      if len(cand)!=1:row['status']='HOLD_NO_UNIQUE_PAIR';continue
+                      target=cand[0];ref,alt=target[3:5];row['vcf_id']=target[2]
+                      if target[0]!='chr10' or target[2]!=f'10:{pos}:{ref}:{alt}':row['status']='HOLD_COORDINATE_ID';continue
+                      snvs=[z for z in recs if len(z[3])==1 and all(len(a)==1 and a in 'ACGT' for a in z[4].split(','))]
+                      alts=[a for z in snvs for a in z[4].split(',')]
+                      if not all(z[3]==ref and len(z)==3211 and z[6] in ('PASS','.') and z[8].split(':')[0]=='GT' for z in snvs) or len(alts)!=len(set(alts)) or ref in alts:row['status']='HOLD_SPLIT_SCHEMA';continue
+                      good=True;vals={}
+                      for pop,ix in groups.items():
+                          calls=[];extra=0;bad_n=0
+                          for i in ix:
+                              c=[ref,ref];bad=False
+                              for z in snvs:
+                                  aa=[ref]+z[4].split(',');q=z[9+i].split(':')[0]
+                                  if not re.fullmatch(r'[0-9]+\|[0-9]+',q):bad=True;break
+                                  for h,k in enumerate(map(int,q.split('|'))):
+                                      if k>=len(aa) or (k and c[h]!=ref):bad=True;break
+                                      if k:c[h]=aa[k]
+                                  if bad:break
+                              if bad:bad_n+=1;continue
+                              extra+=sum(x not in (ea,oa) for x in c);calls.append(sum(x==ea for x in c))
+                          ac=sum(calls);an=2*len(calls)
+                          row['groups'][pop]={'n_called':len(calls),'bad':bad_n,'extra_allele_count':extra,'effect_AC':ac,'AN':an,'EAF':ac/an if an else None}
+                          if len(calls)!=len(ix) or extra or not 0<ac<an:good=False
+                          vals[pop]=calls
+                      row['status']='ELIGIBLE_COMPLETE_PAIR' if good else 'HOLD_MISSING_EXTRA_OR_MONOMORPHIC'
+                      if good:
+                          eligible.append(row)
+                          for pop in groups:dosages[pop].append(vals[pop])
+              assert len(out['rows'])==2681 and len(eligible)>0
+              out['stage']='matrix';out['range_bytes']=transferred;out['status_counts']=dict(Counter(r['status'] for r in out['rows']))
+              out['event_coverage']={e:sum(e in r['events'] for r in eligible) for e in events}
+              paired=[(i,prior_keys[(r['pos38'],tuple(sorted((r['effect_allele'],r['other_allele']))))]) for i,r in enumerate(eligible) if (r['pos38'],tuple(sorted((r['effect_allele'],r['other_allele'])))) in prior_keys]
+              assert paired
+              ni,oi=zip(*paired);sg=np.array([1 if eligible[i]['effect_allele']==prior[j]['effect_allele'] else -1 for i,j in paired]);assert all(eligible[i]['rsid']==prior[j]['rsid'] for i,j in paired)
+              mats={};out['matrix_qc']={}
+              with np.load(io.BytesIO(oldmat),allow_pickle=False) as pm:
+                  for pop,vs in dosages.items():
+                      X=np.asarray(vs,dtype=float).T;assert X.shape==(len(groups[pop]),len(eligible));X-=X.mean(axis=0)
+                      norm=np.linalg.norm(X,axis=0);assert (norm>0).all()
+                      U=X/norm;R=U.T@U
+                      eig=np.linalg.eigvalsh(U@U.T);rank=int(np.sum(eig>eig[-1]*1e-10))
+                      diff=float(np.max(abs(R[np.ix_(ni,ni)]-pm[pop][np.ix_(oi,oi)]*sg[:,None]*sg[None,:])))
+                      assert np.isfinite(R).all() and rank<=len(groups[pop])-1 and eig[0]>=-1e-8 and np.max(abs(R-R.T))<1e-12 and np.max(abs(R.diagonal()-1))<1e-12 and diff<1e-10
+                      out['matrix_qc'][pop]={'shape':list(R.shape),'rank':rank,'nullity':len(eligible)-rank,'old_overlap':len(paired),'old_submatrix_max_abs_diff':diff}
+                      mats[pop]=R
+              np.savez_compressed('expanded-reference-ld.npz',**mats)
+              with open('variant-order.tsv','w',newline='') as fh:
+                  w=csv.DictWriter(fh,fieldnames=['variant','rsid','pos38','effect_allele','other_allele'],delimiter='\t',extrasaction='ignore');w.writeheader();w.writerows(eligible)
+              out['matrix_sha256']=sha(Path('expanded-reference-ld.npz').read_bytes());out['order_sha256']=sha(Path('variant-order.tsv').read_bytes())
+              out['status']='EXPANDED_REFERENCE_LD_READBACK'
+          except Exception as e:
+              out['reason']=type(e).__name__+': '+str(e)[:300];out['traceback']=traceback.format_exc(limit=3)
+          out['limits']='Reference LD only; not cohort-matched. Strict nonpalindromic common GWAS-QTL keys only; no sample N, imputation, fine mapping, PIP, posterior or independent replication. No individual genotypes exported.'
+          Path('regional-audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps({k:v for k,v in out.items() if k!='rows'},indent=2,allow_nan=False))
+          if out['status']!='EXPANDED_REFERENCE_LD_READBACK':raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: is-qtd000140-extended-ld
+          path: |
+            regional-audit.json
+            variant-order.tsv
+            expanded-reference-ld.npz
+          if-no-files-found: error
