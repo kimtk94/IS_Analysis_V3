@@ -1,0 +1,88 @@
+name: IS expanded LAS RSS reference support diagnostic
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-las-expanded-rss-support.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  support:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-las-expanded-rss-support-20261202'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      OPENBLAS_NUM_THREADS: '2'
+      OMP_NUM_THREADS: '2'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy==2.2.6
+      - name: Actual expanded signed LD and observed Z support
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import csv,hashlib,io,json,subprocess,zipfile
+          from pathlib import Path
+          import numpy as np
+          repo='kimtk94/IS_Analysis_V3'
+          pins={'phase3':(15462953783,85794884,'b1f3ed7d1442256cda432b3cef8a429f45befdc944db5424f19df7560725dd49'),'30x':(15460741507,85623572,'07ff69b1de7fdd4737d72c4501f9870402b89c92f1b0ef7c8b0bb29184c098ef')}
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def read(label):
+           i,n,h=pins[label];b=subprocess.check_output(['gh','api',f'repos/{repo}/actions/artifacts/{i}/zip'],timeout=180)
+           assert len(b)==n and sha(b)==h
+           z=zipfile.ZipFile(io.BytesIO(b));assert z.testzip() is None
+           a=json.loads(z.read('regional-audit.json'));assert a['status']=='ANCESTRY_SPECIFIC_REFERENCE_LD_READBACK'
+           out={}
+           for pop in ('EAS','EUR'):
+            t=z.read(pop+'-variant-order.tsv');m=z.read(pop+'-reference-ld.npz');qc=a['matrix_qc'][pop]
+            assert sha(t)==qc['order_sha256'] and sha(m)==qc['matrix_sha256']
+            rr=list(csv.DictReader(io.StringIO(t.decode()),delimiter='\t'))
+            keys=[(int(x['pos38']),x['rsid'],x['effect_allele'],x['other_allele']) for x in rr]
+            assert len(keys)==len(set(keys))
+            zscore=np.array([float(x['z']) for x in rr]);assert np.allclose(zscore,[float(x['beta'])/float(x['se']) for x in rr],atol=1e-12,rtol=0)
+            with np.load(io.BytesIO(m),allow_pickle=False) as f:R=f['R']
+            assert R.shape==(len(rr),len(rr)) and np.isfinite(R).all() and np.max(np.abs(R-R.T))<1e-10 and np.max(np.abs(R.diagonal()-1))<1e-10
+            out[pop]=(keys,zscore,R,qc)
+           return out
+          data={x:read(x) for x in pins}
+          rows=[];anchors=[];duplicates=[]
+          for pop in ('EAS','EUR'):
+           a,b=data['phase3'][pop],data['30x'][pop]
+           ai={k:i for i,k in enumerate(a[0])};bi={k:i for i,k in enumerate(b[0])}
+           common=sorted(ai.keys()&bi.keys());assert len(common)=={'EAS':3500,'EUR':3560}[pop]
+           ia=[ai[k] for k in common];ib=[bi[k] for k in common]
+           z=a[1][ia];assert np.array_equal(z,b[1][ib])
+           for label,x,ii in [('phase3',a,ia),('30x',b,ib)]:
+            for scope,keys,zz,R in [('full',x[0],x[1],x[2]),('common',common,z,x[2][np.ix_(ii,ii)])]:
+             eig,U=np.linalg.eigh(R);assert eig[0]>-1e-8
+             cutoff=eig[-1]*1e-10;keep=eig>cutoff;rank=int(keep.sum())
+             assert rank<=({'EAS':503,'EUR':502}[pop])
+             if scope=='full':assert rank==x[3]['rank']
+             proj=U[:,keep]@(U[:,keep].T@zz);res=zz-proj
+             assert np.linalg.norm(R@res)<=1e-6*max(1,np.linalg.norm(zz))
+             fraction=float(res@res/(zz@zz))
+             rows.append(dict(ancestry=pop,release=label,scope=scope,n=len(keys),rank=rank,nullity=len(keys)-rank,reference_n={'EAS':504,'EUR':503}[pop],z_norm=float(np.linalg.norm(zz)),off_support_norm=float(np.linalg.norm(res)),off_support_squared_fraction=fraction,off_support_rms=float(np.sqrt(np.mean(res**2))),min_eigen=float(eig[0]),max_eigen=float(eig[-1])))
+             for rs in ('rs2767060','rs994544','rs2767061','rs9418151','rs875656'):
+              jj=[j for j,k in enumerate(keys) if k[1]==rs]
+              if len(jj)==1:
+               j=jj[0];anchors.append(dict(ancestry=pop,release=label,scope=scope,rsid=rs,status='MATCHED',z=float(zz[j]),projection=float(proj[j]),residual=float(res[j])))
+              else:anchors.append(dict(ancestry=pop,release=label,scope=scope,rsid=rs,status='HOLD_MISSING_OR_NONUNIQUE',z=None,projection=None,residual=None))
+             # Perfect-reference-LD pairs, not evidence of perfect GWAS-cohort LD.
+             p,q=np.where(np.triu(np.abs(R)>=1-1e-12,1))
+             gaps=np.abs(zz[p]-np.sign(R[p,q])*zz[q])
+             duplicates.append(dict(ancestry=pop,release=label,scope=scope,pairs=len(p),gap_gt_0_1=int((gaps>.1).sum()),gap_gt_1=int((gaps>1).sum()),max_gap=float(gaps.max()) if len(gaps) else None))
+             print(json.dumps(rows[-1]),flush=True)
+             del U,eig,R
+          assert len(rows)==8 and len(anchors)==40 and len(duplicates)==8
+          out=dict(scientific_status='HOLD',status='DESCRIPTIVE_SUPPORT_DIAGNOSTIC',source_pins=pins,rows=rows,anchors=anchors,perfect_reference_ld=duplicates,limits='Actual external dosage R and observed reported GWAS z; rank deficiency inevitable with finite reference N. Off-support fraction and perfect-reference-LD score gaps are descriptive, not calibrated mismatch tests, not source-cohort LD, not source-specific N, not evidence of allele errors or causal signals. No SNP exclusion, shrinkage tuning, PIP, LBF, formal coloc or replication. Common release comparison shares reference participants.')
+          Path('audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-las-expanded-rss-support
+          path: audit.json
+          if-no-files-found: error
