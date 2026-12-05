@@ -1,0 +1,124 @@
+name: HCC Basel Atlas control subset run linkage
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/hcc-basel-global-quant.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install openpyxl==3.1.5
+      - name: Audit Atlas SDRF against pinned Basel raw inventory
+        run: |
+          python -u - <<'PY'
+          import collections,csv,hashlib,html.parser,io,json,math,os,pathlib,re,urllib.parse,urllib.request,zipfile
+          import openpyxl
+          root='https://ftp.pride.ebi.ac.uk/pride/data/archive/2022/03/PXD025705/'
+          r={'task_id':'BASEL-GLOBAL-05','accession':'PXD025705','prior_run':46443875450,'prior_artifact':15390896739,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD_QUANTITATIVE_SPECIMEN_LINKAGE','files':[]}
+          def sha(x):return hashlib.sha256(x).hexdigest()
+          def require(ok,msg):
+              if not ok:raise ValueError(msg)
+          class Links(html.parser.HTMLParser):
+              def __init__(self):super().__init__();self.href=[]
+              def handle_starttag(self,tag,attrs):
+                  if tag=='a':self.href.extend(v for k,v in attrs if k=='href' and v)
+          def inventory(raw):
+              p=Links();p.feed(raw.decode('utf-8'))
+              out=set();base=urllib.parse.urlsplit(root)
+              for href in p.href:
+                  u=urllib.parse.urlsplit(urllib.parse.urljoin(root,href))
+                  if (u.scheme,u.netloc)!=(base.scheme,base.netloc) or u.query or u.fragment or not u.path.startswith(base.path):continue
+                  n=urllib.parse.unquote(u.path[len(base.path):])
+                  if n and n not in ('.','..') and '/' not in n and chr(92) not in n:out.add(n)
+              return sorted(out)
+          def classify(n):
+              if pathlib.Path(n).suffix.lower() not in ('.xlsx','.csv','.tsv','.txt'):return None
+              if re.search(r'spectral.?library|transition.?library|\.fasta|readme|license',n,re.I):return None
+              if re.search(r'sdrf|idf|sample.?annot|sample.?meta|design|manifest',n,re.I):return 'metadata'
+              if re.search(r'protein|quant|abundance|intensity|report|matrix|spectronaut|swath',n,re.I):return 'quant_candidate'
+              return 'other_table'
+          def get(url,cap):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept-Encoding':'identity','User-Agent':'HCC-global-DIA-audit'}),timeout=75) as f:
+                  require(f.status==200 and not f.headers.get('Content-Range'),'complete HTTP response required')
+                  require(urllib.parse.unquote(f.geturl())==urllib.parse.unquote(url),'redirect mismatch')
+                  require(f.headers.get('Content-Encoding','identity') in ('','identity'),'unexpected encoding')
+                  length=f.headers.get('Content-Length')
+                  if length is not None:require(length.isdigit() and int(length)<=cap,'declared size cap')
+                  raw=f.read(cap+1)
+                  require(0<len(raw)<=cap and (length is None or len(raw)==int(length)),'response size contract')
+              return raw
+          atlas='https://ftp.ebi.ac.uk/pub/databases/microarray/data/atlas/experiments/E-PROT-142/'
+          def atlas_names(raw):
+              p=Links();p.feed(raw.decode('utf-8'))
+              out=set()
+              for h in p.href:
+                  u=urllib.parse.urlsplit(urllib.parse.urljoin(atlas,h))
+                  if u.scheme!='https' or u.netloc!='ftp.ebi.ac.uk' or not u.path.startswith(urllib.parse.urlsplit(atlas).path) or u.query or u.fragment:continue
+                  n=urllib.parse.unquote(u.path[len(urllib.parse.urlsplit(atlas).path):])
+                  if n and n not in ('.','..') and '/' not in n and chr(92) not in n:out.add(n)
+              return sorted(out)
+          def table(raw):
+              txt=raw.decode('utf-8-sig');require(chr(0) not in txt,'binary SDRF')
+              rows=list(csv.reader(io.StringIO(txt),delimiter=chr(9)))
+              require(2<=len(rows)<=1001 and 2<=len(rows[0])<=200 and all(len(row)==len(rows[0]) for row in rows),'SDRF dimensions')
+              return rows
+          def summarize(rows,raw_names):
+              h=rows[0];body=rows[1:];stems={pathlib.Path(n).stem for n in raw_names}
+              out=[]
+              for i,key in enumerate(h):
+                  c=collections.Counter(row[i] for row in body if row[i])
+                  base=set(c)&raw_names;stem=set(c)&stems
+                  if base or stem:
+                      out.append({'column_ordinal':i+1,'header_sha256':sha(key.encode()),'exact_basename_keys':len(base),'exact_stem_keys':len(stem),'basename_keys_once':sum(c[k]==1 for k in base),'stem_keys_once':sum(c[k]==1 for k in stem)})
+              role_aliases={'source':['source name'],'assay':['assay name'],'data_file':['comment[data file]','comment[data file name]','raw data file','derived data file'],'biological_replicate':['characteristics[biological replicate]','comment[biological replicate]'],'technical_replicate':['comment[technical replicate]','characteristics[technical replicate]'],'disease':['characteristics[disease]','factor value[disease]'],'organism_part':['characteristics[organism part]','factor value[organism part]']}
+              roles={}
+              for k,aliases in role_aliases.items():
+                  ix=[i for i,v in enumerate(h) if v.lower() in aliases]
+                  roles[k]=[{'column_ordinal':i+1,'nonempty_rows':sum(bool(row[i]) for row in body),'distinct_values':len({row[i] for row in body if row[i]})} for i in ix]
+              return {'rows':len(body),'columns':len(h),'exact_run_key_columns':out,'header_role_counts':roles}
+          assert atlas_names(b'<a href="E-PROT-142.sdrf.txt">x</a><a href="../">p</a><a href="https://example.org/a.tsv">e</a>')==['E-PROT-142.sdrf.txt']
+          fixture=table(b'Source Name\tComment[data file]\na\tx.raw\na\ty.raw\n')
+          assert summarize(fixture,{'x.raw','y.raw'})['exact_run_key_columns'][0]['exact_basename_keys']==2
+          assert summarize(fixture,{'x.raw','y.raw'})['header_role_counts']['source'][0]['distinct_values']==1
+          r['synthetic_checks']=3
+          stage='raw_inventory'
+          try:
+              listing=get(root,3000000)
+              require(sha(listing)=='4a176456f95e1622630f8efc84c4b378f1be1e5745888789ddff50464d2d5d4d','pinned inventory')
+              raw_names={n for n in inventory(listing) if pathlib.Path(n).suffix.lower()=='.raw'}
+              require(len(raw_names)==197,'raw count')
+              stage='atlas_inventory'
+              a=get(atlas,3000000);names=atlas_names(a)
+              r['atlas_listing']={'url':atlas,'sha256':sha(a),'entries':len(names)}
+              s=[n for n in names if re.fullmatch(r'E-PROT-142[._-]sdrf\.(?:txt|tsv)',n,re.I)]
+              d=[n for n in names if re.fullmatch(r'E-PROT-142[._-]idf\.(?:txt|tsv)',n,re.I)]
+              r['locator_counts']={'sdrf':len(s),'idf':len(d)}
+              require(len(s)==1 and len(d)==1,'unique metadata files')
+              stage='idf'
+              raw=get(atlas+urllib.parse.quote(d[0],safe=''),2000000)
+              r['idf']={'sha256':sha(raw),'bytes':len(raw),'pxd025705_mentioned':bool(re.search(rb'\bPXD025705\b',raw))}
+              stage='sdrf'
+              raw=get(atlas+urllib.parse.quote(s[0],safe=''),2000000)
+              r['sdrf']={'sha256':sha(raw),'bytes':len(raw)}
+              r['design_profile']=summarize(table(raw),raw_names)
+              r['technical_status']='TECHNICAL_PASS_ATLAS_DESIGN_PROFILE'
+          except Exception as exc:
+              r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',failed_stage=stage,error_type=type(exc).__name__,http_status=getattr(exc,'code',None))
+          r['limits']='Atlas E-PROT-142 is a control subset reanalysis of the same PXD025705 cohort (PMC11811993 Table 1), not independent replication. Exact whole-cell run keys only; no guessed joins, labels, patient values or abundance export. IDF accession mention is provenance hint; no sample or patient identity certified from role counts alone. No RAW or quantitative matrix downloaded.'
+          pathlib.Path('basel-atlas-control-audit.json').write_text(json.dumps(r,indent=2))
+          print(json.dumps(r,indent=2))
+          if r['technical_status']!='TECHNICAL_PASS_ATLAS_DESIGN_PROFILE':raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hcc-basel-atlas-control-audit
+          path: basel-atlas-control-audit.json
+          if-no-files-found: error
+          retention-days: 30
