@@ -1,0 +1,141 @@
+name: MASTER donor design localization and catalog query controls
+on:
+  pull_request:
+    paths: ['.github/workflows/master-donor-localization-skin-control-20261130.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        track: [hcc]
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - env:
+          TRACK: ${{ matrix.track }}
+        run: |
+          python -u - <<'PY'
+          import os,json,re,hashlib,urllib.request,urllib.parse,urllib.error,gzip,csv,xml.etree.ElementTree as ET
+          from pathlib import Path
+          track=os.environ['TRACK']
+          r={'task_id':{'ocular':'OCU-TGFB2-04','hcc':'HCC-NOVELTY-15-R1','skin':'SKIN-OUTCOME-73'}[track],'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          p=Path('evidence');p.mkdir()
+          def get(url,label,cap=16000000,pin=None):
+              rec={'url':url};r['sources'][label]=rec
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'MASTER-research/1.0','Accept':'application/json' if 'rest/api' in url else '*/*'}),timeout=45) as f:
+                      b=f.read(cap+1);rec['http_status']=f.status
+              except urllib.error.HTTPError as e:
+                  rec['http_status']=e.code;raise
+              if not 0<len(b)<=cap:raise ValueError('source size')
+              rec.update(bytes=len(b),sha256=hashlib.sha256(b).hexdigest())
+              if pin and rec['sha256']!=pin:raise ValueError('source digest')
+              return b
+          def sections(raw,pattern):
+              root=ET.fromstring(raw);out=[]
+              for sec in root.findall('.//body//sec'):
+                  title=' '.join(sec.findtext('title','').split())
+                  for node in sec.findall('p'):
+                      s=' '.join(''.join(node.itertext()).split())
+                      hits=sorted(set(m.group(0).lower() for m in re.finditer(pattern,s,re.I)))
+                      if hits:
+                          out.append({'section':title,'terms':hits,'paragraph_sha256':hashlib.sha256(s.encode()).hexdigest(),'excerpt':s[:1200]})
+              return out[:40]
+          try:
+              if track=='ocular':
+                  r['prior_run']=46374061879
+                  base='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE236nnn/GSE236302/'
+                  b=get(base+'matrix/GSE236302_series_matrix.txt.gz','matrix',4000000,'dc2be3a1c3ab0942e1e5235135bda1ad0d62d95cb07d552b9f4791b4f58de534')
+                  fields={}
+                  for line in gzip.decompress(b).decode().splitlines():
+                      if line.startswith('!Series_'):
+                          row=next(csv.reader([line],delimiter='\t'));fields.setdefault(row[0],[]).extend(row[1:])
+                  if fields.get('!Series_geo_accession')!=['GSE236302']:raise ValueError('accession')
+                  pmids=sorted(set(v for v in fields.get('!Series_pubmed_id',[]) if re.fullmatch(r'\d+',v)))
+                  r['geo_pmids']=pmids;r['geo_design']=fields.get('!Series_overall_design',[])
+                  if len(pmids)!=1:raise ValueError('unique linked publication not established')
+                  query=urllib.parse.urlencode({'query':'EXT_ID:'+pmids[0]+' AND SRC:MED','format':'json','resultType':'core'})
+                  j=json.loads(get('https://www.ebi.ac.uk/europepmc/webservices/rest/search?'+query,'publication'))
+                  hits=[x for x in j.get('resultList',{}).get('result',[]) if x.get('id')==pmids[0] and x.get('source')=='MED']
+                  if len(hits)!=1:raise ValueError('exact PMID not resolved')
+                  h=hits[0];r['publication']={k:h.get(k) for k in ('id','pmcid','doi','title','isOpenAccess')}
+                  pmc=h.get('pmcid')
+                  if not pmc or not re.fullmatch(r'PMC\d+',pmc):raise ValueError('no public fulltext identifier')
+                  xml=get('https://www.ebi.ac.uk/europepmc/webservices/rest/'+pmc+'/fullTextXML','fulltext')
+                  r['donor_design_evidence']=sections(xml,r'\bdonor\w*|\bpaired\b|\bcontralateral\b|\bbiological replicat\w*|\btechnical replicat\w*|\bexplant\w*|\bpost.mortem\b')
+                  r['technical_status']='TECHNICAL_PASS_PUBLICATION_DESIGN_EVIDENCE'
+                  r['gate']='HOLD_EXPLICIT_DONOR_SAMPLE_CROSSWALK'
+                  r['limits']='Publication clauses are not donor-to-sample linkage; do not pair by title or replicate number; no DE or DEX replication.'
+              elif track=='hcc':
+                  r['prior_run']=46373487170
+                  xml=get('https://pmc-oa-opendata.s3.amazonaws.com/PMC13705115.1/PMC13705115.1.xml','original_jats',pin='5dadcab8ede242c7e67ab4b12be7b7811e077ccecf5342004608111fa1ce945d')
+                  root=ET.fromstring(xml)
+                  ids=[{'type':x.get('pub-id-type'),'value':x.text} for x in root.findall('.//article-meta/article-id')]
+                  r['article_ids']=ids;r['identity_basis']='exact versioned PMC Cloud URL and SHA256 verified by prior run 46370835042'
+                  if root.tag!='article' or not ids:raise ValueError('article structure')
+                  r['localization_evidence']=sections(xml,r'ptmRS|phosphoRS|Ascore|locali[sz]ation|site probability|site confidence|Percolator|Sequest|Proteome Discoverer|false discovery rate|phosphosite')
+                  r['technical_status']='TECHNICAL_PASS_TARGETED_LOCALIZATION_METHODS'
+                  r['gate']='HOLD_SITE_LEVEL_PROBABILITY_AND_PAIRING'
+                  r['limits']='Search exact original methods for site-level scoring, not peptide q-value equivalence; no occupancy or patient pairing inference.'
+              else:
+                  r['prior_run']=46374965394
+                  base='https://www.ebi.ac.uk/gwas/rest/api/v2/associations'
+                  def flatten(obj):
+                      if isinstance(obj,dict):
+                          for v in obj.values():yield from flatten(v)
+                      elif isinstance(obj,list):
+                          for v in obj:yield from flatten(v)
+                      elif isinstance(obj,str):yield obj
+                  def parse(j):
+                      if not isinstance(j,dict):raise ValueError('response envelope')
+                      page=j.get('page',{})
+                      n=page.get('totalElements',page.get('total_elements'))
+                      if type(n) is not int or n<0 or page.get('number')!=0:raise ValueError('page metadata')
+                      arrays=[j[k] for k in ('data','results','associations','content','items') if isinstance(j.get(k),list)]
+                      arrays.extend(v for k,v in j.get('_embedded',{}).items() if k=='associations' and isinstance(v,list))
+                      if not arrays and n==0:return [],n
+                      if len(arrays)!=1 or not arrays[0] or len(arrays[0])>n:raise ValueError('collection schema')
+                      return arrays[0],n
+                  def query(params,label):
+                      b=get(base+'?'+urllib.parse.urlencode(params),label,4000000)
+                      (p/(label+'.json')).write_bytes(b)
+                      return parse(json.loads(b))
+                  r['controls']=[]
+                  for acc in ('GCST90094903','GCST90094904','GCST90502802'):
+                      c={'study':acc};r['controls'].append(c)
+                      try:
+                          rows,total=query({'accession_id':acc,'size':5},acc+'_study')
+                          c.update(study_total=total,first_page_count=len(rows))
+                          eligible=[]
+                          for row in rows:
+                              vals=list(flatten(row))
+                              if not any(re.search(r'(?<![A-Za-z0-9])'+acc+r'(?![0-9])',s) for s in vals):continue
+                              rs=sorted({m.group(0) for s in vals for m in re.finditer(r'(?<![A-Za-z0-9])rs\d+(?![0-9])',s)})
+                              if len(rs)==1:eligible.append(rs[0])
+                          if not eligible:c['status']='HOLD_NO_EXACT_POSITIVE_CONTROL';continue
+                          rs=eligible[0];c['control_rsid']=rs
+                          other,n=query({'accession_id':acc,'rs_id':rs,'size':100},acc+'_positive')
+                          c.update(filtered_total=n,filtered_rows=len(other))
+                          c['exact_identity_rows']=sum(any(acc in s for s in flatten(a)) and any(re.search(r'(?<![A-Za-z0-9])'+rs+r'(?![0-9])',s) for s in flatten(a)) for a in other)
+                          c['status']='PASS_CONTROL' if n==len(other) and 0<n<100 and c['exact_identity_rows']==n else 'HOLD_FILTER_VALIDATION'
+                      except Exception as e:c.update(status='HOLD_CONTROL_ERROR',reason=str(e)[:140])
+                  r['positive_controls_passed']=sum(x['status']=='PASS_CONTROL' for x in r['controls'])
+                  r['technical_status']='TECHNICAL_PASS_POSITIVE_QUERY_CONTROL' if r['positive_controls_passed']==3 else 'HOLD_POSITIVE_QUERY_CONTROL'
+                  r['gate']='HOLD_FULL_SIGNED_SUMMARY_AND_INDEPENDENCE'
+                  r['limits']='Study-level first page plus deterministic exact known row positive control; no outcome substitution, no inference from empty or failed query, no MR.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',error_type=type(e).__name__,reason=str(e)[:160])
+          (p/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-design-localization-control-${{ matrix.track }}
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
