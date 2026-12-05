@@ -1,0 +1,196 @@
+name: HCC Yang39 exact XLSX URI encoding recovery
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/hcc-yang39-xlsx-v2.yml'
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install read-only workbook parser
+        run: python -m pip install openpyxl==3.1.5
+      - name: Audit exact public iProX XLSX candidate
+        run: |
+          python -u - <<'PY'
+          import io,zipfile,json,hashlib,re,urllib.request,urllib.parse,urllib.error
+          from collections import Counter
+          from pathlib import Path,PurePosixPath
+          from openpyxl import load_workbook
+          report={'task':'HCC-YANG39-IPROX-XLSX-02-R1','failed_run':46472785252,'verified_metadata_run':46471819429,'prior_run':46471448517,'status':'HOLD','stage':'fixtures','limits':'Exact public PROXI-listed XLSX only; workbook shape, fixed target identifiers, aggregate lexical matches. No exported cell values, sample labels, raw files, inferred patient joins or effect estimates.'}
+          url='https://www.iprox.cn/proxi/datasets/PXD050969'
+          def require(ok,reason):
+              if not ok:raise ValueError(reason)
+          def check(u):
+              p=urllib.parse.urlsplit(u)
+              require(p.scheme=='https' and p.hostname=='www.iprox.cn' and p.path=='/proxi/datasets/PXD050969' and not p.username and not p.password and not p.query and not p.fragment,'host')
+          class Redirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,req,fp,code,msg,headers,newurl):
+                  check(newurl)
+                  return super().redirect_request(req,fp,code,msg,headers,newurl)
+          def leaves(obj):
+              if isinstance(obj,dict):
+                  for k,v in obj.items():
+                      if isinstance(v,str):yield k,v
+                      else:yield from leaves(v)
+              elif isinstance(obj,list):
+                  for v in obj:yield from leaves(v)
+          exts={'.raw','.mzml','.wiff','.d','.xlsx','.xls','.tsv','.csv','.txt','.zip','.gz','.mgf','.pdf','.xml','.pep','.msf'}
+          def audit(q):
+              require(isinstance(q,dict),'schema')
+              kv=list(leaves(q))
+              require(any(v=='PXD050969' and k.lower() in {'accession','value','identifier','id','pxd','pxid','datasetaccession'} for k,v in kv),'identity')
+              names=set();links=set()
+              for k,v in kv:
+                  if k.lower() not in {'name','filename','file_name','filepath','fileurl','url','value','location','downloadlink','downloadurl','download_url'}:continue
+                  p=urllib.parse.urlsplit(v)
+                  name=PurePosixPath(urllib.parse.unquote(p.path)).name
+                  ext=PurePosixPath(name).suffix.lower()
+                  if ext not in exts:continue
+                  names.add(name)
+                  if p.scheme in {'https','http','ftp'} and p.hostname:links.add(name)
+              tables={n for n in names if PurePosixPath(n).suffix.lower() in {'.xlsx','.xls','.tsv','.csv','.txt'}}
+              quant={n for n in tables if re.search(r'quant|protein|proteom|report|matrix|abundance|intensity|ibaq|lfq',n,re.I)}
+              mapping={n for n in tables if re.search(r'patient|sample|specimen|clinical|mapping|sdrf|metadata',n,re.I)}
+              archives={n for n in names if PurePosixPath(n).suffix.lower() in {'.zip','.gz'}}
+              return {'doi_present':any('10.1002/ctm2.1727' in v.lower() for _,v in kv),'unique_file_like_names':len(names),'names_with_uri':len(links),'extension_counts':dict(Counter(PurePosixPath(n).suffix.lower() for n in names)),'direct_table_candidates':len(tables),'quant_name_candidates':len(quant),'mapping_name_candidates':len(mapping),'archive_candidates':len(archives)}
+          def candidate(q):
+              inv=audit(q)
+              require(inv['extension_counts']=={'.raw':78,'.xlsx':1} and inv['names_with_uri']==79,'inventory_drift')
+              raw=set();links=set()
+              for k,v in leaves(q):
+                  if k.lower() not in {'name','filename','file_name','filepath','fileurl','url','value','location','downloadlink','downloadurl','download_url'}:continue
+                  p=urllib.parse.urlsplit(v)
+                  name=PurePosixPath(urllib.parse.unquote(p.path)).name
+                  if name.lower().endswith('.raw'):raw.add(name)
+                  if name.lower().endswith('.xlsx') and p.scheme in {'https','ftp','http'} and p.hostname:links.add(v)
+              require(len(raw)==78 and len(links)==1,'xlsx_candidate')
+              return next(iter(links)),raw
+          def public_xlsx(u):
+              p=urllib.parse.urlsplit(u)
+              h=p.hostname or ''
+              # Only an explicitly listed HTTPS URI on the public iProX domain is accepted.
+              return p.scheme=='https' and (h=='iprox.cn' or h.endswith('.iprox.cn') or h=='iprox.org' or h.endswith('.iprox.org')) and not p.username and not p.password and not p.query and not p.fragment and p.path.lower().endswith('.xlsx') and p.port in (None,443)
+          def encode_public_path(u):
+              require(public_xlsx(u),'xlsx_uri_not_qualified')
+              p=urllib.parse.urlsplit(u)
+              require(not any(ord(c)<32 or ord(c)==127 for c in u),'uri_control')
+              require(not re.search(r'%(?![0-9a-fA-F]{2})',p.path),'uri_percent')
+              # Preserve existing percent escapes and path delimiters; encode literal space/non-ASCII.
+              enc=urllib.parse.quote(p.path,safe="/%:@!"+chr(36)+"&'()*+,;=-._~")
+              out=urllib.parse.urlunsplit((p.scheme,p.netloc,enc,'',''))
+              require(public_xlsx(out),'xlsx_uri_not_qualified')
+              require(urllib.parse.unquote_to_bytes(enc)==urllib.parse.unquote_to_bytes(p.path),'uri_identity')
+              return out,{'literal_spaces':p.path.count(' '),'nonascii_chars':sum(ord(c)>127 for c in p.path),'existing_percent_escapes':len(re.findall(r'%[0-9a-fA-F]{2}',p.path)),'path_encoding_changed':enc!=p.path}
+          def workbook_profile(b,raw):
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  mm=z.infolist()
+                  require(0<len(mm)<=3000 and sum(x.file_size for x in mm)<=200000000,'xlsx_expanded_cap')
+                  require(len({x.filename for x in mm})==len(mm),'xlsx_duplicate')
+                  for x in mm:
+                      p=PurePosixPath(x.filename)
+                      require(not p.is_absolute() and '..' not in p.parts and '\\' not in x.filename and not x.flag_bits&1,'xlsx_path')
+                  require('xl/workbook.xml' in {x.filename for x in mm},'xlsx_contract')
+                  require(not any(x.filename.lower().endswith('vbaproject.bin') for x in mm),'xlsx_macro')
+              w=load_workbook(io.BytesIO(b),read_only=True,data_only=True,keep_links=False)
+              result=[]
+              targets={'SQLE','ACACA','Q14534','Q13085'}
+              roles={'patientid','subjectid','donorid','specimenid','sampleid','tissue','tissuetype','condition','group','proteinid','proteingroup','genesymbol','gene','accession','rawfile','filename'}
+              try:
+                  require(1<=len(w.worksheets)<=50,'sheet_count')
+                  for i,sh in enumerate(w.worksheets):
+                      require(sh.max_row is not None and sh.max_column is not None and 0<sh.max_row<=50000 and 0<sh.max_column<=400,'sheet_geometry')
+                      seen=set();hits=Counter();header=Counter();numeric=0;text_count=0;nr=0
+                      for j,row in enumerate(sh.iter_rows(values_only=True)):
+                          nr+=1
+                          require(nr<=50000 and len(row)<=400,'sheet_geometry')
+                          for v in row:
+                              if isinstance(v,str):
+                                  text_count+=1
+                                  k=v.strip()
+                                  if k in targets:hits[k]+=1
+                                  if k in raw:seen.add(k)
+                                  if j<10:
+                                      key=re.sub('[^a-z0-9]','',k.lower())
+                                      if key in roles:header[key]+=1
+                              elif isinstance(v,(int,float)) and not isinstance(v,bool):numeric+=1
+                      result.append({'sheet_ordinal':i+1,'rows_scanned':nr,'declared_columns':sh.max_column,'numeric_cells':numeric,'text_cells':text_count,'fixed_target_exact_hits':dict(hits),'first_10_rows_role_hits':dict(header),'exact_raw_filename_overlap':len(seen)})
+              finally:w.close()
+              return result
+          try:
+              t=audit({'accession':'PXD050969','files':[{'name':'protein.tsv'},{'url':'https://example.org/protein.tsv'},{'name':'raw.zip'}]})
+              assert t['unique_file_like_names']==2 and t['quant_name_candidates']==1 and t['names_with_uri']==1
+              assert audit({'accession':'PXD050969','files':[{'name':'sample.csv'}]})['mapping_name_candidates']==1
+              try:audit({'accession':'PXD000000'})
+              except ValueError as e:assert str(e)=='identity'
+              else:raise AssertionError('wrong project accepted')
+              assert public_xlsx('https://www.iprox.cn/public/table.xlsx') and not public_xlsx('https://iprox.cn.other.invalid/table.xlsx') and not public_xlsx('https://www.iprox.cn/table.xlsx?token=x')
+              from openpyxl import Workbook
+              w=Workbook();w.active.append(['protein id','sample id','SQLE','test.raw']);w.active.append(['Q14534',1,2,3])
+              tmp=io.BytesIO();w.save(tmp);w.close()
+              a=workbook_profile(tmp.getvalue(),{'test.raw'})[0]
+              assert a['rows_scanned']==2 and a['fixed_target_exact_hits']=={'SQLE':1,'Q14534':1} and a['exact_raw_filename_overlap']==1 and a['numeric_cells']==3
+              report['fixture_stage']='space_and_existing_escape'
+              e,d=encode_public_path('https://www.iprox.cn/public/a b%20c.xlsx')
+              assert e=='https://www.iprox.cn/public/a%20b%20c.xlsx' and d['literal_spaces']==1 and d['existing_percent_escapes']==1
+              report['fixture_stage']='unicode_path'
+              e,d=encode_public_path('https://www.iprox.cn/public/蛋白.xlsx')
+              assert d['nonascii_chars']==2 and urllib.parse.unquote(urllib.parse.urlsplit(e).path)=='/public/蛋白.xlsx'
+              report['fixture_stage']='malformed_escape'
+              try:encode_public_path('https://www.iprox.cn/public/a%ZZ.xlsx')
+              except ValueError as ex:assert str(ex)=='uri_percent'
+              else:raise AssertionError('invalid escape accepted')
+              report['fixture_stage']='reserved_characters'
+              e,d=encode_public_path('https://www.iprox.cn/public/a'+chr(36)+'&b.xlsx')
+              assert e=='https://www.iprox.cn/public/a'+chr(36)+'&b.xlsx' and not d['path_encoding_changed']
+              report['synthetic_checks']=9
+              report['fixture_stage']='complete'
+              report['stage']='iprox_metadata'
+              check(url)
+              with urllib.request.build_opener(Redirect()).open(urllib.request.Request(url,headers={'User-Agent':'HCC-public-metadata-audit/1.0','Accept':'application/json','Accept-Encoding':'identity'}),timeout=90) as f:
+                  n=f.headers.get('Content-Length');n=int(n) if n and n.isdecimal() else None
+                  require(n is None or 0<n<=12000000,'size')
+                  b=f.read(12000001)
+                  report['source']={'http':f.status,'bytes':len(b),'declared_bytes':n,'sha256':hashlib.sha256(b).hexdigest()}
+                  require(0<len(b)<=12000000 and (n is None or n==len(b)),'size')
+              require(report['source']['sha256']=='8110d5390979c53658c9d9fa72653023eafdaccc72714f851d9345f915f4b8bc','metadata_drift')
+              q=json.loads(b);report['inventory']=audit(q)
+              link,raw=candidate(q);p=urllib.parse.urlsplit(link)
+              report['xlsx_uri_class']={'scheme':p.scheme,'accepted_public_https':public_xlsx(link)}
+              require(public_xlsx(link),'xlsx_uri_not_qualified')
+              report['stage']='uri_encoding'
+              link,report['uri_encoding']=encode_public_path(link)
+              report['stage']='xlsx_transfer'
+              class WorkbookRedirect(urllib.request.HTTPRedirectHandler):
+                  def redirect_request(self,req,fp,code,msg,headers,newurl):
+                      require(newurl==link and public_xlsx(newurl),'xlsx_redirect')
+                      return super().redirect_request(req,fp,code,msg,headers,newurl)
+              with urllib.request.build_opener(WorkbookRedirect()).open(urllib.request.Request(link,headers={'User-Agent':'HCC-public-metadata-audit/1.0','Accept-Encoding':'identity'}),timeout=90) as f:
+                  n=f.headers.get('Content-Length');n=int(n) if n and n.isdecimal() else None
+                  require(n is None or 0<n<=50000000,'xlsx_size')
+                  b=f.read(50000001)
+                  report['xlsx_source']={'http':f.status,'bytes':len(b),'declared_bytes':n,'sha256':hashlib.sha256(b).hexdigest()}
+                  require(0<len(b)<=50000000 and (n is None or n==len(b)),'xlsx_size')
+              report['stage']='xlsx_profile';report['workbook']=workbook_profile(b,raw)
+              report['stage']='complete';report['technical_status']='PASS_PUBLIC_XLSX_STRUCTURE_ONLY'
+          except Exception as e:
+              report['error_type']=type(e).__name__
+              if isinstance(e,urllib.error.HTTPError):report['http_status']=e.code
+              report['reason']=str(e) if str(e) in {'host','size','schema','identity','metadata_drift','inventory_drift','xlsx_candidate','xlsx_uri_not_qualified','xlsx_redirect','xlsx_size','xlsx_expanded_cap','xlsx_duplicate','xlsx_path','xlsx_contract','xlsx_macro','sheet_count','sheet_geometry','uri_control','uri_percent','uri_identity'} else 'unclassified'
+          finally:
+              Path('hcc-yang39-iprox.json').write_text(json.dumps(report,indent=2,sort_keys=True))
+              print(json.dumps(report,indent=2,sort_keys=True))
+          if report['stage']!='complete':raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hcc-yang39-xlsx-v2
+          path: hcc-yang39-iprox.json
+          if-no-files-found: error
+          retention-days: 30
