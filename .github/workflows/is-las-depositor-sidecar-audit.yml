@@ -1,0 +1,70 @@
+name: IS LAS depositor sidecar audit
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-las-depositor-sidecar-audit.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-las-depositor-sidecar-audit-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Audit exact depositor sidecars
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, io, json, pathlib, subprocess, urllib.request, urllib.error, zipfile, re
+          sha=lambda b:hashlib.sha256(b).hexdigest()
+          out=pathlib.Path('audit');out.mkdir()
+          result={'family':192,'evaluable':158,'conditional_association':'HOLD','fine_mapping':'HOLD','scientific_validation':False,'files':[]}
+          try:
+              raw=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/15344204554/zip'],timeout=60)
+              assert sha(raw)=='0be866d880793f7d287b6a892b204ecc55c026eb70d3e3187e46e56d3cc9c01e','prior archive digest'
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  names=[n for n in z.namelist() if n.split('/')[-1]=='audit.json']
+                  assert len(names)==1
+                  prior=json.loads(z.read(names[0]))
+              assert prior['status']=='DEPOSITOR_SCHEMA_DIAGNOSTIC' and (prior['family'],prior['evaluable'])==(192,158)
+              assert {r['accession'] for r in prior['results']}=={'GCST90104547','GCST90104542'}
+              for r in prior['results']:
+                  acc=r['accession']
+                  root='https://ftp.ebi.ac.uk/pub/databases/gwas/summary_statistics/GCST90104001-GCST90105000/'+acc+'/'
+                  assert r['directory']==root
+                  for name in ['README.txt',acc+'_buildGRCh37.tsv.gz-meta.yaml','md5sum.txt']:
+                      assert name in r['direct_file_entries']
+                      row={'accession':acc,'file':name,'url':root+name}
+                      try:
+                          with urllib.request.urlopen(root+name,timeout=25) as response:
+                              assert response.status==200 and response.geturl().startswith(root),'unexpected response or redirect'
+                              data=response.read(131073)
+                          assert len(data)<=131072,'size cap'
+                          txt=data.decode('utf-8')
+                          assert '<html' not in txt.lower(),'HTML instead of sidecar'
+                          (out/(acc+'_'+name)).write_bytes(data)
+                          row.update(status='READ',bytes=len(data),sha256=sha(data))
+                          pattern=r'(?i)sample|case|control|imput|effective|\bINFO\b|allele.count|variant|cohort|access|contact|license'
+                          row['candidate_lines']=[{'line':i,'text':line[:500]} for i,line in enumerate(txt.splitlines(),1) if re.search(pattern,line)][:100]
+                      except (urllib.error.URLError,TimeoutError,ValueError,AssertionError) as exc:
+                          row.update(status='HOLD',reason=str(exc)[:200])
+                      result['files'].append(row)
+              result['status']='SIDECAR_INVENTORY_COMPLETE' if len(result['files'])==6 and all(r['status']=='READ' for r in result['files']) else 'HOLD_SIDECAR_ACCESS'
+          except Exception as exc:
+              result.update(status='HOLD_SOURCE_OR_SCHEMA',reason=str(exc)[:200])
+          result['limit']='Candidate metadata lines are not variant-specific observations or GWAS-matched LD. No inferred N_eff or new tests.'
+          (out/'audit.json').write_text(json.dumps(result,indent=2)+'\n')
+          print(json.dumps(result,indent=2))
+          if result['status']!='SIDECAR_INVENTORY_COMPLETE':raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: is-las-depositor-sidecar-audit
+          path: audit/
+          if-no-files-found: error
