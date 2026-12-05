@@ -1,0 +1,91 @@
+name: MASTER glaucoma GSE301517 fixed panels descriptive validation
+on:
+  push:
+    branches: ['research/glau-gse301517-fixed-panels-20261205']
+    paths: ['.github/workflows/glau-gse301517-fixed-panels.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Verify frozen inputs and compare equal-weight cell strains
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import csv, gzip, hashlib, io, json, math, pathlib, re, statistics, subprocess, urllib.request, zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def get(i,size,h):
+              b=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{i}/zip'],timeout=120)
+              need(len(b)==size and sha(b)==h,'artifact pin '+str(i))
+              z=zipfile.ZipFile(io.BytesIO(b));need(z.testzip() is None,'CRC');return z
+          def tab(z,n):return list(csv.DictReader(io.StringIO(z.read(n).decode()),delimiter='\t'))
+          def write(n,rows):
+              with (out/n).open('w') as f:
+                  w=csv.DictWriter(f,fieldnames=list(rows[0]),delimiter='\t');w.writeheader();w.writerows(rows)
+          def stable(x):return re.sub(r'\.\d+$','',x)
+          def sign(x):return (x>0)-(x<0)
+          url='https://ftp.ncbi.nlm.nih.gov/geo/series/GSE301nnn/GSE301517/suppl/GSE301517_Control_vs_Dex_Gene_CPM_MSTR.tsv.gz'
+          with urllib.request.urlopen(url,timeout=60) as f:b=f.read(20000001)
+          need(len(b)==7905333 and sha(b)=='717f4c9861de4d6b169439ef56a781f50d93ec918c456a9d0e61873e4a6e5f09','independent source pin')
+          with get(15819865143,810985,'3999d3cbec87f9ac8351e4f6800c343ae792c89bfbb1acaaad52f3c9462652f2') as z:
+              q=tab(z,'paired_ql.tsv')
+          h={stable(r['gene_id']):r for r in q}
+          need(len(h)==len(q)==17420,'human unique stable IDs')
+          fixed={k for k,r in h.items() if float(r['DEX_FDR'])<.05}
+          need(len(fixed)==1438,'fixed1438')
+          with get(14912728421,56572,'5ad39d6fb293130492e66c713ff7d155d03d752f31cac84c98f78c42671bd606') as z:
+              p=tab(z,'strong_241.tsv')
+              ecm=set(next(r['overlap_symbols'] for r in tab(z,'reactome_all_terms.tsv') if r['pathway_id']=='R-HSA-1474244').split(';'))
+          panel={stable(r['gene_id']):r for r in p}
+          need(len(panel)==len(p)==241 and len(ecm)==16 and sum(r['donor_symbol'] in ecm for r in p)==16,'panel contract')
+          reader=csv.DictReader(io.StringIO(gzip.decompress(b).decode()),delimiter='\t')
+          cols=[f'TM{s}_{a}_{i}' for s,n in [(62,4),(70,2),(72,1)] for a in ['Control','Dex'] for i in range(1,n+1)]
+          need(reader.fieldnames[0]=='' and set(reader.fieldnames[9:])==set(cols) and len(reader.fieldnames)==23,'exact header')
+          seen=set();rows=[];invalid=0;missing=0;total=0
+          for r in reader:
+              total+=1; k=stable(r[''])
+              need(bool(re.fullmatch(r'ENSG\d+',k)) and k not in seen,'unique Ensembl stable IDs')
+              seen.add(k)
+              try:v={c:float(r[c]) for c in cols}
+              except (ValueError,TypeError):invalid+=1;continue
+              if not all(math.isfinite(x) and x>=0 for x in v.values()):invalid+=1;continue
+              if k not in h and k not in panel:continue
+              m={f'{s}_{a}':statistics.mean(v[f'TM{s}_{a}_{i}'] for i in range(1,n+1)) for s,n in [(62,4),(70,2),(72,1)] for a in ['Control','Dex']}
+              row={'id':k,'symbol':r['external_gene_name'],'fixed1438':k in fixed,'fixed241':k in panel,'ECM16':k in panel and panel[k]['donor_symbol'] in ecm,'human_QL_logFC':h.get(k,{}).get('DEX_logFC',''),'frozen_panel_logFC':panel.get(k,{}).get('donor_log2fc',''),'all_zero':not any(v.values())}
+              for pc in [.1,1,5]:
+                  ds=[math.log2((m[f'{s}_Dex']+pc)/(m[f'{s}_Control']+pc)) for s in [62,70,72]]
+                  key=str(pc)
+                  for s,x in zip([62,70,72],ds):row[f'TM{s}_pc{key}']=x
+                  row[f'equal_strain_pc{key}']=statistics.mean(ds)
+                  row[f'all3_same_direction_pc{key}']=len(set(map(sign,ds)))==1 and sign(ds[0])!=0
+              rows.append(row)
+          need(total==85298,'matrix row count')
+          write('effects.tsv',rows)
+          summary=[]
+          for name,ids in [('QL_all',set(h)),('Fixed1438',fixed),('Fixed241',set(panel)),('ECM16',{k for k,r in panel.items() if r['donor_symbol'] in ecm})]:
+              for ref in ['human_QL_logFC','frozen_panel_logFC']:
+                  for pc in [.1,1,5]:
+                      a=[r for r in rows if r['id'] in ids and r[ref]!='' and not r['all_zero']]
+                      key=f'equal_strain_pc{pc}'
+                      same=sum(float(r[ref])*r[key]>0 for r in a)
+                      all3=sum(all(float(r[ref])*r[f'TM{s}_pc{pc}']>0 for s in [62,70,72]) for r in a)
+                      summary.append({'panel':name,'reference':ref,'pseudocount':pc,'fixed_n':len(ids),'eligible':len(a),'direction_agree':same,'all3_direction_agree':all3,'zero_effect':sum(r[key]==0 for r in a)})
+          write('summary.tsv',summary)
+          report={'technical_status':'TECHNICAL_PASS_DESCRIPTIVE_CPM','scientific_status':'HOLD','source_url':url,'sha256':sha(b),'bytes':len(b),'matrix_rows':total,'invalid_numeric_rows':invalid,'comparison_rows':len(rows),'strains':{'TM62':[4,4],'TM70':[2,2],'TM72':[1,1]},'primary_pseudocount':1,'sensitivity_pseudocounts':[.1,5],'limitations':['Processed gene CPM, not raw counts; no DESeq2 or edgeR or new FDR','Equal weight per cell strain, no replicate pseudoreplication; 3 strain labels do not establish donor independence','Cross-study donor overlap not certified','No GC response label','Descriptive direction agreement, not independent confirmatory significance']}
+          (out/'report.json').write_text(json.dumps(report,indent=2)+'\n')
+          print(json.dumps(report,indent=2));print((out/'summary.tsv').read_text())
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-gse301517-fixed-panels
+          path: evidence/
+          if-no-files-found: error
