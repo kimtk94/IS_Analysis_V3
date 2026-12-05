@@ -1,0 +1,76 @@
+name: MASTER GSE301517 fixed effect and strain sensitivity
+on:
+  push:
+    branches: ['research/glau-gse301517-fixed-effects-20261205']
+    paths: ['.github/workflows/glau-gse301517-fixed-effects-20261205.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  fixed_effects:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Verify existing artifact and quantify fixed effects without source redownload
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import csv, hashlib, io, itertools, json, math, pathlib, statistics as st, subprocess, zipfile
+          def need(ok,msg):
+              if not ok: raise ValueError(msg)
+          p=pathlib.Path('evidence');p.mkdir()
+          b=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/15910664680/zip'],timeout=90)
+          need(len(b)==2318917 and hashlib.sha256(b).hexdigest()=='a37ba23029966cc9d312214f8dd83fe05c8535191423f0884dc08fe36028e78c','artifact pin')
+          with zipfile.ZipFile(io.BytesIO(b)) as z:
+              need(z.testzip() is None,'CRC')
+              rows=list(csv.DictReader(io.StringIO(z.read('effects.tsv').decode()),delimiter='\t'))
+              report=json.loads(z.read('report.json'))
+          need(report['technical_status']=='TECHNICAL_PASS_DESCRIPTIVE_CPM' and report['scientific_status']=='HOLD','source scope')
+          need(len(rows)==17431 and len({r['id'] for r in rows})==len(rows),'unique rows')
+          def rank(xs):
+              order=sorted(range(len(xs)),key=xs.__getitem__)
+              result=[0.]*len(xs);i=0
+              while i<len(order):
+                  j=i+1
+                  while j<len(order) and xs[order[j]]==xs[order[i]]:j+=1
+                  for k in order[i:j]:result[k]=(i+j+1)/2
+                  i=j
+              return result
+          def cor(x,y):
+              if len(x)<2 or len(set(x))<2 or len(set(y))<2:return None
+              return st.correlation(x,y)
+          def summary(a,ref):
+              x=[float(r[ref]) for r in a]
+              y=[float(r['equal_strain_pc1']) for r in a]
+              pcs=['0.1','1','5']
+              ss=['62','70','72']
+              signs=lambda r,v:float(r[ref])*v>0
+              def ds(r,pc):return [float(r[f'TM{s}_pc{pc}']) for s in ss]
+              need(all(math.isfinite(t) for r in a for pc in pcs for t in ds(r,pc)),'finite effects')
+              for r in a:
+                  for pc in pcs:need(abs(st.mean(ds(r,pc))-float(r[f'equal_strain_pc{pc}']))<1e-9,'mean effect invariant')
+              allpc=sum(all(signs(r,float(r[f'equal_strain_pc{pc}'])) for pc in pcs) for r in a)
+              allstrain=sum(all(signs(r,v) for v in ds(r,'1')) for r in a)
+              loo={s:sum(signs(r,st.mean(v for i,v in enumerate(ds(r,'1')) if ss[i]!=s)) for r in a) for s in ss}
+              jointloo=sum(all(signs(r,st.mean(v)) for v in itertools.combinations(ds(r,'1'),2)) for r in a)
+              robust=sum(all(signs(r,float(r[f'equal_strain_pc{pc}'])) and all(signs(r,st.mean(v)) for v in itertools.combinations(ds(r,pc),2)) for pc in pcs) for r in a)
+              return dict(n=len(a),primary_same=sum(i*j>0 for i,j in zip(x,y)),all_pseudocount_same=allpc,all3_strain_same=allstrain,leave_one_strain_same=loo,all_leave_one_same=jointloo,all_pc_all_leave_one_same=robust,pearson=cor(x,y),spearman=cor(rank(x),rank(y)),median_abs_discovery=st.median(map(abs,x)),median_abs_validation=st.median(map(abs,y)),median_abs_difference=st.median(abs(i-j) for i,j in zip(x,y)))
+          results={}
+          for panel in ['QL_all','Fixed1438','Fixed241','ECM16']:
+              key=panel.lower() if panel!='ECM16' else 'ECM16'
+              a=[r for r in rows if (panel=='QL_all' or r[key]=='True') and r['human_QL_logFC']!='' and r['all_zero']=='False']
+              results[panel]=summary(a,'human_QL_logFC')
+          for k,n,same in [('QL_all',17184,10869),('Fixed1438',1424,1253),('Fixed241',230,206),('ECM16',16,13)]:
+              need(results[k]['n']==n and results[k]['primary_same']==same,'prior frozen comparison '+k)
+          out={'technical_status':'PASS_FIXED_EFFECT_AUDIT','scientific_status':'HOLD','source_artifact':15910664680,'results':results,'limits':['Descriptive processed CPM effects with pseudocount; not equivalent to modeled edgeR logFC','Three strain labels, no donor overlap certification','No new DE, p-value, FDR or causal inference','Frozen discovery-selected gene sets; no threshold search','Leave-one-strain sensitivity, not independent validation']}
+          (p/'summary.json').write_text(json.dumps(out,indent=2)+'\n')
+          print(json.dumps(out,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-gse301517-fixed-effects
+          path: evidence/
+          if-no-files-found: error
