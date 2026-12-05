@@ -1,0 +1,76 @@
+name: MASTER glaucoma three-source human fixed concordance
+on:
+  push:
+    branches: ['research/glau-human-three-source-concordance-20261205']
+    paths: ['.github/workflows/glau-human-three-source-concordance-20261205.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  concordance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Reuse pinned human effects and retain discordant genes
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import csv, hashlib, io, json, math, pathlib, statistics as st, subprocess, zipfile
+          p=pathlib.Path('evidence');p.mkdir()
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          def art(i,n,h):
+              b=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{i}/zip'],timeout=120)
+              need(len(b)==n and hashlib.sha256(b).hexdigest()==h,'pin '+str(i))
+              z=zipfile.ZipFile(io.BytesIO(b));need(z.testzip() is None,'CRC');return z
+          def read(z,n):return list(csv.DictReader(io.StringIO(z.read(n).decode()),delimiter='\t'))
+          with art(15910664680,2318917,'a37ba23029966cc9d312214f8dd83fe05c8535191423f0884dc08fe36028e78c') as z:
+              a=read(z,'effects.tsv')
+              need(json.loads(z.read('report.json'))['scientific_status']=='HOLD','scope A')
+          with art(15867406897,17654822,'a0abe3d19a79af913387d08669d20fbe2f8defcb567df9924013fbaa7dae1f83') as z:
+              b=read(z,'ql_external_full_union.tsv')
+              need(json.loads(z.read('summary.json'))['scientific_status']=='HOLD','scope B')
+          need(len(a)==17431 and len({r['id'] for r in a})==len(a),'A membership')
+          need(len({r['id'] for r in b})==len(b),'B membership')
+          lookup={r['id']:r for r in b if r['ql_tested']=='True' and r['external_tested']=='True'}
+          need(len(lookup)==12013,'prior B overlap')
+          rows=[]
+          for r in a:
+              if r['id'] not in lookup or r['human_QL_logFC']=='' or r['all_zero']!='False':continue
+              s=lookup[r['id']]
+              d=float(r['human_QL_logFC']);e=float(s['external_lfc'])
+              v=float(r['equal_strain_pc1'])
+              need(all(math.isfinite(x) for x in (d,e,v)) and abs(d-float(s['DEX_logFC']))<1e-10,'shared discovery')
+              f=float(s['external_fdr']) if s['external_fdr'] else None
+              need(f is None or 0<=f<=1,'FDR')
+              need((r['fixed1438']=='True')==(s['discovery_DEG']=='True'),'fixed1438 drift')
+              row={'id':r['id'],'symbol':r['symbol'],'fixed1438':r['fixed1438'],'fixed241':r['fixed241'],'ECM16':r['ECM16'],'discovery_lfc':d,'discovery_fdr':float(s['DEX_FDR']),'iovs48h_lfc':e,'iovs48h_fdr':f,'gse301517_pc1':v,'iovs_same':d*e>0,'gse_same':d*v>0,'all_three_same':d*e>0 and d*v>0,'iovs_sig':f is not None and f<.05,'all_gse_strains_same':all(d*float(r[f'TM{t}_pc1'])>0 for t in ['62','70','72']),'all_gse_pcs_same':all(d*float(r[f'equal_strain_pc{pc}'])>0 for pc in ['0.1','1','5'])}
+              rows.append(row)
+          def ranks(xs):
+              ii=sorted(range(len(xs)),key=xs.__getitem__);o=[0.]*len(xs);i=0
+              while i<len(ii):
+                  j=i+1
+                  while j<len(ii) and xs[ii[j]]==xs[ii[i]]:j+=1
+                  for k in ii[i:j]:o[k]=(i+j+1)/2
+                  i=j
+              return o
+          def rho(x,y):
+              return st.correlation(ranks(x),ranks(y)) if len(set(x))>1 and len(set(y))>1 else None
+          summary={}
+          for panel in ['all','fixed1438','fixed241','ECM16']:
+              a=[r for r in rows if panel=='all' or r[panel]=='True']
+              need(bool(a),'empty panel')
+              summary[panel]={'n':len(a),'both_same':sum(r['all_three_same'] for r in a),'iovs_only_same':sum(r['iovs_same'] and not r['gse_same'] for r in a),'gse_only_same':sum(r['gse_same'] and not r['iovs_same'] for r in a),'neither_same':sum(not r['iovs_same'] and not r['gse_same'] for r in a),'iovs_fdr_same_and_gse_same':sum(r['iovs_sig'] and r['all_three_same'] for r in a),'iovs_fdr_same_and_all_gse_strains':sum(r['iovs_sig'] and r['iovs_same'] and r['all_gse_strains_same'] for r in a),'iovs_fdr_same_and_all_gse_pcs':sum(r['iovs_sig'] and r['iovs_same'] and r['all_gse_pcs_same'] for r in a),'external_external_rho':rho([r['iovs48h_lfc'] for r in a],[r['gse301517_pc1'] for r in a])}
+          with (p/'all_joint_genes.tsv').open('w') as f:
+              w=csv.DictWriter(f,fieldnames=list(rows[0]),delimiter='\t');w.writeheader();w.writerows(rows)
+          out={'technical_status':'PASS_THREE_SOURCE_CONCORDANCE','scientific_status':'HOLD','sources':[15910664680,15867406897],'results':summary,'limitations':['Post hoc cross-study concordance; no new gene selection for primary panels','Different treatment durations, protocols and effect estimators','Donor independence not certified; shared discovery reference','GSE301517 CPM descriptive, no new FDR or p-values','GSE313736 not included in gene-level join: existing aggregate only; treatment-library confounding']}
+          (p/'summary.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n');print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-human-three-source-concordance
+          path: evidence/
+          if-no-files-found: error
