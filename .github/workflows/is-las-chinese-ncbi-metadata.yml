@@ -1,0 +1,69 @@
+name: IS Chinese LAS NCBI metadata recovery
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-las-chinese-ncbi-metadata.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-las-chinese-ncbi-metadata-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Recover public metadata and official OA manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import hashlib,io,json,zipfile,subprocess,urllib.request,xml.etree.ElementTree as ET
+          from pathlib import Path
+          sha=lambda b:hashlib.sha256(b).hexdigest()
+          out=Path('audit');out.mkdir()
+          report={'family':192,'evaluable':158,'scientific_validation':False,'independent_replication':'HOLD','requests':[]}
+          try:
+              raw=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/15375417219/zip'],timeout=45)
+              assert sha(raw)=='5cd014efedd6b11182e1f6d67ccdca954ee3110c155bbfe99270755130572a79'
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  names=[n for n in z.namelist() if Path(n).name=='audit.json'];assert len(names)==1
+                  prior=json.loads(z.read(names[0]))
+              assert prior['status']=='HOLD_SOURCE' and len(prior['sources'])==3
+              queries=[('pubmed','https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pubmed&id=36193932,36847304&retmode=xml')]
+              queries += [(p,'https://www.ncbi.nlm.nih.gov/pmc/utils/oa/oa.fcgi?id='+p) for p in ('PMC9673712','PMC6567875','PMC10374992')]
+              for name,url in queries:
+                  row={'name':name,'url':url}
+                  try:
+                      with urllib.request.urlopen(url,timeout=22) as r:
+                          assert r.status==200
+                          data=r.read(524289)
+                      assert len(data)<=524288
+                      root=ET.fromstring(data)
+                      (out/(name+'.xml')).write_bytes(data)
+                      row.update(bytes=len(data),sha256=sha(data))
+                      if name=='pubmed':
+                          records=[]
+                          for e in root.findall('.//PubmedArticle'):
+                              records.append({'pmid':e.findtext('MedlineCitation/PMID'),'title':''.join(e.find('MedlineCitation/Article/ArticleTitle').itertext()),'ids':{x.get('IdType'):x.text for x in e.findall('.//ArticleId')}})
+                          assert {x['pmid'] for x in records}=={'36193932','36847304'}
+                          row.update(status='METADATA_READ',records=records)
+                      else:
+                          records=[{'id':e.get('id'),'license':e.get('license'),'links':[dict(x.attrib) for x in e.findall('link')]} for e in root.findall('.//record')]
+                          errors=[{'code':e.get('code'),'text':e.text} for e in root.findall('.//error')]
+                          assert records or errors
+                          assert all(x['id']==name for x in records)
+                          row.update(status='OA_MANIFEST_READ' if records else 'OA_SERVICE_REPORTED_ERROR',records=records,errors=errors)
+                  except Exception as e:row.update(status='HOLD_SOURCE',reason=repr(e)[:300])
+                  report['requests'].append(row)
+              report['status']='NCBI_INVENTORY_COMPLETE' if all(r['status']!='HOLD_SOURCE' for r in report['requests']) else 'HOLD_SOURCE'
+          except Exception as e:report.update(status='HOLD_PRIOR',reason=repr(e)[:300])
+          report['limits']='Metadata and OA package inventory only; no package download, target coverage, LAS SNP association or nonoverlap certified.'
+          (out/'audit.json').write_text(json.dumps(report,indent=2)+'\n');print(json.dumps(report,indent=2))
+          if report['status']!='NCBI_INVENTORY_COMPLETE':raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: is-las-chinese-ncbi-metadata
+          path: audit/
+          if-no-files-found: error
