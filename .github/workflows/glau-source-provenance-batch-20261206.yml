@@ -1,0 +1,83 @@
+name: GLAU bounded source provenance
+on:
+  push:
+    branches: [research/glau-source-provenance-batch-20261206]
+    paths: ['.github/workflows/glau-source-provenance-batch-20261206.yml']
+permissions:
+  contents: read
+jobs:
+  source:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [human-mirna, bovine-run]
+    env:
+      TASK: ${{ matrix.task }}
+    steps:
+      - name: Source metadata only; no inferred donor or orientation mapping
+        shell: python {0}
+        run: |
+          import os, json, urllib.request, urllib.parse, hashlib, csv, io, xml.etree.ElementTree as ET, pathlib, re
+          p=pathlib.Path("evidence"); p.mkdir()
+          report={"task":os.environ["TASK"],"scientific_status":"HOLD","sources":{},"results":{}}
+          def fetch(label,url):
+              try:
+                  req=urllib.request.Request(url,headers={"User-Agent":"GLAU-source-provenance research metadata"})
+                  with urllib.request.urlopen(req, timeout=35) as f:
+                      b=f.read(5_000_001)
+                      if f.status!=200 or len(b)>5_000_000: raise ValueError("status/size")
+                  report["sources"][label]={"url":url,"bytes":len(b),"sha256":hashlib.sha256(b).hexdigest(),"status":"PASS"}
+                  return b
+              except Exception as e:
+                  report["sources"][label]={"url":url,"status":"HOLD","reason":type(e).__name__+": "+str(e)[:180]}
+                  return None
+          def ena(acc,fields):
+              return "https://www.ebi.ac.uk/ena/portal/api/filereport?"+urllib.parse.urlencode({"accession":acc,"result":"read_run","fields":fields,"format":"tsv","limit":"0"})
+          def rows(label,url):
+              b=fetch(label,url)
+              if not b:return []
+              return list(csv.DictReader(io.StringIO(b.decode("utf-8-sig")),delimiter="\t"))
+          def xml(label,url):
+              b=fetch(label,url)
+              return ET.fromstring(b) if b else None
+          def flat(x):
+              return " ".join(" ".join(x.itertext()).split())
+          try:
+              if os.environ["TASK"]=="human-mirna":
+                  fields="run_accession,sample_accession,secondary_sample_accession,sample_alias,experiment_accession,experiment_title,library_name,study_accession"
+                  a=rows("mRNA",ena("PRJNA729873",fields)); b=rows("miRNA",ena("PRJNA982055",fields))
+                  for label,r in [("mRNA",a),("miRNA",b)]:
+                      report["results"][label]={"runs":len(r),"unique_sample_accessions":len({x.get("sample_accession") for x in r if x.get("sample_accession")}),"unique_aliases":len({x.get("sample_alias") for x in r if x.get("sample_alias")}),"target_code_exact_token_hits":{c:sum(bool(re.search(r"(?<![0-9])"+c+r"(?![0-9])"," ".join(x.values()))) for x in r) for c in ["18-29","18-49"]}}
+                  report["results"]["exact_intersection"]={k:len({x.get(k) for x in a if x.get(k)} & {x.get(k) for x in b if x.get(k)}) for k in ["sample_accession","secondary_sample_accession","sample_alias"]}
+                  doc=xml("miRNA_article","https://www.ebi.ac.uk/europepmc/webservices/rest/PMC10671261/fullTextXML")
+                  if doc is not None:
+                      text=flat(doc)
+                      report["results"]["article"]={"target_code_hits":{c:len(re.findall(r"(?<![0-9])"+c+r"(?![0-9])",text)) for c in ["18-29","18-49"]},"supplementary_links":len(doc.findall(".//supplementary-material")),"explicit_same_donor_phrase_hits":len(re.findall(r"same (?:human )?donors?|same donor eyes|same (?:HTM|trabecular meshwork) cells",text,re.I))}
+                  report["limitations"]=["Exact accession and alias overlap only; zero overlap does not imply independence","No identity inferred from names, dates or ordering","No sample-level clinical or personal details exported","No DE or donor certification"]
+              else:
+                  r=rows("run_metadata",ena("PRJNA315985","run_accession,experiment_accession,library_layout,library_strategy,read_count,base_count,instrument_model"))
+                  matches=[x for x in r if x.get("run_accession")=="SRR5126232"]
+                  report["results"]["project_runs"]=len(r)
+                  report["results"]["target_rows"]=matches
+                  for acc in ["SRR5126232"]+[x["experiment_accession"] for x in matches if x.get("experiment_accession")]:
+                      doc=xml(acc,"https://www.ebi.ac.uk/ena/browser/api/xml/"+acc)
+                      if doc is not None:
+                          tags={t.split("}")[-1] for x in doc.iter() for t in [x.tag]}
+                          report["results"][acc]={"read_spec_count":sum(x.tag.split("}")[-1]=="READ_SPEC" for x in doc.iter()),"spot_descriptor_count":sum(x.tag.split("}")[-1]=="SPOT_DESCRIPTOR" for x in doc.iter()),"read_group_tag_present":any("READ_GROUP" in t for t in tags),"file_count":sum(x.tag.split("}")[-1]=="FILE" for x in doc.iter())}
+                  report["limitations"]=["Run/experiment XML metadata alone cannot resolve within-run orientation reversal","No raw sequencing download, no mate swapping, no re-quantification"]
+              report["technical_status"]="PASS_SOURCE_METADATA" if report["sources"] and all(x["status"]=="PASS" for x in report["sources"].values()) else "HOLD_SOURCE_ACCESS"
+          except Exception as e:
+              report["technical_status"]="HOLD_PARSE"
+              report["reason"]=type(e).__name__+": "+str(e)[:180]
+          finally:
+              (p/"report.json").write_text(json.dumps(report,indent=2))
+              print(json.dumps(report,indent=2))
+      - name: Preserve bounded diagnostic
+        uses: actions/upload-artifact@v4
+        with:
+          name: glau-provenance-${{ matrix.task }}
+          path: evidence/report.json
+          if-no-files-found: error
+          retention-days: 30
