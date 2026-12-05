@@ -1,0 +1,183 @@
+name: MASTER glaucoma bovine independent genome strand pilot
+on:
+  push:
+    branches: ['research/glau-bovine-unstranded-ql-20261205']
+    paths: ['.github/workflows/glau-bovine-genome-orientation-pilot-20261205.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: master-glau-bovine-genome-strand
+  cancel-in-progress: false
+jobs:
+  pilot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Install independent genome alignment tools
+        shell: bash {0}
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends minimap2 bedtools sra-toolkit
+      - name: Verify genome annotation and three pinned public SRA samples
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import csv,gzip,hashlib,io,json,pathlib,re,shutil,subprocess,urllib.request,urllib.parse,zipfile,collections,math
+          out=pathlib.Path('evidence');out.mkdir()
+          w=pathlib.Path('work');w.mkdir()
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          def cmd(args,timeout=900,stdout=None):
+              subprocess.run(args,check=True,timeout=timeout,stdout=stdout)
+          def sha(p):
+              h=hashlib.sha256()
+              with p.open('rb') as f:
+                  for b in iter(lambda:f.read(1048576),b''):h.update(b)
+              return h.hexdigest()
+          def download(url,p,cap,expected=None):
+              n=0
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept-Encoding':'identity'}),timeout=90) as r,p.open('wb') as f:
+                  need(r.status==200 and urllib.parse.urlsplit(r.geturl()).hostname==urllib.parse.urlsplit(url).hostname,'download identity')
+                  for b in iter(lambda:r.read(1048576),b''):
+                      n+=len(b);need(n<=cap,'download cap');f.write(b)
+              need(expected is None or n==expected,'download size')
+              return {'bytes':n,'sha256':sha(p),'url':url}
+          def official(directory,name,cap):
+              c=w/(name+'.CHECKSUMS')
+              download(directory+'CHECKSUMS',c,10000000)
+              lines=[l.split() for l in c.read_text().splitlines() if l.split() and l.split()[-1]==name]
+              need(len(lines)==1 and len(lines[0])==3,'official checksum identity')
+              p=w/name;rec=download(directory+name,p,cap)
+              val=subprocess.check_output(['sum',str(p)],text=True).split()[:2]
+              need(list(map(int,val))==list(map(int,lines[0][:2])),'official BSD checksum')
+              rec['bsd_checksum']=val;rec['checksum_manifest_sha256']=sha(c)
+              return p,rec
+          def artifact(i,n,h,run):
+              b=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{i}/zip'],timeout=120)
+              need(len(b)==n and hashlib.sha256(b).hexdigest()==h,'artifact pin')
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  need(z.testzip() is None,'CRC')
+                  q=json.loads(z.read('result.json'))
+              need(q['run']==run and q['project']=='PRJNA315985' and q['stages']['pair_qc']=='PASS' and q['stages']['full_transfer']=='PASS','prior source')
+              return q
+          def classify(fr,rf):
+              n=fr+rf
+              if n<1000:return 'HOLD_LOW_INFORMATIVE'
+              return 'FR' if fr/n>=.9 else 'RF' if rf/n>=.9 else 'mixed'
+          def fastq(p):
+              with p.open() as f:
+                  while True:
+                      h=f.readline()
+                      if not h:break
+                      s,k,q=f.readline(),f.readline(),f.readline()
+                      need(h.startswith('@') and k.startswith('+') and len(s.rstrip())==len(q.rstrip()),'FASTQ')
+                      yield re.sub(r'/[12]$','',h.split()[0][1:]),len(s.rstrip())
+          def check_sample(r1,r2,n):
+              import itertools
+              count=0
+              for a,b in itertools.zip_longest(fastq(r1),fastq(r2)):
+                  need(a and b and a[0]==b[0] and a[1]>0 and b[1]>0,'paired subset')
+                  count+=1
+              need(count==n,'subset size')
+          def parse_sam(sam,bed):
+              n=collections.Counter();pairs=collections.defaultdict(list)
+              with sam.open() as f,bed.open('w') as o:
+                  for l in f:
+                      if l.startswith('@'):continue
+                      a=l.rstrip('\n').split('\t');flag=int(a[1])
+                      if flag&(4|8|256|512|1024|2048) or not flag&2 or int(a[4])<30:continue
+                      mate=1 if flag&64 else 2 if flag&128 else 0
+                      if not mate or not re.fullmatch(r'\d+[M= X]'.replace(' ',''),a[5]):continue
+                      start=int(a[3])-1;end=start+int(a[5][:-1])
+                      key=a[0]+'/'+str(mate);strand='-' if flag&16 else '+'
+                      pairs[a[0]].append((key,strand,mate))
+                      o.write(f'{a[2]}\t{start}\t{end}\t{key}\t0\t{strand}\n')
+              return pairs
+          def hits(a,b,fraction=None):
+              path=w/'intersections.tsv'
+              args=['bedtools','intersect','-a',str(a),'-b',str(b),'-wa','-wb']
+              if fraction:args+=['-f',str(fraction)]
+              with path.open('w') as f:cmd(args,stdout=f)
+              d=collections.defaultdict(set)
+              with path.open() as f:
+                  for l in f:
+                      c=l.rstrip('\n').split('\t');d[c[3]].add((c[9],c[11]))
+              path.unlink();return d
+          report={'technical_status':'HOLD','scientific_status':'HOLD','method':'independent genome short-read alignment; uniquely attributable fully exonic proper pairs only','release':113,'assembly':'ARS-UCD1.3','pilot_runs':[],'limitations':['Three fixed class representatives, not full cohort','Non-splice-aware sr alignment deliberately excludes junction reads, clipped/indel alignments and ambiguous genes','Strand inferred relative to annotated gene, not genomic plus/minus alone','Three deterministic 10000-spot windows, not random cohort sample','Source SRA normalized objects; no raw sequence export; no mate swapping','No change to prior QL or scientific claims']}
+          def save():
+              (out/'report.json').write_text(json.dumps(report,indent=2)+'\n')
+          save()
+          need(shutil.disk_usage(w).free>=28*1024**3,'disk')
+          report['versions']={k:subprocess.check_output(a,text=True,stderr=subprocess.STDOUT).strip() for k,a in [('minimap2',['minimap2','--version']),('bedtools',['bedtools','--version']),('fastq_dump',['fastq-dump','--version'])]}
+          base='https://ftp.ensembl.org/pub/release-113/'
+          fa,report['genome']=official(base+'fasta/bos_taurus/dna/','Bos_taurus.ARS-UCD1.3.dna.toplevel.fa.gz',1500000000)
+          gtf,report['gtf']=official(base+'gtf/bos_taurus/','Bos_taurus.ARS-UCD1.3.113.gtf.gz',100000000)
+          save()
+          contigs=set()
+          with gzip.open(fa,'rt') as f:
+              for l in f:
+                  if l.startswith('>'):
+                      c=l[1:].split()[0];need(c not in contigs,'duplicate contig');contigs.add(c)
+          genes=w/'genes.bed';exons=w/'exons.bed'
+          counts=collections.Counter()
+          with gzip.open(gtf,'rt') as f,genes.open('w') as g,exons.open('w') as e:
+              for l in f:
+                  if l.startswith('#'):continue
+                  a=l.rstrip('\n').split('\t')
+                  if a[2] not in ('gene','exon') or a[6] not in ('+','-'):continue
+                  need(a[0] in contigs,'GTF contig not in genome')
+                  m=re.search(r'(?:^|;\s*)gene_id "([^"]+)"',a[8]);need(m is not None,'gene id')
+                  (g if a[2]=='gene' else e).write(f'{a[0]}\t{int(a[3])-1}\t{a[4]}\t{m.group(1)}\t0\t{a[6]}\n')
+                  counts[a[2]]+=1
+          need(counts['gene']>20000 and counts['exon']>100000,'annotation size')
+          report['annotation_counts']=dict(counts);report['contigs']=len(contigs);save()
+          idx=w/'genome.mmi'
+          cmd(['minimap2','-x','sr','-I','8G','-t','2','-d',str(idx),str(fa)],timeout=1800)
+          report['index']={'bytes':idx.stat().st_size,'sha256':sha(idx)};save()
+          pins=[('SRR5126229',15866773840,916883,'462d32476fc5cf3dc11692627b2d7f4e4173d792e73149e88de97c7e7122b8be','FR'),('SRR5126230',15867578168,900546,'fb6585b85bec71fd29f58bd8433c2b3050c5ba7fb486dc4172ff702198f3207c','RF'),('SRR5126232',15868033506,905687,'551c41d6347649b9554cd46abef17272e002667f97ee0ac7bae524980f0b0475','mixed')]
+          for run,aid,size,digest,prior in pins:
+              result={'run':run,'artifact':aid,'prior_class':prior,'windows':[],'status':'HOLD'}
+              report['pilot_runs'].append(result);save()
+              try:
+                  q=artifact(aid,size,digest,run);src=q['object'];need(src['url']==f'https://sra-pub-run-odp.s3.amazonaws.com/sra/{run}/{run}','source URI')
+                  sra=w/(run+'.sra');result['object']=download(src['url'],sra,src['bytes'],src['bytes'])
+                  need(result['object']['sha256']==src['sha256'],'SRA full SHA pin')
+                  n=q['paired']['read_pairs'];fr=rf=0
+                  for start in [1,n//2-4999,n-9999]:
+                      sub=w/f'{run}_{start}';sub.mkdir()
+                      cmd(['fastq-dump','--split-files','--skip-technical','-N',str(start),'-X',str(start+9999),'-O',str(sub),str(sra)],timeout=900)
+                      r1=sub/(run+'_1.fastq');r2=sub/(run+'_2.fastq')
+                      check_sample(r1,r2,10000)
+                      sam=sub/'align.sam';bed=sub/'reads.bed'
+                      with sam.open('w') as f:cmd(['minimap2','-ax','sr','-t','2','-K','50m',str(idx),str(r1),str(r2)],timeout=900,stdout=f)
+                      pairs=parse_sam(sam,bed);eh=hits(bed,exons,1);gh=hits(bed,genes)
+                      c=collections.Counter()
+                      for pp in pairs.values():
+                          if len(pp)!=2 or {x[2] for x in pp}!={1,2}:continue
+                          a,b=sorted(pp,key=lambda x:x[2]);ga=eh.get(a[0],set());gb=eh.get(b[0],set())
+                          if len(ga)!=1 or ga!=gb or gh.get(a[0],set())!=ga or gh.get(b[0],set())!=gb or a[1]==b[1]:continue
+                          _,strand=next(iter(ga));c['FR' if a[1]==strand else 'RF']+=1
+                      fr+=c['FR'];rf+=c['RF']
+                      result['windows'].append({'first_spot':start,'last_spot':start+9999,'sampled_pairs':10000,'FR':c['FR'],'RF':c['RF'],'class':classify(c['FR'],c['RF']),'informative':c['FR']+c['RF'],'r1_sha256':sha(r1),'r2_sha256':sha(r2)})
+                      save();shutil.rmtree(sub)
+                  result.update(FR=fr,RF=rf,informative=fr+rf,FR_fraction=fr/(fr+rf) if fr+rf else None,genome_class=classify(fr,rf))
+                  result['status']='PASS_CLASS_CONCORDANCE' if result['genome_class']==prior and all(x['class']==prior for x in result['windows']) else 'HOLD_CLASS_OR_WINDOW_DISCORDANCE'
+              except Exception as e:
+                  result['error']=type(e).__name__+': '+str(e)[:220]
+              finally:
+                  for p in w.glob(run+'*'):
+                      if p.is_dir():shutil.rmtree(p)
+                      else:p.unlink()
+                  save()
+          report['technical_status']='PASS_THREE_CLASS_GENOME_PILOT' if all(r['status']=='PASS_CLASS_CONCORDANCE' for r in report['pilot_runs']) else 'HOLD_PILOT'
+          save();print(json.dumps(report,indent=2))
+          need(report['technical_status']=='PASS_THREE_CLASS_GENOME_PILOT','pilot gate')
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-bovine-genome-strand-pilot
+          path: evidence/
+          if-no-files-found: error
