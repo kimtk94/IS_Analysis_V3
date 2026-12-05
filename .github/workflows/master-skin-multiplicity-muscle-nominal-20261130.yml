@@ -1,0 +1,161 @@
+name: MASTER skin fixed multiplicity and muscle nominal QTL
+on:
+  pull_request:
+    paths: ['.github/workflows/master-skin-multiplicity-muscle-nominal-20261130.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  skin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import os,json,hashlib,io,zipfile,subprocess,math,collections
+          from pathlib import Path
+          p=Path('evidence');p.mkdir()
+          r={'task_id':'SKIN-QTL-77','prior_run':46378832790,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def require(x,m):
+              if not x:raise ValueError(m)
+          def get(aid,pin,task):
+              subprocess.run(['curl','-fLsS','--max-time','90','--max-filesize','4000000','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'https://api.github.com/repos/'+os.environ['GITHUB_REPOSITORY']+'/actions/artifacts/'+str(aid)+'/zip','-o','prior.zip'],check=True)
+              b=Path('prior.zip').read_bytes();require(hashlib.sha256(b).hexdigest()==pin,'prior artifact digest')
+              r['sources'][str(aid)]={'artifact_id':aid,'sha256':pin}
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  hits=[x for x in z.infolist() if Path(x.filename).name=='result.json' and x.file_size<4000000]
+                  require(len(hits)==1,'unique member');j=json.loads(z.read(hits[0]))
+              require(j['task_id']==task,'task identity');return j
+          def adjust(p,method):
+              n=len(p);o=sorted(range(n),key=lambda i:p[i]);q=[0.0]*n
+              if method=='BH':
+                  last=1.0
+                  for k in range(n-1,-1,-1):
+                      i=o[k];last=min(last,p[i]*n/(k+1));q[i]=last
+              else:
+                  last=0.0
+                  for k,i in enumerate(o):
+                      last=max(last,min(1,p[i]*(n-k)));q[i]=last
+              return q
+          assert adjust([.01,.04,.03],'BH')==[.03,.04,.04]
+          assert adjust([.01,.04,.03],'Holm')==[.03,.06,.06]
+          try:
+              j=get(15357536791,'2b454de5b94e76de6171219ae772d8eba28b544ec821f894da882a180db88a53','SKIN-QTL-76')
+              require(j['technical_status']=='TECHNICAL_PASS_TWO_TISSUE_NOMINAL_QUERY' and j['release']=='GTEx_V8 (not V10)','prior technical gate')
+              ref=get(15357230826,'1ff17b82ce433079f910fcd3d5eb80bc3abca0932f74bc18236980887c82fb81','SKIN-OUTCOME-75-R1')
+              require(ref['reference_oriented_rows']==4,'fixed reference gate')
+              expected={('Skin_Not_Sun_Exposed_Suprapubic','rs322458'):17,('Skin_Not_Sun_Exposed_Suprapubic','rs2066853'):16,('Skin_Sun_Exposed_Lower_leg','rs322458'):17,('Skin_Sun_Exposed_Lower_leg','rs2066853'):15}
+              rows=[];seen=set();counts={}
+              for t in j['results']:
+                  for a in t['anchors']:
+                      k=(t['tissue'],a['rsid']);require(k in expected and k not in counts,'fixed anchor')
+                      require(a['status']=='EXACT_NOMINAL_QUERY_COMPLETE' and len(a['exact_rows'])==expected[k]==a['coordinate_rows'],'exact row completeness')
+                      rr=ref['variants'][a['rsid']]['reference']
+                      require(str(rr['chrom'])==a['chromosome'] and rr['pos']==a['position'] and rr['ref']==a['ref'] and a['alts']==[rr['alt']],'reference binding')
+                      counts[k]=len(a['exact_rows'])
+                      for x in a['exact_rows']:
+                          k2=(*k,x['gene_id']);require(k2 not in seen,'unique row');seen.add(k2)
+                          beta,se,pv=map(float,(x['beta_alt'],x['se'],x['p']))
+                          require(all(math.isfinite(v) for v in (beta,se,pv)) and se>0 and 0<=pv<=1,'finite statistics')
+                          rows.append({'tissue':k[0],'rsid':k[1],'gene_id':x['gene_id'],'beta_alt':beta,'se':se,'p':pv,'wald_f_proxy':(beta/se)**2})
+              require(counts==expected and len(rows)==65,'fixed 65 hypothesis universe')
+              ps=[x['p'] for x in rows]
+              for x,b,h in zip(rows,adjust(ps,'BH'),adjust(ps,'Holm')):
+                  x.update(bh65=b,holm65=h,bonferroni65=min(1,x['p']*65))
+              groups=collections.defaultdict(list)
+              for x in rows:groups[x['rsid'],x['gene_id']].append(x)
+              common=[v for v in groups.values() if len(v)==2 and all(x['p']<.05 for x in v)]
+              r['summary']={'n':len(rows),'nominal_p_lt_005':sum(x['p']<.05 for x in rows),'BH_lt_005':sum(x['bh65']<.05 for x in rows),'Holm_lt_005':sum(x['holm65']<.05 for x in rows),'Bonferroni_lt_005':sum(x['bonferroni65']<.05 for x in rows),'wald_f_proxy_ge_10':sum(x['wald_f_proxy']>=10 for x in rows),'both_BH_and_F':sum(x['bh65']<.05 and x['wald_f_proxy']>=10 for x in rows),'min_p':min(ps),'min_bh':min(x['bh65'] for x in rows),'min_holm':min(x['holm65'] for x in rows),'both_tissue_nominal_pairs':len(common)}
+              r['all_rows']=rows
+              r['top_by_p']=sorted(rows,key=lambda x:x['p'])[:8]
+              r['technical_status']='TECHNICAL_PASS_FIXED_65_MULTIPLICITY_AND_WALD_PROXY'
+              r['gate']='HOLD_PREDEFINED_EXPOSURE_ANCESTRY_AND_INDEPENDENCE'
+              r['limits']='BH/Holm/Bonferroni only across the 65 selected-outcome-variant nominal records, not GTEx genome-wide discovery significance. Wald beta/SE squared is a single-SNP strength proxy, not validated instrument F. Same cohort tissues, no new exposure selection, MR or causal claim.'
+          except Exception as e:r.update(technical_status='HOLD_SOURCE_OR_CONTRACT',reason=str(e)[:160])
+          (p/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps({k:v for k,v in r.items() if k!='all_rows'},indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-skin-fixed-65-multiplicity
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
+
+  muscle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 040eee7a16e3a1079e4ab5e2bcbd74ac3bea9bc7
+          path: indexed
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install PyYAML==6.0.2
+      - env:
+          PYTHONPATH: indexed/scripts:indexed/scripts/is
+        run: |
+          python -u - <<'PY'
+          import csv,hashlib,json,math,os,pathlib,re,time
+          import fixed_subtype_indexed as idx
+          out=pathlib.Path('evidence');out.mkdir(exist_ok=True)
+          r={'task_id':'MUS-RT-EXPR-84','prior_run':46378832790,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','release':'GTEx_V8 (not V10)','results':[]}
+          for tissue in ['Muscle_Skeletal','Brain_Spinal_cord_cervical_c-1']:
+              rec={'tissue':tissue,'status':'HOLD'};r['results'].append(rec)
+              url='https://ftp.ebi.ac.uk/pub/databases/spot/eQTL/imported/GTEx_V8/ge/'+tissue+'.tsv.gz'
+              try:
+                  ir,_=idx.get(url+'.tbi',12_000_000);tbi=idx.parse_index(ir)
+                  first,cr=idx.get(url,65536,(0,65535));total=int(cr.rsplit('/',1)[1])
+                  rec['source']={'url':url,'index_sha256':idx.sha(ir),'header_sha256':idx.sha(first),'remote_bytes':total}
+                  h=idx.parse_bgzf_range(first,0,0)['data_lines'].readline().lstrip('#').rstrip('\r\n').split('\t')
+                  req={'variant','chromosome','position','ref','alt','molecular_trait_id','gene_id','beta','se','pvalue','maf','an'}
+                  if not req<=set(h) or len(h)!=len(set(h)) or h[tbi['seq']-1]!='chromosome' or h[tbi['begin']-1]!='position' or tbi['format']&0x10000:raise ValueError('nominal schema')
+                  if tissue=='Muscle_Skeletal' and (idx.sha(ir)!='de8fc85bf6f2aa44259dc0e7eec864b49bfe423d4a8ee11f1e5867b317bdebed' or idx.sha(first)!='d8823a8e9bd00e780afbf43d734d43c17c2e24f8330438cb75d7bc85a14ad7e4'):raise ValueError('pinned muscle source drift')
+                  rec['anchors']=[]
+                  for rs,chrom,pos,ref,alts in [('rs10212396','3',77427738,'T',['C']),('rs12519717','5',16984395,'G',['A']),('rs12055037','5',142436258,'A',['G']),('rs75968146','8',39386947,'C',['A']),('rs73966436','18',23055813,'T',['C']),('rs12625907','20',13182798,'G',['A'])]:
+                      a={'rsid':rs,'chromosome':chrom,'position':pos,'ref':ref,'alts':alts,'exact_rows':[]};rec['anchors'].append(a)
+                      span=idx.indexed_span(tbi,chrom,pos,pos,total)
+                      if span is None:a['status']='NO_INDEX_SPAN';continue
+                      lo,hi,x,y=span
+                      if hi-lo+1>32000000:raise ValueError('range cap')
+                      rr,rc=idx.get(url,hi-lo+1,(lo,hi));a.update(range=rc,range_sha256=idx.sha(rr))
+                      coord=0
+                      for row in csv.reader(idx.parse_bgzf_range(rr,x,y)['data_lines'],delimiter='\t'):
+                          if len(row)!=len(h):continue
+                          d=dict(zip(h,row))
+                          if d['chromosome'].removeprefix('chr')!=chrom or d['position']!=str(pos):continue
+                          coord+=1
+                          alt=d['alt']
+                          if d['ref']!=ref or alt not in alts or d['variant'] not in (f'chr{chrom}_{pos}_{ref}_{alt}',f'{chrom}_{pos}_{ref}_{alt}') or d['gene_id'].split('.')[0]!=d['molecular_trait_id'].split('.')[0]:continue
+                          beta,se,p,maf,an=[float(d[k]) for k in ('beta','se','pvalue','maf','an')]
+                          if not all(math.isfinite(w) for w in (beta,se,p,maf,an)) or se<=0 or not 0<=p<=1 or not 0<maf<=.5 or an<2 or not an.is_integer():raise ValueError('nominal statistics')
+                          a['exact_rows'].append({'variant':d['variant'],'gene_id':d['gene_id'],'molecular_trait_id':d['molecular_trait_id'],'beta_alt':beta,'se':se,'p':p,'maf':maf,'an':int(an)})
+                      a['coordinate_rows']=coord
+                      if len({(v['variant'],v['gene_id']) for v in a['exact_rows']})!=len(a['exact_rows']):raise ValueError('duplicate exact allele')
+                      a['status']='EXACT_NOMINAL_QUERY_COMPLETE'
+                  rec['status']='TECHNICAL_PASS_INDEXED_NOMINAL_QUERY' if len(rec['anchors'])==6 and all(a.get('status')=='EXACT_NOMINAL_QUERY_COMPLETE' for a in rec['anchors']) else 'HOLD_INCOMPLETE_ANCHORS'
+              except Exception as e:rec.update(error_type=type(e).__name__,reason=str(e)[:160])
+              time.sleep(1)
+          r['technical_status']='TECHNICAL_PASS_TWO_TISSUE_NOMINAL_QUERY' if all(v['status'].startswith('TECHNICAL_PASS') for v in r['results']) else 'HOLD_PARTIAL_NOMINAL_QUERY'
+          r['gate']='HOLD_DISCOVERY_EAF_SIGNED_LD_AND_COLOCALIZATION'
+          r['limits']='All exact nominal gene rows at six fixed reference-qualified variants, not selected instruments. The prior PSD3-specific query is included only as part of the full fixed all-gene universe. No harmonized discovery direction, independent replication, regional colocalization or inferred null from absent rows.'
+          (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if not r['technical_status'].startswith('TECHNICAL_PASS'):raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: master-muscle-six-nominal-v8
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
+
