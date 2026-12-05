@@ -1,0 +1,96 @@
+name: IS vascular cell fixed sQTL supplement inventory
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-vascular-cell-sqtl-s003.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-vascular-cell-sqtl-s003-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install openpyxl==3.1.5
+      - name: Read public significance-filtered S3 workbook
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import csv, hashlib, io, json, re, subprocess, urllib.request, urllib.error, zipfile, math
+          from pathlib import Path
+          from openpyxl import load_workbook
+          def sha(x):return hashlib.sha256(x).hexdigest()
+          out={'status':'HOLD_SOURCE_OR_SCHEMA','scientific_validation':False,'formal_coloc':'HOLD','family':192,'evaluable':158,'sheets':[],'scope':'published significance-filtered sQTL supplement only'}
+          Path('evidence').mkdir(exist_ok=True)
+          try:
+              raw=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/15362193076/zip'],timeout=60)
+              assert len(raw)<100000 and sha(raw)=='3241c120619509d22d1c086b585aa23c37fe5f1fb921e29e201e9037676e74b8'
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  names=[n for n in z.namelist() if Path(n).name=='audit.json']
+                  assert len(names)==1
+                  prior=json.loads(z.read(names[0]))
+              assert prior['status']=='PINNED_VASCULAR_SOURCE_CODE_SCHEMA_QUALIFIED'
+              genes=prior['fixed_genes']; rsids=prior['fixed_rsids']; alias=prior['alias_only']
+              assert len(genes)==9 and len(rsids)==3 and alias=='CCNY-AS1'
+              tokens=set(genes+rsids+[alias])
+              out.update(fixed_genes=genes,fixed_rsids=rsids,alias_only=alias)
+              # One normal request to the original public publisher endpoint; no alternative mirrors or retry on denial.
+              url='https://journals.plos.org/plosgenetics/article/file?id=10.1371%2Fjournal.pgen.1008538.s003&type=supplementary'
+              with urllib.request.urlopen(url,timeout=75) as res:
+                  assert res.status==200
+                  cap=30_000_000
+                  if res.headers.get('Content-Length'): assert int(res.headers['Content-Length'])<=cap
+                  x=res.read(cap+1)
+              assert len(x)<=cap and x[:4]==b'PK\x03\x04'
+              out.update(source_url=url,source_bytes=len(x),source_sha256=sha(x))
+              with zipfile.ZipFile(io.BytesIO(x)) as z:
+                  info=z.infolist()
+                  assert len(info)<=500 and sum(i.file_size for i in info)<=250_000_000
+                  assert '[Content_Types].xml' in z.namelist() and 'xl/workbook.xml' in z.namelist()
+              book=load_workbook(io.BytesIO(x),read_only=True,data_only=True,keep_links=False)
+              assert 0<len(book.sheetnames)<=50
+              matches=[]
+              split=re.compile(r'(?<![A-Za-z0-9_.-])(?:'+ '|'.join(re.escape(t) for t in sorted(tokens,key=lambda t:(-len(t),t)))+r')(?![A-Za-z0-9_.-])')
+              def safe(v):
+                  if v is None:return ''
+                  if isinstance(v,float) and not math.isfinite(v):return str(v)
+                  return str(v)
+              for sheet in book:
+                  n=0; counts={t:0 for t in sorted(tokens)}; preview=[]; total_matches=0
+                  for i,row in enumerate(sheet.iter_rows(values_only=True),1):
+                      assert i<=250000 and len(row)<=200
+                      if not any(v is not None for v in row):continue
+                      n+=1
+                      values=[safe(v) for v in row]
+                      if len(preview)<6:preview.append([s[:250] for s in values])
+                      hits={m.group(0) for v in values for m in split.finditer(v)}
+                      if hits:
+                          total_matches+=1
+                          for t in hits:counts[t]+=1
+                          assert len(matches)<20000
+                          matches.append({'sheet':sheet.title,'row':i,'tokens':sorted(hits),'cells':[{'column':j+1,'value':v[:500]} for j,v in enumerate(values) if v]})
+                  out['sheets'].append({'name':sheet.title,'nonempty_rows':n,'first_six_nonempty_rows':preview,'token_counts':counts,'matching_rows':total_matches})
+              book.close()
+              out['matching_rows']=len(matches)
+              Path('evidence/matches.json').write_text(json.dumps(matches,indent=2)+'\n')
+              out['matches_sha256']=sha(Path('evidence/matches.json').read_bytes())
+              out['status']='PUBLISHED_SQTL_WORKBOOK_TOKEN_INVENTORY_COMPLETE'
+          except urllib.error.HTTPError as e:
+              out.update(status='HOLD_HTTP',http=e.code)
+          except Exception as e:out['reason']=type(e).__name__+': '+str(e)[:250]
+          out['limits']=['Exact case-sensitive token inventory is not a validated gene/variant association join, allele harmonization or statistical inference. Absence from a significance-filtered workbook is not a null QTL. GTEx components are not new independent replication. No whole regional statistics, controlled data, access bypass, causal gene or formal coloc.']
+          Path('evidence/audit.json').write_text(json.dumps(out,indent=2)+'\n')
+          print(json.dumps(out,indent=2))
+          if out['status']!='PUBLISHED_SQTL_WORKBOOK_TOKEN_INVENTORY_COMPLETE':raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: is-vascular-cell-sqtl-s003
+          path: evidence/
+          if-no-files-found: error
