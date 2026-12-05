@@ -1,0 +1,61 @@
+name: MASTER fixed82 missing orthology recovery
+on:
+  push:
+    branches: [research/glau-fixed82-orthology26-20261205]
+    paths: [.github/workflows/master-glau-fixed82-orthology26.yml]
+permissions:
+  contents: read
+jobs:
+  recover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Recover fixed public Ensembl records
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, pathlib, urllib.request, time
+          out=pathlib.Path("evidence"); out.mkdir()
+          ids="ENSG00000023697 ENSG00000096060 ENSG00000103381 ENSG00000110492 ENSG00000117425 ENSG00000119138 ENSG00000126785 ENSG00000135821 ENSG00000136630 ENSG00000138166 ENSG00000138835 ENSG00000149257 ENSG00000159423 ENSG00000165029 ENSG00000165156 ENSG00000166272 ENSG00000169764 ENSG00000173598 ENSG00000175602 ENSG00000179094 ENSG00000179954 ENSG00000182492 ENSG00000183049 ENSG00000184216 ENSG00000186340 ENSG00000189067".split()
+          assert len(set(ids))==26
+          root="https://rest.ensembl.org"
+          def get(path, name):
+              req=urllib.request.Request(root+path,headers={"Accept":"application/json","Content-Type":"application/json"})
+              with urllib.request.urlopen(req,timeout=12) as r:
+                  raw=r.read(4_000_001)
+              if len(raw)>4_000_000: raise ValueError("response exceeds bound")
+              data=json.loads(raw)
+              (out/name).write_bytes(raw)
+              time.sleep(.15)
+              return data
+          release=get("/info/data","release_start.json")
+          if release.get("releases") != [116]: raise SystemExit("release mismatch; HOLD")
+          results=[]
+          for gene in ids:
+              row={"human_id":gene,"status":"HOLD"}
+              try:
+                  obj=get("/homology/id/homo_sapiens/"+gene+"?target_species=bos_taurus&type=orthologues;sequence=none",gene+"_homology.json")
+                  data=obj.get("data",[])
+                  if len(data)!=1 or data[0].get("id")!=gene: raise ValueError("source identity")
+                  hits=[h for h in data[0].get("homologies",[]) if h.get("type")=="ortholog_one2one" and h.get("source",{}).get("id")==gene and h.get("target",{}).get("species")=="bos_taurus"]
+                  if len(hits)==1:
+                      target=hits[0]["target"]["id"]
+                      if not target.startswith("ENSBTAG"): raise ValueError("target identity")
+                      lookup=get("/lookup/id/"+target,gene+"_target.json")
+                      row.update(target_id=target,target_symbol=lookup.get("display_name"),status="CANDIDATE" if lookup.get("id")==target and lookup.get("species")=="bos_taurus" and lookup.get("object_type")=="Gene" else "HOLD_target_identity")
+                  else: row["status"]="HOLD_no_unique_one2one"
+              except Exception as e: row["error"]=type(e).__name__+": "+str(e)[:200]
+              results.append(row)
+          (out/"results.json").write_text(json.dumps(results,indent=2))
+          end=get("/info/data","release_end.json")
+          assert end==release
+          assert len(results)==26
+          PY
+      - name: Preserve raw evidence including failures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: glau-fixed82-orthology26
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 90
