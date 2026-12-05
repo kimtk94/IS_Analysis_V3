@@ -1,0 +1,108 @@
+name: IS G0014 five 30X candidate registry identity
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-g0014-five-30x-registry.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-g0014-five-30x-registry-20261130'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Verify coordinate-ID candidates against two official registries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import hashlib,io,json,subprocess,time,zipfile,traceback
+          from pathlib import Path
+          from urllib.request import Request,urlopen
+          from urllib.parse import urlsplit
+          from urllib.error import HTTPError
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          out={'status':'HOLD_SOURCE_OR_MAPPING','scientific_validation':False,'fine_mapping':'HOLD','family':192,'evaluable':158,'rows':[],'sources':{}}
+          Path('evidence').mkdir()
+          def get(url,label,cap):
+              host=urlsplit(url).hostname
+              assert urlsplit(url).scheme=='https' and host in ('api.ncbi.nlm.nih.gov','rest.ensembl.org')
+              time.sleep(1.1)
+              with urlopen(Request(url,headers={'Accept':'application/json','Accept-Encoding':'identity','User-Agent':'IS-fixed-variant-audit/1.0'}),timeout=30) as f:
+                  assert f.status==200 and urlsplit(f.geturl()).hostname==host
+                  b=f.read(cap+1)
+              assert 0<len(b)<=cap
+              out['sources'][label]={'url':url,'bytes':len(b),'sha256':sha(b)}
+              Path('evidence',label+'.json').write_bytes(b)
+              return json.loads(b)
+          ids=['rs962836','rs6481981','rs7074465','rs994981','rs2170208']
+          try:
+              raw=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/15357303232/zip'],timeout=60)
+              assert len(raw)<1000000 and sha(raw)=='066ebb0b437d45e372f985dcbac41423d2b0f9e08841ce2fca08041b5ef7d231'
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  assert z.namelist()==['five-site-audit.json'] and z.getinfo('five-site-audit.json').file_size<1000000
+                  d=json.loads(z.read('five-site-audit.json'))
+              assert d['status']=='FIVE_SITE_REFERENCE_INVENTORY_COMPLETE' and (d['family'],d['evaluable'])==(192,158)
+              assert d['fixed_rsids']==ids and [x['rsid'] for x in d['rows']]==ids and d['exact_biallelic_count']==0
+              out['source_artifact']=15357303232
+              stop=False
+              for x in d['rows']:
+                  rs=x['rsid'];pos=x['pos38'];ea=x['effect_allele'];oa=x['other_allele']
+                  h=[z for z in x['site_headers'] if int(z[1])==pos and len(z[3])==len(z[4])==1 and {z[3],z[4]}=={ea,oa}]
+                  assert len(h)==1 and x['status']=='NO_EXACT_RSID'
+                  h=h[0];ref,alt=h[3:5]
+                  assert h[0]=='chr10' and h[2]==f'10:{pos}:{ref}:{alt}' and h[6] in ('PASS','.') and h[8]=='GT'
+                  row={'rsid':rs,'pos38':pos,'vcf_id':h[2],'ref':ref,'alt':alt,'effect_allele':ea,'site_rows':x['site_rows'],'other_site_headers':[z[:7] for z in x['site_headers'] if z!=h],'status':'HOLD','provisional_info':{}}
+                  out['rows'].append(row)
+                  info=dict(v.split('=',1) for v in h[7].split(';') if '=' in v)
+                  for pop,denom in [('EAS',1008),('EUR',1006)]:
+                      an=int(info['AN_'+pop+'_unrel']);ac=int(info['AC_'+pop+'_unrel']);af=float(info['AF_'+pop+'_unrel'])
+                      assert an==denom and 0<=ac<=an and abs(af-ac/an)<1e-6
+                      effect_ac=ac if ea==alt else an-ac
+                      row['provisional_info'][pop]={'AN':an,'ALT_AC':ac,'effect_AC':effect_ac,'effect_EAF':effect_ac/an}
+                  if stop:
+                      row['status']='HOLD_PREVIOUS_ACCESS_LIMIT'
+                      continue
+                  try:
+                      nc=get('https://api.ncbi.nlm.nih.gov/variation/v0/refsnp/'+rs[2:],'ncbi-'+rs,16000000)
+                      row['returned_refsnp_id']=str(nc.get('refsnp_id'))
+                      row['dbsnp_root_types']=[k for k in ('primary_snapshot_data','merged_snapshot_data','withdrawn_snapshot_data') if k in nc]
+                      row['dbsnp_merges']=nc.get('dbsnp1_merges',[])
+                      row['dbsnp_build']=nc.get('last_update_build_id')
+                      assert row['returned_refsnp_id']==rs[2:] and row['dbsnp_root_types']==['primary_snapshot_data']
+                      spdis=[a.get('allele',{}).get('spdi',{}) for p in nc['primary_snapshot_data']['placements_with_allele'] if p.get('seq_id')=='NC_000010.11' for a in p.get('alleles',[])]
+                      exact=[s for s in spdis if s.get('seq_id')=='NC_000010.11' and s.get('position')==pos-1 and s.get('deleted_sequence')==ref and s.get('inserted_sequence')==alt]
+                      row['dbsnp_spdis']=spdis
+                      row['dbsnp_exact_forward']=len(exact)==1
+                      em=get('https://rest.ensembl.org/variation/human/'+rs+'?content-type=application/json','ensembl-'+rs,4000000)
+                      assert em.get('name')==rs
+                      maps=[{k:m.get(k) for k in ('assembly_name','seq_region_name','start','end','strand','allele_string')} for m in em.get('mappings',[]) if m.get('assembly_name')=='GRCh38' and str(m.get('seq_region_name'))=='10']
+                      match=[m for m in maps if m['start']==m['end']==pos and m['strand']==1 and m['allele_string'].split('/')[0]==ref and alt in m['allele_string'].split('/')[1:]]
+                      row['ensembl_mappings']=maps
+                      row['ensembl_exact_forward']=len(match)==1
+                      row['additional_registered_alleles']=sorted({a for m in match for a in m['allele_string'].split('/')}-{ref,alt})
+                      if row['dbsnp_exact_forward'] and row['ensembl_exact_forward']:
+                          row['status']='DUAL_REGISTRY_PAIR_VERIFIED'
+                      else:row['status']='HOLD_REGISTRY_MISMATCH'
+                  except HTTPError as e:
+                      row['status']='HOLD_HTTP_ERROR';row['http_status']=e.code
+                      if e.code in (401,403,429):stop=True
+                  except Exception as e:
+                      row['reason']=type(e).__name__+': '+str(e)[:200]
+              assert len(out['rows'])==5
+              out['verified']=sum(x['status']=='DUAL_REGISTRY_PAIR_VERIFIED' for x in out['rows'])
+              out['status']='FIVE_CANDIDATE_REGISTRY_INVENTORY_COMPLETE'
+          except Exception as e:
+              out['reason']=type(e).__name__+': '+str(e)[:250]
+              out['traceback']=traceback.format_exc(limit=3)
+          out['limits']=['Reference pair identity only; coordinate-ID records are not automatically included in original 1094 matrix. INFO counts are conditional candidate-row summaries, not independent genotype readback or GWAS N. Split records and additional alleles retained. No PIP, conditional association, matched LD or replication. No individual IDs or genotypes.']
+          Path('evidence/audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: is-g0014-five-30x-registry
+          path: evidence/
+          if-no-files-found: error
