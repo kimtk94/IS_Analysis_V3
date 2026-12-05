@@ -1,0 +1,104 @@
+name: IS EOSC published LAA target source
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-eosc-laa-source.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-eosc-laa-source-20261201'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Retrieve fixed public EOSC LAA sources and target rows
+        run: |
+          python - <<'PY'
+          import gzip,hashlib,io,json,re,time,urllib.request,urllib.parse,urllib.error,xml.etree.ElementTree as ET,tempfile
+          from pathlib import Path
+          targets={'rs2767060','rs994544','rs2767061'}
+          out={'status':'HOLD','family':192,'evaluable':158,'direct_EAS_replication':'HOLD','independence':'UNKNOWN','sources':{}}
+          allowed={'api.kpndataregistry.org','dig-data-registry.s3.amazonaws.com','kp4cd.org','www.ebi.ac.uk'}
+          class Redirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,req,fp,code,msg,headers,newurl):
+                  d=urllib.parse.urlsplit(newurl)
+                  if d.scheme!='https' or d.hostname not in allowed or d.username or d.password:raise ValueError('redirect host outside fixed allowlist')
+                  return super().redirect_request(req,fp,code,msg,headers,newurl)
+          op=urllib.request.build_opener(Redirect())
+          def fetch(url,cap,dest,seconds):
+              start=time.monotonic();h=hashlib.sha256();n=0
+              with op.open(urllib.request.Request(url,headers={'User-Agent':'IS-public-summary-research/1.0'}),timeout=50) as f:
+                  d=urllib.parse.urlsplit(f.geturl())
+                  assert d.scheme=='https' and d.hostname in allowed and f.status==200
+                  length=f.headers.get('Content-Length')
+                  if length and int(length)>cap:raise ValueError('declared compressed size cap')
+                  while True:
+                      if time.monotonic()-start>seconds:raise TimeoutError('bounded transfer')
+                      buf=f.read(1024*1024)
+                      if not buf:break
+                      n+=len(buf)
+                      if n>cap:raise ValueError('compressed byte cap')
+                      h.update(buf);dest.write(buf)
+                  if length:assert int(length)==n
+                  return {'bytes':n,'sha256':h.hexdigest(),'host':d.hostname,'path':d.path}
+          def err(e):
+              return {'status':'HOLD','error_type':type(e).__name__,'http_code':getattr(e,'code',None)}
+          # No signed URL query, credentials, or exception text in output.
+          for name,url,cap in [('readme','https://kp4cd.org/sites/default/files/READMEs/Jaworek_36240095_README.rtf',2_000_000),('article','https://www.ebi.ac.uk/europepmc/webservices/rest/MED/36240095/fullTextXML',8_000_000)]:
+              a={'url':url}
+              try:
+                  buf=io.BytesIO();a.update(fetch(url,cap,buf,90));raw=buf.getvalue()
+                  if name=='article':
+                      root=ET.fromstring(raw)
+                      ids=[(x.get('pub-id-type'),x.text) for x in root.findall('.//article-id')]
+                      assert ('pmid','36240095') in ids and ('doi','10.1212/WNL.0000000000201006') in [(k,(v or '').lower()) for k,v in ids]
+                      a['article_ids']=ids
+                      a['cohort_tokens']={t:len(re.findall(re.escape(t),raw.decode('utf-8','replace'),re.I)) for t in ['Japan','BioBank Japan','SiGN','MEGASTROKE','GIGASTROKE','TOAST']}
+                      a['supplement_count']=len(root.findall('.//supplementary-material'))
+                  else:
+                      assert raw.startswith(b'{\\rtf')
+                      a['format']='RTF';a['header_preview']=raw[:12000].decode('ascii','replace')
+                  a['status']='SOURCE_READ'
+              except Exception as e:a.update(err(e))
+              out['sources'][name]=a
+          for pop,url in [('TRANS_ANCESTRY','https://api.kpndataregistry.org/api/d/Avuvni'),('EUR','https://api.kpndataregistry.org/api/d/EeVQeq')]:
+              a={'url':url,'phenotype':'early-onset TOAST LAA','target_rows':[]}
+              try:
+                  with tempfile.TemporaryFile() as f:
+                      a.update(fetch(url,550_000_000,f,240));f.seek(0)
+                      assert f.read(2)==b'\x1f\x8b';f.seek(0)
+                      total=0;count=0;start=time.monotonic()
+                      with gzip.GzipFile(fileobj=f) as z:
+                          header=z.readline(65537);assert 0<len(header)<=65536
+                          total+=len(header);fields=header.decode('utf-8').strip().split()
+                          assert 3<=len(fields)<=100 and len(fields)==len(set(fields))
+                          a['header']=fields
+                          for line in z:
+                              total+=len(line);count+=1
+                              if total>4_000_000_000 or count>60_000_000 or len(line)>65536:raise ValueError('expanded cap')
+                              if count%100000==0 and time.monotonic()-start>180:raise TimeoutError('bounded parse')
+                              if not any(t.encode() in line for t in targets):continue
+                              vals=line.decode('utf-8').strip().split()
+                              hit=targets&set(vals)
+                              if hit:
+                                  assert len(vals)==len(fields)
+                                  a['target_rows'].append({'targets':sorted(hit),'fields':dict(zip(fields,vals))})
+                                  assert len(a['target_rows'])<=30
+                      a.update(status='FULL_PUBLIC_FILE_TARGET_SCAN',expanded_bytes=total,data_rows=count,matched_targets=sorted(set(t for row in a['target_rows'] for t in row['targets'])))
+              except Exception as e:a.update(err(e))
+              out['sources'][pop]=a
+          out['status']='EOSC_SOURCE_READBACK_COMPLETE' if all(out['sources'][p]['status']=='FULL_PUBLIC_FILE_TARGET_SCAN' for p in ('TRANS_ANCESTRY','EUR')) else 'HOLD_SOURCE'
+          out['limits']='Age-restricted trans-ancestry and EUR estimates, not EAS-only or established nonoverlap. Exact target token scan only; no inferred allele direction, model, clinical replication, new statistical tests or sample-size substitution. Missing rows are not null effects.'
+          Path('audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          if out['status']=='HOLD_SOURCE':raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: is-eosc-laa-source
+          path: audit.json
+          if-no-files-found: error
