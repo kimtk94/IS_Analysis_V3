@@ -1,0 +1,112 @@
+name: MASTER PNAS fixed67 bovine orthology and expression crosswalk
+on:
+  push:
+    branches: ['research/glau-pnas-fixed67-orthology-20261205']
+    paths: ['.github/workflows/master-glau-pnas-fixed67-orthology-20261205.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  crosswalk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Verify pinned inputs and install workbook reader
+        shell: bash {0}
+        run: python -m pip install openpyxl==3.1.5
+      - name: Frozen membership and one-to-one Ensembl mapping
+        shell: python
+        run: |
+          import collections,csv,gzip,hashlib,io,json,math,pathlib,re,subprocess,time,urllib.request,zipfile,openpyxl
+          out=pathlib.Path("evidence");out.mkdir()
+          rawdir=out/"ensembl";rawdir.mkdir()
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def art(i,h):
+              b=subprocess.check_output(["gh","api",f"repos/kimtk94/IS_Analysis_V3/actions/artifacts/{i}/zip"],timeout=120)
+              need(sha(b)==h,"artifact pin "+str(i))
+              z=zipfile.ZipFile(io.BytesIO(b));need(z.testzip() is None,"CRC");return z
+          def tab(z,n):
+              b=z.read(n);return list(csv.DictReader(io.StringIO((gzip.decompress(b) if n.endswith(".gz") else b).decode()),delimiter="\t"))
+          def stable(x):return re.sub(r"\.\d+$","",x)
+          def idx(rows):
+              a={stable(r["gene_id"]):r for r in rows};need(len(a)==len(rows),"unique stable IDs");return a
+          with art(15935145305,"6bce004a6709e07cc953b5d8bf9099ae30e8fc0565c8cc507f141adbe69431e9") as z:
+              b=z.read("pnas.2609070123.sd02.xlsx")
+          need(sha(b)=="9197476141d1ca99a40d83fa92137fca48657082f14b9ad5ddcb646babd95cf7","workbook")
+          w=openpyxl.load_workbook(io.BytesIO(b),read_only=True,data_only=True)
+          sections={"Target gene for dexamethasone control","Targte gene dexamethasone treatment","Target gene resource"}
+          groups=collections.defaultdict(set)
+          need(set(w.sheetnames)=={"POAG_Gharahkhani","POAG_Han","IOP_Gharahkhani","IOP_Khawaja","IOP_MacGregor"},"sheet contract")
+          for s in w:
+              sec=None
+              for r in s.values:
+                  a=str(r[0])
+                  if a in sections:sec=a;continue
+                  if not a.startswith("rs"):continue
+                  need(sec and re.fullmatch(r"rs\d+",a) and re.fullmatch(r"ENSG\d+",r[4]),"source row")
+                  groups[s.title.split("_")[0]].add(r[4])
+          I,P=groups["IOP"],groups["POAG"];U=I|P
+          need((len(I),len(P),len(I&P),len(U))==(29,57,19,67),"fixed membership")
+          with art(15804921082,"f7d9cd42ba62cfcff0036f5995ff33f576fcb49e3fb60bd8c34dc324755be0a0") as z:
+              human_ref=idx(tab(z,"gene_lengthscaled_counts.tsv"))
+          with art(15819865143,"3999d3cbec87f9ac8351e4f6800c343ae792c89bfbb1acaaad52f3c9462652f2") as z:
+              human=idx(tab(z,"paired_ql.tsv"))
+          with art(15907362901,"5f579b37b7c81f86a7e58ffca7b48c3d221c74c4bd28ba73913357e1fbe2f720") as z:
+              bovine_ref=idx(tab(z,"lengthscaled_counts.tsv.gz"))
+              models={m:idx(tab(z,m+"_ql.tsv.gz")) for m in ["base_avg","adjusted_avg","base_N","adjusted_N","base_interaction","adjusted_interaction"]}
+          need(len(human_ref)==41130 and len(human)==17420 and len(bovine_ref)==24368 and all(len(x)==15201 for x in models.values()),"reference dimensions")
+          def get(path,name):
+              req=urllib.request.Request("https://rest.ensembl.org"+path,headers={"Accept":"application/json","Content-Type":"application/json"})
+              with urllib.request.urlopen(req,timeout=15) as r:
+                  b=r.read(4000001)
+              need(len(b)<=4000000,"response cap");obj=json.loads(b);(rawdir/name).write_bytes(b);time.sleep(.2);return obj
+          release=get("/info/data","release_start.json");need(release.get("releases")==[116],"release mismatch")
+          rows=[]
+          for g in sorted(U):
+              row={"human_id":g,"IOP":g in I,"POAG":g in P,"human113_gene_matrix":g in human_ref,"human_ql_tested":g in human,"bovine_id":None,"mapping_status":"HOLD"}
+              if g in human:row.update(human_lfc=float(human[g]["DEX_logFC"]),human_fdr=float(human[g]["DEX_FDR"]))
+              try:
+                  a=get("/homology/id/homo_sapiens/"+g+"?target_species=bos_taurus&type=orthologues;sequence=none",g+"_homology.json")
+                  d=a.get("data",[])
+                  need(len(d)==1 and d[0].get("id")==g,"source identity")
+                  hits=[h for h in d[0].get("homologies",[]) if h.get("type")=="ortholog_one2one" and h.get("source",{}).get("id")==g and h.get("target",{}).get("species")=="bos_taurus"]
+                  if len(hits)!=1:row["mapping_status"]="NO_UNIQUE_ONE_TO_ONE"
+                  else:
+                      t=hits[0]["target"]["id"];need(re.fullmatch(r"ENSBTAG\d+",t),"target id")
+                      lookup=get("/lookup/id/"+t,g+"_target.json")
+                      row["bovine_id"]=t
+                      if not (lookup.get("id")==t and lookup.get("species")=="bos_taurus" and lookup.get("object_type")=="Gene"):row["mapping_status"]="HOLD_TARGET_IDENTITY"
+                      elif g not in human_ref or t not in bovine_ref:row["mapping_status"]="NOT_IN_RELEASE113_GENE_MATRIX"
+                      else:row["mapping_status"]="PASS"
+              except Exception as e:row["mapping_status"]="HOLD_REQUEST_OR_SOURCE";row["error"]=type(e).__name__+": "+str(e)[:180]
+              rows.append(row)
+              (out/"mapping_partial.json").write_text(json.dumps(rows,indent=2))
+          end=get("/info/data","release_end.json");need(end==release,"release changed")
+          target_counts=collections.Counter(r["bovine_id"] for r in rows if r["mapping_status"]=="PASS")
+          for r in rows:
+              t=r["bovine_id"]
+              if r["mapping_status"]=="PASS" and target_counts[t]!=1:r["mapping_status"]="HOLD_DUPLICATE_TARGET"
+              if r["mapping_status"]=="PASS":
+                  for m,table in models.items():
+                      if t in table:r[m+"_lfc"]=float(table[t]["logFC"]);r[m+"_fdr"]=float(table[t]["FDR"])
+          def summary(a):
+              result={"n":len(a),"mapping":dict(collections.Counter(r["mapping_status"] for r in a))}
+              for m in models:
+                  if "interaction" in m:continue
+                  j=[r for r in a if r["mapping_status"]=="PASS" and "human_lfc" in r and m+"_lfc" in r]
+                  result[m]={"joint":len(j),"same":sum(r["human_lfc"]*r[m+"_lfc"]>0 for r in j),"opposite":sum(r["human_lfc"]*r[m+"_lfc"]<0 for r in j),"both_fdr_same":sum(r["human_lfc"]*r[m+"_lfc"]>0 and r["human_fdr"]<.05 and r[m+"_fdr"]<.05 for r in j),"both_fdr_opposite":sum(r["human_lfc"]*r[m+"_lfc"]<0 and r["human_fdr"]<.05 and r[m+"_fdr"]<.05 for r in j)}
+              return result
+          report={"technical_status":"PASS_FIXED_MAPPING_AUDIT" if all(not r["mapping_status"].startswith("HOLD") for r in rows) else "HOLD_PARTIAL_MAPPING","scientific_status":"HOLD","release":release,"groups":{"Fixed67":summary(rows),"IOP29":summary([r for r in rows if r["IOP"]]),"POAG57":summary([r for r in rows if r["POAG"]]),"Shared19":summary([r for r in rows if r["IOP"] and r["POAG"]])},"limitations":["Ensembl 116 mapping, release113 gene-matrix membership; no symbol rescue","Existing unstranded bovine model, orientation uncertainty remains","No new DE or independent confirmation; post hoc panel comparison"]}
+          (out/"mapping.json").write_text(json.dumps(rows,indent=2))
+          (out/"report.json").write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-pnas-fixed67-bovine-orthology
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 90
