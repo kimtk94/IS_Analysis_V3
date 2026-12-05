@@ -1,0 +1,100 @@
+name: MASTER glaucoma bovine gene aggregation input contract
+on:
+  push:
+    branches: [research/glau-bovine-source-20261204]
+    paths: ['.github/workflows/glau-bovine-gene-design-input.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  inputs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build immutable reference and design inputs
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import csv,collections,gzip,hashlib,io,json,pathlib,re,subprocess,urllib.request,urllib.parse,zipfile
+          from fractions import Fraction
+          out=pathlib.Path('evidence');out.mkdir()
+          r={'technical_status':'HOLD','scientific_status':'HOLD','quantification':'NOT_RUN'}
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def artifact(i,n,h):
+              b=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{i}/zip'],timeout=90)
+              need(len(b)==n and sha(b)==h,'artifact pin '+str(i))
+              z=zipfile.ZipFile(io.BytesIO(b));need(z.testzip() is None,'CRC');return z
+          def rows(b):return list(csv.DictReader(io.StringIO(b.decode()),delimiter='\t'))
+          def table(name,header,values):
+              with (out/name).open('w') as f:
+                  w=csv.writer(f,delimiter='\t',lineterminator='\n');w.writerow(header);w.writerows(values)
+          try:
+              with artifact(15857980628,2495,'e62c09f5f553ce49613f2a60c160610214336712e4bd229fb5a22a21997279e0') as z:
+                  p=json.loads(z.read('result.json'));b=z.read('ena_manifest.tsv')
+                  need(p['pin_pass']==12 and sha(b)==p['metadata_sha256'],'manifest identity')
+              m=rows(b);expected={'56':'R','61':'R','64':'R','73':'N','80':'N','81':'N'}
+              need(len(m)==12 and {v['run_accession'] for v in m}=={'SRR512'+str(i) for i in range(6228,6240)} and len({v['sample_accession'] for v in m})==12,'run/sample identity')
+              design=[];keys=set();indices=set()
+              for v in sorted(m,key=lambda x:x['run_accession']):
+                  a=v['sample_alias']
+                  k=re.fullmatch(r'BTM_(\d+)([RN])_(DEX|EtOH)_7Day_([ACGT]{6})',a)
+                  need(k is not None and a==v['library_name'] and v['library_layout']=='PAIRED' and v['library_strategy']=='RNA-Seq','alias/library contract')
+                  strain,group,trt,ix=k.groups()
+                  need(expected.get(strain)==group and (strain,trt) not in keys and ix not in indices,'strain/arm/index contract')
+                  keys.add((strain,trt));indices.add(ix)
+                  design.append([v['run_accession'],'BTM'+strain,group,trt,int(v['read_count']),int(v['base_count'])])
+              need(keys=={(s,t) for s in expected for t in ('DEX','EtOH')},'paired coverage')
+              table('design.tsv',['run','strain','group','treatment','expected_pairs','expected_bases'],design)
+              # Exact rational row reduction for the paired design, no fitted expression values.
+              X=[[int(d[1]=='BTM'+s) for s in sorted(expected)]+[int(d[3]=='DEX'),int(d[3]=='DEX' and d[2]=='R')] for d in design]
+              A=[[Fraction(x) for x in row] for row in X];rank=0
+              for col in range(8):
+                  pivot=next((i for i in range(rank,len(A)) if A[i][col]),None)
+                  if pivot is None:continue
+                  A[rank],A[pivot]=A[pivot],A[rank];v=A[rank][col];A[rank]=[x/v for x in A[rank]]
+                  for j in range(rank+1,len(A)):
+                      v=A[j][col];A[j]=[x-v*y for x,y in zip(A[j],A[rank])]
+                  rank+=1
+              need(rank==8,'design rank')
+              table('design_matrix.tsv',['run']+['BTM'+s for s in sorted(expected)]+['DEX','DEX_x_R'],[[d[0]]+x for d,x in zip(design,X)])
+              url='https://ftp.ensembl.org/pub/release-113/fasta/bos_taurus/cdna/Bos_taurus.ARS-UCD1.3.cdna.all.fa.gz'
+              with urllib.request.urlopen(url,timeout=90) as f:
+                  need(f.status==200 and urllib.parse.urlsplit(f.geturl()).hostname=='ftp.ensembl.org','reference source')
+                  ref=f.read(33575814)
+              need(len(ref)==33575813 and sha(ref)=='f94a28f7934393d45fe4751394a8f28b3e1a1aecfbed242510d279d6c5aec4ed','reference pin')
+              tx={};counts=collections.Counter()
+              with gzip.GzipFile(fileobj=io.BytesIO(ref)) as gz:
+                  for line in gz:
+                      if not line.startswith(b'>'):continue
+                      h=line.decode();t=h[1:].split()[0];g=re.search(r'(?:^|\s)gene:(ENSBTAG\d+)(?:\.\d+)?(?:\s|$)',h)
+                      need(g is not None and t not in tx and re.fullmatch(r'ENSBTAT\d+(?:\.\d+)?',t) is not None,'transcript/gene header')
+                      tx[t]=g.group(1);counts[g.group(1)]+=1
+              need(len(tx)==60362 and len(counts)==24368,'reference universe')
+              table('tx2gene.tsv',['transcript_id','gene_id'],sorted(tx.items()))
+              with artifact(15845757492,1779,'eea3cd5a7e2ade009f7df22320d5957fa5baef7cceec6b93048e5c93c10e1ee2') as z:
+                  v=json.loads(z.read('compatibility.json'));m=rows(z.read('membership.tsv'))
+              need(v['release113_both_present']==40 and len(m)==50,'fixed panel')
+              good=[x for x in m if x['release116_status']=='PASS' and x['release113_membership']=='PASS']
+              need(len(good)==40 and len({x['bovine_id'] for x in good})==40 and all(counts[x['bovine_id']]==int(x['bovine113_transcripts']) for x in good),'ortholog membership and multiplicity')
+              table('fixed50_membership.tsv',list(m[0]),[[v[k] for k in m[0]] for v in m])
+              r.update(technical_status='TECHNICAL_PASS_BOVINE_GENE_DESIGN_INPUT',runs=12,pairs=6,design_rank=rank,residual_df=12-rank,transcripts=len(tx),genes=len(counts),fixed_panel=50,eligible_orthologs=40,expected_read_pairs=sum(d[4] for d in design),sha256={p.name:sha(p.read_bytes()) for p in out.glob('*.tsv')})
+          except Exception as e:
+              r['reason']=type(e).__name__+': '+str(e)[:250];raise
+          finally:
+              r['limitations']=['metadata strain linkage, not genotype confirmation','reference membership only, orthology release 116 not release 113 Compara','no expression fitting or quantification','future tximport exact transcript IDs, lengthScaledTPM; edgeR TMM and paired QL design']
+              (out/'result.json').write_text(json.dumps(r,indent=2)+'\n');print(json.dumps(r,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-bovine-gene-design-input
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error

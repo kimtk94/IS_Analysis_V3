@@ -1,0 +1,80 @@
+name: MASTER glaucoma bovine SRA batch source preflight
+on:
+  push:
+    branches: [research/glau-bovine-source-20261204]
+    paths: ['.github/workflows/glau-bovine-sra-batch-preflight.yml']
+permissions:
+  contents: read
+jobs:
+  pins:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Freeze twelve public SRA object contracts and source metadata
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import csv,io,json,hashlib,concurrent.futures,pathlib,re,shutil,urllib.request,urllib.parse
+          out=pathlib.Path('evidence');out.mkdir()
+          runs=['SRR512'+str(i) for i in range(6228,6240)]
+          host='sra-pub-run-odp.s3.amazonaws.com'
+          report={'project':'PRJNA315985','technical_status':'HOLD','scientific_status':'HOLD','quantification':'NOT_RUN','runner_free_bytes':shutil.disk_usage('.').free}
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          def fetch(url,headers=None,method='GET'):
+              return urllib.request.urlopen(urllib.request.Request(url,headers=headers or {},method=method),timeout=30)
+          def probe(run):
+              d={'run':run,'status':'HOLD'}
+              url=f'https://{host}/sra/{run}/{run}'
+              try:
+                  with fetch(url,method='HEAD') as f:
+                      n=int(f.headers.get('Content-Length','0'));tag=f.headers.get('ETag')
+                      need(f.status==200 and urllib.parse.urlsplit(f.geturl()).hostname==host and 65536<=n<=8*1024**3 and bool(tag),'HEAD contract')
+                  with fetch(url,{'Range':'bytes=0-65535','If-Match':tag,'Accept-Encoding':'identity'}) as f:
+                      need(f.status==206 and urllib.parse.urlsplit(f.geturl()).hostname==host and f.headers.get('ETag')==tag and f.headers.get('Content-Range')==f'bytes 0-65535/{n}','range contract')
+                      b=f.read(65537)
+                  need(len(b)==65536,'prefix length')
+                  d.update(bytes=n,etag=tag,prefix_sha256=hashlib.sha256(b).hexdigest(),required_bytes=17*n+5*1024**3,status='PASS_OBJECT_PIN')
+                  d['runner_disk_fit']=report['runner_free_bytes']>=d['required_bytes']
+                  if run=='SRR5126229':
+                      need(n==3550484440 and tag=='"26d0fbac420cfe2a99820066ae833e5e-424"' and d['prefix_sha256']=='d392a8cb4c0c0b2a55d904094b09790279b14a6070e4c161f6606c2e943c047e','pilot pin drift')
+              except Exception as e:d.update(status='HOLD',reason=type(e).__name__+': '+str(e)[:150])
+              return d
+          with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex: rows=list(ex.map(probe,runs))
+          report['objects']=rows
+          report['pin_pass']=sum(x['status']=='PASS_OBJECT_PIN' for x in rows)
+          report['disk_fit']=sum(x['status']=='PASS_OBJECT_PIN' and x.get('runner_disk_fit',False) for x in rows)
+          report['remaining_pin_pass']=sum(x['status']=='PASS_OBJECT_PIN' and x['run']!='SRR5126229' for x in rows)
+          report['total_object_bytes']=sum(x.get('bytes',0) for x in rows if x['status']=='PASS_OBJECT_PIN')
+          try:
+              fields='run_accession,sample_accession,sample_alias,experiment_title,library_name,library_layout,library_strategy,scientific_name,read_count,base_count'
+              url='https://www.ebi.ac.uk/ena/portal/api/filereport?'+urllib.parse.urlencode({'accession':'PRJNA315985','result':'read_run','fields':fields,'format':'tsv','limit':0})
+              with fetch(url) as f:
+                  need(f.status==200 and urllib.parse.urlsplit(f.geturl()).hostname=='www.ebi.ac.uk','ENA response')
+                  b=f.read(2000001)
+              need(len(b)<=2000000,'metadata cap')
+              m=list(csv.DictReader(io.StringIO(b.decode()),delimiter='\t'))
+              need(len(m)==12 and {r['run_accession'] for r in m}==set(runs) and all(r['library_layout']=='PAIRED' and r['library_strategy']=='RNA-Seq' for r in m),'metadata contract')
+              (out/'ena_manifest.tsv').write_bytes(b)
+              report['metadata_sha256']=hashlib.sha256(b).hexdigest()
+              report['metadata_rows']=len(m)
+              report['sample_accessions_distinct']=len({r['sample_accession'] for r in m})
+              report['metadata_status']='PASS_RUN_IDENTITY'
+              report['metadata_scope']='No donor pairing inferred from aliases or treatment labels'
+          except Exception as e:report['metadata_status']='HOLD';report['metadata_reason']=type(e).__name__+': '+str(e)[:150]
+          if report['pin_pass']==12 and report['metadata_status']=='PASS_RUN_IDENTITY':
+              report['technical_status']='TECHNICAL_PASS_BATCH_SOURCE_PINS'
+          report['limitations']=['HEAD and prefix pins only, not full-byte validation','disk fit is runner-specific and must be checked again in each quantification job','RF pilot must PASS before expansion','no raw reads transferred beyond 64 KiB prefixes','no donor linkage or biological result']
+          (out/'result.json').write_text(json.dumps(report,indent=2)+'\n')
+          print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-bovine-sra-batch-preflight
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
