@@ -1,0 +1,65 @@
+name: MASTER glaucoma PNAS Dataset S2 source and schema
+on:
+  push:
+    branches: ['research/glau-pnas-fixed67-source-20261205']
+    paths: ['.github/workflows/master-glau-pnas-fixed67-source-20261205.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Retrieve only source-defined candidate workbook
+        shell: python
+        run: |
+          import hashlib, io, json, pathlib, re, subprocess, urllib.request, urllib.parse, xml.etree.ElementTree as ET, zipfile
+          out=pathlib.Path("evidence");out.mkdir()
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def need(x,m):
+              if not x:raise ValueError(m)
+          host="pmc-oa-opendata.s3.amazonaws.com";base="https://"+host+"/";prefix="PMC13778663.1/"
+          def get(url,cap):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={"Accept-Encoding":"identity"}),timeout=40) as f:
+                  need(f.status==200 and urllib.parse.urlsplit(f.geturl()).hostname==host,"source host")
+                  b=f.read(cap+1)
+              need(0<len(b)<=cap,"size cap");return b
+          report={"scientific_status":"HOLD","technical_status":"HOLD","source":"PMC13778663.1","dataset":"S2","limitations":["Source schema only unless candidate membership verified separately","No independent replication or new DE"]}
+          try:
+              b=subprocess.check_output(["gh","api","repos/kimtk94/IS_Analysis_V3/actions/artifacts/15934855208/zip"],timeout=120)
+              need(sha(b)=="771b9151ab1c1a64b6e45ea833f938f16b3b5f46f708ca2870f0fb8cd79a7d47","prior pin")
+              z=zipfile.ZipFile(io.BytesIO(b));need(z.testzip() is None,"CRC")
+              p=json.loads(z.read("report.json"))
+              need(p["technical_status"]=="PASS_PUBLICATION_SOURCE_CONTRACT","prior gate")
+              meta=json.loads(get(base+prefix+prefix.rstrip("/")+".json",3000000))
+              need(meta.get("pmcid")=="PMC13778663" and meta.get("doi")=="10.1073/pnas.2609070123" and meta.get("license_code")=="CC BY" and meta.get("is_retracted") is False,"identity/license")
+              target="pnas.2609070123.sd02.xlsx"
+              uri=[u for u in meta["media_urls"] if urllib.parse.urlsplit(u).path.endswith("/"+target)]
+              need(len(uri)==1,"unique workbook")
+              u=urllib.parse.urlsplit(uri[0]);md=urllib.parse.parse_qs(u.query).get("md5",[])
+              need(u.scheme=="s3" and u.netloc=="pmc-oa-opendata" and u.path.lstrip("/").startswith(prefix),"object path")
+              need(len(md)==1 and re.fullmatch("[0-9a-fA-F]{32}",md[0]),"source MD5")
+              b=get(base+urllib.parse.quote(urllib.parse.unquote(u.path.lstrip("/")),safe="/"),50000000)
+              need(hashlib.md5(b).hexdigest()==md[0].lower(),"source MD5 mismatch")
+              with zipfile.ZipFile(io.BytesIO(b)) as w:
+                  need(len(w.infolist())<500 and sum(i.file_size for i in w.infolist())<250000000 and w.testzip() is None,"workbook integrity")
+                  ns={"m":"http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+                  book=ET.fromstring(w.read("xl/workbook.xml"))
+                  report["sheets"]=[s.attrib["name"] for s in book.findall("m:sheets/m:sheet",ns)]
+              (out/target).write_bytes(b)
+              report.update(technical_status="PASS_S2_SOURCE_MD5",bytes=len(b),sha256=sha(b),md5=md[0])
+          except Exception as e:
+              report["reason"]=type(e).__name__+": "+str(e)[:180]
+              raise
+          finally:
+              (out/"report.json").write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-pnas-fixed67-source
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 90
