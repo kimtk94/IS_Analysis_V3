@@ -1,0 +1,74 @@
+name: IS FZD8 UKB PPP published pQTL supplement
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-fzd8-ukbppp-pqtl-supplement.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-fzd8-ukbppp-pqtl-supplement-20261201'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install openpyxl==3.1.5
+      - name: Read exact publisher supplemental workbook
+        run: |
+          python - <<'PY'
+          import hashlib, io, json, re, urllib.request, urllib.parse, zipfile
+          from pathlib import Path
+          import openpyxl
+          url='https://media.springernature.com/original/springer-static/esm/art%3A10.1038%2Fs41586-023-06592-6/MediaObjects/41586_2023_6592_MOESM3_ESM.xlsx'
+          out={'status':'HOLD','formal_coloc':'HOLD','family':192,'evaluable':158,'source':url,'doi':'10.1038/s41586-023-06592-6','sheets':[]}
+          def match(v):
+              s=str(v or '').strip()
+              return s.upper() in {'FZD8','Q9H461','FRIZZLED-8','FZD8;FRIZZLED-8','FRIZZLED CLASS RECEPTOR 8'} or bool(re.fullmatch(r'FZD8_Q9H461(?:_[A-Za-z0-9_ -]+)?',s,re.I))
+          assert match('FZD8') and match('FZD8_Q9H461_OID123_v1') and not match('FZD80') and not match('FZD8-AS1')
+          try:
+              req=urllib.request.Request(url,headers={'User-Agent':'IS-research-public-supplement/1.0'})
+              cap=150_000_000
+              with urllib.request.urlopen(req,timeout=75) as f:
+                  dest=urllib.parse.urlsplit(f.geturl())
+                  assert dest.scheme=='https' and dest.hostname=='media.springernature.com'
+                  assert f.status==200
+                  raw=f.read(cap+1)
+                  assert len(raw)<=cap
+                  out['bytes']=len(raw);out['sha256']=hashlib.sha256(raw).hexdigest()
+                  if f.headers.get('Content-Length'):assert len(raw)==int(f.headers['Content-Length'])
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  assert sum(x.file_size for x in z.infolist())<1_500_000_000
+                  assert len(z.namelist())==len(set(z.namelist()))
+                  assert all(not n.startswith('/') and '..' not in n.split('/') for n in z.namelist())
+                  assert '[Content_Types].xml' in z.namelist()
+              wb=openpyxl.load_workbook(io.BytesIO(raw),read_only=True,data_only=True,keep_links=False)
+              for sheet in wb:
+                  if not re.search(r'(?i)(?:^|\D)(?:3|9|16|17|18|21|22|23)(?:\D|$)',sheet.title):
+                      out['sheets'].append({'title':sheet.title,'status':'NOT_SELECTED'})
+                      continue
+                  headers=[];matches=[];count=0;columns=[]
+                  for i,row in enumerate(sheet.iter_rows(values_only=True),1):
+                      if i>600000:raise ValueError('row cap')
+                      if i<=20:headers.append({'row':i,'values':[str(v)[:250] if v is not None else None for v in row[:100]]})
+                      positions=[j+1 for j,v in enumerate(row) if match(v)]
+                      if positions:
+                          count+=1
+                          if len(matches)<500:matches.append({'row':i,'target_columns':positions,'values':[str(v)[:250] if v is not None else None for v in row[:100]]})
+                  out['sheets'].append({'title':sheet.title,'status':'LEXICAL_SCAN_COMPLETE','headers':headers,'target_rows':count,'retained_rows':matches,'truncated':count>len(matches)})
+              assert any(s['status']=='LEXICAL_SCAN_COMPLETE' for s in out['sheets'])
+              out['status']='PUBLISHER_SUPPLEMENT_TARGET_INVENTORY'
+          except Exception as e:
+              out['error']=type(e).__name__+': '+str(e)[:300]
+          out['limits']='Exact target token inventory in selected public supplement sheets; no inferred ancestry, allele direction, cis status, significant association, or no-effect conclusion until headers and rows are interpreted. No controlled data, full nominal summary statistics, posterior or causal claim.'
+          Path('audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps({**out,'sheets':[{k:v for k,v in s.items() if k not in ('headers','retained_rows')} for s in out['sheets']]},indent=2))
+          if out['status']!='PUBLISHER_SUPPLEMENT_TARGET_INVENTORY':raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: is-fzd8-ukbppp-pqtl-supplement
+          path: audit.json
+          if-no-files-found: error
