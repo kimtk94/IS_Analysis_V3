@@ -1,0 +1,70 @@
+name: MASTER GSE301517 frozen panel strain-level score
+on:
+  push:
+    branches: ['research/glau-gse301517-strain-score-20261205']
+    paths: ['.github/workflows/glau-gse301517-strain-score-20261205.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  strain_score:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Frozen panel scores and conditional exact sign flips
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import csv, hashlib, io, itertools, json, math, pathlib, statistics as st, subprocess, zipfile
+          def need(ok,msg):
+              if not ok: raise ValueError(msg)
+          p=pathlib.Path('evidence');p.mkdir()
+          b=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/15910664680/zip'],timeout=90)
+          need(len(b)==2318917 and hashlib.sha256(b).hexdigest()=='a37ba23029966cc9d312214f8dd83fe05c8535191423f0884dc08fe36028e78c','artifact pin')
+          with zipfile.ZipFile(io.BytesIO(b)) as z:
+              need(z.testzip() is None,'CRC')
+              rows=list(csv.DictReader(io.StringIO(z.read('effects.tsv').decode()),delimiter='\t'))
+              report=json.loads(z.read('report.json'))
+          need(report['technical_status']=='TECHNICAL_PASS_DESCRIPTIVE_CPM' and report['scientific_status']=='HOLD','scope')
+          need(len(rows)==17431 and len({r['id'] for r in rows})==len(rows),'unique rows')
+          strains=['62','70','72']
+          def exact(scores):
+              observed=abs(st.mean(scores))
+              null=[abs(st.mean(x*s for x,s in zip(scores,signs))) for signs in itertools.product([-1,1],repeat=3)]
+              return sum(v>=observed-1e-12 for v in null)/len(null)
+          records=[]
+          for panel,expected,primary in [('Fixed1438',1424,1253),('Fixed241',230,206),('ECM16',16,13)]:
+              key=panel.lower() if panel!='ECM16' else panel
+              a=[r for r in rows if r[key]=='True' and r['human_QL_logFC']!='' and r['all_zero']=='False']
+              need(len(a)==expected,'membership '+panel)
+              need(sum(float(r['human_QL_logFC'])*float(r['equal_strain_pc1'])>0 for r in a)==primary,'prior sign contract')
+              need(all(math.isfinite(float(r['human_QL_logFC'])) and float(r['human_QL_logFC'])!=0 for r in a),'nonzero discovery effects')
+              for pc in ['0.1','1','5']:
+                  scores=[]
+                  for s in strains:
+                      v=[math.copysign(1,float(r['human_QL_logFC']))*float(r[f'TM{s}_pc{pc}']) for r in a]
+                      need(all(math.isfinite(x) for x in v),'finite')
+                      scores.append(st.mean(v))
+                  obs=st.mean(scores)
+                  records.append({'panel':panel,'n_genes':len(a),'pseudocount':pc,'TM62':scores[0],'TM70':scores[1],'TM72':scores[2],'mean_signed_logratio':obs,'all_positive':all(x>0 for x in scores),'leave_one_min':min(st.mean(v) for v in itertools.combinations(scores,2)),'leave_one_max':max(st.mean(v) for v in itertools.combinations(scores,2)),'conditional_exact_two_sided_p':exact(scores)})
+          pri=sorted([r for r in records if r['pseudocount']=='1'],key=lambda r:r['conditional_exact_two_sided_p'])
+          prev=0
+          for i,r in enumerate(pri):
+              prev=max(prev,min(1,(len(pri)-i)*r['conditional_exact_two_sided_p']))
+              r['conditional_holm_p']=prev
+          for r in records:
+              r.setdefault('conditional_holm_p','')
+          with (p/'strain_scores.tsv').open('w') as f:
+              w=csv.DictWriter(f,fieldnames=list(records[0]),delimiter='\t');w.writeheader();w.writerows(records)
+          out={'technical_status':'PASS_FROZEN_PANEL_STRAIN_SCORE','scientific_status':'HOLD','source_artifact':15910664680,'method':'Unweighted mean of discovery-sign-aligned validation log ratios within each strain; conditional two-sided exact sign flip across three strain scores; Holm across three primary panels','records':records,'limitations':['Three strain labels, independence and sign symmetry unverified','Conditional test only, no gene-level independence','No new raw-count DE or FDR','Post hoc score method; discovery-selected panels and correlated genes','Processed CPM pseudocount ratios, not model coefficients']}
+          (p/'summary.json').write_text(json.dumps(out,indent=2)+'\n')
+          print(json.dumps(out,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-gse301517-strain-score
+          path: evidence/
+          if-no-files-found: error
