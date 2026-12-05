@@ -1,0 +1,135 @@
+name: MASTER glaucoma frozen241 ECM16 orthology expansion and existing QL comparison
+on:
+  push:
+    branches: ['research/glau-bovine-unstranded-ql-20261205']
+    paths: ['.github/workflows/glau-bovine-fixed241-orthology-20261205.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: master-glau-bovine-fixed241-orthology
+  cancel-in-progress: false
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Verify frozen panel and source artifacts, map previously unqueried orthologs
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import collections,concurrent.futures,csv,gzip,hashlib,io,json,pathlib,subprocess,time,urllib.request,urllib.error,urllib.parse,zipfile,math
+          out=pathlib.Path('evidence');out.mkdir()
+          raw=out/'rest';raw.mkdir()
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def get(i,n,h):
+              b=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{i}/zip'],timeout=120)
+              need(len(b)==n and sha(b)==h,'source pin '+str(i))
+              z=zipfile.ZipFile(io.BytesIO(b));need(z.testzip() is None,'CRC');return z
+          def table(z,n):
+              b=z.read(n)
+              if n.endswith('.gz'):b=gzip.decompress(b)
+              return list(csv.DictReader(io.StringIO(b.decode()),delimiter='\t'))
+          def save_table(name,rows):
+              if not rows:return
+              with (out/name).open('w') as f:
+                  w=csv.DictWriter(f,fieldnames=list(rows[0]),delimiter='\t',extrasaction='raise');w.writeheader();w.writerows(rows)
+          def fetch(path,key):
+              url='https://rest.ensembl.org'+path
+              for attempt in range(3):
+                  try:
+                      req=urllib.request.Request(url,headers={'Accept':'application/json','Content-Type':'application/json','User-Agent':'fixed-panel-public-research/1.0'})
+                      with urllib.request.urlopen(req,timeout=20) as r:
+                          need(r.status==200 and urllib.parse.urlsplit(r.geturl()).hostname=='rest.ensembl.org','REST identity')
+                          b=r.read(2000001)
+                      need(len(b)<=2000000,'REST cap')
+                      j=json.loads(b);(raw/(key+'.json')).write_bytes(b);return j,sha(b)
+                  except urllib.error.HTTPError as e:
+                      if e.code not in (429,500,502,503,504) or attempt==2:raise
+                      time.sleep(min(15,max(2,float(e.headers.get('Retry-After','2')))))
+                  except (TimeoutError,urllib.error.URLError):
+                      if attempt==2:raise
+                      time.sleep(2*(attempt+1))
+          def check(row):
+              h,s=row['gene_id'],row['donor_symbol']
+              r={'human_id':h,'symbol':s,'bovine_id':'','mapping_status':'HOLD','reason':'','source':'release116_REST','homology_sha256':'','lookup_sha256':''}
+              try:
+                  j,r['homology_sha256']=fetch('/homology/id/human/'+h+'?target_species=bos_taurus;type=orthologues;sequence=none',h+'_homology')
+                  hs=[x for a in j.get('data',[]) if a.get('id')==h for x in a.get('homologies',[]) if x.get('target',{}).get('species')=='bos_taurus']
+                  if len(hs)!=1 or hs[0].get('type')!='ortholog_one2one':
+                      r['reason']='not unique one-to-one';return r
+                  b=hs[0]['target']['id'];r['bovine_id']=b
+                  j,r['lookup_sha256']=fetch('/lookup/id/'+b,h+'_target')
+                  if j.get('id')!=b or j.get('display_name','').upper()!=s.upper():
+                      r['reason']='target ID/symbol mismatch';return r
+                  if b not in bovine_genes or h not in human_genes:
+                      r['reason']='release113 quantified gene absent';return r
+                  r['mapping_status']='PASS'
+              except Exception as e:r['reason']=type(e).__name__+': '+str(e)[:160]
+              return r
+          with get(14912728421,56572,'5ad39d6fb293130492e66c713ff7d155d03d752f31cac84c98f78c42671bd606') as z:
+              need(sha(z.read('strong_241.tsv'))=='3a879e0ab12573a191182fa35f4ed6cbdcf3be7bb18e17e3fa0982ee47c0a65e','frozen table')
+              panel=table(z,'strong_241.tsv')
+              ecm=set(next(r['overlap_symbols'] for r in table(z,'reactome_all_terms.tsv') if r['pathway_id']=='R-HSA-1474244').split(';'))
+          need(len(panel)==len({r['gene_id'] for r in panel})==241 and len(ecm)==16 and sum(r['donor_symbol'] in ecm for r in panel)==16,'panel contract')
+          with get(15859108727,372005,'52d426864e531f2eb3b82adfadf057f04226b9b78e0022aae8e553d0a39a645e') as z:
+              old=table(z,'fixed50_membership.tsv');bovine_genes={r['gene_id'] for r in table(z,'tx2gene.tsv')}
+          need(len(bovine_genes)==24368 and len(old)==50 and sum(r['release113_membership']=='PASS' for r in old)==40,'existing mapping')
+          with get(15804921082,13904513,'f7d9cd42ba62cfcff0036f5995ff33f576fcb49e3fb60bd8c34dc324755be0a0') as z:
+              human_genes={r['gene_id'] for r in table(z,'gene_lengthscaled_counts.tsv')}
+          need(len(human_genes)==41130,'human reference membership')
+          with get(15819865143,810985,'3999d3cbec87f9ac8351e4f6800c343ae792c89bfbb1acaaad52f3c9462652f2') as z:
+              hq={r['gene_id']:r for r in table(z,'paired_ql.tsv')}
+              need(len(hq)==17420,'human QL universe')
+          with get(15907362901,6085520,'5f579b37b7c81f86a7e58ffca7b48c3d221c74c4bd28ba73913357e1fbe2f720') as z:
+              bq={n:{r['gene_id']:r for r in table(z,n+'_ql.tsv.gz')} for n in ('base_avg','adjusted_avg','base_N','adjusted_N','base_interaction','adjusted_interaction')}
+          need(all(len(x)==15201 for x in bq.values()),'bovine QL universe')
+          old={r['human_id']:r for r in old}
+          need(set(old)<= {r['gene_id'] for r in panel},'old50 subset')
+          release,release_hash=fetch('/info/data','release_start')
+          need(release.get('releases')==[116],'REST release drift: stop, no cross-release mixing')
+          new=[r for r in panel if r['gene_id'] not in old]
+          need(len(new)==191,'new panel')
+          with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+              fresh=list(pool.map(check,new))
+          end,end_hash=fetch('/info/data','release_end')
+          need(end==release,'REST release drift during mapping')
+          mapping={r['human_id']:r for r in fresh}
+          for h,x in old.items():
+              passed=x['release113_membership']=='PASS'
+              b=x['bovine_id'];need(not passed or (h in human_genes and b in bovine_genes),'old mapping membership drift')
+              mapping[h]={'human_id':h,'symbol':x['symbol'],'bovine_id':b,'mapping_status':'PASS' if passed else 'HOLD','reason':'' if passed else 'prior HOLD preserved; no repeated query','source':'pinned_fixed50_artifact_15859108727','homology_sha256':'','lookup_sha256':''}
+          dups=collections.Counter(r['bovine_id'] for r in mapping.values() if r['mapping_status']=='PASS')
+          for r in mapping.values():
+              if r['mapping_status']=='PASS' and dups[r['bovine_id']]>1:r['mapping_status']='HOLD';r['reason']='duplicate target in expanded panel'
+          rows=[]
+          for p in panel:
+              h=p['gene_id'];r=dict(mapping[h]);need(r['symbol']==p['donor_symbol'],'symbol mismatch')
+              r['ECM16']=p['donor_symbol'] in ecm;r['frozen_human_donor_log2fc']=p['donor_log2fc']
+              r['human_QL_DEX_logFC']=hq.get(h,{}).get('DEX_logFC','');r['human_QL_DEX_FDR']=hq.get(h,{}).get('DEX_FDR','')
+              for k,v in bq.items():
+                  a=v.get(r['bovine_id'],{}) if r['mapping_status']=='PASS' else {}
+                  for col in ('logFC','FDR'):r[k+'_'+col]=a.get(col,'')
+              rows.append(r)
+          save_table('fixed241_mapping_effects.tsv',rows)
+          summary=[]
+          for name,ss in [('all241',rows),('ECM16',[r for r in rows if r['ECM16']]),('other225',[r for r in rows if not r['ECM16']])]:
+              for k in ('base_avg','adjusted_avg','base_N','adjusted_N'):
+                  a=[r for r in ss if r['mapping_status']=='PASS' and r[k+'_logFC']!='']
+                  c=[r for r in a if r['human_QL_DEX_logFC']!='']
+                  summary.append({'panel':name,'model':k,'fixed_n':len(ss),'mapped':sum(r['mapping_status']=='PASS' for r in ss),'bovine_tested':len(a),'frozen_direction_agreement':sum(float(r['frozen_human_donor_log2fc'])*float(r[k+'_logFC'])>0 for r in a),'human_QL_tested':len(c),'QL_direction_agreement':sum(float(r['human_QL_DEX_logFC'])*float(r[k+'_logFC'])>0 for r in c),'both_FDR_direction_agreement':sum(float(r['human_QL_DEX_logFC'])*float(r[k+'_logFC'])>0 and float(r['human_QL_DEX_FDR'])<.05 and float(r[k+'_FDR'])<.05 for r in c)})
+          save_table('summary.tsv',summary)
+          report={'technical_status':'TECHNICAL_MAPPING_AUDIT_COMPLETE','scientific_status':'HOLD','release':release,'release_sha256':[release_hash,end_hash],'sources':[14912728421,15859108727,15804921082,15819865143,15907362901],'new_queries':191,'previous_reused':50,'mapping_pass':sum(r['mapping_status']=='PASS' for r in rows),'hold_reasons':dict(collections.Counter(r['reason'] for r in rows if r['mapping_status']!='PASS')),'limits':['Conditional human donor aliases and uncertain contrast comparability; report both bovine avg and N, no posthoc selection','Current release116 orthology plus release113 gene membership, not historical release113 orthology','Frozen panel selected from earlier human evidence; descriptive effect concordance only','Unstranded Bovine sensitivity; orientation cause unresolved; no new differential expression']}
+          (out/'report.json').write_text(json.dumps(report,indent=2)+'\n')
+          print(json.dumps(report,indent=2));print((out/'summary.tsv').read_text())
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-bovine-fixed241-orthology-ql
+          path: evidence/
+          if-no-files-found: error
