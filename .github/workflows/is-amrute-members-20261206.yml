@@ -1,0 +1,105 @@
+name: IS Amrute selective aggregate QTL screen
+on:
+  push:
+    branches: [research/is-amrute-caqtl-20261206]
+    paths: ['.github/workflows/is-amrute-members-20261206.yml']
+permissions:
+  contents: read
+jobs:
+  screen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [endothelium, fibroblast, myeloid, smc, dynamic]
+    steps:
+      - name: Retrieve pinned aggregate members and screen fixed targets
+        env:
+          GROUP: ${{ matrix.group }}
+        run: |
+          python - <<'PY'
+          import urllib.request,urllib.parse,hashlib,struct,zlib,io,csv,json,os,re,zipfile
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+          groups=json.loads(r'''{"endothelium":[[6,62034229,3910776,15932023,"3ee55da5","Endothelium_E2G.tsv"],[16,17071096,75710,181767,"4c25bc76","Endothelium_caQTL_FDR_005_Perm5.txt"],[33,20678281,26173,110612,"a71dcad0","Endothelium_CAD_Variant_scE2G_Overlap.tsv"]],"fibroblast":[[8,68971210,3981101,16165206,"d471dd7b","Fibroblast_E2G.tsv"],[19,17325327,200154,486262,"14fe2b80","Fibroblast_caQTL_FDR_005_Perm5.txt"],[34,20704624,27580,120797,"e5edde3c","Fibroblast_CAD_Variant_scE2G_Overlap.tsv"]],"myeloid":[[10,14620,3959445,15842274,"6419ef50","Myeloid_E2G.tsv"],[22,17908666,256322,622674,"0332cdc7","Myeloid_caQTL_FDR_005_Perm5.txt"],[35,20732373,28019,121484,"5f4a3170","Myeloid_CAD_Variant_scE2G_Overlap.tsv"]],"smc":[[14,12629288,4410309,17552289,"b7f403a4","VSMC__E2G.tsv"],[25,18807818,563236,1372321,"6d5d7214","SMC_caQTL_FDR_005_Perm5.txt"],[36,20760558,31077,143268,"486404ff","SMC_CAD_Variant_scE2G_Overlap.tsv"]],"dynamic":[[29,20502759,58217,137995,"9b61f8a7","Dyamic_caQTL_VSMC_interaction_pb_hits_FDR005.txt"],[32,20677072,1040,4762,"8ef4414a","SMC_dynamicQTL_linked_genes_CAD_Loci.tsv"]]}''')
+          group=os.environ['GROUP']
+          url='https://static-content.springer.com/esm/art%3A10.1038%2Fs41586-026-11275-z/MediaObjects/41586_2026_11275_MOESM3_ESM.zip'
+          etag='"a950a4d112361587e46c9553986ad312"'
+          total=76137038
+          out={'group':group,'state':'HOLD','tables':[],'requests':[],'directory_sha256':'dd8a5d62f9aa38a82ac53ccf19e45aac23117f3828a4c52bc233d77ad69d38c7','window_literal':[35333363,36333363]}
+          def get(a,b):
+              if b-a+1>5_000_000 or b>=total:raise ValueError('range cap')
+              req=urllib.request.Request(url,headers={'Range':f'bytes={a}-{b}','If-Range':etag,'Accept-Encoding':'identity','User-Agent':'IS public aggregate research/1.0'})
+              with urllib.request.urlopen(req,timeout=35) as r:
+                  if r.status!=206 or r.headers.get('Content-Range')!=f'bytes {a}-{b}/{total}' or r.headers.get('ETag')!=etag or r.headers.get('Content-Encoding','identity')!='identity' or urllib.parse.urlsplit(r.geturl()).scheme!='https':raise ValueError('source range identity')
+                  data=r.read(b-a+2)
+                  if len(data)!=b-a+1:raise ValueError('range length')
+                  out['requests'].append({'start':a,'end':b,'bytes':len(data),'sha256':hashlib.sha256(data).hexdigest()})
+                  return data
+          def member(offset,csize,usize,crc,name):
+              # Local header sizes inferred from exact header bytes, never assume fixed extras.
+              h=get(offset,offset+29)
+              sig,ver,flags,method,tm,dt,c,cs,us,nlen,xlen=struct.unpack('<4s5H3L2H',h)
+              if sig!=b'PK\x03\x04' or flags!=8 or method!=8 or nlen+xlen>4096:raise ValueError('local header gate')
+              b=get(offset+30,offset+30+nlen+xlen+csize-1)
+              if b[:nlen].decode('utf-8')!=name:raise ValueError('member name mismatch')
+              d=zlib.decompressobj(-15); raw=d.decompress(b[nlen+xlen:],usize+1)
+              if len(raw)!=usize or not d.eof or d.unused_data or d.unconsumed_tail or f'{zlib.crc32(raw)&0xffffffff:08x}'!=crc:raise ValueError('member CRC/size/deflate')
+              return raw
+          targets={'CCNY','CCNY-AS1','FZD8','ENSG00000108100','ENSG00000271335','rs2767060','rs2767061','rs994544','rs875656','rs9418151'}
+          # Only literal chr10 interval matches, no assembly conversion or allele inference.
+          pattern=re.compile(r'(?<![A-Za-z0-9])(?:chr)?10[:_\-](\d{7,9})(?:[:_\-](\d{7,9}))?(?!\d)',re.I)
+          lo,hi=out['window_literal']
+          def window(v):
+              for m in pattern.finditer(v):
+                  a=int(m.group(1));b=int(m.group(2) or a)
+                  if a<=hi and b>=lo and a<=b:return True
+              return False
+          def tokens(v):
+              return set(re.split(r'[;,|\s]+',v))&targets
+          for num,off,cs,us,crc,suffix in groups[group]:
+              name=f'Supplementary Tables 1-50/Supplementary_Table_{num}_-_{suffix}'
+              rec={'table':num,'name':name,'status':'HOLD'}
+              try:
+                  raw=member(off,cs,us,crc,name)
+                  reader=csv.reader(io.StringIO(raw.decode('utf-8-sig')),delimiter='\t')
+                  header=next(reader)
+                  if len(header)<2 or len(set(header))!=len(header):raise ValueError('header schema')
+                  n=0;counts={x:0 for x in sorted(targets)};regional=0;ragged=0;selected=[]
+                  for row in reader:
+                      n+=1
+                      if len(row)!=len(header):ragged+=1;continue
+                      found=set().union(*(tokens(v) for v in row))
+                      columns=[header[i] for i,v in enumerate(row) if window(v)]
+                      for t in found:counts[t]+=1
+                      regional+=bool(columns)
+                      # Retain target-gene rows or literal region rows, with column identity.
+                      if (found or columns):
+                          if len(selected)>=15000:raise ValueError('selected row cap')
+                          selected.append({'row':n+1,'tokens':sorted(found),'region_columns':columns,'values':row})
+                  if ragged:raise ValueError(f'ragged rows {ragged}')
+                  rec.update(status='SCREEN_ONLY',source_sha256=hashlib.sha256(raw).hexdigest(),crc32=crc,rows=n,columns=header,exact_token_counts=counts,literal_region_rows=regional,selected=selected)
+              except Exception as e:
+                  rec.update(error_type=type(e).__name__,error=re.sub(r'https?://\S+','[url omitted]',str(e))[:250])
+                  # stop on any source/access failure; no unchanged retries
+                  out['tables'].append(rec);break
+              out['tables'].append(rec)
+          if group=='dynamic' and len(out['tables'])==len(groups[group]) and all(x['status']=='SCREEN_ONLY' for x in out['tables']):
+              try:
+                  raw=member(88,14396,17219,'9ffcd214','Supplementary Tables 1-50/Supplementary Table legends.docx')
+                  with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                      if z.testzip() is not None:raise ValueError('legends CRC')
+                      root=ET.fromstring(z.read('word/document.xml'))
+                      ns={'w':'http://schemas.openxmlformats.org/wordprocessingml/2006/main'}
+                      out['legends']={'sha256':hashlib.sha256(raw).hexdigest(),'paragraphs':[''.join(t.text or '' for t in p.findall('.//w:t',ns)) for p in root.findall('.//w:p',ns)]}
+              except Exception as e:out['legends']={'error_type':type(e).__name__,'error':str(e)[:200]}
+          if len(out['tables'])==len(groups[group]) and all(x['status']=='SCREEN_ONLY' for x in out['tables']):out['state']='AGGREGATE_SCREEN_ONLY'
+          Path('report.json').write_text(json.dumps(out,indent=2))
+          print(json.dumps({'state':out['state'],'tables':[(x['table'],x['status'],x.get('rows'),x.get('literal_region_rows')) for x in out['tables']]}))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-amrute-members-${{ matrix.group }}
+          path: report.json
+          if-no-files-found: error

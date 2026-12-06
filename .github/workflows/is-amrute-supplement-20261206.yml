@@ -1,0 +1,105 @@
+name: IS Amrute exact supplement resolution
+on:
+  push:
+    branches: [research/is-amrute-caqtl-20261206]
+    paths: ['.github/workflows/is-amrute-supplement-20261206.yml']
+permissions:
+  contents: read
+jobs:
+  supplement:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Resolve official published supplement links
+        run: |
+          python - <<'PY'
+          import urllib.request, urllib.parse, hashlib, html, json, re, io, zipfile, csv
+          from html.parser import HTMLParser
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+          url='https://www.nature.com/articles/s41586-026-11275-z'
+          out={'state':'HOLD','doi':'10.1038/s41586-026-11275-z','requests':[]}
+          def get(u,cap):
+              with urllib.request.urlopen(urllib.request.Request(u,headers={'User-Agent':'IS research public aggregate qualification/1.0','Accept-Encoding':'identity'}),timeout=25) as r:
+                  if urllib.parse.urlsplit(r.geturl()).scheme!='https': raise ValueError('non-HTTPS redirect')
+                  if int(r.headers.get('Content-Length','0'))>cap: raise ValueError('declared size exceeds cap')
+                  b=r.read(cap+1)
+                  if len(b)>cap: raise ValueError('size cap')
+                  out['requests'].append({'host':urllib.parse.urlsplit(u).hostname,'path':urllib.parse.urlsplit(u).path,'status':r.status,'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()})
+                  return b
+          class Parser(HTMLParser):
+              def __init__(self):super().__init__();self.items=[];self.cur=None
+              def handle_starttag(self,tag,attrs):
+                  if tag=='a':self.cur=[dict(attrs).get('href',''),'']
+              def handle_data(self,s):
+                  if self.cur:self.cur[1]+=s
+              def handle_endtag(self,tag):
+                  if tag=='a' and self.cur:self.items.append(self.cur);self.cur=None
+          try:
+              b=get(url,8_000_000);t=b.decode('utf-8','replace')
+              assert 's41586-026-11275-z' in t
+              p=Parser();p.feed(t)
+              links=[]
+              for href,label in p.items:
+                  u=urllib.parse.urljoin(url,html.unescape(href));q=urllib.parse.urlsplit(u);path=urllib.parse.unquote(q.path)
+                  if re.search(r'supplementary|MOESM|supplement',path+' '+label,re.I):
+                      links.append({'host':q.hostname,'path':q.path,'label':label.strip()[:120]})
+              out['supplement_link_inventory']=links[:100]
+              # Use explicit official ZIP URLs found in the published page; never guess paths.
+              found=set()
+              for href,label in p.items:
+                  u=urllib.parse.urljoin(url,html.unescape(href));q=urllib.parse.urlsplit(u);path=urllib.parse.unquote(q.path)
+                  if q.scheme=='https' and q.hostname and (q.hostname.endswith('.nature.com') or q.hostname.endswith('.springer-cdn.net') or q.hostname.endswith('.springernature.com') or q.hostname.endswith('.springer.com')) and re.search(r'\.zip$',path,re.I) and re.search(r'MOESM|supplement',path+' '+label,re.I):
+                      found.add(u)
+              out['zip_candidates']=[{'host':urllib.parse.urlsplit(u).hostname,'path':urllib.parse.urlsplit(u).path} for u in sorted(found)]
+              if len(found)!=1:raise ValueError('exactly one official supplement ZIP not resolved')
+              raw=get(next(iter(found)),64*1024*1024)
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  inf=z.infolist()
+                  if len(inf)>2000 or sum(x.file_size for x in inf)>256*1024*1024:raise ValueError('expanded archive cap')
+                  if z.testzip() is not None:raise ValueError('CRC')
+                  out['members']=[{'name':x.filename,'size':x.file_size,'crc':x.CRC} for x in inf]
+                  tokens=['CCNY','CCNY-AS1','FZD8','rs2767060','rs2767061','rs994544','rs875656','rs9418151']
+                  out['tables']=[]
+                  for x in inf:
+                      if not re.search(r'(?:table|supp)[ _.-]*(?:s[ _.-]*)?(?:1[5-9]|2[0-6])(?:[^0-9]|$)',x.filename,re.I) or x.file_size>32*1024*1024:continue
+                      if not x.filename.lower().endswith(('.csv','.tsv','.txt','.xlsx')):continue
+                      payload=z.read(x);counts=dict.fromkeys(tokens,0);n=0
+                      if x.filename.lower().endswith('.xlsx'):
+                          with zipfile.ZipFile(io.BytesIO(payload)) as wb:
+                              if sum(i.file_size for i in wb.infolist())>128*1024*1024:continue
+                              if wb.testzip() is not None:raise ValueError('workbook CRC')
+                              ns={'x':'http://schemas.openxmlformats.org/spreadsheetml/2006/main'}
+                              shared=[]
+                              if 'xl/sharedStrings.xml' in wb.namelist():
+                                  root=ET.fromstring(wb.read('xl/sharedStrings.xml'))
+                                  shared=[''.join(el.itertext()) for el in root.findall('x:si',ns)]
+                              for sheet in sorted(k for k in wb.namelist() if re.fullmatch(r'xl/worksheets/sheet\d+\.xml',k)):
+                                  for _,el in ET.iterparse(io.BytesIO(wb.read(sheet)),events=('end',)):
+                                      if el.tag!='{'+ns['x']+'}row':continue
+                                      vals=set()
+                                      for c in el.findall('x:c',ns):
+                                          v=c.findtext('x:v',default='',namespaces=ns)
+                                          if c.get('t')=='s' and v.isdigit():v=shared[int(v)]
+                                          elif c.get('t')=='inlineStr':v=''.join(c.find('x:is',ns).itertext()) if c.find('x:is',ns) is not None else ''
+                                          vals.add(v)
+                                      n+=1
+                                      for token in tokens:counts[token]+=token in vals
+                                      el.clear()
+                      else:
+                          reader=csv.reader(io.StringIO(payload.decode('utf-8-sig','replace')),delimiter=',' if x.filename.lower().endswith('.csv') else '\t')
+                          for row in reader:
+                              n+=1;v=set(row)
+                              for token in tokens:counts[token]+=token in v
+                      out['tables'].append({'name':x.filename,'sha256':hashlib.sha256(payload).hexdigest(),'rows_including_header':n,'exact_token_counts':counts})
+                  out['state']='AGGREGATE_SCREEN_ONLY' if out['tables'] else 'INVENTORY_ONLY'
+          except Exception as e:
+              out['error_type']=type(e).__name__;out['error']=re.sub(r'https?://\S+','[url omitted]',str(e))[:250]
+          Path('report.json').write_text(json.dumps(out,indent=2))
+          print(json.dumps({'state':out['state'],'requests':len(out['requests']),'tables':len(out.get('tables',[]))}))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-amrute-supplement-resolution
+          path: report.json
+          if-no-files-found: error
