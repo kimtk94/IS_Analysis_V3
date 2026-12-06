@@ -1,0 +1,92 @@
+name: IS frozen LAS credible set functional annotation
+on:
+  push:
+    branches: [research/is-aida-sqtl-source-screen-20261202]
+    paths: ['.github/workflows/is-las-cs-functional-annotation-20261202.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Join prior cCRE and anchor VEP with new frozen CS allele annotations
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import collections,csv,hashlib,io,json,subprocess,time,urllib.request,urllib.parse,zipfile
+          from pathlib import Path
+          repo='kimtk94/IS_Analysis_V3';out=Path('results');out.mkdir()
+          pins={'targets':(15518040205,3860,'647d7fbdb93c10652b682181ac1e333481803bdc68ee2f4e6a0130953ca3278b'),
+                'ccre':(15354762223,64689,'a7614b4ded1c4b5130a510146ad4710bff7867159e2312b83ec38b7fa8790000'),
+                'anchor':(15354671489,None,'56adbc418a966669dfb297861064cbba32ab3259c978b906cbeaa98a6b548045')}
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def get(label):
+              i,n,h=pins[label];b=subprocess.check_output(['gh','api',f'repos/{repo}/actions/artifacts/{i}/zip'],timeout=90)
+              assert len(b)<20000000 and (n is None or len(b)==n) and sha(b)==h
+              z=zipfile.ZipFile(io.BytesIO(b));assert z.testzip() is None;return z
+          def rows(z,name):return list(csv.DictReader(io.StringIO(z.read(name).decode()),delimiter='\t'))
+          with get('targets') as z:
+              a=json.loads(z.read('audit.json'));assert a['status']=='COORDINATE_SCREEN'
+              targets=[x for x in a['targets'] if x['in_cs']];assert len(targets)==18
+          with get('ccre') as z:
+              a=json.loads(z.read('audit.json'));assert a['status']=='CCRE_RELEASE_OVERLAP_VERIFIED' and a['completed_tracks']==2
+              r=rows(z,'variant_overlap.tsv');assert len(r)==2188
+              elements=json.loads(z.read('element_matches.json'))
+          with get('anchor') as z:
+              a=json.loads(z.read('audit.json'));assert a['status']=='SOURCE_AUDITS_VERIFIED'
+              anchor=a['vep'];assert anchor['status']=='EXACT_ALLELE_VEP_VERIFIED'
+          index={(x['track'],x['rsid'],int(x['pos38']),*sorted((x['effect_allele'],x['other_allele']))):x for x in r};assert len(index)==2188
+          def query(path):
+              url='https://rest.ensembl.org'+path
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept':'application/json','Content-Type':'application/json'}),timeout=30) as f:
+                  assert f.status==200 and urllib.parse.urlsplit(f.geturl()).hostname=='rest.ensembl.org'
+                  b=f.read(5000001);assert 0<len(b)<=5000000
+              return json.loads(b),dict(url=url,sha256=sha(b),bytes=len(b))
+          result=[]
+          for x in targets:
+              rid=x['rsid'];p,a,b=x['key'];q=dict(rsid=rid,pos38=p,allele_pair=[a,b],ccre={},vep_status='HOLD')
+              for track in ('encodeCcreCombined','cCREregistry'):
+                  m=index.get((track,rid,p,a,b))
+                  q['ccre'][track]=dict(status='PRIOR_EXACT_MATCH',overlap_count=int(m['overlap_count']),element_ids=m['element_ids'],elements=[e for e in elements if e['track']==track and e['rsid']==rid]) if m else dict(status='HOLD_NOT_IN_PRIOR_PANEL')
+              try:
+                  if rid=='rs2767060':
+                      assert (p,a,b)==(35833363,'C','T')
+                      q.update(vep_status='REUSED_VERIFIED_ANCHOR',vep=anchor)
+                  else:
+                      v,meta=query('/vep/human/id/'+rid+'?regulatory=1&canonical=1&content-type=application/json')
+                      q['source']=meta
+                      (out/(rid+'-vep.json')).write_text(json.dumps(v,indent=2))
+                      eligible=[y for y in v if y.get('id')==rid and y.get('assembly_name')=='GRCh38' and str(y.get('seq_region_name'))=='10' and y.get('start')==y.get('end')==p and y.get('strand')==1 and {a,b}<=set(y.get('allele_string','').split('/'))]
+                      assert len(eligible)==1,'no unique GRCh38 identity'
+                      y=eligible[0];al=y['allele_string'].split('/');ref=al[0];assert ref in (a,b)
+                      alt=b if ref==a else a
+                      ann=[]
+                      for f in ('transcript_consequences','regulatory_feature_consequences','motif_feature_consequences','intergenic_consequences'):
+                          for t in y.get(f,[]):
+                              if t.get('variant_allele')==alt:ann.append(dict(type=f,**t))
+                      assert ann,'no exact ALT consequence'
+                      q.update(vep_status='EXACT_ALT_ANNOTATION',ref=ref,alt=alt,alt_terms=sorted({term for t in ann for term in t['consequence_terms']}),alt_consequences=ann,all_alleles=al)
+              except Exception as e:q['error']=type(e).__name__+': '+str(e)[:300]
+              finally:
+                  if rid!='rs2767060':time.sleep(2)
+              result.append(q)
+              print(json.dumps(dict(rsid=rid,vep_status=q['vep_status'],alt_terms=q.get('alt_terms'),ccre={t:{k:v for k,v in m.items() if k!='elements'} for t,m in q['ccre'].items()},error=q.get('error'))))
+          assert len(result)==18
+          summary={t:dict(matched=sum(x['ccre'][t]['status']=='PRIOR_EXACT_MATCH' for x in result),overlap=sum(x['ccre'][t].get('overlap_count',0)>0 for x in result)) for t in ('encodeCcreCombined','cCREregistry')}
+          audit=dict(status='ANNOTATION_INVENTORY',scientific_status='HOLD',formal_coloc='HOLD',pins=pins,cs_n=18,vep_counts=dict(collections.Counter(x['vep_status'] for x in result)),ccre=summary,rows=result,limits='Reference annotation, not causal inference. Prior cCRE panel may omit current variants; absence is not biological null. Live Ensembl response pinned by hash, anchor from prior version. No tissue-specific activity, enrichment, QTL or replication claim.')
+          (out/'audit.json').write_text(json.dumps(audit,indent=2,allow_nan=False))
+          print(json.dumps({k:v for k,v in audit.items() if k!='rows'}))
+          if any(x['vep_status']=='HOLD' for x in result):raise SystemExit(1)
+          PY
+          rc=$?
+          if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-las-cs-functional-annotation
+          path: results/
+          if-no-files-found: warn

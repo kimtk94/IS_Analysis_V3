@@ -1,0 +1,112 @@
+name: IS AIDA CCNY B cell LAS LD
+on:
+  push:
+    branches: [research/is-aida-sqtl-source-screen-20261202]
+    paths: ['.github/workflows/is-aida-ccny-las-ld-20261202.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy==2.2.6
+      - name: Compare pinned AIDA event variants with fixed LAS CS using existing LD
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import csv,hashlib,io,json,math,subprocess,zipfile
+          from pathlib import Path
+          import numpy as np
+          repo='kimtk94/IS_Analysis_V3'
+          pins={'aida':(15518040205,'647d7fbdb93c10652b682181ac1e333481803bdc68ee2f4e6a0130953ca3278b'),
+                'eas':(15513906648,'a37b2801e17fd470730c5f3531a41247fb193878cf5cf6fdada68e229cb755a6'),
+                'eur':(15513957188,'bdf3fe75baaf77cf726638a54ca7e949def62edb1eb380cbaf3bbfb8ed90bdb9'),
+                'phase3':(15462953783,'b1f3ed7d1442256cda432b3cef8a429f45befdc944db5424f19df7560725dd49'),
+                '30x':(15460741507,'07ff69b1de7fdd4737d72c4501f9870402b89c92f1b0ef7c8b0bb29184c098ef'),
+                'immunexut':(15517318669,'bd3a0935651f6c46881843459884ca49039771ace65a705a80a158c3ae92620d')}
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def get(label):
+              i,h=pins[label];b=subprocess.check_output(['gh','api',f'repos/{repo}/actions/artifacts/{i}/zip'],timeout=180)
+              assert len(b)<100_000_000 and sha(b)==h
+              z=zipfile.ZipFile(io.BytesIO(b));assert z.testzip() is None;return z
+          def rows(z,p):return list(csv.DictReader(io.StringIO(z.read(p).decode()),delimiter='\t'))
+          def key(p,a,b):return (int(p),*sorted((a,b)))
+          out=Path('results');out.mkdir()
+          with get('aida') as z:
+              a=json.loads(z.read('audit.json'));q=json.loads(z.read('selected_rows.json'))
+              assert a['status']=='COORDINATE_SCREEN' and len(a['grid'])==361 and not any(x['n_rows'] for x in a['grid'])
+              assert len(q)==7 and all(x['fields'][0]=='CCNY' and x['fields'][5]=='chr10:35501535:35525964:clu_4032_+' and 'IGHMlo_memory_B' in x['cell_file'] for x in q)
+              qs={tuple(x['key']):x for x in q};assert len(qs)==7
+              assert sum(x['rsid_candidate'] is not None for x in q)==6
+          with get('immunexut') as z:
+              im=json.loads(z.read('audit.json'));assert im['status']=='CONDITIONAL_TOKEN_INVENTORY'
+              assert len(im['files'])==28 and all(x['status']=='SCANNED' for x in im['files'])
+              im_summary=[{k:x.get(k) for k in ('name','rows','hits','possible_header','first_row_field_count')} for x in im['files']]
+              (out/'immunexut_inventory.json').write_text(json.dumps(im_summary,indent=2))
+          gwas={};gw={}
+          for pop in ('EAS','EUR'):
+              with get(pop.lower()) as z:
+                  manifest=json.loads(z.read('manifest.json'));assert set(z.namelist())==set(manifest)|{'manifest.json'}
+                  for n,m in manifest.items():
+                      b=z.read(n);assert len(b)==m['bytes'] and sha(b)==m['sha256']
+                  v=rows(z,'variants.tsv');k=[key(x['pos38'],x['ea'],x['oa']) for x in v]
+                  assert len(v)==len(set(k))==(3500 if pop=='EAS' else 3560)
+                  gwas[pop]=dict(zip(k,v))
+                  if pop=='EAS':
+                      fits=[json.loads(z.read(r+'-audit.json')) for r in ('phase3','30x')]
+                      assert all(f['computational_gate'] and f['n_cs']==1 for f in fits)
+                      i=fits[0]['credible_sets'][0]['indices'];assert i==fits[1]['credible_sets'][0]['indices'] and len(i)==18
+                      gw={k[j-1]:v[j-1] for j in i};assert len(gw)==18 and not set(gw)&set(qs)
+          pairs=[];summary=[]
+          for rel in ('phase3','30x'):
+              with get(rel) as z:
+                  a=json.loads(z.read('regional-audit.json'));assert a['status']=='ANCESTRY_SPECIFIC_REFERENCE_LD_READBACK'
+                  for pop in ('EAS','EUR'):
+                      t=z.read(pop+'-variant-order.tsv');m=z.read(pop+'-reference-ld.npz');qc=a['matrix_qc'][pop]
+                      assert sha(t)==qc['order_sha256'] and sha(m)==qc['matrix_sha256']
+                      rr=rows(z,pop+'-variant-order.tsv');lookup={}
+                      for j,x in enumerate(rr):
+                          kk=key(x['pos38'],x['effect_allele'],x['other_allele']);assert kk not in lookup
+                          lookup[kk]=(j,x)
+                      with np.load(io.BytesIO(m),allow_pickle=False) as f:R=f['R']
+                      assert R.shape==(len(rr),len(rr)) and np.isfinite(R).all()
+                      records=[]
+                      for g,x in sorted(gw.items()):
+                          for q,y in sorted(qs.items()):
+                              row=dict(release=rel,ancestry=pop,gwas_rsid=x['rsid'],gwas_pos=g[0],qtl_key=list(q),qtl_rsid_candidate=y['rsid_candidate'],qtl_raw_p=float(y['fields'][13]),r2=None,status='HOLD_NOT_IN_REFERENCE')
+                              if g in lookup and q in lookup:
+                                  gi,gx=lookup[g];qi,qx=lookup[q]
+                                  if gx['rsid']==x['rsid'] and (y['rsid_candidate'] is None or qx['rsid']==y['rsid_candidate']):
+                                      r=float(R[gi,qi]);assert abs(r)<=1+1e-10
+                                      row.update(r2=r*r,status='MATCHED',reference_qtl_rsid=qx['rsid'])
+                                  else:row['status']='HOLD_RSID_CONFLICT'
+                              records.append(row)
+                      assert len(records)==126
+                      obs=[x for x in records if x['status']=='MATCHED'];anchor=[x for x in obs if x['gwas_rsid']=='rs2767060']
+                      s=dict(release=rel,ancestry=pop,matched=len(obs),missing=126-len(obs),max_pair=max(obs,key=lambda x:x['r2']) if obs else None,anchor_max=max(anchor,key=lambda x:x['r2']) if anchor else None,high_ld=sum(x['r2']>=.8 for x in obs),moderate_ld=sum(x['r2']>=.2 for x in obs))
+                      summary.append(s);pairs.extend(records);print(json.dumps(s))
+          assert len(pairs)==504
+          gwas_rows=[]
+          for q,y in sorted(qs.items()):
+              for pop,d in gwas.items():
+                  v=d.get(q);gwas_rows.append(dict(key=list(q),qtl_rsid_candidate=y['rsid_candidate'],ancestry=pop,status='REPORTED_Z_ONLY' if v else 'NOT_IN_FIXED_COMMON_SET',gwas_row=v))
+          report=dict(status='AIDA_EVENT_LD_READBACK',scientific_status='HOLD',formal_coloc='HOLD',pins=pins,summary=summary,gwas_rows=gwas_rows,limits='Filtered mixed Asian source; unordered allele pair only; r2 not effect direction. B cell QTL not fine mapped. Same reference participants across releases, no causal inference or PP.H4.')
+          (out/'audit.json').write_text(json.dumps(report,indent=2,allow_nan=False))
+          (out/'pairs.json').write_text(json.dumps(pairs,indent=2,allow_nan=False))
+          print(json.dumps({'gwas_rows':gwas_rows,'immunexut_schema':im_summary[:2]}))
+          PY
+          rc=$?
+          if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-aida-ccny-las-ld
+          path: results/
+          if-no-files-found: warn

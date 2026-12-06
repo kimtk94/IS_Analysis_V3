@@ -1,0 +1,87 @@
+name: IS ImmuNexUT conditional eQTL screen
+on:
+  push:
+    branches: [research/is-aida-sqtl-source-screen-20261202]
+    paths: ['.github/workflows/is-immunexut-conditional-screen-20261202.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  screen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Verify public conditional aggregate archive and inventory candidate tokens
+        shell: python
+        run: |
+          import collections, gzip, hashlib, json, pathlib, re, tarfile, urllib.request, zipfile
+          out=pathlib.Path("results"); out.mkdir(exist_ok=True)
+          url="https://ddbj.nig.ac.jp/public/ddbj_database/gea/experiment/E-GEAD-000/E-GEAD-398/E-GEAD-398.processed.zip"
+          expected_size=564882709
+          expected_md5="2fc0a61db661d179d1083bb39ec605de"
+          inner_size=4133191680
+          inner_md5="83236d666d3ba135b0af726932b73fb2"
+          targets=[b"rs2767060",b"rs994544",b"CCNY",b"CCNY-AS1",b"FZD8",b"ENSG00000108100",b"ENSG00000271335",b"ENSG00000177283"]
+          pattern=re.compile(rb"(?<![A-Za-z0-9_-])(?:"+b"|".join(map(re.escape,targets))+rb")(?![A-Za-z0-9_-])")
+          assert set(pattern.findall(b"CCNY-AS1 CCNY ENSG00000108100.2 rs2767060 rs27670601"))=={b"CCNY-AS1",b"CCNY",b"ENSG00000108100",b"rs2767060"}
+          path=pathlib.Path("conditional.zip"); tarpath=pathlib.Path("conditional.tar")
+          audit={"source":url,"source_scope":"significant conditional eQTL only; Japanese mixed immune disease and healthy cohort; GRCh38, GENCODE v27","expected_size":expected_size,"expected_md5":expected_md5,"expected_inner_size":inner_size,"expected_inner_md5":inner_md5,"status":"HOLD","scientific_status":"HOLD","formal_coloc":"HOLD","files":[],"limits":"Lexical inventory, not allele or gene version harmonization. Counts are not effect estimates. Missing token is not a null QTL. No individual data or archive redistribution."}
+          def copy_hash(stream,dest,cap):
+              md=hashlib.md5(); sha=hashlib.sha256(); n=0
+              with dest.open("wb") as f:
+                  while chunk:=stream.read(1024*1024):
+                      n+=len(chunk)
+                      if n>cap: raise ValueError("size cap")
+                      md.update(chunk); sha.update(chunk); f.write(chunk)
+              return {"size":n,"md5":md.hexdigest(),"sha256":sha.hexdigest()}
+          try:
+              with urllib.request.urlopen(url,timeout=60) as r:
+                  audit["outer"]=copy_hash(r,path,expected_size)
+              if (audit["outer"]["size"],audit["outer"]["md5"])!=(expected_size,expected_md5): raise ValueError("outer identity mismatch")
+              with zipfile.ZipFile(path) as z:
+                  candidates=[i for i in z.infolist() if not i.is_dir() and pathlib.PurePosixPath(i.filename).name=="conditional_eQTL_FDR0.05.tar"]
+                  audit["zip_members"]=[{"name":i.filename,"size":i.file_size} for i in z.infolist()]
+                  if len(candidates)!=1 or candidates[0].file_size!=inner_size: raise ValueError("inner member mismatch")
+                  with z.open(candidates[0]) as s: audit["inner"]=copy_hash(s,tarpath,inner_size)
+              if (audit["inner"]["size"],audit["inner"]["md5"])!=(inner_size,inner_md5): raise ValueError("inner identity mismatch")
+              total=0
+              with tarfile.open(tarpath,"r:") as t:
+                  for i in t:
+                      if not i.isfile(): continue
+                      if len(audit["files"])>=1000: raise ValueError("member cap")
+                      row={"name":i.name,"size":i.size,"status":"UNSUPPORTED","rows":0,"hits":{}}
+                      audit["files"].append(row)
+                      if not i.name.lower().endswith((".txt",".tsv",".csv",".bed",".gz")): continue
+                      raw=t.extractfile(i)
+                      if raw is None: raise ValueError("missing member stream")
+                      with raw:
+                          s=gzip.GzipFile(fileobj=raw) if i.name.lower().endswith(".gz") else raw
+                          counts=collections.Counter()
+                          while True:
+                              line=s.readline(1_000_001)
+                              if not line: break
+                              total+=len(line)
+                              if len(line)>1_000_000 or total>8_000_000_000: raise ValueError("decoded cap")
+                              if row["rows"]==0:
+                                  fields=line.decode("utf-8",errors="replace").strip().split()
+                                  row["first_row_field_count"]=len(fields)
+                                  row["possible_header"]=fields[:40] if any(x.lower() in {"gene","gene_id","phenotype_id","variant_id","snp","rsid","pvalue","pval","beta","slope"} for x in fields) else None
+                              row["rows"]+=1
+                              counts.update(set(x.decode() for x in pattern.findall(line)))
+                          row["hits"]=dict(counts);row["status"]="SCANNED"
+              audit["decoded_bytes"]=total
+              audit["status"]="CONDITIONAL_TOKEN_INVENTORY" if any(x["status"]=="SCANNED" for x in audit["files"]) else "HOLD_NO_SUPPORTED_TABLE"
+          except Exception as e:
+              audit["error"]=type(e).__name__+": "+str(e)[:500]
+          finally:
+              (out/"audit.json").write_text(json.dumps(audit,indent=2))
+              print(json.dumps({k:v for k,v in audit.items() if k!="files"}))
+              print(json.dumps({"files":len(audit["files"]),"scanned":sum(x["status"]=="SCANNED" for x in audit["files"]),"hit_counts":dict(sum((collections.Counter(x["hits"]) for x in audit["files"]),collections.Counter()))}))
+          if audit["status"]!="CONDITIONAL_TOKEN_INVENTORY": raise SystemExit(1)
+      - name: Upload aggregate audit only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: is-immunexut-conditional-screen
+          path: results/audit.json
+          if-no-files-found: error

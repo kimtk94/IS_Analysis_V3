@@ -1,0 +1,87 @@
+name: IS DICE B cell missing interval adjudication
+on:
+  push:
+    branches: [research/is-aida-sqtl-source-screen-20261202]
+    paths: ['.github/workflows/is-dice-bcell-interval-adjudication-20261202.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Independent complete small filtered source scan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import collections,csv,gzip,hashlib,io,json,math,pathlib,re,subprocess,urllib.request,zipfile
+          repo='kimtk94/IS_Analysis_V3';out=pathlib.Path('results');out.mkdir()
+          report=dict(status='HOLD',scientific_status='HOLD',formal_coloc='HOLD',limits='Complete scan of filtered DICE naive B cell cc file only, not complete nominal QTL. Cell state differs from AIDA. No cohort independence certification, causal inference or absence of biological association.')
+          def get(i,n,h):
+              b=subprocess.check_output(['gh','api',f'repos/{repo}/actions/artifacts/{i}/zip'],timeout=60)
+              assert len(b)==n and hashlib.sha256(b).hexdigest()==h
+              z=zipfile.ZipFile(io.BytesIO(b));assert z.testzip() is None;return z
+          def event(s):
+              m=re.fullmatch(r'(?:chr)?10:(\d+):(\d+):clu_[^:]+',s)
+              if not m:return 'OTHER'
+              p,e=map(int,m.groups())
+              if (p,e)==(35501535,35525964) and s.endswith('_+'):return 'EXACT'
+              if abs(p-35501535)<=1 and abs(e-35525964)<=1:return 'NEAR_HOLD'
+              return 'OTHER'
+          try:
+              with get(15519406111,2343,'2468da3108efe3bb075d26cb4cab2d842f57dc6278be1412a16d26d04298fa29') as z:
+                  a=json.loads(z.read('audit.json'));assert a['status']=='PARTIAL_SOURCE_HOLD'
+                  d=next(x for x in a['sources'] if x['dataset']=='QTD000478')
+                  assert d['reason']=='AssertionError: missing interval' and d['remote_bytes']==18895447
+                  targets={tuple(x['key']):x for x in d['grid']};assert len(targets)==26
+              url=d['url'];p=pathlib.Path('dice.tsv.gz');sha=hashlib.sha256();n=0;prefix=b''
+              with urllib.request.urlopen(url,timeout=60) as r,p.open('wb') as f:
+                  while chunk:=r.read(1024*1024):
+                      n+=len(chunk);assert n<=20000000
+                      if len(prefix)<65536:prefix=(prefix+chunk)[:65536]
+                      sha.update(chunk);f.write(chunk)
+              assert n==d['remote_bytes'] and hashlib.sha256(prefix).hexdigest()==d['header_sha256']
+              report.update(source=url,bytes=n,sha256=sha.hexdigest(),prior_header_parity=True)
+              first,last=min(k[0] for k in targets),max(k[0] for k in targets)
+              counts=collections.Counter();traits=collections.Counter();hits=[];near=[];grid=collections.Counter()
+              with gzip.open(p,'rt',encoding='utf-8',newline='') as f:
+                  h=f.readline().lstrip('#').rstrip('\r\n').split('\t')
+                  assert len(h)==len(set(h)) and set('variant chromosome position ref alt molecular_trait_id gene_id beta se pvalue maf an'.split())<=set(h)
+                  for r in csv.DictReader(f,fieldnames=h,delimiter='\t'):
+                      assert None not in r and all(v is not None for v in r.values())
+                      counts['all_rows']+=1
+                      if r['chromosome'].removeprefix('chr')!='10':continue
+                      counts['chr10_rows']+=1
+                      pos=int(r['position']);key=(pos,*sorted((r['ref'],r['alt'])))
+                      if first<=pos<=last:counts['target_interval_rows']+=1
+                      ev=event(r['molecular_trait_id']);gene=r['gene_id'].split('.')[0]
+                      if gene=='ENSG00000108100':traits[r['molecular_trait_id']]+=1
+                      if ev!='OTHER':
+                          counts[ev]+=1
+                          assert len(near)<50000
+                          near.append(r)
+                      if key in targets:
+                          grid[key]+=1
+                          if gene=='ENSG00000108100' or ev!='OTHER':
+                              assert len(hits)<10000
+                              hits.append(dict(target=targets[key],row=r,event=ev))
+              assert counts['all_rows']>0 and counts['chr10_rows']>0
+              report.update(status='FULL_FILTERED_SOURCE_READ',counts=dict(counts),ccny_traits=dict(traits),grid=[dict(key=k,role=x['role'],rsid=x['rsid'],all_trait_rows=grid[k]) for k,x in sorted(targets.items())],candidate_rows=len(hits),event_rows=len(near),index_absence_agrees=counts['target_interval_rows']==0)
+              (out/'selected.json').write_text(json.dumps(dict(target_hits=hits,event_hits=near),indent=2))
+          except Exception as e:report['error']=type(e).__name__+': '+str(e)[:500]
+          finally:
+              (out/'audit.json').write_text(json.dumps(report,indent=2,allow_nan=False))
+              print(json.dumps(report))
+          if report['status']!='FULL_FILTERED_SOURCE_READ':raise SystemExit(1)
+          PY
+          rc=$?
+          if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-dice-bcell-interval-adjudication
+          path: results/
+          if-no-files-found: error

@@ -1,0 +1,68 @@
+name: IS OneK1K sQTL archive qualification
+on:
+  push:
+    branches: [research/is-aida-sqtl-source-screen-20261202]
+    paths: ['.github/workflows/is-onek1k-sqtl-qualification-20261202.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Verify pinned public aggregate archives and inspect candidate event
+        shell: python
+        run: |
+          import collections,gzip,hashlib,json,pathlib,re,urllib.request,zipfile
+          out=pathlib.Path('results');out.mkdir()
+          files={'cis_nominal.zip':'a401e00be6509220050c0b78f3a2e6a5','cis_conditional.zip':'5f55093da75976fcb45ca999a1630030'}
+          tokens=[b'CCNY',b'CCNY-AS1',b'ENSG00000108100',b'ENSG00000271335',b'rs2767060',b'rs2804848',b'rs11010319',b'rs1953597',b'rs680636',b'rs2804845',b'rs1626249',b'35501535',b'35501536',b'35525964']
+          pattern=re.compile(rb'(?<![A-Za-z0-9-])(?:'+b'|'.join(map(re.escape,sorted(tokens,key=len,reverse=True)))+rb')(?![A-Za-z0-9-])')
+          result={'record':'https://zenodo.org/records/21207450','status':'HOLD','scientific_status':'HOLD','formal_coloc':'HOLD','archives':[],'limits':'Fixed older public software-associated release, source paper linkage and statistical completeness not certified. Lexical candidate and event inventory only; no coordinate convention, gene assignment, effect direction or replication claim. No individual data or raw archive redistribution.'}
+          try:
+              assert set(pattern.findall(b'CCNY-AS1 CCNY rs2767060 rs27670601 35501535 35525964'))=={b'CCNY-AS1',b'CCNY',b'rs2767060',b'35501535',b'35525964'}
+              assert not pattern.findall(b'CCNY-AS10 rs27670601 XCCNY')
+              assert set(pattern.findall(b'ENSG00000108100.17 chr10:35501535:35525964:clu_4032_+'))=={b'ENSG00000108100',b'35501535',b'35525964'}
+              total=0
+              for name,expected in files.items():
+                  a={'name':name,'expected_md5':expected,'members':[]};result['archives'].append(a)
+                  p=pathlib.Path(name);md=hashlib.md5();sha=hashlib.sha256();n=0
+                  url='https://zenodo.org/records/21207450/files/'+name+'?download=1'
+                  with urllib.request.urlopen(url,timeout=60) as r,p.open('wb') as f:
+                      while chunk:=r.read(1024*1024):
+                          n+=len(chunk);assert n<=110_000_000
+                          md.update(chunk);sha.update(chunk);f.write(chunk)
+                  a.update(size=n,md5=md.hexdigest(),sha256=sha.hexdigest());assert a['md5']==expected
+                  with zipfile.ZipFile(p) as z:
+                      infos=z.infolist();assert len(infos)<=2000 and sum(i.file_size for i in infos)<=6_000_000_000
+                      for i in infos:
+                          if i.is_dir():continue
+                          row={'name':i.filename,'size':i.file_size,'status':'UNSUPPORTED','rows':0,'hits':{},'both_event_boundary_tokens':0}
+                          a['members'].append(row)
+                          if not i.filename.lower().endswith(('.txt','.tsv','.csv','.bed','.gz')):continue
+                          counts=collections.Counter()
+                          with z.open(i) as raw:
+                              s=gzip.GzipFile(fileobj=raw) if i.filename.lower().endswith('.gz') else raw
+                              while line:=s.readline(1_000_001):
+                                  total+=len(line);assert len(line)<=1_000_000 and total<=8_000_000_000
+                                  if not row['rows']:
+                                      f=line.decode('utf-8',errors='replace').strip().split()
+                                      row['first_row_fields']=len(f)
+                                      row['possible_header']=f[:40] if any(x.lower() in {'gene','gene_id','phenotype_id','variant_id','snp','rsid','pval','pvalue','beta','slope'} for x in f) else None
+                                  row['rows']+=1
+                                  hit=set(pattern.findall(line));counts.update(x.decode() for x in hit)
+                                  if (b'35501535' in hit or b'35501536' in hit) and b'35525964' in hit:row['both_event_boundary_tokens']+=1
+                          row.update(status='SCANNED',hits=dict(counts))
+                  assert any(x['status']=='SCANNED' for x in a['members'])
+              result.update(status='SOURCE_INVENTORY',decoded_bytes=total)
+          except Exception as e:result['error']=type(e).__name__+': '+str(e)[:500]
+          finally:
+              (out/'audit.json').write_text(json.dumps(result,indent=2))
+              print(json.dumps(result))
+          if result['status']!='SOURCE_INVENTORY':raise SystemExit(1)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-onek1k-sqtl-qualification
+          path: results/audit.json
+          if-no-files-found: error
