@@ -1,0 +1,98 @@
+name: IS Amrute public aggregate source gate
+on:
+  push:
+    branches: [research/is-amrute-caqtl-20261206]
+    paths: ['.github/workflows/is-amrute-caqtl-20261206.yml']
+permissions:
+  contents: read
+jobs:
+  source:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        source: [geo, publisher, author]
+    steps:
+      - name: Bounded public source qualification
+        env:
+          SOURCE: ${{ matrix.source }}
+        run: |
+          python - <<'PY'
+          import os, json, urllib.request, urllib.parse, hashlib, re, io, zipfile, csv
+          from html.parser import HTMLParser
+          from pathlib import Path
+          source=os.environ['SOURCE']
+          out={'source':source,'doi':'10.1038/s41586-026-11275-z','state':'HOLD','requests':[]}
+          def get(url,cap=4_000_000):
+              req=urllib.request.Request(url,headers={'User-Agent':'IS research public aggregate source qualification/1.0','Accept-Encoding':'identity'})
+              with urllib.request.urlopen(req,timeout=25) as r:
+                  if urllib.parse.urlsplit(r.geturl()).scheme!='https': raise ValueError('non-HTTPS redirect')
+                  if int(r.headers.get('Content-Length','0'))>cap: raise ValueError('declared length exceeds cap')
+                  b=r.read(cap+1)
+                  if len(b)>cap: raise ValueError('size cap')
+                  out['requests'].append({'host':urllib.parse.urlsplit(url).netloc,'path':urllib.parse.urlsplit(url).path,'status':r.status,'size':len(b),'sha256':hashlib.sha256(b).hexdigest()})
+                  return b
+          class Links(HTMLParser):
+              def __init__(self): super().__init__(); self.links=[]
+              def handle_starttag(self,tag,attrs):
+                  if tag=='a':
+                      a=dict(attrs)
+                      if 'href' in a:self.links.append(a['href'])
+          tokens=['CCNY','CCNY-AS1','FZD8','rs2767060','rs2767061','rs994544','rs875656','rs9418151']
+          try:
+              if source=='geo':
+                  b=get('https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE328800&targ=self&form=text&view=full')
+                  t=b.decode('utf-8','replace')
+                  assert 'GSE328800' in t
+                  out['supplementary_basenames']=[urllib.parse.urlsplit(x.strip()).path.split('/')[-1] for x in re.findall(r'(?m)^!Series_supplementary_file\s*=\s*(.*)$',t)]
+                  out['sample_count']=len(set(re.findall(r'(?m)^!Series_sample_id\s*=\s*(GSM\d+)',t)))
+                  out['state']='INVENTORY_ONLY'
+              elif source=='author':
+                  root='https://api.github.com/repos/jamrute/CAD-scV2E2G'
+                  d=json.loads(get(root))
+                  assert d['full_name'].lower()=='jamrute/cad-scv2e2g'
+                  c=json.loads(get(root+'/commits/'+urllib.parse.quote(d['default_branch'],safe='')))
+                  tree=json.loads(get(root+'/git/trees/'+c['commit']['tree']['sha']+'?recursive=1'))
+                  out['commit']=c['sha'];out['tree_truncated']=tree.get('truncated')
+                  out['candidate_paths']=[{'path':x['path'],'sha':x['sha'],'size':x.get('size')} for x in tree['tree'] if x['type']=='blob' and re.search(r'caqtl|rasqual|supplement|e2g',x['path'],re.I)][:150]
+                  out['state']='INVENTORY_ONLY'
+              elif source=='publisher':
+                  url='https://www.nature.com/articles/s41586-026-11275-z'
+                  b=get(url,8_000_000)
+                  t=b.decode('utf-8','replace')
+                  assert 's41586-026-11275-z' in t
+                  p=Links();p.feed(t)
+                  links=sorted(set(urllib.parse.urljoin(url,x) for x in p.links if re.search(r'\.zip(?:\?|$)',x,re.I) and '11275' in x))
+                  links=[u for u in links if urllib.parse.urlsplit(u).scheme=='https' and urllib.parse.urlsplit(u).hostname in {'www.nature.com','static-content.springer-cdn.net','media.springernature.com'}]
+                  out['supplement_candidates']=[urllib.parse.urlsplit(x).path for x in links]
+                  if len(links)!=1: raise ValueError('no unique official supplementary ZIP')
+                  raw=get(links[0],64*1024*1024)
+                  with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                      infos=z.infolist()
+                      if len(infos)>2000 or sum(x.file_size for x in infos)>256*1024*1024:raise ValueError('expanded cap')
+                      if z.testzip() is not None:raise ValueError('CRC')
+                      out['members']=[{'name':x.filename,'size':x.file_size,'crc':x.CRC} for x in infos]
+                      selected=[x for x in infos if re.search(r'(?:table|supp)[ _.-]*(?:s[ _.-]*)?(?:1[5-9]|2[0-6])(?:[^0-9]|$)',x.filename,re.I) and x.filename.lower().endswith(('.csv','.tsv','.txt')) and x.file_size<=32*1024*1024]
+                      out['tables']=[]
+                      for x in selected:
+                          rawtable=z.read(x); s=rawtable.decode('utf-8-sig','replace')
+                          reader=csv.reader(io.StringIO(s),delimiter=',' if x.filename.lower().endswith('.csv') else '\t')
+                          header=next(reader,[]); counts=dict.fromkeys(tokens,0); n=0
+                          for row in reader:
+                              n+=1
+                              values=set(row)
+                              for token in tokens:counts[token]+=token in values
+                          out['tables'].append({'name':x.filename,'sha256':hashlib.sha256(rawtable).hexdigest(),'columns':header,'rows':n,'exact_token_counts':counts})
+                      out['state']='AGGREGATE_SCREEN_ONLY' if selected else 'INVENTORY_ONLY'
+          except Exception as e:
+              out['error_type']=type(e).__name__
+              out['error']=re.sub(r'https?://\S+','[url omitted]',str(e))[:250]
+          Path('report.json').write_text(json.dumps(out,indent=2))
+          print(json.dumps({'source':source,'state':out['state'],'requests':len(out['requests'])}))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-amrute-${{ matrix.source }}
+          path: report.json
+          if-no-files-found: error
