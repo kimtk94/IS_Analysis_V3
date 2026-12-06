@@ -1,0 +1,115 @@
+name: IS E2G raw LAS missing variant adjudication
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-e2g-raw-las-20261206.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  raw:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-e2g-raw-las-20261206'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        study: [EAS_LAS, EUR_LAS]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dea5733170cebab70946721e4d599ddff91c13bd
+          path: source
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 81c9a0760c185f8c6f357a70e7c199f172df1015
+          path: source/indexed_helpers
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'PyYAML==6.0.2' 'pysam==0.23.3' 'pyliftover==0.4.1'
+      - name: Read bounded raw LAS intervals
+        working-directory: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STUDY: ${{ matrix.study }}
+        shell: python
+        run: |
+          import csv,collections,hashlib,io,importlib,json,math,pathlib,re,subprocess,sys,zipfile,os
+          study=os.environ['STUDY'];pop=study.split('_')[0]
+          out={'status':'HOLD','study':study,'rows':[],'ranges':[]}
+          def req(ok,msg):
+              if not ok:raise ValueError(msg)
+          def pin(aid,sha):
+              b=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{aid}/zip'],timeout=60)
+              req(len(b)<10000000 and hashlib.sha256(b).hexdigest()==sha,'artifact hash')
+              z=zipfile.ZipFile(io.BytesIO(b));req(z.testzip() is None,'artifact CRC');return z
+          def key(p,a,b):return (int(p),*sorted((a.upper(),b.upper())))
+          try:
+              with pin(15979847386,'fe265a7069aed465fe232f427e527bb29b018896d94a4df2e66dabeee25945f7') as z:
+                  ref=json.loads(z.read('report.json'))
+              req(ref['status']=='REFERENCE_ONLY_SCREEN' and len(ref['rows'])==75,'reference status')
+              targets=[r for r in ref['rows'] if r['status']=='ELIGIBLE_SITE']
+              req(len(targets)==66,'66 strict reference sites')
+              with pin(15459861840,'907a16b60dd7afbf39e8d585ad67708f8515bb89533885b735ebebb406de6e38') as z:
+                  gw=json.loads(z.read('audit.json'))
+                  raw=z.read(study+'_strict.tsv')
+                  req(hashlib.sha256(raw).hexdigest()==gw['studies'][study]['table_sha256'],'strict GWAS table hash')
+                  strict={key(r['pos38'],r['allele1'],r['allele2']):r for r in csv.DictReader(io.StringIO(raw.decode()),delimiter='\t')}
+              sys.path.insert(0,str(pathlib.Path.cwd()))
+              base=importlib.import_module('scripts.is.plcg2_region_coverage_gate');base.CH='10'
+              src,info=base.gwas.open_source(study)
+              for field in ('source','metadata_sha256','index_sha256','header_range_sha256','source_total_bytes','publisher_full_file_md5'):
+                  req(info[field]==gw['studies'][study]['source'][field],'source changed: '+field)
+              out['source']=info
+              url,t,total,h,f=src
+              for name,(a,b) in ref['regions'].items():
+                  rr,meta=base.read_interval(url,t,h,total,a,b,f['chr'],f['pos'])
+                  out['ranges'].append({'region':name,'meta':meta,'raw_rows':len(rr)})
+                  bypos=collections.defaultdict(list)
+                  for r in rr:bypos[int(r[f['pos']])].append(r)
+                  for v in targets:
+                      if v['region']!=name:continue
+                      k=key(v['position'],v['REF'],v['ALT'])
+                      same=bypos[k[0]]
+                      exact=[r for r in same if key(r[f['pos']],r[f['ea']],r[f['oa']])==k]
+                      rec={'region':name,'position':k[0],'REF':v['REF'],'ALT':v['ALT'],'reference_group_status':v['groups'][pop]['status'],'raw_position_rows':len(same),'raw_exact_pair_rows':len(exact),'prior_strict':k in strict,'status':'HOLD','raw':[{x:r.get(f[x]) for x in ('rsid','ea','oa','code','beta','se','p','eaf')} for r in same]}
+                      if not same:rec['status']='NO_POSITION_ROW'
+                      elif not exact:rec['status']='ALLELE_MISMATCH'
+                      elif len(exact)!=1:rec['status']='DUPLICATE_PAIR'
+                      else:
+                          r=exact[0]
+                          if not base.pair(k[1],k[2]):rec['status']='NON_STRICT_PAIR'
+                          else:
+                              try:
+                                  rs=r[f['rsid']].strip().lower()
+                                  if not re.fullmatch(r'rs[0-9]+',rs) or int(r[f['code']]) not in {10,11,12,13}:rec['status']='IDENTITY_GATE'
+                                  else:
+                                      beta,se,p,eaf=(float(r[f[x]]) for x in ('beta','se','p','eaf'))
+                                      if not all(math.isfinite(x) for x in (beta,se,p,eaf)) or se<=0 or not 0<=p<=1 or not 0<eaf<1:rec['status']='NUMERIC_GATE'
+                                      else:
+                                          rec['status']='STRICT_ELIGIBLE'
+                                          req(k in strict,'unexpected strict gain')
+                                          q=strict[k]
+                                          req(rs==q['rsid'] and r[f['ea']].upper()==q['effect_allele'] and r[f['oa']].upper()==q['other_allele'] and (beta,se,p,eaf)==tuple(float(q[x]) for x in ('beta','se','p','eaf')),'strict parity')
+                              except (ValueError,TypeError,KeyError) as e:
+                                  if str(e) in ('unexpected strict gain','strict parity'):raise
+                                  rec['status']='NUMERIC_OR_IDENTITY_PARSE_GATE'
+                      req((rec['status']=='STRICT_ELIGIBLE')==(k in strict),'prior strict membership mismatch')
+                      out['rows'].append(rec)
+              req(len(out['rows'])==66,'output denominator')
+              out['counts']=dict(collections.Counter(r['status'] for r in out['rows']))
+              out['polymorphic_counts']=dict(collections.Counter(r['status'] for r in out['rows'] if r['reference_group_status']=='PASS'))
+              out['status']='RAW_LAS_READBACK'
+          except Exception as e:out.update(error_type=type(e).__name__,error=str(e)[:300])
+          out['limits']='Previously frozen reference sites only; no strand inference, no new association, no independent replication, no individual genotypes. Raw absence in queried harmonised source is not biological absence.'
+          pathlib.Path('../report.json').write_text(json.dumps(out,indent=2,allow_nan=False))
+          print(json.dumps({k:v for k,v in out.items() if k not in ('rows','source','ranges')}))
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-e2g-raw-${{ matrix.study }}
+          path: report.json
+          if-no-files-found: error
