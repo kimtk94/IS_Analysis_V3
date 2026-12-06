@@ -1,0 +1,90 @@
+name: IS TenK10K expression QTL candidate extraction
+on:
+  push:
+    branches: [research/is-tenk10k-expression-qtl-20261207]
+    paths: ['.github/workflows/is-tenk10k-expression-qtl.yml']
+permissions:
+  contents: read
+jobs:
+  scan:
+    if: github.repository == 'kimtk94/IS_Analysis_V3' && github.ref == 'refs/heads/research/is-tenk10k-expression-qtl-20261207'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [lead, susie, rescue]
+    steps:
+      - name: Scan exact public v2 aggregate archive
+        shell: python
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          import csv,gzip,hashlib,io,json,os,pathlib,re,time,urllib.parse,urllib.request,zipfile
+          spec={
+          "lead":("common_variant_gene_level_results_with_annotated_fails.zip","b5cd2ee1f34f90539ebf6683dcd35a2e"),
+          "susie":("susie_summary.zip","f321c719030cc837cf27e09cd2ea6b65"),
+          "rescue":("results_iscovariateoffset_true.zip","ccf33c0de5eab71977252423752ddebb")}
+          mode=os.environ["MODE"];name,md5=spec[mode]
+          out={"mode":mode,"record":18221260,"status":"HOLD","scientific_status":"HOLD","source_filename":name,"expected_md5":md5,"members":[],"matches":[]}
+          # Only public aggregate archives from the exact publisher record. No automatic retries.
+          allowed={"zenodo.org","www.zenodo.org"}
+          class Redirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,req,fp,code,msg,headers,newurl):
+                  p=urllib.parse.urlsplit(newurl)
+                  if p.scheme!="https" or p.hostname not in allowed or p.username or p.password:raise ValueError("unexpected redirect")
+                  return super().redirect_request(req,fp,code,msg,headers,newurl)
+          def get(url):
+              op=urllib.request.build_opener(Redirect())
+              return op.open(urllib.request.Request(url,headers={"User-Agent":"IS-public-aggregate-QTL-research/1.0","Accept-Encoding":"identity"}),timeout=35)
+          genes={"CCNY":"CCNY","ENSG00000108100":"CCNY","CCNY-AS1":"CCNY-AS1","ENSG00000271335":"CCNY-AS1","FZD8":"FZD8","ENSG00000177283":"FZD8"}
+          token=re.compile(r'(?<![A-Za-z0-9_-])(ENSG00000108100(?:\.\d+)?|ENSG00000271335(?:\.\d+)?|ENSG00000177283(?:\.\d+)?|CCNY-AS1|CCNY|FZD8)(?![A-Za-z0-9_-])',re.I)
+          anchors=re.compile(r'(?<![A-Za-z0-9])(?:rs2767060|rs2767061|rs994544|rs7069050)(?![A-Za-z0-9])',re.I)
+          start=time.monotonic();total=0;scanned=0
+          try:
+              with get("https://zenodo.org/records/18221260/files/"+name+"?download=1") as f:
+                  assert f.status==200
+                  raw=f.read(80*1024*1024+1)
+              assert len(raw)<=80*1024*1024 and hashlib.md5(raw).hexdigest()==md5,"archive MD5/size mismatch"
+              out.update(bytes=len(raw),sha256=hashlib.sha256(raw).hexdigest(),md5_verified=True)
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  infos=[i for i in z.infolist() if not i.is_dir() and not i.filename.startswith("__MACOSX/") and not pathlib.PurePosixPath(i.filename).name.startswith(".")]
+                  assert 0<len(infos)<=500
+                  assert sum(i.file_size for i in infos)<2_000_000_000
+                  for i in infos:
+                      p=i.filename.lower()
+                      rec={"member":i.filename,"bytes":i.file_size,"crc32":i.CRC,"rows":0,"matches":0}
+                      out["members"].append(rec)
+                      if not p.endswith((".txt",".tsv",".csv",".gz",".out",".tab")):
+                          rec["status"]="UNSUPPORTED_MEMBER";continue
+                      with z.open(i) as f:
+                          stream=gzip.GzipFile(fileobj=f) if p.endswith(".gz") else f
+                          header=stream.readline(65537)
+                          assert len(header)<=65536
+                          rec["header"]=header.decode("utf-8-sig").strip()
+                          for line in stream:
+                              total+=len(line);rec["rows"]+=1;scanned+=1
+                              if len(line)>65536 or total>2_000_000_000 or (scanned%100000==0 and time.monotonic()-start>420):raise ValueError("bounded scan")
+                              if not any(t in line for t in (b"CCNY",b"FZD8",b"ENSG00000108100",b"ENSG00000271335",b"ENSG00000177283",b"rs2767060",b"rs2767061",b"rs994544",b"rs7069050")):continue
+                              txt=line.decode("utf-8").strip()
+                              targets=sorted({genes[t.upper().split(".")[0]] for t in token.findall(txt)})
+                              rs=sorted(set(anchors.findall(txt)))
+                              if targets or rs:
+                                  rec["matches"]+=1
+                                  assert len(out["matches"])<30000,"target count cap"
+                                  out["matches"].append({"member":i.filename,"line":rec["rows"]+1,"gene_tokens":targets,"rsid_tokens":rs,"raw_fields":txt})
+                          rec["status"]="COMPLETE_MEMBER_SCAN"
+              out.update(status="COMPLETE_SELECTED_ARCHIVE_SCAN",rows_scanned=scanned,expanded_bytes=total,unsupported=sum(r.get("status")=="UNSUPPORTED_MEMBER" for r in out["members"]))
+          except Exception as e:
+              out["error"]={"type":type(e).__name__,"http_code":getattr(e,"code",None),"stage":"source_or_scan"}
+              out["rows_scanned_before_hold"]=scanned
+          out["limits"]="Literal target token candidates in published selected eQTL and credible sets or recovery tables, not full 1Mb nominal coverage, no genotype or participant data, no causal or independent LAS claim. Check columns and exact gene identities before promotion."
+          pathlib.Path("report.json").write_text(json.dumps(out,indent=2,ensure_ascii=True)+"\n")
+          print(json.dumps({k:v for k,v in out.items() if k not in ("matches","members")}))
+          if out["status"]!="COMPLETE_SELECTED_ARCHIVE_SCAN":raise SystemExit(1)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: is-tenk10k-expression-${{ matrix.mode }}
+          path: report.json
+          if-no-files-found: error
