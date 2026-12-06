@@ -1,0 +1,76 @@
+name: IS Amrute bounded ZIP directory
+on:
+  push:
+    branches: [research/is-amrute-caqtl-20261206]
+    paths: ['.github/workflows/is-amrute-range-20261206.yml']
+permissions:
+  contents: read
+jobs:
+  directory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Read exact published ZIP directory only
+        run: |
+          python - <<'PY'
+          import urllib.request, urllib.parse, re, hashlib, json, struct, io, zipfile
+          from pathlib import Path
+          url='https://static-content.springer.com/esm/art%3A10.1038%2Fs41586-026-11275-z/MediaObjects/41586_2026_11275_MOESM3_ESM.zip'
+          out={'state':'HOLD','requests':[]}
+          total=None; validator=None
+          def get(spec,cap):
+              global total,validator
+              h={'Range':spec,'Accept-Encoding':'identity','User-Agent':'IS research bounded public aggregate source qualification/1.0'}
+              if validator:h['If-Range']=validator
+              with urllib.request.urlopen(urllib.request.Request(url,headers=h),timeout=25) as r:
+                  if r.status!=206:raise ValueError('range not honored: HTTP '+str(r.status))
+                  if urllib.parse.urlsplit(r.geturl()).scheme!='https':raise ValueError('redirect scheme')
+                  if r.headers.get('Content-Encoding','identity')!='identity':raise ValueError('unexpected encoding')
+                  m=re.fullmatch(r'bytes (\d+)-(\d+)/(\d+)',r.headers.get('Content-Range',''))
+                  if not m:raise ValueError('invalid content range')
+                  a,b,n=map(int,m.groups())
+                  if spec.startswith('bytes=-'):
+                      if (a,b)!=(max(0,n-int(spec[7:])),n-1):raise ValueError('suffix mismatch')
+                  else:
+                      x,y=map(int,spec[6:].split('-'))
+                      if (a,b)!=(x,y):raise ValueError('range mismatch')
+                  if total is not None and n!=total:raise ValueError('source size changed')
+                  total=n
+                  v=r.headers.get('ETag') or r.headers.get('Last-Modified')
+                  if validator and validator!=v:raise ValueError('source validator changed')
+                  if not v or v.startswith('W/'):raise ValueError('no suitable source validator')
+                  validator=v
+                  if b-a+1>cap:raise ValueError('range cap')
+                  data=r.read(cap+1)
+                  if len(data)!=b-a+1:raise ValueError('response length mismatch')
+                  out['requests'].append({'range':spec,'status':206,'start':a,'end':b,'total':n,'size':len(data),'sha256':hashlib.sha256(data).hexdigest(),'validator':v})
+                  return data,a
+          try:
+              tail,start=get('bytes=-65557',65557)
+              i=tail.rfind(b'PK\x05\x06')
+              if i<0 or len(tail)-i<22:raise ValueError('EOCD missing')
+              _,disk,cd_disk,nd,n,sz,off,comment=struct.unpack_from('<4s4H2LH',tail,i)
+              if i+22+comment!=len(tail) or disk or cd_disk or nd!=n:raise ValueError('EOCD layout')
+              if n==65535 or sz==4294967295 or off==4294967295:raise ValueError('ZIP64 requires separate gate')
+              if n>2000 or sz>2*1024*1024 or off+sz!=start+i:raise ValueError('directory bounds')
+              if off>=start:cd=tail[off-start:off-start+sz]
+              else:cd,_=get(f'bytes={off}-{off+sz-1}',2*1024*1024)
+              # Rebase the directory for standard ZIP parser; no member reads.
+              fake=cd+struct.pack('<4s4H2LH',b'PK\x05\x06',0,0,n,n,sz,0,0)
+              with zipfile.ZipFile(io.BytesIO(fake)) as z:
+                  rows=[]
+                  for x in z.infolist():
+                      if x.header_offset>=off or x.flag_bits&1:raise ValueError('member header/encryption gate')
+                      rows.append({'name':x.filename,'compressed':x.compress_size,'expanded':x.file_size,'crc32':f'{x.CRC:08x}','offset':x.header_offset,'method':x.compress_type,'flags':x.flag_bits})
+                  if len(rows)!=n or len({x['name'] for x in rows})!=n:raise ValueError('duplicate or count mismatch')
+              out.update(state='DIRECTORY_ONLY',total_bytes=total,validator=validator,central_directory_sha256=hashlib.sha256(cd).hexdigest(),central_directory_offset=off,central_directory_size=sz,members=rows)
+          except Exception as e:
+              out['error_type']=type(e).__name__;out['error']=re.sub(r'https?://\S+','[url omitted]',str(e))[:250]
+          Path('report.json').write_text(json.dumps(out,indent=2))
+          print(json.dumps({'state':out['state'],'requests':len(out['requests']),'members':len(out.get('members',[]))}))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-amrute-range-directory
+          path: report.json
+          if-no-files-found: error
