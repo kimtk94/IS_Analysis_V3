@@ -12,7 +12,7 @@ jobs:
       - name: Stream pinned aggregate archive and extract fixed probe rows
         shell: python
         run: |
-          import urllib.request, hashlib, tarfile, gzip, pathlib, json, time, re, math
+          import urllib.request, hashlib, tarfile, gzip, pathlib, json, time, re, math, io
           url='https://www.hgvd.genome.med.kyoto-u.ac.jp/download/eQTL/version.8.1/HGVDeQTL-V8_1-cis.tar.gz'
           tag='"1b38bd51-5fce4370e9980"'; total=456703313; prefix=2097152
           oldhash='a212cdadd923883bf42138379b6d548e0040f64d8a5e33316d8d25285af73871'
@@ -36,6 +36,12 @@ jobs:
                   self.n+=len(x)
                   if self.n>=prefix and self.p.hexdigest()!=oldhash:raise ValueError('prefix mismatch')
                   return x
+          class Replay:
+              def __init__(self,b,src):self.buf=io.BytesIO(b);self.src=src
+              def read(self,n=-1):
+                  if n<0:n=65536
+                  b=self.buf.read(n)
+                  return b+self.src.read(n-len(b)) if len(b)<n else b
           def parse(v):
               r=dict(zip(expected,v))
               if len(v)!=len(expected):raise ValueError('wrong row width')
@@ -49,14 +55,20 @@ jobs:
                   v='1 13975 13 0 0 0 0 0 0.1 0.05 0.01 2 0.05 298 1'.split();v[9]=x;parse(v)
               except ValueError:pass
               else:raise AssertionError('invalid SE accepted')
-          out['synthetic_checks']=3
+          assert len('ID KID chr pos rsID A1 A2 GENO MAF F_MISS HWE_P ref var QCflag'.split())==14
+          replay=Replay(b'abc',io.BytesIO(b'def'))
+          assert replay.read(2)==b'ab' and replay.read(3)==b'cde' and replay.read(3)==b'f'
+          out['synthetic_checks']=5
           src=None; regional={}; keys=set()
           try:
               req=urllib.request.Request(url,headers={'Range':f'bytes=0-{total-1}','If-Match':tag,'Accept-Encoding':'identity'})
               with urllib.request.urlopen(req,timeout=25) as r:
                   if r.status!=206 or r.headers.get('Content-Range')!=f'bytes 0-{total-1}/{total}' or r.headers.get('ETag')!=tag:raise ValueError('range/etag mismatch')
                   src=Bound(r)
-                  with tarfile.open(fileobj=src,mode='r|gz') as outer:
+                  first=src.read(prefix)
+                  if len(first)!=prefix or hashlib.sha256(first).hexdigest()!=oldhash:raise ValueError('unverified prefix')
+                  out['prefix_verified_before_parse']=True
+                  with tarfile.open(fileobj=Replay(first,src),mode='r|gz') as outer:
                       for m in outer:
                           name=pathlib.PurePosixPath(m.name).name
                           if name=='snpID.table':
@@ -67,7 +79,9 @@ jobs:
                               for line in f:
                                   sha.update(line);count+=1
                                   v=line.rstrip(b'\r\n').split(b'\t')
-                                  if len(v)!=13:raise ValueError('SNP table width')
+                                  if len(v)!=len(cols):
+                                      out['snp_width_error']={'row':count,'observed':len(v),'expected':len(cols),'line_bytes':len(line),'newline':line.endswith(b'\n')}
+                                      raise ValueError('SNP table width')
                                   ch=v[2].decode();pos=int(v[3]);rs=v[4].decode()
                                   matches=[a for a,(c,p,al) in anchors.items() if ch==c and pos==p]
                                   if matches or rs in anchors or (ch=='10' and region[0]<=pos<=region[1]):
