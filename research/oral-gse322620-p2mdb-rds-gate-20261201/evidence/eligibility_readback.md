@@ -1,0 +1,6 @@
+# GSE322620 RDS readback — 2026-12-01
+Run 46558396914, job 142339209706, head 8caf7864dc88a51e8a5563c48a205e01b792051a: SUCCESS. Artifact 15444381851, independently downloaded ZIP SHA256 1d414f8761ba48b94aea9890ef0ef6e6671f5f69734c0f4aa9ca8cd17e96c920; ZIP CRC PASS.
+Pinned 1,095,127,240-byte RDS SHA256 a8cefcb0aa66cee154ec8553bf476f1507c05527256f63ecfaaee3a634086614; 83,137 cells, 31,366 genes, 193,212,166 sparse stored values, nonnegative integer RNA count layer. Exact sample and curated group parity; cell_type metadata column. Original GEO count parity not tested; annotation is third-party and endpoint exclusion unverified.
+Macrophage counts in source sample order PT1–5: 904,519,1313,145,320; MET1–5: 13,99,302,67,5. Eligibility at 20/50/100/200: PT 5/5/5/4, MET 3/3/1/1. Frozen 50 cells and minimum four specimens per arm fails. Scientific HOLD; do not relax thresholds or substitute myeloid endpoint post hoc. No independent donor ID certification.
+P2Mdb pinned revision 41927566e6d32039ad1c68bc5e8eda7a8cd17e15: exact path lookup GSE198315, GSE195655, GSE234933 returned 404; GSE181919 exists. This is revision/path-specific, not global proof of absence.
+No main merge, no other worker changes. Drive backup unverified. Next prioritize a genuinely eligible independent annotated cohort or alternate research track.

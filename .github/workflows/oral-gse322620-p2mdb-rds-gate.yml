@@ -1,0 +1,116 @@
+name: Oral GSE322620 P2Mdb RDS internal contract
+on:
+  push:
+    branches: [research/oral-gse322620-p2mdb-rds-gate-20261201]
+    paths: ['.github/workflows/oral-gse322620-p2mdb-rds-gate.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: '4.5.2'
+          use-public-rspm: true
+      - name: Install data readers
+        run: Rscript -e 'install.packages(c("SeuratObject","jsonlite"), Ncpus=2)'
+      - name: Download pinned public RDS and manifest
+        run: |
+          python -u - <<'PY'
+          import hashlib,pathlib,urllib.request,json
+          base="https://huggingface.co/datasets/kmmuleelab/P2Mdb/resolve/41927566e6d32039ad1c68bc5e8eda7a8cd17e15/scRNA-seq/GSE322620/"
+          files={"GSE322620.rds":(1095127240,"a8cefcb0aa66cee154ec8553bf476f1507c05527256f63ecfaaee3a634086614"),"samples.csv":(3800,"0142b9f8ba1fddc90e59196946e494d085818e142d783dd9efeafc90820158a0"),"analysis/comparison_groups.csv":(1965,"11086e75fb86e87f29ed13ef0eb99cf2717d029af11ce6315f0f076e39d221ec")}
+          e=pathlib.Path("evidence");e.mkdir(exist_ok=True); report={}
+          try:
+              for path,(expected,digest) in files.items():
+                  target=pathlib.Path(path).name
+                  h=hashlib.sha256();n=0
+                  with urllib.request.urlopen(base+path,timeout=120) as f,open(target,"wb") as w:
+                      while True:
+                          b=f.read(1048576)
+                          if not b:break
+                          n+=len(b)
+                          if n>expected:raise ValueError("size cap "+path)
+                          h.update(b);w.write(b)
+                  report[path]={"bytes":n,"sha256":h.hexdigest()}
+                  if n!=expected or h.hexdigest()!=digest:raise ValueError("source mismatch "+path)
+          finally:
+              (e/"source.json").write_text(json.dumps(report,indent=2)+"\n")
+          PY
+      - name: Check internal metadata count parity and lineage eligibility
+        run: |
+          Rscript - <<'RS'
+          library(SeuratObject)
+          library(Matrix)
+          library(jsonlite)
+          out <- "evidence"
+          need <- function(x,msg) if(!isTRUE(x)) stop(msg)
+          s <- read.csv("samples.csv",stringsAsFactors=FALSE,check.names=FALSE)
+          g <- read.csv("comparison_groups.csv",stringsAsFactors=FALSE,check.names=FALSE)
+          need(nrow(s)==10 && !anyDuplicated(s$sample_id) && sum(s$cells)==83137,"sample manifest")
+          need(all(s$patient_id=="" | is.na(s$patient_id)),"patient ID contract")
+          need(nrow(g)==28 && all(g$patients==0),"comparison group contract")
+          x <- readRDS("GSE322620.rds")
+          need(inherits(x,"Seurat"),"Seurat class")
+          md <- x@meta.data
+          need(nrow(md)==83137 && !anyDuplicated(rownames(md)),"metadata dimensions")
+          writeLines(names(md),file.path(out,"metadata-columns.txt"))
+          need("sample_id" %in% names(md),"explicit sample_id metadata")
+          sid <- as.character(md$sample_id)
+          need(!anyNA(sid) && setequal(unique(sid),s$sample_id),"sample IDs")
+          need(all(as.integer(table(factor(sid,levels=s$sample_id)))==s$cells),"sample cell count parity")
+          group <- s$sample_class[match(sid,s$sample_id)]
+          g <- g[g$cell_type!="allcell",]
+          types <- sort(unique(g$cell_type))
+          matches <- function(n) {
+              z <- md[[n]]
+              if(!is.character(z)&&!is.factor(z))return(FALSE)
+              z<-as.character(z)
+              if(anyNA(z)||!setequal(unique(z),types))return(FALSE)
+              all(vapply(seq_len(nrow(g)),function(i) {
+                  ix<-z==g$cell_type[i] & group==g$group[i]
+                  sum(ix)==g$cells[i] && length(unique(sid[ix]))==g$samples[i]
+              },logical(1)))
+          }
+          candidates <- names(md)[vapply(names(md),matches,logical(1))]
+          writeLines(candidates,file.path(out,"matching-label-columns.txt"))
+          need(length(candidates)>0,"no metadata label column reproduces frozen curated group table")
+          lab <- as.character(md[[candidates[1]]])
+          need(all(vapply(candidates,function(n) identical(as.character(md[[n]]),lab),logical(1))),"ambiguous nonidentical matching labels")
+          tab <- as.data.frame.matrix(table(factor(sid,levels=s$sample_id),factor(lab,levels=types)))
+          tab$sample_id <- rownames(tab)
+          tab$group <- s$sample_class[match(tab$sample_id,s$sample_id)]
+          write.table(tab,file.path(out,"sample-lineage-counts.tsv"),sep="\t",quote=FALSE,row.names=FALSE)
+          elig <- do.call(rbind,lapply(c(20,50,100,200),function(k) data.frame(min_cells=k,primary=sum(tab$group=="Primary" & tab$Macrophage>=k),metastasis=sum(tab$group=="Metastasis" & tab$Macrophage>=k))))
+          write.table(elig,file.path(out,"macrophage-eligibility.tsv"),sep="\t",quote=FALSE,row.names=FALSE)
+          need("RNA" %in% names(x@assays),"RNA assay")
+          a<-x[["RNA"]]
+          layers<-Layers(a)
+          writeLines(layers,file.path(out,"rna-layers.txt"))
+          need(sum(layers=="counts")==1 && !any(grepl("^counts[.]",layers)),"single explicit RNA count layer")
+          counts<-LayerData(a,layer="counts")
+          need(inherits(counts,"sparseMatrix"),"sparse count layer required")
+          need(nrow(counts)==31366 && ncol(counts)==83137 && !anyDuplicated(rownames(counts)) && identical(colnames(counts),rownames(md)),"count matrix exact metadata order")
+          need("x" %in% slotNames(counts),"explicit numeric sparse values")
+          v<-counts@x
+          for(start in seq.int(1,length(v),by=1000000)) {
+              b<-v[start:min(start+999999,length(v))]
+              need(all(is.finite(b)) && all(b>=0) && all(b==floor(b)),"integer nonnegative count domain")
+          }
+          result<-list(technical_status="TECHNICAL_PASS_RDS_INTERNAL_CONTRACT",scientific_status="HOLD_DONOR_ID_RAW_PARITY_AND_ENDPOINT_LEAKAGE",cells=nrow(md),genes=nrow(counts),nonzero=length(v),label_columns=candidates,eligibility=elig,limits="Third-party labels; no original GEO matrix comparison, no independent donor identity, no proof of SPP1/CXCR4 exclusion, no expression testing.")
+          write_json(result,file.path(out,"summary.json"),pretty=TRUE,auto_unbox=TRUE)
+          print(elig);print(result$technical_status)
+          RS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-gse322620-p2mdb-rds-gate
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 30
