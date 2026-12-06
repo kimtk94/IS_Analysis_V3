@@ -1,0 +1,83 @@
+name: Ocular Rat reference membership and publication design audit
+on:
+  push:
+    branches: [research/ocular-rat-fixed82-delta-20261206]
+    paths: ['.github/workflows/ocular-rat-reference-membership.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        source: [rn6_104, grcr8_116, publication]
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify public annotation membership or publication design
+        shell: bash {0}
+        env:
+          SOURCE: ${{ matrix.source }}
+        run: |
+          python -u - <<'PY'
+          import hashlib, pathlib, urllib.request, json, os, gzip, re, io, xml.etree.ElementTree as ET
+          from collections import defaultdict
+          source=os.environ['SOURCE']
+          ids=['ENSRNOG000000'+i for i in '03620 07172 07570 07034 60773 22523 16752 14465 89988 14367 13589 17560 50258 14521 57616 00299 14215 15030 21919 19661 11631 49560 15461 91290 13659 02309 12290 14061 15354 24501 49385 21966 39668 18903 25184 16831 10633 17438 07202 06604 46890 07102 56135 71265 17808 00525 18126 06412 20020 25235 08079 11174 24595 27988 20552 21553 07387 16687 55962 17882 26060 60869 10529 02520 02848 01227 13657 14702 09088 46366 11253 55936'.split()]
+          assert len(set(ids))==72
+          assert hashlib.sha256(('\n'.join(ids)+'\n').encode()).hexdigest()=='1c39f00b1f7bc675843b03cb4613b6101fdf2eef2b444282eb098ae08d43ba16'
+          out=pathlib.Path('evidence');out.mkdir()
+          result={'source':source,'scientific_status':'HOLD','status':'HOLD','limits':'Gene ID membership only, not historical Compara equivalence or expression validation. No raw RNA reads or DE.'}
+          def get(url,cap):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0'}),timeout=40) as f: b=f.read(cap+1)
+              if len(b)>cap: raise ValueError('size cap')
+              return b
+          try:
+              if source=='publication':
+                  url='https://www.ebi.ac.uk/europepmc/webservices/rest/PMC13019496/fullTextXML'
+                  b=get(url,2000000)
+                  root=ET.fromstring(b)
+                  def txt(e):return ' '.join(' '.join(e.itertext()).split())
+                  sections=[]
+                  for sec in root.iter('sec'):
+                      title=sec.find('title')
+                      if title is None:continue
+                      h=txt(title)
+                      if h.lower() in ['cell culture','rna-seq','statistical analysis','discussion','limitations','data availability','animal experiments'] or 'transcriptomic' in h.lower() or 'proteomic' in h.lower():
+                          for para in sec.findall('p'):
+                              t=txt(para)
+                              if re.search(r'RNA.seq|biological replic|pool|100 nM|48 or 72|Rnor_6.0|nominal|multiple testing|FDR|1858',t,re.I):
+                                  sections.append({'heading':h,'paragraph':t[:3000]})
+                  assert sections
+                  result.update(status='SOURCE_TEXT_RETRIEVED_NOT_DESIGN_CERTIFIED',url=url,sha256=hashlib.sha256(b).hexdigest(),bytes=len(b),sections=sections)
+              else:
+                  release,assembly={'rn6_104':(104,'Rnor_6.0'),'grcr8_116':(116,'GRCr8')}[source]
+                  url=f'https://ftp.ensembl.org/pub/release-{release}/gtf/rattus_norvegicus/Rattus_norvegicus.{assembly}.{release}.gtf.gz'
+                  b=get(url,80000000)
+                  found=defaultdict(list);headers=[];allgenes=set()
+                  with gzip.open(io.BytesIO(b),'rt') as f:
+                      for line in f:
+                          if line.startswith('#'):headers.append(line.strip());continue
+                          parts=line.rstrip('\n').split('\t')
+                          if len(parts)!=9 or parts[2]!='gene':continue
+                          a=dict(re.findall(r'(\w+) "([^"]*)"',parts[8]))
+                          g=a.get('gene_id')
+                          if not g:continue
+                          allgenes.add(g)
+                          if g in ids:found[g].append({'gene_name':a.get('gene_name'),'gene_version':a.get('gene_version'),'gene_biotype':a.get('gene_biotype'),'chromosome':parts[0],'start':int(parts[3]),'end':int(parts[4]),'strand':parts[6]})
+                  assert allgenes and any(assembly in x for x in headers),'wrong assembly or empty annotation'
+                  result.update(status='ANNOTATION_MEMBERSHIP_INVENTORY',url=url,sha256=hashlib.sha256(b).hexdigest(),bytes=len(b),headers=headers,total_gene_ids=len(allgenes),rows=[{'target_id':g,'status':'PRESENT_UNIQUE' if len(found[g])==1 else 'ABSENT' if not found[g] else 'DUPLICATE_HOLD','records':found[g]} for g in ids])
+          except Exception as e: result.update(error=str(e)[:300])
+          (out/'report.json').write_text(json.dumps(result,indent=2)+'\n')
+          print(json.dumps({k:v for k,v in result.items() if k not in ('rows','sections')},indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ocular-rat-reference-${{ matrix.source }}
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
