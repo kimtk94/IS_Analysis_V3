@@ -1,0 +1,102 @@
+name: MASTER GLAU TM time and strain provenance
+on:
+  push:
+    branches: ['research/glau-tm-time-provenance-20261207']
+    paths: ['.github/workflows/glau-tm-time-provenance.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  provenance:
+    if: github.ref == 'refs/heads/research/glau-tm-time-provenance-20261207'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install openpyxl==3.1.5
+      - name: Existing workbook and run metadata provenance
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import csv,hashlib,io,json,os,re,urllib.request,urllib.parse,zipfile
+          from pathlib import Path
+          from openpyxl import load_workbook
+          out=Path("evidence");out.mkdir()
+          report={"status":"HOLD","scientific_status":"HOLD_DONOR_TIME_PROVENANCE"}
+          def sha(x):return hashlib.sha256(x).hexdigest()
+          def get(url,cap,headers=None):
+              with urllib.request.urlopen(urllib.request.Request(url,headers=headers or {}),timeout=90) as f:
+                  if f.status!=200:raise RuntimeError("HTTP contract")
+                  b=f.read(cap+1)
+                  if len(b)>cap:raise RuntimeError("transfer cap")
+                  return b
+          def require(ok,msg):
+              if not ok:raise ValueError(msg)
+          try:
+              raw=get("https://api.github.com/repos/kimtk94/IS_Analysis_V3/actions/artifacts/15867406897/zip",17654822,{"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json"})
+              require(len(raw)==17654822 and sha(raw)=="a0abe3d19a79af913387d08669d20fbe2f8defcb567df9924013fbaa7dae1f83","existing archive integrity")
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  require(z.testzip() is None,"archive CRC")
+                  wbraw=z.read("iovs-67-2-13_s003.xlsx")
+              require(sha(wbraw)=="3c30e93461812d05f42a1978b8e446235709f2283e11f620c212beb26478698d","workbook digest")
+              wb=load_workbook(io.BytesIO(wbraw),read_only=True,data_only=True)
+              # Scan headers only: no expression-based label assignment.
+              header_hits=[]
+              for sheet in wb:
+                  for ridx,row in enumerate(sheet.iter_rows(min_row=1,max_row=3,values_only=True),1):
+                      for cidx,v in enumerate(row,1):
+                          if isinstance(v,str) and re.search(r"\bTM(?:92|96|123|134|135|137|140|151|155)\b|TM(?:92|96|123|134|135|137|140|151|155)_",v,re.I):
+                              if len(v)<=150:header_hits.append({"sheet":sheet.title,"row":ridx,"column":cidx,"label":v})
+              wb.close()
+              report["workbook_header_hits"]=len(header_hits)
+              (out/"workbook_header_hits.json").write_text(json.dumps(header_hits,indent=2))
+              query=urllib.parse.urlencode({"accession":"PRJNA1243143","result":"read_run","fields":"run_accession,sample_accession,experiment_accession,sample_alias,library_name,read_count,library_layout","format":"tsv"})
+              b=get("https://www.ebi.ac.uk/ena/portal/api/filereport?"+query,2*1024*1024)
+              (out/"ena_metadata.tsv").write_bytes(b)
+              rows=list(csv.DictReader(io.StringIO(b.decode("utf-8-sig")),delimiter="\t"))
+              require(len(rows)>0 and len({r["run_accession"] for r in rows})==len(rows),"unique runs")
+              report["run_count"]=len(rows);report["metadata_sha256"]=sha(b)
+              # Table 1 time points are study-level donor provenance, not a per-run ground truth.
+              paper={"TM92":[48,6],"TM96":[48,6,1],"TM123":[48,1],"TM134":[48],"TM135":[48,6],"TM137":[48],"TM140":[48],"TM151":[48,1],"TM155":[48,6]}
+              def time_label(s):
+                  if re.search(r"(?i)(?:2\s*days?|48\s*h)",s):return 48
+                  if re.search(r"(?i)(?:6\s*hrs?|6\s*hours?)",s):return 6
+                  if re.search(r"(?i)(?:1\s*hrs?|1\s*hours?)",s):return 1
+                  return None
+              records=[]
+              for r in rows:
+                  lib=r["library_name"] or "";alias=r["sample_alias"] or ""
+                  names=set(re.findall(r"(?i)TM(\d+)",lib+" "+alias))
+                  if not names:continue
+                  strain="TM"+next(iter(names)) if len(names)==1 else "AMBIGUOUS"
+                  t=time_label(lib);a=time_label(alias)
+                  arm="DEX" if re.search(r"(?i)(?:^|[_ -])dex(?:$|[_ -])",lib) else "CTRL" if re.search(r"(?i)(?:ctrl|vehicle|etoh)",lib) else "UNKNOWN"
+                  pub=paper.get(strain,[])
+                  status="CONFLICT" if t is not None and t not in pub else "UNSUFFIXED_HOLD" if t is None else "LABEL_CONCORDANT_CONDITIONAL"
+                  if a is not None and t is not None and a!=t:status="ALIAS_LIBRARY_CONFLICT"
+                  records.append({"run":r["run_accession"],"sample":r["sample_accession"],"experiment":r["experiment_accession"],"strain":strain,"arm":arm,"library":lib,"alias":alias,"library_time_h":t,"alias_time_h":a,"paper_times_h":pub,"status":status})
+              require(len(records)>0,"no TM records")
+              report["tm_runs"]=len(records)
+              report["strain_inventory"]={s:{"paper_times_h":paper[s],"runs":[r for r in records if r["strain"]==s],"workbook_headers":[h for h in header_hits if re.search(r"(?i)"+s+r"(?!\d)",h["label"])]} for s in paper}
+              report["conflicts"]=[r for r in records if "CONFLICT" in r["status"]]
+              report["status"]="TECHNICAL_PASS_METADATA_INVENTORY"
+              report["limits"]=["No inferred time reassignment; unsuffixed labels remain HOLD.","Published Table 1 and workbook do not certify per-run linkage or donor independence.","TM155 and additional strain inventory only; no raw data transfer or quantification.","Erratum DOI 10.1167/iovs.67.12.34 links PRJNA1243143, not timing correction."]
+              (out/"tm_run_inventory.json").write_text(json.dumps(records,indent=2))
+          except Exception as e:
+              report["error"]=type(e).__name__+": "+str(e)[:200]
+          finally:
+              (out/"summary.json").write_text(json.dumps(report,indent=2))
+              print(json.dumps({k:v for k,v in report.items() if k!="strain_inventory"},indent=2))
+          if report["status"]!="TECHNICAL_PASS_METADATA_INVENTORY":raise SystemExit(2)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-tm-time-provenance
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
