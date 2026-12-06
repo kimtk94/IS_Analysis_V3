@@ -1,0 +1,183 @@
+name: Oral GSE322620 GEO-to-P2Mdb count parity audit
+on:
+  push:
+    branches: [research/oral-gse322620-geo-count-parity-20261206]
+    paths: ['.github/workflows/oral-gse322620-geo-count-parity.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  parity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: '4.5.2'
+          use-public-rspm: true
+      - name: Install sparse matrix readers
+        shell: bash {0}
+        run: |
+          Rscript -e 'install.packages(c("SeuratObject","Matrix","jsonlite"), repos="https://cloud.r-project.org", Ncpus=2)'
+          rc=$?
+          if [ "$rc" -ne 0 ]; then echo "R package installation failed"; exit "$rc"; fi
+      - name: Download pinned P2Mdb object and official GEO matrices
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import hashlib, json, pathlib, tarfile, urllib.request
+          out=pathlib.Path("evidence"); out.mkdir(exist_ok=True)
+          sources={
+            "rds":("https://huggingface.co/datasets/kmmuleelab/P2Mdb/resolve/41927566e6d32039ad1c68bc5e8eda7a8cd17e15/scRNA-seq/GSE322620/GSE322620.rds", "GSE322620.rds", 1_095_127_240, "a8cefcb0aa66cee154ec8553bf476f1507c05527256f63ecfaaee3a634086614"),
+            "geo":("https://ftp.ncbi.nlm.nih.gov/geo/series/GSE322nnn/GSE322620/suppl/GSE322620_RAW.tar", "GSE322620_RAW.tar", 800_000_000, None)
+          }
+          report={}
+          for key,(url,name,cap,expected) in sources.items():
+              target=pathlib.Path(name); h=hashlib.sha256(); n=0
+              req=urllib.request.Request(url,headers={"User-Agent":"MASTER-DEGREE-research-audit/1.0"})
+              with urllib.request.urlopen(req,timeout=180) as src, open(target,"wb") as dst:
+                  while True:
+                      b=src.read(4*1024*1024)
+                      if not b: break
+                      n+=len(b)
+                      if n>cap: raise RuntimeError("download cap exceeded: "+key)
+                      h.update(b); dst.write(b)
+              digest=h.hexdigest()
+              if key=="rds" and (n!=1_095_127_240 or digest!=expected):
+                  raise RuntimeError("pinned RDS size/SHA256 mismatch")
+              if key=="geo" and n<500_000_000:
+                  raise RuntimeError("official GEO archive unexpectedly small")
+              report[key]={"bytes":n,"sha256":digest,"url":url}
+          gsms=[("GSM9555766","PT1","Primary"),("GSM9555767","PT2","Primary"),("GSM9555768","PT3","Primary"),("GSM9555769","PT4","Primary"),("GSM9555770","PT5","Primary"),("GSM9555771","MET1","Metastasis"),("GSM9555772","MET2","Metastasis"),("GSM9555773","MET3","Metastasis"),("GSM9555774","MET4","Metastasis"),("GSM9555775","MET5","Metastasis")]
+          geo_dir=pathlib.Path("geo_raw"); geo_dir.mkdir(exist_ok=True)
+          with tarfile.open("GSE322620_RAW.tar","r:") as tf:
+              members={pathlib.PurePosixPath(m.name).name:m for m in tf.getmembers() if m.isfile()}
+              manifest=[]
+              for gsm,label,group in gsms:
+                  found={}
+                  for kind,suffix in [("matrix","matrix.mtx.gz"),("features","features.tsv.gz"),("barcodes","barcodes.tsv.gz")]:
+                      hits=[(name,m) for name,m in members.items() if name.startswith(gsm+"_") and name.endswith(suffix)]
+                      if len(hits)!=1: raise RuntimeError(f"expected one {kind} file for {gsm}, found {len(hits)}")
+                      name,member=hits[0]; src=tf.extractfile(member)
+                      if src is None: raise RuntimeError("cannot read tar member "+name)
+                      dst=geo_dir/name
+                      with open(dst,"wb") as f:
+                          while True:
+                              b=src.read(4*1024*1024)
+                              if not b: break
+                              f.write(b)
+                      found[kind]=str(dst)
+                  manifest.append({"gsm":gsm,"label":label,"group":group,**found})
+          pathlib.Path("geo_manifest.json").write_text(json.dumps(manifest,indent=2)+"\n")
+          report["geo_files_extracted"]=len(manifest)*3
+          report["geo_samples"]=len(manifest)
+          pathlib.Path("evidence/source-integrity.json").write_text(json.dumps(report,indent=2)+"\n")
+          print(json.dumps(report,indent=2))
+          PY
+          rc=$?
+          if [ "$rc" -ne 0 ]; then echo "Source acquisition/preflight failed"; exit "$rc"; fi
+      - name: Compare official GEO matrices with pinned P2Mdb RNA counts
+        shell: bash {0}
+        run: |
+          Rscript - <<'RS'
+          suppressPackageStartupMessages(library(SeuratObject))
+          suppressPackageStartupMessages(library(Matrix))
+          suppressPackageStartupMessages(library(jsonlite))
+          dir.create("evidence",showWarnings=FALSE)
+          report <- list(accession="GSE322620", source_revision="41927566e6d32039ad1c68bc5e8eda7a8cd17e15",
+                         cohort_level_paired_design="CONFLICTING_GEO_METADATA: Overall design says both tissues from each patient; sample extraction protocol says ten patients across five primary and five metastatic lesions.",
+                         individual_sample_to_donor_map="UNRESOLVED",
+                         scientific_status="HOLD_SAMPLE_PAIR_MAPPING_AND_ENDPOINT_EXCLUSION")
+          rows <- list()
+          tryCatch({
+            x <- readRDS("GSE322620.rds")
+            md <- x@meta.data
+            need <- function(ok,msg) if(!isTRUE(ok)) stop(msg)
+            need(all(c("gsm","source_barcode","patient_id","sample_id") %in% names(md)),"required metadata fields absent")
+            need("RNA" %in% names(x@assays),"RNA assay absent")
+            a <- x[["RNA"]]
+            layers <- SeuratObject::Layers(a)
+            need(sum(layers=="counts")==1 && !any(grepl("^counts[.]",layers)),"RNA count layer ambiguous")
+            counts <- SeuratObject::LayerData(a,layer="counts")
+            need(inherits(counts,"sparseMatrix"),"RNA count layer is not sparse")
+            need(all(is.finite(counts@x)) && all(counts@x>=0) && all(counts@x==floor(counts@x)),"RDS count layer not nonnegative integer-valued")
+            manifest <- fromJSON("geo_manifest.json",simplifyVector=FALSE)
+            rnames <- rownames(counts)
+            feature_mode <- NA_character_
+            for (s in manifest) {
+              one <- list(label=s$label,group=s$group,gsm=s$gsm)
+              one <- tryCatch({
+                md_gsm <- as.character(md$gsm)
+                ix <- which(md_gsm==s$gsm)
+                if(length(ix)==0) ix <- which(as.character(md$accession)==s$gsm)
+                mapping_method <- if(length(ix)>0) "exact_gsm_or_accession" else "unmatched"
+                if(length(ix)==0) { ix <- which(as.character(md$sample_id)==s$label); if(length(ix)>0) mapping_method <- "exact_sample_title" }
+                need(length(ix)>0,"no exact GSM/accession/sample-title match in RDS metadata")
+                need(!anyDuplicated(as.character(md$source_barcode[ix])),"duplicate RDS source barcodes")
+                barcodes <- readLines(gzfile(s$barcodes),warn=FALSE)
+                need(length(barcodes)>0 && !anyDuplicated(barcodes),"GEO barcodes empty or duplicated")
+                bc_idx <- match(barcodes,as.character(md$source_barcode[ix]))
+                need(!anyNA(bc_idx),"GEO barcodes do not map exactly to RDS source_barcode")
+                need(length(ix)==length(barcodes),"GEO/RDS cell count mismatch")
+                rds_cells <- rownames(md)[ix[bc_idx]]
+                rds_col <- match(rds_cells,colnames(counts))
+                need(!anyNA(rds_col),"RDS metadata cells do not map to count matrix columns")
+                ft <- read.delim(gzfile(s$features),header=FALSE,stringsAsFactors=FALSE,check.names=FALSE)
+                need(ncol(ft)>=2,"GEO feature file schema")
+                geo_ids <- as.character(ft[[1]])
+                geo_symbols <- as.character(ft[[2]])
+                geo_idx <- rds_idx <- integer(0)
+                if(all(geo_ids %in% rnames) && !anyDuplicated(geo_ids)) {
+                  geo_idx <- seq_along(geo_ids); rds_idx <- match(geo_ids,rnames); feature_mode <<- "exact_feature_id"
+                } else {
+                  ok <- !is.na(geo_symbols) & nzchar(geo_symbols) & !duplicated(geo_symbols)
+                  candidate <- match(geo_symbols,rnames)
+                  ok <- ok & !is.na(candidate) & !duplicated(rnames[pmax(candidate,1)])
+                  geo_idx <- which(ok); rds_idx <- candidate[ok]; feature_mode <<- "unique_gene_symbol_intersection"
+                }
+                need(length(geo_idx)>=25000,"fewer than 25000 uniquely matched features")
+                geo <- readMM(gzfile(s$matrix))
+                need(identical(as.integer(dim(geo)),as.integer(c(nrow(ft),length(barcodes)))),"GEO matrix dimensions do not match features/barcodes")
+                geo <- as(geo,"dgCMatrix")
+                gsub <- geo[geo_idx,,drop=FALSE]
+                rsub <- counts[rds_idx,rds_col,drop=FALSE]
+                diff <- gsub-rsub
+                mismatch <- Matrix::nnzero(diff)
+                one$metadata_mapping <- mapping_method
+                one$n_geo_cells <- length(barcodes)
+                one$n_rds_cells <- length(ix)
+                one$n_matched_features <- length(geo_idx)
+                one$feature_mapping <- feature_mode
+                one$barcode_exact <- TRUE
+                one$count_nonzero_mismatches <- as.numeric(mismatch)
+                one$geo_umi_common_features <- as.numeric(sum(gsub))
+                one$rds_umi_common_features <- as.numeric(sum(rsub))
+                one$exact_count_parity <- mismatch==0 && sum(gsub)==sum(rsub)
+              },error=function(e){one$error<-conditionMessage(e);one$exact_count_parity<-FALSE;one})
+              rows[[length(rows)+1]] <- one
+            }
+            report$sample_results <- rows
+            report$samples_checked <- length(rows)
+            report$samples_exact_count_parity <- sum(vapply(rows,function(z)isTRUE(z$exact_count_parity),logical(1)))
+            report$all_ten_samples_exact <- report$samples_checked==10 && report$samples_exact_count_parity==10
+            report$patient_id_blank_in_rds <- all(is.na(md$patient_id)|!nzchar(as.character(md$patient_id)))
+            report$technical_status <- if(report$all_ten_samples_exact) "TECHNICAL_PASS_GEO_P2MDB_EXACT_COUNTS" else "TECHNICAL_HOLD_GEO_P2MDB_COUNT_PARITY"
+            report$limits <- "Cohort-level pairing is stated by GEO, but individual PT-to-MET donor mapping remains absent from the inspected RDS metadata. Exact count parity does not certify endpoint-excluded annotation or donor identity."
+          },error=function(e){report$technical_status<-"TECHNICAL_HOLD_AUDIT_ERROR";report$error<-conditionMessage(e);report$sample_results<-rows})
+          write_json(report,"evidence/geo-p2mdb-count-parity.json",pretty=TRUE,auto_unbox=TRUE)
+          aggregate <- data.frame(group=c("Primary","Metastasis"),
+                                  samples=c(sum(vapply(rows,function(z)identical(z$group,"Primary"),logical(1))),sum(vapply(rows,function(z)identical(z$group,"Metastasis"),logical(1)))),
+                                  exact_count_parity=c(sum(vapply(rows,function(z)identical(z$group,"Primary")&&isTRUE(z$exact_count_parity),logical(1))),sum(vapply(rows,function(z)identical(z$group,"Metastasis")&&isTRUE(z$exact_count_parity),logical(1)))))
+          write.table(aggregate,"evidence/group-parity.tsv",sep="\t",quote=FALSE,row.names=FALSE)
+          print(toJSON(report,auto_unbox=TRUE,pretty=TRUE))
+          RS
+          rc=$?
+          if [ "$rc" -ne 0 ]; then echo "Parity analysis process failed"; exit "$rc"; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-gse322620-geo-p2mdb-count-parity
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 90
