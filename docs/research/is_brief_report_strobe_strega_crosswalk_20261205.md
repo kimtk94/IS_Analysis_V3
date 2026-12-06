@@ -93,3 +93,52 @@ Counts: 11 reported, 10 partial, 1 author hold. No classification promotion, no 
 | Descriptive genotype and outcome data | 34,42 | 26–39,69,131 | EAF and aggregate counts; no genotype-stratified counts. |
 
 Release gates remain open: M101 ethics; M103 author contributions, funding, competing interests and acknowledgments; M105 AI disclosure; M107 release and journal requirements; M60–66 and S80–83 final figures; M76–95 provisional bibliography; S131 target metadata not acquired. No assumed declarations, independent replication, formal coloc, main merge or submission. Fixed192/158/34 and scientific HOLD remain unchanged.
+
+
+## 2026-12-07 synchronization — S40.4 current internal candidate
+
+Historical crosswalks above are preserved. Current exact source commit 12a059f01693afefd87e06e393a561356c9109b4; [Main](https://github.com/kimtk94/IS_Analysis_V3/blob/12a059f01693afefd87e06e393a561356c9109b4/docs/research/is_brief_report_submission_candidate_20261205_main.md) blob 4bdee0afd5c77157f8740cad3d30351c8e9f2e5c, [Supplement](https://github.com/kimtk94/IS_Analysis_V3/blob/12a059f01693afefd87e06e393a561356c9109b4/docs/research/is_brief_report_submission_candidate_20261205_supplement.md) blob 1a7c90d358bb4e5592c22026beee777d45e7bd27. M/S references are 1-based Markdown lines, not journal pagination. Local reporting categories are unchanged; this is not certification of all official STROBE/STREGA subitems.
+
+| Item | Topic | Local status | M lines | S lines | Evidence / gap |
+|---:|---|---|---|---|---|
+| 1 | Title and abstract | Reported | 1–14 | — | Exploratory retrospective design, conditional result. |
+| 2 | Rationale | Reported | 16–18 | 9–10 | Alternative explanations for reported coefficient differences. |
+| 3 | Objective | Reported | 18,22–24 | 9–13 | Retrospective objective; no prospective hypothesis. |
+| 4 | Design | Reported | 18,20–30 | 12–23 | Aggregate-data sensitivity analysis. |
+| 5 | Setting and dates | Partial | 22 | 25–39,69 | Source cohorts/accessions; recruitment dates unresolved. |
+| 6 | Selection | Partial | 22–24,60 | 13,25–39,74 | Outcome-informed marker selection, participant overlap unresolved. |
+| 7 | Variables | Partial | 22–30,36 | 13,25–39,131,257 | Phenotypes, coefficients, SE, EAF and allele identity; covariate/estimand comparability unresolved. |
+| 8 | Measurement | Partial | 22,28–30 | 13,17–23,97,131,257 | Reference allele identity established for selected pairs; individual QC and INFO absent. |
+| 9 | Bias | Reported | 24,44,60–64 | 69,74–78,127–133,257 | Selection, mixed models, overlap, LD mismatch and missingness. |
+| 10 | Study size | Partial | 24,36,44 | 26–39,69,119,273 | Fixed family and counts; hypothetical power is not observed replication or per-SNP N. |
+| 11 | Quantitative variables | Partial | 24–30,36–44 | 15,43–48,127–131,257 | Reported coefficients and precision/allele coding; source covariates unresolved. |
+| 12 | Statistical methods | Partial | 24–30 | 13–23,97,119–133,257–271 | Multiplicity, covariance bound, descriptive molecular sensitivity; donor LD and estimand unresolved. |
+| 13 | Study flow | Partial | 24,36 | 26–39,119,257 | 30 components, 24 markers, 192 contrasts, 158 evaluable; individual recruitment unavailable. |
+| 14 | Descriptive data | Partial | 36,40–44 | 26–39,119,131,257 | Aggregate counts and missingness; genotype/covariate distributions unavailable. |
+| 15 | Outcome data | Partial | 36,44 | 28–39,69,131 | Disease counts but variant-specific counts unavailable. |
+| 16 | Main estimates | Reported | 36,68 | 43,81,257 | Conditional adjusted P and CI; no independent interaction. |
+| 17 | Additional analyses | Reported | 40–56,68–70 | 86–275 | S37–S40.4 retain selected/negative evidence, molecular SMR distinct from disease MR. |
+| 18 | Key results | Reported | 60–64 | 74–78,257–273 | Bounded interpretation relative to objective. |
+| 19 | Limitations | Reported | 60–64 | 69,74–78,127–133,257–273 | Selection, comparability, missingness and molecular limits. |
+| 20 | Interpretation | Reported | 60–64 | 74–78,259–273 | No causal or clinical inference. |
+| 21 | Generalisability | Reported | 64 | 76,273 | Selected markers and source populations only. |
+| 22 | Funding | Author hold | 111,115 | — | Funding and funder role require author confirmation. |
+
+Counts: 11 reported, 10 partial, 1 author hold. No scientific promotion or project-progress recalculation.
+
+| Genetic reporting topic | M lines | S lines | Boundary |
+|---|---|---|---|
+| Variant selection | 24,36 | 13,43,123,257 | Historical outcome-informed selection; no new hypothesis family. |
+| Participant selection / relatedness | 22,44 | 13,25–39,69,131 | Membership, overlap, kinship unresolved. |
+| Genotyping and imputation | 22,30 | 13,131,257 | Pair identity is not individual genotype or INFO certification. |
+| Population stratification | 22,60 | 13,74 | No participant-level adjustment. |
+| HWE | 26 | 15 | Variance proxy, not HWE test. |
+| Haplotype inference | 26,42 | 15,127–129 | External dosage LD; no donor LD or haplotype regression. |
+| Treatment effects | 50 | 21,55,125 | HAEC treatment comparisons descriptive; no interaction test. |
+| Replication | 56,64 | 69,74,133,273 | No eligible independent LAS or direct subtype estimate. |
+| Data volume and selective reporting | 24,36,56,68 | 39,43,81,119–133,255–275 | Frozen denominator, negative data and unavailable observations preserved. |
+| Descriptive genotype and outcome data | 36,44 | 26–39,69,131,257 | EAF and aggregate counts; multiallelic EAF coding conditional. |
+
+**Figure reference synchronization (text only).** M68 retains four threshold crossings and S1 (192/158/34); M70 retains five common reference candidates and 0/20 own-coefficient checks, S22. S80–83 retains the historical figure plan. Existing [figure crosscheck](https://github.com/kimtk94/IS_Analysis_V3/blob/12a059f01693afefd87e06e393a561356c9109b4/docs/research/is_v13_main_figure_crosscheck_20261203.md) blob dfde8c3bb127ced65d969bfec624463906d6ae17 records previous source-artifact and plot-table checks. The present editorial check does not download or render images, certify final panel appearance or update the historical figure plan. S40.4 is a supplemental text section, not a new numbered figure.
+
+**Remaining gates.** M109 institutional ethics; M111 actual authors/funding/conflicts/acknowledgments; M113 final AI disclosure; M115 investigator approval, journal instructions, provenance and durable archive; M66–72 final figure selection/rendering; M82–103 provisional bibliography. S40.4 is at S255–275. No declaration inferred. No independent replication, qualified disease MR/coloc, final submission, main merge or new scientific inference. Scientific HOLD.
