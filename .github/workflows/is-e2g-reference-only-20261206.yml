@@ -1,0 +1,248 @@
+name: IS E2G direct reference-only inventory
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-e2g-reference-only-20261206.yml']
+permissions:
+  contents: read
+jobs:
+  reference:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-e2g-reference-only-20261206'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install numpy==2.2.6
+      - name: Bounded direct 30x interval query
+        run: |
+          python - <<'PY'
+          import csv,hashlib,io,json,math,re,urllib.request,gzip,struct,zlib,zipfile,traceback,urllib.parse
+          from pathlib import Path
+          from collections import Counter,defaultdict
+          import numpy as np
+          def get(url,cap=1000000):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept':'application/json'}),timeout=25) as res:raw=res.read(cap+1)
+              if len(raw)>cap:raise ValueError('response exceeds cap')
+              return raw
+          def sha(raw):return hashlib.sha256(raw).hexdigest()
+          def http_range(url,lo,hi,total):
+              assert 0<=lo<=hi<total and hi-lo+1<=12_000_000
+              req=urllib.request.Request(url,headers={'Range':f'bytes={lo}-{hi}','Accept-Encoding':'identity'})
+              with urllib.request.urlopen(req,timeout=45) as res:
+                  assert res.status==206 and res.headers.get('Content-Range')==f'bytes {lo}-{hi}/{total}'
+                  raw=res.read(hi-lo+2)
+              assert len(raw)==hi-lo+1
+              return raw
+          def bgzf(raw):
+              # Decode only complete BGZF blocks; final partial block is not consumed.
+              pos=0;blocks={}
+              while pos+18<=len(raw):
+                  assert raw[pos:pos+4]==b'\x1f\x8b\x08\x04'
+                  xlen=struct.unpack_from('<H',raw,pos+10)[0]
+                  if pos+12+xlen>len(raw):break
+                  extra=raw[pos+12:pos+12+xlen];i=0;size=None
+                  while i+4<=len(extra):
+                      n=struct.unpack_from('<H',extra,i+2)[0]
+                      assert i+4+n<=len(extra)
+                      if extra[i:i+2]==b'BC':
+                          assert n==2
+                          size=struct.unpack_from('<H',extra,i+4)[0]+1
+                      i+=4+n
+                  assert size is not None and 26<=size<=65536
+                  if pos+size>len(raw):break
+                  blocks[pos]=zlib.decompress(raw[pos:pos+size],wbits=31)
+                  assert len(blocks[pos])<=65536
+                  pos+=size
+              return blocks
+          def index_parse(raw):
+              raw=gzip.decompress(raw);assert raw[:4]==b'TBI\x01'
+              f=io.BytesIO(raw[4:])
+              def take(fmt):
+                  b=f.read(struct.calcsize(fmt));assert len(b)==struct.calcsize(fmt)
+                  return struct.unpack(fmt,b)
+              nref,fmt,seq,beg,end,meta,skip,ln=take('<8i')
+              assert nref>0 and fmt==2 and (seq,beg,end,meta)==(1,2,0,35)
+              names=f.read(ln).rstrip(b'\0').decode().split('\0');assert len(names)==nref
+              result={}
+              for name in names:
+                  bins={}
+                  for _ in range(take('<i')[0]):
+                      bin_id,n=take('<Ii')
+                      chunks=[take('<QQ') for _ in range(n)]
+                      if bin_id<37450:bins[bin_id]=chunks
+                  lin=[take('<Q')[0] for _ in range(take('<i')[0])]
+                  result[name]=(bins,lin)
+              return result
+          def region_chunks(index,chrom,pos,last=None):
+              b=pos-1;e=(last or pos)-1
+              bins,lin=index[chrom]
+              ids=[0]
+              for offset,shift in ((1,26),(9,23),(73,20),(585,17),(4681,14)):
+                  ids.extend(range(offset+(b>>shift),offset+(e>>shift)+1))
+              minoff=lin[b>>14] if b>>14<len(lin) else 0
+              cs=sorted((max(lo,minoff),hi) for i in ids for lo,hi in bins.get(i,[]) if hi>max(lo,minoff))
+              merged=[]
+              for lo,hi in cs:
+                  if merged and lo<=merged[-1][1]:merged[-1]=(merged[-1][0],max(merged[-1][1],hi))
+                  else:merged.append((lo,hi))
+              return merged
+          def indexed_query(index,url,total,chrom,pos,last_pos):
+              result=set();transferred=0
+              for lo,hi in region_chunks(index,chrom,pos,last_pos):
+                  start=lo>>16;end=hi>>16
+                  last=min(total-1,end+65535)
+                  transferred+=last-start+1
+                  assert transferred<=32_000_000,'regional range cap'
+                  blocks=bgzf(http_range(url,start,last,total))
+                  assert 0 in blocks
+                  data=[]
+                  for off,block in sorted(blocks.items()):
+                      absolute=start+off
+                      if absolute>end:break
+                      l=(lo&65535) if absolute==start else 0
+                      h=(hi&65535) if absolute==end else len(block)
+                      assert 0<=l<=h<=len(block)
+                      data.append(block[l:h])
+                  assert end-start in blocks or (hi&65535)==0 and end==total,'missing end block'
+                  for row in b''.join(data).splitlines():
+                      cols=row.split(b'\t',2)
+                      if len(cols)==3 and cols[0]==chrom.encode() and pos<=int(cols[1])<=last_pos:result.add(row)
+              return b'\n'.join(sorted(result)),transferred
+          assert bgzf(b'')=={}
+          assert region_chunks({'2':({4681:[(1,5),(4,8)]},[0])},'2',1)==[(1,8)]
+          
+          regions={'CCNY_681bp':(35379129,35379810),'CCNY_2285bp':(35448054,35450339),'FZD8_489bp':(35643106,35643595)}
+          anchors={'rs2767060':(35833363,'C','T'),'rs994544':(36110736,'A','G'),'rs2767061':(35832984,'A','G'),'rs875656':(35740255,'G','T')}
+          out={'status':'HOLD','scope':'public reference-only, no GWAS selection','excluded_anchor':{'rs9418151':'previous multiallelic gate'},'regions':regions,'rows':[],'queries':[]}
+          try:
+              url='https://ftp.1000genomes.ebi.ac.uk/vol1/ftp/data_collections/1000G_2504_high_coverage/working/20220422_3202_phased_SNV_INDEL_SV/1kGP_high_coverage_Illumina.chr10.filtered.SNV_INDEL_SV_phased_panel.vcf.gz'
+              total=1493904721
+              first=http_range(url,0,1048575,total);assert sha(first)=='020484f13d5d637844143c391e69bdd5d1a935d3383d2a77481fe7c4616df82f'
+              idx=get(url+'.tbi',20_000_000);assert sha(idx)=='e59464f9bcf7780f10e515c07094cdaf0f2a5f7af2f92f66238833f7dbe00b2e'
+              panelraw=get('https://ftp.1000genomes.ebi.ac.uk/vol1/ftp/release/20130502/integrated_call_samples_v3.20130502.ALL.panel')
+              assert sha(panelraw)=='b4023dc6ee2d62ee89c8d4d347db4d348e65518d66d346574cdae7a4bbd76858'
+              panel={r['sample']:r['pop'] for r in csv.DictReader(io.StringIO(panelraw.decode()),delimiter='\t')}
+              header=b''.join(bgzf(first).values()).splitlines()
+              heads=[l for l in header if l.startswith(b'#CHROM\t')]
+              assert len(heads)==1
+              samples=heads[0].decode().split('\t')[9:];assert len(samples)==len(set(samples))==3202 and len(panel)==2504 and set(panel)<=set(samples)
+              groups={'EAS':[i for i,s in enumerate(samples) if panel.get(s) in ('CHB','CHS','JPT','CDX','KHV')],'EUR':[i for i,s in enumerate(samples) if panel.get(s) in ('CEU','GBR','FIN','IBS','TSI')]}
+              assert [len(v) for v in groups.values()]==[504,503]
+              index=index_parse(idx);assert 'chr10' in index
+              out['source']={'url':url,'header_sha256':sha(first),'index_sha256':sha(idx),'panel_sha256':sha(panelraw),'n':{p:len(v) for p,v in groups.items()},'reference_tags':[l.decode()[:200] for l in header if l.startswith(b'##reference=')]}
+              used=0
+              def query(a,b):
+                  global used
+                  # Existing pinned index reader; preflight total transfer before issuing calls.
+                  chunks=region_chunks(index,'chr10',a,b)
+                  expected=sum(min(total-1,(hi>>16)+65535)-(lo>>16)+1 for lo,hi in chunks)
+                  assert used+expected<=24_000_000,'aggregate range cap'
+                  data,n=indexed_query(index,url,total,'chr10',a,b)
+                  assert n==expected
+                  used+=n
+                  out['queries'].append({'start':a,'end':b,'bytes':n,'sha256':sha(data)})
+                  sites=defaultdict(list)
+                  for l in data.splitlines():
+                      z=l.decode().split('\t')
+                      assert z[0]=='chr10' and a<=int(z[1])<=b
+                      sites[int(z[1])].append(z)
+                  return sites
+              def decode(site):
+                  # Strict unique biallelic record only; no decomposition, missing imputation or extra allele recoding.
+                  if len(site)!=1:return None,'HOLD_NONUNIQUE_SITE'
+                  z=site[0];ref,alt=z[3:5];p=int(z[1])
+                  if len(ref)!=1 or len(alt)!=1 or ref not in 'ACGT' or alt not in 'ACGT' or ref==alt:return None,'HOLD_NOT_BIALLELIC_SNV'
+                  if len(z)!=3211 or z[2]!=f'10:{p}:{ref}:{alt}' or z[6] not in ('PASS','.') or z[8].split(':')[0]!='GT':return None,'HOLD_SCHEMA'
+                  return (ref,alt,z),'ELIGIBLE_SITE'
+              def dosages(z,ix):
+                  calls=[]
+                  for i in ix:
+                      gt=z[9+i].split(':')[0]
+                      if not re.fullmatch(r'[01]\|[01]',gt):return None
+                      calls.append(int(gt[0])+int(gt[2]))
+                  return np.array(calls,dtype=float)
+              av={};out['anchors']={}
+              for name,(pos,ref,alt) in anchors.items():
+                  sites=query(pos,pos);d,state=decode(sites.get(pos,[]));entry={'pos':pos,'status':state,'groups':{}}
+                  if d is not None and d[:2]!=(ref,alt):d=None;entry['status']='HOLD_ANCHOR_ALLELES'
+                  if d is not None:
+                      for pop,ix in groups.items():
+                          v=dosages(d[2],ix)
+                          ok=v is not None and 0<v.sum()<2*len(ix)
+                          entry['groups'][pop]={'status':'PASS' if ok else 'HOLD_MISSING_OR_MONOMORPHIC','ALT_AC':int(v.sum()) if v is not None else None,'AN':2*len(ix) if v is not None else None}
+                          if ok:av[name,pop]=v
+                  out['anchors'][name]=entry
+              for region,(a,b) in regions.items():
+                  for pos,site in sorted(query(a,b).items()):
+                      d,state=decode(site);entry={'region':region,'position':pos,'literal_half_open':a<=pos<b,'bed_1based':a<pos<=b,'site_records':len(site),'status':state,'groups':{}}
+                      if d is not None:
+                          entry.update(REF=d[0],ALT=d[1],source_id=d[2][2])
+                          for pop,ix in groups.items():
+                              v=dosages(d[2],ix);ok=v is not None and 0<v.sum()<2*len(ix)
+                              g={'status':'PASS' if ok else 'HOLD_MISSING_OR_MONOMORPHIC','ALT_AC':int(v.sum()) if v is not None else None,'AN':2*len(ix) if v is not None else None,'ld':{}}
+                              for name in anchors:
+                                  q=av.get((name,pop))
+                                  if ok and q is not None:
+                                      r=float(np.corrcoef(v,q)[0,1]);assert math.isfinite(r) and abs(r)<=1+1e-12
+                                      g['ld'][name]={'r_ALT':r,'r2':r*r}
+                                  else:g['ld'][name]=None
+                              entry['groups'][pop]=g
+                      out['rows'].append(entry)
+              out.update(status='REFERENCE_ONLY_SCREEN',total_range_bytes=used)
+          except Exception as e:
+              out['reason']=type(e).__name__+': '+str(e)[:300]
+          out['limits']='Aggregate genotype dosage reference only, no GWAS association, no cohort-matched LD, no independent replication. Source-coordinate interval conventions both retained; no patient or individual genotype exports.'
+          Path('report.json').write_text(json.dumps(out,indent=2,allow_nan=False))
+          print(json.dumps({'status':out['status'],'rows':len(out['rows']),'queries':len(out['queries'])}))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-e2g-30x-reference-only
+          path: report.json
+          if-no-files-found: error
+  annotation:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-e2g-reference-only-20261206'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    strategy:
+      fail-fast: false
+      matrix:
+        region: [CCNY_681bp, CCNY_2285bp, FZD8_489bp]
+    steps:
+      - name: Exact public Ensembl variation inventory
+        env:
+          REGION: ${{ matrix.region }}
+        run: |
+          python - <<'PY'
+          import urllib.request,urllib.parse,json,hashlib,re,os
+          from pathlib import Path
+          regions={'CCNY_681bp':(35379129,35379810),'CCNY_2285bp':(35448054,35450339),'FZD8_489bp':(35643106,35643595)}
+          region=os.environ['REGION'];a,b=regions[region]
+          out={'region':region,'status':'HOLD','bounds':[a,b]}
+          try:
+              url='https://rest.ensembl.org/overlap/region/human/10:'+str(a)+'-'+str(b)+'?feature=variation;content-type=application/json'
+              req=urllib.request.Request(url,headers={'Accept':'application/json','User-Agent':'IS public aggregate research/1.0'})
+              with urllib.request.urlopen(req,timeout=30) as r:
+                  if r.status!=200 or urllib.parse.urlsplit(r.geturl()).scheme!='https':raise ValueError('response identity')
+                  data=r.read(2_000_001)
+              if len(data)>2_000_000:raise ValueError('size cap')
+              rows=json.loads(data)
+              if not isinstance(rows,list) or len(rows)>10000:raise ValueError('schema or size')
+              selected=[]
+              for v in rows:
+                  if not isinstance(v,dict) or v.get('assembly_name')!='GRCh38' or str(v.get('seq_region_name'))!='10':raise ValueError('assembly/contig')
+                  s,e=v['start'],v['end']
+                  selected.append({k:v.get(k) for k in ('id','start','end','strand','alleles','consequence_type','assembly_name','seq_region_name')})
+              out.update(status='VARIANT_INVENTORY_ONLY',source_bytes=len(data),source_sha256=hashlib.sha256(data).hexdigest(),rows=selected)
+          except Exception as e:
+              out['reason']=type(e).__name__+': '+re.sub(r'https?://\S+','[url omitted]',str(e))[:250]
+          Path('report.json').write_text(json.dumps(out,indent=2))
+          print(json.dumps({'status':out['status'],'rows':len(out.get('rows',[]))}))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-e2g-ensembl-${{ matrix.region }}
+          path: report.json
+          if-no-files-found: error
