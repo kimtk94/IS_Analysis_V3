@@ -40,3 +40,11 @@
 - Supplement S1b code consistency: HOLD for one donor row (18-29 vs 18-49). S1a and S3 list both as NR; S4 and SRA identify 18-49 as the RNA-seq sample.
 - The exact quantification matrix sample columns still need to be compared against this run crosswalk before certifying that the existing gene-level analysis used the intended 16 runs.
 - This metadata audit does not change expression estimates, re-fit DE models, or promote the overall glaucoma project to Scientific PASS.
+
+
+## Quantification-matrix linkage check
+- The accessible Drive folder `GLAU_PRJNA729873_Uniform_Quantification` contains `GLAU_PRJNA729873_3run_transcript_matrix.tsv.gz`, not the historical 16-library gene matrix described in the prior manuscript.
+- Direct header/readback of that file: 207,133 transcript rows and three run groups (SRR14535078, SRR14535085, SRR14535088); 11 columns total (target_id, length, and effective length/estimated counts/TPM for each of three runs).
+- The exact crosswalk maps these three runs to 18-49 ETH (NR), 19-02 DEX (NR), and 18-56 ETH (NR). This is a three-run exploratory matrix, not a complete paired design and not integer raw counts.
+- The historical 41,130-gene × 16-library matrix is described in the current manuscript and prior project baseline, but its underlying matrix file was not located in the accessible quantification folder or targeted Drive searches during this audit. Its 16 sample columns therefore remain unverified against the new crosswalk.
+- Do not overwrite the historical 16/16 quantification record based on this search alone; mark the matrix-file provenance/linkage as pending until the exact archived file and checksum are recovered.
