@@ -1,0 +1,162 @@
+name: IS TenK10K raw indel sequence equivalence
+on:
+  push:
+    branches: [research/is-tenk10k-raw-indel-20261207]
+    paths: ['.github/workflows/is-tenk10k-raw-indel.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  prepare:
+    if: github.repository == 'kimtk94/IS_Analysis_V3' && github.ref == 'refs/heads/research/is-tenk10k-raw-indel-20261207'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Verify official chain and FASTA contexts
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import csv,gzip,hashlib,io,json,pathlib,subprocess,urllib.request,zipfile,re
+          raw=subprocess.check_output(["gh","api","repos/kimtk94/IS_Analysis_V3/actions/artifacts/16007076949/zip"],timeout=45)
+          assert hashlib.sha256(raw).hexdigest()=="2e1f4aaa977831f1b8bbf776e2a50104b832c2bb426b6eaef8fdb4e43e9b6a3b"
+          with zipfile.ZipFile(io.BytesIO(raw)) as z:
+              assert z.testzip() is None
+              d=json.loads(z.read("report.json"))
+          genes={"ENSG00000108100":"CCNY","ENSG00000271335":"CCNY-AS1"}
+          targets={}
+          for row in d["matches"]:
+              a=next(csv.reader([row["raw_fields"]]))
+              assert len(a)==6 and a[4] in genes
+              ch,p,ref,alt=a[0].split(":")
+              assert ch=="10" and re.fullmatch("[ACGT]+",ref) and re.fullmatch("[ACGT]+",alt)
+              if len(ref)!=len(alt):targets.setdefault(a[0],set()).add(genes[a[4]])
+          assert sum("CCNY" in v for v in targets.values())==31 and sum("CCNY-AS1" in v for v in targets.values())==35
+          base="https://hgdownload.soe.ucsc.edu/goldenPath/"
+          specs={"chain":("hg19/liftOver/hg19ToHg38.over.chain.gz",227698,"5c0598e500ceb5a78c73086929e8ef993aec309bcafb595139b53d440b125a1d"),
+          "hg19":("hg19/chromosomes/chr10.fa.gz",43026389,"899b53d83b2e880a1e37433fa2001fc14a93e79fb06a80719c3eecca6960a5c7"),
+          "hg38":("hg38/chromosomes/chr10.fa.gz",43157332,"4425ab3327d51791e1c2361ffb283bb732ca77cfa1d76b9118d0f8eae1a568c8")}
+          def get(k):
+              path,n,h=specs[k]
+              with urllib.request.urlopen(base+path,timeout=60) as f: b=f.read(n+1)
+              assert len(b)==n and hashlib.sha256(b).hexdigest()==h,k
+              return gzip.decompress(b)
+          chain=get("chain").decode()
+          segments=[]
+          for line in chain.splitlines():
+              if line.startswith("chain "):
+                  x=line.split(); t,q=int(x[5]),int(x[10]);ok=x[2]==x[7]=="chr10" and x[4]==x[9]=="+"
+              elif line.strip():
+                  vals=list(map(int,line.split()));size=vals[0]
+                  if ok:segments.append((q,q+size,t))
+                  if len(vals)==3:t+=size+vals[1];q+=size+vals[2]
+          def fasta(k):
+              b=get(k);assert b.splitlines()[0].startswith(b">chr10")
+              return b"".join(b.splitlines()[1:]).upper()
+          old,new=fasta("hg19"),fasta("hg38")
+          assert len(old)==135534747 and len(new)==133797422
+          out=[]
+          for marker,gs in sorted(targets.items()):
+              _,p,ref,alt=marker.split(":");p=int(p)-1
+              l=p-100;h=p+len(ref)+100
+              hits=[(a,b,c) for a,b,c in segments if a<=l and h<=b]
+              r={"marker":marker,"genes":sorted(gs),"status":"HOLD"}
+              if new[p:p+len(ref)]!=ref.encode():r["reason"]="GRCH38_REF_MISMATCH"
+              elif len(hits)!=1:r["reason"]="NONUNIQUE_OR_NONCONTIGUOUS_CHAIN_CONTEXT"
+              else:
+                  a,b,c=hits[0];l37=c+l-a;h37=c+h-a
+                  s=new[l:h];s37=old[l37:h37]
+                  if s!=s37:r["reason"]="REFERENCE_CONTEXT_DIFFERS"
+                  else:r.update(status="REFERENCE_CONTEXT_PASS",lo37=l37,hi37=h37,pos37=l37+101,sequence=s.decode(),edited=(s[:100]+alt.encode()+s[100+len(ref):]).decode(),sequence_sha256=hashlib.sha256(s).hexdigest())
+              out.append(r)
+          pathlib.Path("contexts.json").write_text(json.dumps({"source_artifact":16007076949,"source_sha256":hashlib.sha256(raw).hexdigest(),"reference_pins":specs,"targets":out,"eligible":sum(r["status"]=="REFERENCE_CONTEXT_PASS" for r in out),"scientific_status":"HOLD"},indent=2)+"\n")
+          print("targets",len(out),"reference contexts",sum(r["status"]=="REFERENCE_CONTEXT_PASS" for r in out))
+          assert any(r["status"]=="REFERENCE_CONTEXT_PASS" for r in out)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-tenk10k-indel-contexts
+          path: contexts.json
+          if-no-files-found: error
+  scan:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        accession: [GCST90104542, GCST90104547]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: is-tenk10k-indel-contexts
+          path: contexts
+      - name: Scan exact original GRCh37 aggregate GWAS for sequence equivalents
+        shell: python
+        env:
+          ACC: ${{ matrix.accession }}
+        run: |
+          import csv,gzip,hashlib,json,math,os,pathlib,re,urllib.request,collections
+          acc=os.environ["ACC"]
+          sources={"GCST90104542":(230156887,"71ea9fd7c06791a831861053b6a1cfbe","12ad4227512528a1e33862a3d6d9805e03f2d39bdaec0becfd8ebb2cec2e63ef",5784788),"GCST90104547":(243980204,"1174b1ff730f8857450b93c20728b7c0","e86d564fb23c1426c14b70a61c5bedba373dd362805a46e424ae061c3d1f4e03",5993005)}
+          p=pathlib.Path("contexts/contexts.json");raw=p.read_bytes();d=json.loads(raw)
+          out={"status":"HOLD","scientific_status":"HOLD","accession":acc,"contexts_sha256":hashlib.sha256(raw).hexdigest(),"targets":[]}
+          tmp=pathlib.Path("source.tsv.gz")
+          try:
+              contexts=[r for r in d["targets"] if r["status"]=="REFERENCE_CONTEXT_PASS"]
+              assert len(contexts)==d["eligible"] and 0<len(contexts)<=66
+              posmap=collections.defaultdict(list)
+              for r in contexts:
+                  assert hashlib.sha256(r["sequence"].encode()).hexdigest()==r["sequence_sha256"]
+                  r["equivalent_rows"]=[];r["nearby_rows"]=0;r["nonliteral_rows"]=0
+                  for pos in range(r["lo37"]+1,r["hi37"]+1):posmap[pos].append(r)
+              n_expected,md,sha,nrows=sources[acc]
+              url="https://ftp.ebi.ac.uk/pub/databases/gwas/summary_statistics/GCST90104001-GCST90105000/"+acc+"/"+acc+"_buildGRCh37.tsv.gz"
+              m=hashlib.md5();h=hashlib.sha256();n=0
+              with urllib.request.urlopen(url,timeout=60) as f,tmp.open("wb") as dest:
+                  while True:
+                      b=f.read(1048576)
+                      if not b:break
+                      n+=len(b);assert n<=n_expected
+                      m.update(b);h.update(b);dest.write(b)
+              assert (n,m.hexdigest(),h.hexdigest())==(n_expected,md,sha)
+              out.update(source_bytes=n,source_md5=md,source_sha256=sha)
+              count=0
+              with gzip.open(tmp,"rt",encoding="utf-8",newline="") as f:
+                  rd=csv.DictReader(f,delimiter="\t")
+                  assert rd.fieldnames==["chromosome","base_pair_location","effect_allele_frequency","beta","standard_error","p_value","odds_ratio","ci_lower","ci_upper","effect_allele","other_allele"]
+                  for row in rd:
+                      count+=1;assert count<=nrows and None not in row
+                      if row["chromosome"]!="10":continue
+                      pos=int(row["base_pair_location"])
+                      for r in posmap.get(pos,[]):
+                          r["nearby_rows"]+=1
+                          ea,oa=row["effect_allele"].upper(),row["other_allele"].upper()
+                          if not re.fullmatch("[ACGT]+",ea) or not re.fullmatch("[ACGT]+",oa):
+                              r["nonliteral_rows"]+=1;continue
+                          s=r["sequence"];a=pos-1-r["lo37"];eq=[]
+                          for ref,alt,sign in ((oa,ea,1),(ea,oa,-1)):
+                              if ref!=alt and s[a:a+len(ref)]==ref and s[:a]+alt+s[a+len(ref):]==r["edited"]:eq.append(sign)
+                          if len(eq)==1:
+                              b,se,pv,af=[float(row[k]) for k in ("beta","standard_error","p_value","effect_allele_frequency")]
+                              assert all(math.isfinite(v) for v in (b,se,pv,af)) and se>0 and 0<=pv<=1 and 0<=af<=1
+                              r["equivalent_rows"].append(dict(source_row=row,beta_alt=eq[0]*b,se=se,p=pv,alt_eaf=af if eq[0]==1 else 1-af))
+              assert count==nrows
+              for r in d["targets"]:
+                  if r["status"]=="REFERENCE_CONTEXT_PASS":
+                      r["status"]="UNIQUE_SEQUENCE_EQUIVALENT" if len(r["equivalent_rows"])==1 else "HOLD_MULTIPLE_OR_NO_EQUIVALENT"
+                      del r["sequence"];del r["edited"]
+              out.update(status="COMPLETE_RAW_SCAN",source_rows=count,targets=d["targets"],unique_equivalent=sum(r["status"]=="UNIQUE_SEQUENCE_EQUIVALENT" for r in d["targets"]))
+          except Exception as e:out["error"]={"type":type(e).__name__,"http_code":getattr(e,"code",None),"reason":str(e)[:200]}
+          finally:
+              tmp.unlink(missing_ok=True)
+              out["limits"]="Sequence-equivalent candidates only in pinned local contexts. No D/I inference or effect-scale certification, no formal coloc, fixed-panel change or independent replication."
+              pathlib.Path("audit.json").write_text(json.dumps(out,indent=2,allow_nan=False)+"\n")
+              print(json.dumps({k:v for k,v in out.items() if k!="targets"}))
+          if out["status"]!="COMPLETE_RAW_SCAN":raise SystemExit(1)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-tenk10k-raw-indel-${{ matrix.accession }}
+          path: audit.json
+          if-no-files-found: error
