@@ -1,0 +1,91 @@
+name: IS SingleBrain endothelial QTL source qualification
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-singlebrain-cis-gate.yml']
+permissions:
+  contents: read
+jobs:
+  qualify:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-singlebrain-cis-gate-20261206'
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    strategy:
+      fail-fast: false
+      matrix:
+        record: [14908182, 15860973, 16051904]
+    steps:
+      - name: Public aggregate inventory and bounded endothelial top associations
+        env:
+          RECORD: ${{ matrix.record }}
+        run: |
+          python - <<'PY'
+          import csv,gzip,hashlib,io,json,os,re,urllib.request,urllib.parse,math
+          from pathlib import Path
+          from collections import Counter
+          rid=int(os.environ['RECORD'])
+          out={'record':rid,'status':'HOLD','requests':[],'files':[],'screens':[]}
+          def get(url,cap):
+              req=urllib.request.Request(url,headers={'User-Agent':'IS public aggregate QTL research/1.0','Accept-Encoding':'identity'})
+              with urllib.request.urlopen(req,timeout=35) as r:
+                  if r.status!=200 or urllib.parse.urlsplit(r.geturl()).scheme!='https':raise ValueError('source response')
+                  if int(r.headers.get('Content-Length','0'))>cap:raise ValueError('declared size exceeds cap')
+                  b=r.read(cap+1)
+                  if len(b)>cap:raise ValueError('transfer cap')
+                  out['requests'].append({'url':url,'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()})
+                  return b
+          targets={'CCNY','CCNY-AS1','FZD8','ENSG00000108100','ENSG00000271335','rs2767060','rs2767061','rs994544','rs875656','rs9418151','rs118104206','rs369708659'}
+          try:
+              raw=get(f'https://zenodo.org/api/records/{rid}',3_000_000)
+              d=json.loads(raw);assert int(d['id'])==rid
+              md=d['metadata']
+              out.update(title=md['title'],doi=md.get('doi'),version=md.get('version'),access_right=md.get('access_right'),description=re.sub('<[^>]+>',' ',md.get('description',''))[:16000])
+              if md.get('access_right')!='open':raise ValueError('not explicitly open')
+              for f in d['files']:
+                  out['files'].append({'name':f['key'],'size':f['size'],'checksum':f.get('checksum')})
+              out['status']='INVENTORY_ONLY'
+              # Exactly the endothelial class (End), not inferred cell subtypes or other tissue.
+              selected=[f for f in d['files'] if re.fullmatch(r'End(?:_[A-Za-z0-9-]+)*_eqtl_top_assoc\.tsv\.gz',f['key'])]
+              out['top_candidates']=[f['key'] for f in selected]
+              total=0
+              for f in sorted(selected,key=lambda f:f['key']):
+                  s={'file':f['key'],'status':'HOLD'}
+                  if int(f['size'])>8_000_000 or total+int(f['size'])>16_000_000:
+                      s['reason']='bounded size cap';out['screens'].append(s);continue
+                  try:
+                      url=f['links']['self']
+                      assert urllib.parse.urlsplit(url).hostname=='zenodo.org'
+                      b=get(url,8_000_000);total+=len(b)
+                      assert len(b)==int(f['size'])
+                      assert f['checksum']=='md5:'+hashlib.md5(b).hexdigest()
+                      hits=[];counts=Counter();n=0
+                      with gzip.GzipFile(fileobj=io.BytesIO(b)) as gz:
+                          raw=gz.read(30_000_001)
+                      assert len(raw)<=30_000_000
+                      reader=csv.DictReader(io.StringIO(raw.decode('utf-8-sig')),delimiter='\t')
+                      fields=reader.fieldnames;assert fields and len(set(fields))==len(fields)
+                      for row in reader:
+                          n+=1;assert None not in row and all(v is not None for v in row.values())
+                          toks=set().union(*(set(re.split(r'[;,|\s]+',v))&targets for v in row.values()))
+                          # Version suffix stripped only for literal Ensembl gene identifiers.
+                          toks.update(v.split('.')[0] for v in row.values() if v.split('.')[0] in targets and v.startswith('ENSG'))
+                          if toks:
+                              counts.update(toks);assert len(hits)<1000
+                              hits.append({'row':n+1,'tokens':sorted(toks),'values':row})
+                      s.update(status='TOP_ASSOC_SCREEN',rows=n,columns=fields,source_sha256=hashlib.sha256(b).hexdigest(),counts=dict(counts),selected=hits)
+                  except Exception as e:
+                      s.update(error_type=type(e).__name__,error=re.sub(r'https?://\S+','[url omitted]',str(e))[:250])
+                      out['screens'].append(s)
+                      break
+                  out['screens'].append(s)
+              if any(s['status']=='TOP_ASSOC_SCREEN' for s in out['screens']):out['status']='SELECTED_TOP_ASSOC_READBACK'
+          except Exception as e:out.update(error_type=type(e).__name__,error=re.sub(r'https?://\S+','[url omitted]',str(e))[:250])
+          out['limits']='Top associations are not all cis variants. Exact token match only; no donor LD, allele harmonization, causal or independent disease association inference. No credentials or controlled-access data. Stop on access failure.'
+          Path('report.json').write_text(json.dumps(out,indent=2))
+          print(json.dumps({'record':rid,'status':out['status'],'files':len(out['files']),'screens':[(s['file'],s['status'],s.get('rows')) for s in out['screens']]}))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-singlebrain-${{ matrix.record }}
+          path: report.json
+          if-no-files-found: error
