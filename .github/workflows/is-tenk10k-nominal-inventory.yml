@@ -1,0 +1,87 @@
+name: IS TenK10K full nominal archive ZIP64 inventory
+on:
+  push:
+    branches: [research/is-tenk10k-expression-qtl-20261207]
+    paths: ['.github/workflows/is-tenk10k-nominal-inventory.yml']
+permissions:
+  contents: read
+jobs:
+  inventory:
+    if: github.repository == 'kimtk94/IS_Analysis_V3' && github.ref == 'refs/heads/research/is-tenk10k-expression-qtl-20261207'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Inspect public ZIP64 central directory only
+        shell: python
+        run: |
+          import hashlib,json,pathlib,re,struct,urllib.request,urllib.parse,zipfile,io
+          url="https://zenodo.org/records/18221260/files/common_all_cis_pvalues_100kb.zip?download=1"
+          out={"status":"HOLD","scientific_status":"HOLD","record":18221260,"publisher_md5":"dd54714b2effb91160ac171ccb941534","requests":[],"members":[]}
+          class Redirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,req,fp,code,msg,headers,newurl):
+                  p=urllib.parse.urlsplit(newurl)
+                  if p.scheme!="https" or p.hostname not in ("zenodo.org","www.zenodo.org") or p.username or p.password:raise ValueError("redirect gate")
+                  return super().redirect_request(req,fp,code,msg,headers,newurl)
+          op=urllib.request.build_opener(Redirect())
+          def get(rng,n):
+              with op.open(urllib.request.Request(url,headers={"Range":rng,"Accept-Encoding":"identity"}),timeout=45) as f:
+                  m=re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)",f.headers.get("Content-Range",""))
+                  assert f.status==206 and m,"not exact partial response"
+                  lo,hi,total=map(int,m.groups());assert hi-lo+1==n and 16_000_000_000<=total<=17_500_000_000
+                  b=f.read(n+1);assert len(b)==n
+                  out["requests"].append({"lo":lo,"hi":hi,"total":total,"sha256":hashlib.sha256(b).hexdigest()})
+                  return b,lo,total
+          try:
+              tail,lo,total=get("bytes=-131072",131072)
+              assert lo==total-len(tail)
+              off=tail.rfind(b"PK\x05\x06");assert off>=0 and off+22<=len(tail),"EOCD missing"
+              sig,disk,cdisk,ndisk,ntotal,csize,coff,comment=struct.unpack_from("<4s4H2IH",tail,off)
+              assert off+22+comment==len(tail) and disk==cdisk==0
+              if ntotal==65535 or csize==4294967295 or coff==4294967295:
+                  assert off>=20 and tail[off-20:off-16]==b"PK\x06\x07","ZIP64 locator missing"
+                  sig,disk,zoff,disks=struct.unpack_from("<4sIQI",tail,off-20);assert disk==0 and disks==1
+                  if not lo<=zoff<=total-56:raise ValueError("ZIP64 EOCD outside bounded tail")
+                  sig,zsize,vm,vn,disk,cdisk,ndisk,ntotal,csize,coff=struct.unpack_from("<4sQ2H2I4Q",tail,zoff-lo)
+                  assert sig==b"PK\x06\x06" and disk==cdisk==0 and ndisk==ntotal
+              assert 0<ntotal<=1000 and 0<csize<=2_000_000 and 0<=coff<total and coff+csize<=total
+              if lo<=coff and coff+csize<=total:
+                  cd=tail[coff-lo:coff-lo+csize]
+              else:
+                  cd,start,t=get(f"bytes={coff}-{coff+csize-1}",csize);assert start==coff and t==total
+              # Parse the central directory explicitly, including ZIP64 size/offset fields.
+              p=0
+              for _ in range(ntotal):
+                  assert cd[p:p+4]==b"PK\x01\x02" and p+46<=len(cd)
+                  h=struct.unpack_from("<4s6H3I5H2I",cd,p)
+                  _,vm,vn,flags,method,mtime,mdate,crc,comp,uncomp,nlen,xlen,clen,disk,internal,external,offset=h
+                  assert p+46+nlen+xlen+clen<=len(cd)
+                  name=cd[p+46:p+46+nlen].decode("utf-8" if flags&2048 else "cp437")
+                  extra=cd[p+46+nlen:p+46+nlen+xlen]
+                  q=0;z64=None
+                  while q+4<=len(extra):
+                      tag,n=struct.unpack_from("<HH",extra,q);q+=4;assert q+n<=len(extra)
+                      if tag==1:z64=extra[q:q+n]
+                      q+=n
+                  if any(v==4294967295 for v in (uncomp,comp,offset)):
+                      assert z64 is not None;zpos=0
+                      vals=[]
+                      for v in (uncomp,comp,offset):
+                          if v==4294967295:v=struct.unpack_from("<Q",z64,zpos)[0];zpos+=8
+                          vals.append(v)
+                      uncomp,comp,offset=vals
+                  assert offset<total and comp<=total and not flags&1
+                  out["members"].append(dict(name=name,compressed_bytes=comp,uncompressed_bytes=uncomp,local_header_offset=offset,crc32=crc,method=method))
+                  p+=46+nlen+xlen+clen
+              assert p==len(cd) and len(out["members"])==ntotal
+              out.update(status="COMPLETE_CENTRAL_DIRECTORY",archive_bytes=total,directory_sha256=hashlib.sha256(cd).hexdigest(),member_count=ntotal,range_bytes=sum(x["hi"]-x["lo"]+1 for x in out["requests"]))
+          except Exception as e:out["error"]={"type":type(e).__name__,"http_code":getattr(e,"code",None),"reason":str(e)[:200]}
+          out["limits"]="Central directory only; no member transfer, archive MD5 recomputation, nominal association or formal coloc. No retries."
+          pathlib.Path("report.json").write_text(json.dumps(out,indent=2)+"\n")
+          print(json.dumps({k:v for k,v in out.items() if k!="members"}))
+          if out["status"]!="COMPLETE_CENTRAL_DIRECTORY":raise SystemExit(1)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-tenk10k-nominal-inventory
+          path: report.json
+          if-no-files-found: error
