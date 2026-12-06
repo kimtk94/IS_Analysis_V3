@@ -1,0 +1,60 @@
+name: IS HGVD eQTL source qualification
+on:
+  pull_request:
+    paths: ['.github/workflows/is-hgvd-eqtl-source.yml']
+permissions:
+  contents: read
+jobs:
+  prefix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Bounded public source range and schema
+        shell: python
+        run: |
+          import urllib.request, hashlib, zlib, json, re, pathlib
+          url='https://www.hgvd.genome.med.kyoto-u.ac.jp/download/eQTL/version.8.1/HGVDeQTL-V8_1-cis.tar.gz'
+          out={'status':'HOLD','url':url,'source':'HGVD eQTL v8.1, hg19 microarray, not new 2026 donors','limits':'Partial prefix only, no full nominal or variant absence claim; no raw donor data or formal coloc'}
+          def headers(data):
+              pos=0; items=[]
+              while pos+512<=len(data) and len(items)<12:
+                  h=data[pos:pos+512]
+                  if not h.strip(b'\0'):break
+                  expected=int(h[148:156].strip(b'\0 ') or b'0',8)
+                  if sum(h[:148])+8*32+sum(h[156:])!=expected:raise ValueError('invalid tar header checksum')
+                  n=h[:100].split(b'\0')[0].decode('utf-8','replace')
+                  size=int(h[124:136].strip(b'\0 ') or b'0',8)
+                  typ=h[156:157].decode('ascii','replace')
+                  entry={'name':n,'size':size,'type':typ}
+                  if typ in ('0','\0'):
+                      preview=data[pos+512:min(pos+512+size,pos+512+2048)]
+                      if preview.startswith(b'\x1f\x8b'):
+                          preview=zlib.decompressobj(31).decompress(preview,4096)
+                      entry['first_lines']=preview.decode('utf-8','replace').splitlines()[:3]
+                  items.append(entry)
+                  pos+=512+((size+511)//512)*512
+              return items
+          try:
+              cap=2*1024*1024
+              request=urllib.request.Request(url,headers={'Range':f'bytes=0-{cap-1}','Accept-Encoding':'identity'})
+              with urllib.request.urlopen(request,timeout=25) as r:
+                  out.update(http=r.status,range=r.headers.get('Content-Range'),etag=r.headers.get('ETag'))
+                  if r.status!=206 or not re.fullmatch(f'bytes 0-{cap-1}/[0-9]+',out['range'] or ''):raise ValueError('range unsupported; stop without full download')
+                  b=r.read(cap+1)
+              if len(b)!=cap:raise ValueError('range length mismatch')
+              d=zlib.decompressobj(31).decompress(b,8*1024*1024)
+              out.update(prefix_bytes=len(b),prefix_sha256=hashlib.sha256(b).hexdigest(),expanded_bytes=len(d),members=headers(d))
+              if not out['members']:raise ValueError('no recognizable tar members')
+              out['status']='PREFIX_COMPLETE_SCIENTIFIC_HOLD'
+          except Exception as e:
+              out.update(error_type=type(e).__name__,error=str(e))
+          pathlib.Path('report.json').write_text(json.dumps(out,indent=2,sort_keys=True))
+          print(json.dumps(out))
+          if out['status']=='HOLD':raise SystemExit(1)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-hgvd-eqtl-prefix
+          path: report.json
+          if-no-files-found: error
+          retention-days: 90
