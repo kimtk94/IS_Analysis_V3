@@ -1,0 +1,127 @@
+name: IS JCTF selected cis molecular screen
+on:
+  push:
+    branches: [research/is-jctf-selected-cis-20261207]
+    paths: [.github/workflows/is-jctf-selected-cis-20261207.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  screen:
+    if: github.ref == 'refs/heads/research/is-jctf-selected-cis-20261207'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        member: [v3-eqtl, v2-sqtl, v2-eqtl]
+    steps:
+      - name: Stream pinned public member and scan
+        env:
+          MEMBER: ${{ matrix.member }}
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os, pathlib, urllib.request, struct, zlib, gzip, hashlib, json, csv, collections, math, tempfile
+          cases = {
+              'v3-eqtl': ('v3',1696958414,712257703,809209031,809209031,'5b8ad2a7','eqtl_sumstats_wang_qs_et_al_2024_japan_covid19_taskforce.tsv.gz'),
+              'v2-sqtl': ('v2',748510045,393266089,352962941,353030299,'c701a5c4','taskforce_rna_releasedata_cis_sqtls.tsv.gz'),
+              'v2-eqtl': ('v2',748510045,48,393265951,393265951,'9add5b44','taskforce_rna_releasedata_cis_eqtls.tsv.gz'),
+          }
+          label=os.environ['MEMBER']
+          ver,total,off,compressed,uncompressed,crc,member=cases[label]
+          url=f'https://humandbs.dbcls.jp/files/hum0343/hum0343.{ver}.qtl.v1.zip'
+          genes={'ENSG00000108100':'CCNY','ENSG00000271335':'CCNY-AS1','ENSG00000177283':'FZD8'}
+          anchors={'rs2767060','rs2767061','rs994544','rs875656','rs2129981','rs3003981','rs10764046','rs2845914'}
+          # The regional extent is the previously pinned GRCh38 discovery window around rs2767060.
+          low,high=35333363,36333363
+          result={'member':label,'url':url,'selection':'v3 P<.05 or PIP>.001; v2 P<.05; no full nominal, no independent replication or coloc','source_total':total,'member_crc_expected':crc,'target_window_grch38':[low,high],'genes':genes,'anchors':sorted(anchors),'status':'HOLD'}
+          out=pathlib.Path('evidence');out.mkdir(exist_ok=True)
+          def fetch(start,end):
+              request=urllib.request.Request(url,headers={'Range':f'bytes={start}-{end}','Accept-Encoding':'identity'})
+              r=urllib.request.urlopen(request,timeout=60)
+              if r.status!=206 or r.headers.get('Content-Range')!=f'bytes {start}-{end}/{total}' or r.url!=url:
+                  r.close();raise ValueError('Unexpected HTTP range, total or redirect')
+              return r
+          def local_header(b):
+              x=struct.unpack_from('<4s5H3L2H',b)
+              if x[0]!=b'PK'+bytes([3,4]) or x[2]&1 or x[3] not in (0,8):raise ValueError('Unsupported local header')
+              n,e=x[-2:]
+              if 30+n+e>len(b):raise ValueError('Header outside bounded prefix')
+              return x[3],30+n+e,b[30:30+n].decode()
+          try:
+              # Test stored and deflated local headers before network access.
+              for method in (0,8):
+                  b=struct.pack('<4s5H3L2H',b'PK'+bytes([3,4]),20,0,method,0,0,0,1,1,3,0)+b'abc'
+                  assert local_header(b)==(method,33,'abc')
+              with fetch(off,off+4095) as r:
+                  b=r.read(4097)
+              if len(b)!=4096:raise ValueError('Truncated prefix')
+              method,skip,nm=local_header(b)
+              if not nm.endswith('/'+member):raise ValueError('Member name mismatch')
+              start=off+skip;end=start+compressed-1
+              result.update(method=method,member_name=nm,payload_range=[start,end],prefix_sha256=hashlib.sha256(b).hexdigest())
+              assert end<total
+              # Exact member payload only, no full ZIP, no retry.
+              with tempfile.TemporaryDirectory() as td:
+                  f=pathlib.Path(td)/'member.gz';sha=hashlib.sha256();c=0;written=0;read=0
+                  dec=zlib.decompressobj(-15) if method==8 else None
+                  def emit(bb,w):
+                      global written,c
+                      written+=len(bb)
+                      if written>uncompressed:raise ValueError('Uncompressed byte cap')
+                      c=zlib.crc32(bb,c);sha.update(bb);w.write(bb)
+                  with fetch(start,end) as r, f.open('wb') as w:
+                      while read<compressed:
+                          bb=r.read(min(1048576,compressed-read))
+                          if not bb:raise ValueError('Truncated member')
+                          read+=len(bb);emit(dec.decompress(bb) if dec else bb,w)
+                      if r.read(1):raise ValueError('Range overflow')
+                      if dec:
+                          emit(dec.flush(),w)
+                          if not dec.eof or dec.unused_data:raise ValueError('Invalid deflate EOF')
+                  if written!=uncompressed or format(c&0xffffffff,'08x')!=crc:raise ValueError('Member size/CRC mismatch')
+                  result.update(member_bytes=written,member_sha256=sha.hexdigest(),member_crc='PASS')
+                  counts=collections.Counter();by_gene=collections.Counter();by_anchor=collections.Counter();joint=collections.Counter();rows=0;bad=0;invalid=0
+                  with gzip.open(f,'rt',encoding='utf-8',newline='') as g,(out/'selected.tsv').open('w',encoding='utf-8',newline='') as w:
+                      rd=csv.DictReader(g,delimiter='\t')
+                      required={'variant_id_hg19','variant_id_hg38','rsid','gene_id','maf','pval_nominal','slope','slope_se','pip_fm','pip_susie'}
+                      if not required.issubset(rd.fieldnames or []):raise ValueError('Schema mismatch')
+                      if label=='v2-sqtl' and 'cluster_id' not in rd.fieldnames:raise ValueError('sQTL cluster missing')
+                      result['header']=rd.fieldnames
+                      wr=csv.DictWriter(w,fieldnames=rd.fieldnames+['matched_gene','in_fixed_region','matched_anchor'],delimiter='\t');wr.writeheader()
+                      for row in rd:
+                          rows+=1
+                          if None in row or None in row.values():bad+=1;continue
+                          gid=row['gene_id'].split('.')[0];rs=row['rsid'];gm=gid in genes;sm=rs in anchors
+                          if gm:by_gene[genes[gid]]+=1
+                          if sm:by_anchor[rs]+=1
+                          if gm and sm:joint[genes[gid]+'|'+rs]+=1
+                          if not (gm or sm):continue
+                          x=row['variant_id_hg38'].split(':')
+                          region=len(x)==4 and x[0] in ('chr10','10') and x[1].isdigit() and low<=int(x[1])<=high
+                          if gm and region:counts['target_gene_region']+=1
+                          if gm and sm:counts['target_gene_anchor']+=1
+                          if not (sm or (gm and region)):continue
+                          try:
+                              p=float(row['pval_nominal']);beta=float(row['slope']);se=float(row['slope_se']);maf=float(row['maf'])
+                              if not all(math.isfinite(v) for v in (p,beta,se,maf)) or not (0<=p<=1 and se>0 and 0<=maf<=.5):raise ValueError()
+                          except (ValueError,TypeError):invalid+=1
+                          # Keep all selected target rows; no result-dependent cap.
+                          wr.writerow(dict(row,matched_gene=genes.get(gid,''),in_fixed_region=int(region),matched_anchor=int(sm)))
+                          counts['retained']+=1
+                  result.update(rows=rows,ragged=bad,invalid_retained=invalid,counts=dict(counts),gene_counts=dict(by_gene),anchor_counts=dict(by_anchor),joint_counts=dict(joint),gzip_eof=True,status='SELECTED_SCAN_PASS' if not bad and not invalid else 'HOLD_SCHEMA')
+          except Exception as exc:
+              result.update(status='HOLD',error=type(exc).__name__,detail=str(exc)[:250])
+          (out/'report.json').write_text(json.dumps(result,indent=2,sort_keys=True))
+          print(json.dumps(result,sort_keys=True))
+          if result['status']!='SELECTED_SCAN_PASS':raise SystemExit(1)
+          PY
+      - name: Upload actual result or failure report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: is-jctf-${{ matrix.member }}
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
