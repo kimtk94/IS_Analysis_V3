@@ -59,7 +59,13 @@ jobs:
           replay=Replay(b'abc',io.BytesIO(b'def'))
           assert replay.read(2)==b'ab' and replay.read(3)==b'cde' and replay.read(3)==b'f'
           out['synthetic_checks']=5
-          src=None; regional={}; keys=set()
+          def shard_number(name):
+              m=re.fullmatch(r'sva\.corrected\.pheno\.RefSeq_NM_target\.([0-9]+)\.cis\.gz',name)
+              return int(m.group(1)) if m else None
+          assert [shard_number(x) for x in ('sva.corrected.pheno.RefSeq_NM_target.4.cis.gz','sva.corrected.pheno.RefSeq_NM_target.15.cis.gz','sva.corrected.pheno.lincRNA.10.cis.gz')]==[4,15,None]
+          assert len(expected)==17 and parse('K37123 13975 13 0 0 0 0 0 0.1 0.05 0.01 2 0.05 NA NA 298 1'.split())['snp_id']=='K37123'
+          out['synthetic_checks']=7
+          src=None; regional={}; keys=set(); shards=set(); all_kids=set(); duplicate_kids=set()
           try:
               req=urllib.request.Request(url,headers={'Range':f'bytes=0-{total-1}','If-Match':tag,'Accept-Encoding':'identity'})
               with urllib.request.urlopen(req,timeout=25) as r:
@@ -82,17 +88,22 @@ jobs:
                                   if len(v)!=len(cols):
                                       out['snp_width_error']={'row':count,'observed':len(v),'expected':len(cols),'line_bytes':len(line),'newline':line.endswith(b'\n')}
                                       raise ValueError('SNP table width')
+                                  if v[1] in all_kids:duplicate_kids.add(v[1])
+                                  all_kids.add(v[1])
                                   ch=v[2].decode();pos=int(v[3]);rs=v[4].decode()
                                   matches=[a for a,(c,p,al) in anchors.items() if ch==c and pos==p]
                                   if matches or rs in anchors or (ch=='10' and region[0]<=pos<=region[1]):
-                                      row=dict(zip(cols,[x.decode() for x in v]));sid=row['ID']
+                                      row=dict(zip(cols,[x.decode() for x in v]));sid=row['KID']
                                       if matches or rs in anchors:
                                           out['coordinate_candidates'].append({'row':row,'position_targets':matches,'allele_set_targets':[a for a in matches if sorted([row['A1'],row['A2']])==list(anchors[a][2])]})
                                       if ch=='10' and region[0]<=pos<=region[1]:
                                           if sid in regional:raise ValueError('duplicate regional ID')
                                           regional[sid]=row
                               assert count==4428761 and sha.hexdigest()==snphash
-                              out['regional_snp_count']=len(regional)
+                              assert len(regional)==1360
+                              assert not any(k.encode() in duplicate_kids for k in regional)
+                              out.update(regional_snp_count=len(regional),global_duplicate_kid_count=len(duplicate_kids),regional_duplicate_kid_count=0)
+                              all_kids.clear();duplicate_kids.clear()
                           elif name=='probeID.table':
                               f=outer.extractfile(m);b=f.read();assert hashlib.sha256(b).hexdigest()==probehash
                               lines=b.decode().splitlines()
@@ -105,8 +116,11 @@ jobs:
                                   for q in inner:
                                       qname=pathlib.PurePosixPath(q.name).name
                                       out['nested_members'].append({'name':qname,'size':q.size})
-                                      if not q.isfile() or qname!='sva.corrected.pheno.RefSeq_NM_target.10.cis.gz':continue
-                                      stats={'name':qname,'rows':0,'matched_probe_rows':0,'regional_rows':0,'invalid_regional_rows':0,'p_gt_0_05':0}
+                                      shard=shard_number(qname)
+                                      if not q.isfile() or shard is None:continue
+                                      if shard not in range(1,16) or shard in shards:raise ValueError('unexpected or duplicate NM shard')
+                                      shards.add(shard)
+                                      stats={'name':qname,'rows':0,'matched_probe_rows':0,'regional_rows':0,'invalid_regional_rows':0,'p_gt_0_05':0,'fixed_probe_counts':{k:0 for k in probes},'regional_kid_rows_all_probes':0,'invalid_rows':[]}
                                       out['target_files'].append(stats)
                                       with gzip.GzipFile(fileobj=inner.extractfile(q),mode='rb') as g:
                                           header=g.readline().decode('ascii').split()
@@ -116,11 +130,16 @@ jobs:
                                               stats['rows']+=1
                                               v=line.decode('ascii').split()
                                               if len(v)!=len(expected):raise ValueError('association row width')
+                                              if v[0] in regional:stats['regional_kid_rows_all_probes']+=1
                                               if v[1] not in probes:continue
                                               stats['matched_probe_rows']+=1
+                                              stats['fixed_probe_counts'][v[1]]+=1
                                               if v[0] not in regional:continue
                                               try:record=parse(v)
-                                              except ValueError:stats['invalid_regional_rows']+=1;continue
+                                              except ValueError:
+                                                  stats['invalid_regional_rows']+=1
+                                                  stats['invalid_rows'].append(dict(zip(expected,v)))
+                                                  continue
                                               key=(record['snp_id'],record['probe_id'],record['condition'])
                                               if key in keys:raise ValueError('duplicate test key')
                                               keys.add(key)
@@ -131,8 +150,10 @@ jobs:
                                       stats['gzip_read_to_eof']=True
                               out['nested_scan_complete']=True
                               break
-                  if not out.get('nested_scan_complete') or not out['target_files'] or not out['rows']:raise ValueError('no qualified regional rows')
-                  out['status']='REGIONAL_AGGREGATE_EXTRACTED_SCIENTIFIC_HOLD'
+                  while src.read(65536):pass
+                  if src.n!=total or src.h.hexdigest()!='f28a7bbfb03b88c41244e1e72ed4508b52ba5c572f2884c054251d2eecd4c3c8':raise ValueError('full source identity mismatch')
+                  if not out.get('nested_scan_complete') or shards!=set(range(1,16)):raise ValueError('incomplete NM shard family')
+                  out['status']='REGIONAL_AGGREGATE_EXTRACTED_SCIENTIFIC_HOLD' if out['rows'] else 'COMPLETE_SCAN_NO_VALID_FIXED_REGIONAL_ROWS_SCIENTIFIC_HOLD'
           except Exception as e:out.update(error_type=type(e).__name__,error=str(e))
           if src:out.update(transferred_bytes=src.n,transfer_sha256=src.h.hexdigest(),prior_prefix_match=src.n>=prefix and src.p.hexdigest()==oldhash)
           pathlib.Path('cis_association.json').write_text(json.dumps(out,sort_keys=True,indent=2))
