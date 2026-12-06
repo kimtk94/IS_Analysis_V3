@@ -1,0 +1,65 @@
+name: MASTER GLAU TM16 official SRA source preflight
+on:
+  push:
+    branches: ['research/glau-iovs-tm16-sra-preflight-20261207']
+    paths: ['.github/workflows/glau-iovs-tm16-sra-preflight.yml']
+permissions:
+  contents: read
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify bounded official archive object metadata and prefix
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import hashlib,json,pathlib,urllib.request,urllib.parse,urllib.error,concurrent.futures
+          out=pathlib.Path('evidence');out.mkdir()
+          runs=['SRR32897726','SRR32897727','SRR32897706','SRR32897707','SRR32897722','SRR32897723','SRR32897704','SRR32897705','SRR32897713','SRR32897714','SRR32897711','SRR32897712','SRR32897718','SRR32897717','SRR32897709','SRR32897710']
+          host='sra-pub-run-odp.s3.amazonaws.com'
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          def check(run):
+              url=f'https://{host}/sra/{run}/{run}'
+              r={'run':run,'url':url,'status':'HOLD'}
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(url,method='HEAD'),timeout=15) as f:
+                      need(f.status==200 and urllib.parse.urlsplit(f.geturl()).hostname==host,'HEAD contract')
+                      size=int(f.headers.get('Content-Length','0'));etag=f.headers.get('ETag')
+                      need(size>=65536 and etag,'missing size/etag')
+                      r.update(bytes=size,etag=etag)
+                  req=urllib.request.Request(url,headers={'Range':'bytes=0-65535','If-Match':etag,'Accept-Encoding':'identity'})
+                  with urllib.request.urlopen(req,timeout=20) as f:
+                      need(f.status==206 and urllib.parse.urlsplit(f.geturl()).hostname==host,'range contract')
+                      need(f.headers.get('ETag')==etag and f.headers.get('Content-Range')==f'bytes 0-65535/{size}','range identity')
+                      b=f.read(65537);need(len(b)==65536,'prefix size')
+                  r.update(prefix_bytes=len(b),prefix_sha256=hashlib.sha256(b).hexdigest(),status='PASS_BOUNDED_SOURCE')
+              except Exception as e:
+                  r['error']=type(e).__name__+': '+str(e)[:180]
+                  if isinstance(e,urllib.error.HTTPError):r['http_status']=e.code
+              return r
+          rows=[]
+          # At most two concurrent probes, no retry; stop issuing new requests upon explicit restriction.
+          for i in range(0,len(runs),2):
+              with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                  batch=list(pool.map(check,runs[i:i+2]))
+              rows.extend(batch)
+              for r in batch:print(json.dumps(r),flush=True)
+              if any(r.get('http_status') in (401,403,429) for r in batch):break
+          good=[r for r in rows if r['status']=='PASS_BOUNDED_SOURCE']
+          summary={'status':'PASS_BOUNDED_SOURCE_PREFLIGHT' if len(good)==len(runs) else 'HOLD','scientific_status':'HOLD','expected':len(runs),'attempted':len(rows),'passed':len(good),'archive_total_bytes_passed':sum(r['bytes'] for r in good),'rows':rows,'limitations':['NCBI normalized SRA source, not byte-identical to ENA FASTQ; no full file transfer, no extraction or quantification','HEAD and prefix pins do not establish full-file integrity or biological donor/time identity','No retries or alternate accounts; no duplicate quantification launched','Source pins must be checked in a separate full extraction job']}
+          (out/'summary.json').write_text(json.dumps(summary,indent=2,allow_nan=False)+'\n')
+          print(json.dumps({k:v for k,v in summary.items() if k!='rows'}),flush=True)
+          if len(good)!=len(runs):raise SystemExit(2)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-iovs-tm16-sra-preflight
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
