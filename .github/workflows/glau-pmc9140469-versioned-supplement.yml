@@ -1,0 +1,91 @@
+name: MASTER glaucoma PMC versioned supplement recovery
+on:
+  push:
+    branches: [research/glau-gc-responder-source-20261204]
+    paths: ['.github/workflows/glau-pmc9140469-versioned-supplement.yml']
+permissions:
+  contents: read
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Retrieve official PMC OA metadata and supplement
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import hashlib,io,json,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET,zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          host='pmc-oa-opendata.s3.amazonaws.com';base='https://'+host+'/'
+          pmc='PMC9140469';r={'pmcid':pmc,'technical_status':'HOLD','scientific_status':'HOLD_DONOR_LINKAGE','files':[]}
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          def fetch(url,cap):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept-Encoding':'identity'}),timeout=60) as f:
+                  need(f.status==200 and urllib.parse.urlsplit(f.geturl()).hostname==host,'HTTP/host')
+                  b=f.read(cap+1)
+              need(0<len(b)<=cap,'download bound')
+              return b
+          def save(): (out/'result.json').write_text(json.dumps(r,indent=2)+'\n')
+          try:
+              root=ET.fromstring(fetch(base+'?'+urllib.parse.urlencode({'list-type':'2','prefix':pmc+'.','delimiter':'/','max-keys':'100'}),1000000))
+              ns={'s':'http://s3.amazonaws.com/doc/2006-03-01/'}
+              versions=[x.text for x in root.findall('s:CommonPrefixes/s:Prefix',ns) if x.text and re.fullmatch(pmc+r'\.\d+/',x.text)]
+              need(root.findtext('s:IsTruncated',namespaces=ns)=='false' and bool(versions),'version listing')
+              r['versions']=versions
+              prefix=max(versions,key=lambda x:int(x.rstrip('/').split('.')[-1]));r['selected_version']=prefix
+              meta=json.loads(fetch(base+prefix+prefix.rstrip('/')+'.json',2000000))
+              need(str(meta.get('pmcid'))==pmc and str(meta.get('doi','')).lower()=='10.3390/genes13050882' and meta.get('is_pmc_openaccess') is True,'article identity/OA')
+              need(meta.get('is_retracted') is False,'retraction metadata')
+              r['license']=meta.get('license_code')
+              def object_bytes(uri,cap):
+                  u=urllib.parse.urlsplit(uri);q=urllib.parse.parse_qs(u.query)
+                  need(u.scheme=='s3' and u.netloc=='pmc-oa-opendata' and u.path.lstrip('/').startswith(prefix),'metadata object identity')
+                  md=q.get('md5',[])
+                  need(len(md)==1 and re.fullmatch('[0-9a-fA-F]{32}',md[0]),'missing source MD5')
+                  b=fetch(base+urllib.parse.quote(urllib.parse.unquote(u.path.lstrip('/')),safe='/'),cap)
+                  need(hashlib.md5(b).hexdigest()==md[0].lower(),'source MD5 mismatch')
+                  r['files'].append({'key':u.path.lstrip('/'),'bytes':len(b),'md5':md[0],'sha256':hashlib.sha256(b).hexdigest()});save()
+                  return b
+              xml=object_bytes(meta['xml_url'],5000000)
+              article=ET.fromstring(xml)
+              refs=[]
+              for node in article.iter('supplementary-material'):
+                  for child in node.iter():
+                      refs.extend(v for k,v in child.attrib.items() if k.endswith('}href'))
+              r['xml_supplement_refs']=sorted(set(refs))
+              media=meta.get('media_urls',[])
+              r['media_names']=[urllib.parse.urlsplit(u).path.split('/')[-1] for u in media]
+              targets=[u for u in media if re.search(r'\.(zip|xlsx|xls|docx|pdf)$',urllib.parse.urlsplit(u).path,re.I)]
+              targets=[u for u in targets if not urllib.parse.urlsplit(u).path.endswith(prefix.rstrip('/')+'.pdf')]
+              need(0<len(targets)<=12,'supplement objects absent or excessive')
+              inventory=[]
+              for u in targets:
+                  name=urllib.parse.urlsplit(u).path.split('/')[-1]
+                  b=object_bytes(u,60000000)
+                  if name.lower().endswith('.zip'):
+                      with zipfile.ZipFile(io.BytesIO(b)) as z:
+                          need(len(z.infolist())<=500 and sum(i.file_size for i in z.infolist())<=200000000,'archive limits')
+                          need(z.testzip() is None,'supplement CRC')
+                          inventory.extend({'archive':name,'member':i.filename,'bytes':i.file_size} for i in z.infolist() if not i.is_dir())
+                  else:inventory.append({'member':name,'bytes':len(b)})
+                  if r['license'] in ('CC BY','CC BY-SA','CC0'):
+                      (out/name).write_bytes(b)
+              r['inventory']=inventory
+              r['technical_status']='TECHNICAL_PASS_SUPPLEMENT_SOURCE_MD5'
+              r['limitations']=['source identity and archive structure only','explicit sample-to-donor mapping requires examination of supplementary content','no inferred pairing','no demographic fields or donor identifiers in summary']
+          except Exception as e:
+              r['reason']=type(e).__name__+': '+str(e)[:220]
+              raise
+          finally:save();print(json.dumps(r,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-pmc9140469-versioned-supplement
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
