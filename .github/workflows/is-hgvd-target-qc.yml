@@ -1,0 +1,103 @@
+name: IS HGVD targeted aggregate QC
+on:
+  pull_request:
+    paths: ['.github/workflows/is-hgvd-target-qc.yml']
+permissions:
+  contents: read
+jobs:
+  target-qc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Stream pinned archive to fixed targets, no complete download
+        shell: python
+        run: |
+          import urllib.request, hashlib, tarfile, pathlib, json, time, re, math
+          url='https://www.hgvd.genome.med.kyoto-u.ac.jp/download/eQTL/version.8.1/HGVDeQTL-V8_1-cis.tar.gz'
+          tag='"1b38bd51-5fce4370e9980"'
+          total=456703313; cap=160*1024*1024; prefix=2097152
+          oldhash='a212cdadd923883bf42138379b6d548e0040f64d8a5e33316d8d25285af73871'
+          targets={'rs2767060','rs994544','rs2129981','rs7800053','rs76892135','rs12037987'}
+          genes={'CCNY','CCNY-AS1','FZD8'}
+          out={'status':'HOLD','target_rsids':sorted(targets),'hits':[],'members':[],'limits':'aggregate QC only; MAF does not prove QTL test or association; no full archive CRC or coloc'}
+          deadline=time.monotonic()+600
+          class Bounded:
+              def __init__(self,r):
+                  self.r=r;self.n=0;self.h=hashlib.sha256();self.p=hashlib.sha256()
+              def read(self,n=-1):
+                  if time.monotonic()>deadline:raise TimeoutError('bounded time exceeded')
+                  if n<0:n=65536
+                  n=min(n,cap-self.n)
+                  if n<=0:raise ValueError('bounded range exhausted')
+                  b=self.r.read(n);self.h.update(b)
+                  if self.n<prefix:self.p.update(b[:prefix-self.n])
+                  self.n+=len(b)
+                  if self.n>=prefix and self.p.hexdigest()!=oldhash:raise ValueError('prior prefix hash mismatch')
+                  return b
+          def check_row(row):
+              af=float(row['MAF']);miss=float(row['F_MISS']);hwe=float(row['HWE_P'])
+              assert 0<=af<=.5 and 0<=miss<=1 and 0<=hwe<=1
+              return {'row':row,'computed_default_qc':af>=.05 and miss<=.01 and hwe>=1e-7,'source_qc':row['QCflag']}
+          src=None
+          try:
+              req=urllib.request.Request(url,headers={'Range':f'bytes=0-{cap-1}','If-Match':tag,'Accept-Encoding':'identity'})
+              with urllib.request.urlopen(req,timeout=25) as r:
+                  if r.status!=206 or r.headers.get('Content-Range')!=f'bytes 0-{cap-1}/{total}' or r.headers.get('ETag')!=tag:raise ValueError('source identity or range mismatch')
+                  src=Bounded(r)
+                  with tarfile.open(fileobj=src,mode='r|gz') as t:
+                      for m in t:
+                          out['members'].append({'name':m.name,'size':m.size})
+                          name=pathlib.PurePosixPath(m.name).name
+                          if not m.isfile():continue
+                          if name=='README':
+                              assert m.size==5378
+                              b=t.extractfile(m).read()
+                              assert len(b)==m.size
+                              out['readme_sha256']=hashlib.sha256(b).hexdigest()
+                              out['readme']=b.decode('utf-8','replace')
+                          elif name=='snpID.table':
+                              assert m.size==311604792
+                              f=t.extractfile(m);h=f.readline();cols=h.decode().rstrip('\r\n').split('\t')
+                              assert cols==['ID','KID','chr','pos','rsID','A1','A2','GENO','MAF','F_MISS','HWE_P','ref','var','QCflag']
+                              sha=hashlib.sha256(h);count=0;bad=0
+                              for line in f:
+                                  sha.update(line);count+=1
+                                  if count%100000==0 and time.monotonic()>deadline:raise TimeoutError('table time cap')
+                                  v=line.rstrip(b'\r\n').split(b'\t')
+                                  if len(v)!=len(cols):bad+=1;continue
+                                  if v[4].decode('ascii','replace') in targets:
+                                      row=dict(zip(cols,[x.decode('utf-8','replace') for x in v]))
+                                      out['hits'].append(check_row(row))
+                              out.update(snp_rows=count,snp_ragged=bad,snp_sha256=sha.hexdigest(),snp_complete=True)
+                              if bad:raise ValueError('ragged SNP table')
+                          elif name=='probeID.table':
+                              if m.size>16*1024*1024:raise ValueError('probe table cap')
+                              f=t.extractfile(m);b=f.read()
+                              assert len(b)==m.size
+                              lines=b.decode('utf-8','replace').splitlines()
+                              out['probe_sha256']=hashlib.sha256(b).hexdigest()
+                              out['probe_rows']=len(lines)-1
+                              out['probe_header']=lines[0]
+                              out['probe_token_matches']=[l for l in lines[1:] if any(re.search(r'(?<![A-Za-z0-9_-])'+re.escape(g)+r'(?![A-Za-z0-9_-])',l) for g in genes)][:100]
+                          else:
+                              out['next_member']=name
+                              if name.endswith('.gz'):
+                                  import zlib
+                                  b=t.extractfile(m).read(min(65536,m.size))
+                                  try:out['association_preview']=zlib.decompressobj(31).decompress(b,8192).decode('utf-8','replace').splitlines()[:3]
+                                  except zlib.error:out['association_preview_error']='not directly gzip-decodable'
+                              break
+                  if not out.get('snp_complete'):raise ValueError('SNP table incomplete')
+                  out['status']='SNP_QC_COMPLETE_SCIENTIFIC_HOLD'
+          except Exception as e:out.update(error_type=type(e).__name__,error=str(e))
+          if src:out.update(transferred_bytes=src.n,transfer_sha256=src.h.hexdigest(),prior_prefix_match=src.n>=prefix and src.p.hexdigest()==oldhash)
+          pathlib.Path('target_qc.json').write_text(json.dumps(out,sort_keys=True,indent=2))
+          print(json.dumps({k:v for k,v in out.items() if k!='readme'}))
+          if out['status']=='HOLD':raise SystemExit(1)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-hgvd-target-qc
+          path: target_qc.json
+          if-no-files-found: error
+          retention-days: 90
