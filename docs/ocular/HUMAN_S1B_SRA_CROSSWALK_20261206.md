@@ -1,49 +1,42 @@
-# Human PRJNA729873 — Supplementary S1b to SRA crosswalk (2026-12-06)
+# Human PRJNA729873 — SRA donor/treatment crosswalk and supplement adjudication (2026-12-06)
 
 ## Evidence basis
-- Paper: DOI 10.3390/genes13050882, PMC9140469, Supplementary Tables S1a/S1b.
-- S1b explicitly lists four GC responders (OCHD18-39, OCHD18-53, OCHD19-03, OCHD19-04) and four non-responders (OCHD18-29, OCHD18-52, OCHD18-56, OCHD19-02). Each listed strain has ETH (0.1%) and DEX (100 nM) marked RNA-seq = Yes.
-- NCBI BioProject PRJNA729873 lists 16 SRA experiments and 16 BioSamples.
-- NCBI Eutils SRA efetch returned 16 experiment packages, 16 run accessions and 16 BioSample external IDs. The NCBI sample aliases/library names encode a short donor suffix plus DEX/ETH; the SRA isolate field and experiment title encode GC-Responder/GC-nonResponder.
-- Matching rule: compare the exact numeric suffix in the SRA submitter alias (e.g. 18-39DEX) to the numeric suffix of the full S1b OCHD code. No numeric edits, run-order pairing, or inferred donor links.
+- Paper: DOI 10.3390/genes13050882, PMC9140469, Supplementary Tables S1a, S1b, S3 and S4.
+- S1b lists four GC responders (OCHD18-39, OCHD18-53, OCHD19-03, OCHD19-04) and four GC non-responders (OCHD18-29, OCHD18-52, OCHD18-56, OCHD19-02); both ETH (0.1%) and DEX (100 nM) are marked RNA-seq = Yes for each.
+- S4 is explicitly titled "Alignment Statistics of RNA Sequencing Data". It lists four responder RNA-seq aliases 18-39, 18-53, 19-03, 19-04 and four non-responder aliases 18-49, 18-52, 18-56, 19-02, each with ETH and DEX read statistics.
+- S3 lists both OCHD18-29 and OCHD18-49 among non-responders. S1a also lists both codes among donor eyes. Thus the S1b/S4 difference is a real cross-table code discrepancy, not a numeric-prefix normalization.
+- NCBI BioProject PRJNA729873 has 16 SRA experiments and 16 BioSamples. NCBI Eutils returned 16 experiment packages, 16 run accessions and 16 BioSample external IDs.
+- NCBI submitter aliases/library names encode the exact short donor suffix plus treatment (e.g. 18-49DEX). SRA isolate metadata and experiment title encode GC-Responder/GC-nonResponder.
 
-## Exact run crosswalk
-| Run | BioSample | SRA alias | Treatment | SRA group | S1b donor match |
-|---|---|---|---|---|---|
-| SRR14535077 | SAMN19184912 | 18-49DEX | DEX | NR | Conflict: not listed in S1b |
-| SRR14535078 | SAMN19184911 | 18-49ETH | ETH | NR | Conflict: not listed in S1b |
-| SRR14535079 | SAMN19184910 | 19-04DEX | DEX | R | OCHD19-04 |
-| SRR14535080 | SAMN19184909 | 19-04ETH | ETH | R | OCHD19-04 |
-| SRR14535081 | SAMN19184908 | 19-03DEX | DEX | R | OCHD19-03 |
-| SRR14535082 | SAMN19184907 | 19-03ETH | ETH | R | OCHD19-03 |
-| SRR14535083 | SAMN19184906 | 18-53DEX | DEX | R | OCHD18-53 |
-| SRR14535084 | SAMN19184905 | 18-53ETH | ETH | R | OCHD18-53 |
-| SRR14535085 | SAMN19184918 | 19-02DEX | DEX | NR | OCHD19-02 |
-| SRR14535086 | SAMN19184917 | 19-02ETH | ETH | NR | OCHD19-02 |
-| SRR14535087 | SAMN19184916 | 18-56DEX | DEX | NR | OCHD18-56 |
-| SRR14535088 | SAMN19184915 | 18-56ETH | ETH | NR | OCHD18-56 |
-| SRR14535089 | SAMN19184914 | 18-52DEX | DEX | NR | OCHD18-52 |
-| SRR14535090 | SAMN19184913 | 18-52ETH | ETH | NR | OCHD18-52 |
-| SRR14535091 | SAMN19184904 | 18-39DEX | DEX | R | OCHD18-39 |
-| SRR14535092 | SAMN19184903 | 18-39ETH | ETH | R | OCHD18-39 |
+## Eight SRA donor aliases and exact treatment pairs
+| SRA alias | SRA group | S4 RNA-seq code | S1b code | DEX run | ETH run | S1b adjudication |
+|---|---|---|---|---|---|---|
+| 18-39 | R | 18-39 | OCHD18-39 | SRR14535091 | SRR14535092 | Match |
+| 18-53 | R | 18-53 | OCHD18-53 | SRR14535083 | SRR14535084 | Match |
+| 19-03 | R | 19-03 | OCHD19-03 | SRR14535081 | SRR14535082 | Match |
+| 19-04 | R | 19-04 | OCHD19-04 | SRR14535079 | SRR14535080 | Match |
+| 18-49 | NR | 18-49 | OCHD18-29 | SRR14535077 | SRR14535078 | Conflict |
+| 18-52 | NR | 18-52 | OCHD18-52 | SRR14535089 | SRR14535090 | Match |
+| 18-56 | NR | 18-56 | OCHD18-56 | SRR14535087 | SRR14535088 | Match |
+| 19-02 | NR | 19-02 | OCHD19-02 | SRR14535085 | SRR14535086 | Match |
 
 ## Verified counts
-- SRA: 16/16 runs, 16/16 BioSample external IDs.
-- Eight distinct SRA alias suffixes; each has exactly one DEX and one ETH run.
-- SRA group counts: four R and four NR.
-- Exact suffix match to S1b: seven of eight donor codes (14/16 runs).
-- S1b code OCHD18-29 has no matching SRA alias/run.
-- SRA alias 18-49 has DEX/ETH runs and is labeled GC-nonResponder in SRA metadata, but is not listed in S1b. S1a separately lists OCHD18-49 among donor-eye codes. This is an S1a/S1b/SRA cross-table discrepancy; it is not silently corrected or declared a typo.
+- 16/16 run-to-experiment records and 16/16 run-to-BioSample external IDs.
+- Eight unique SRA donor aliases; each has exactly one DEX and one ETH run.
+- SRA group counts: 4 R and 4 NR.
+- S4-to-SRA exact donor code, group and treatment crosswalk: 8/8 donors, 16/16 runs.
+- S1b-to-SRA exact code match: 7/8 donors, 14/16 runs.
+- The only conflict is S1b's OCHD18-29 versus S4/SRA's 18-49. S3 and S1a list both 18-29 and 18-49 as NR donor codes; S4 and the SRA alias/library metadata identify 18-49 as the RNA-seq sample.
+- Do not silently rewrite S1b or equate OCHD18-29 with OCHD18-49. For the actual SRA RNA-seq run mapping, S4 + SRA support 18-49; retain the S1b discrepancy in the manuscript's limitations/source note.
 
 ## Workflow evidence
-- NCBI Eutils Actions Run: https://github.com/kimtk94/IS_Analysis_V3/actions/runs/47600820932
-- Artifact ID: 15967071906
-- Artifact SHA256: 01cbdf7194f9e388cc5333ef07e63c1c3e6fb1ba675a2f9b9b7ed1038d504eac
-- The artifact contains only the derived crosswalk and aggregate result JSON; no raw demographic attributes.
+- NCBI Eutils S4/S1b crosswalk Actions Run: https://github.com/kimtk94/IS_Analysis_V3/actions/runs/47601663066
+- Artifact ID: 15967297727
+- Artifact SHA256: 502168d44862779ae0ad79c8e3991c0fc6f8c8a6ff46da06ab5bd4e95e07407b
+- The derived artifact contains only run/sample aliases, treatment/group fields, source-code comparisons and aggregate JSON; no donor demographics or raw FASTQ.
 
 ## Scientific disposition
-- Technical metadata crosswalk: PASS for 16/16 SRA run-to-BioSample links and 8/8 SRA DEX/ETH alias pairs.
-- Original-paper donor-code identity: partial PASS (7/8 exact S1b matches); one donor-code conflict remains.
-- GC responder/non-responder grouping: SRA metadata reports 4/4; seven exact S1b code matches agree with the S1b group.
-- Scientific status remains HOLD until the OCHD18-29 versus SRA 18-49 conflict is authoritatively reconciled and the crosswalk is checked against the exact quantification matrix sample columns.
-- No DE model, donor pairing by run order, or scientific claim was changed by this metadata audit.
+- Human RNA-seq donor-to-run, DEX/ETH pairing and GC response-group assignment: PASS at the S4 + SRA metadata level (8/8 donors, 16/16 runs).
+- Supplement S1b code consistency: HOLD for one donor row (18-29 vs 18-49). S1a and S3 list both as NR; S4 and SRA identify 18-49 as the RNA-seq sample.
+- The exact quantification matrix sample columns still need to be compared against this run crosswalk before certifying that the existing gene-level analysis used the intended 16 runs.
+- This metadata audit does not change expression estimates, re-fit DE models, or promote the overall glaucoma project to Scientific PASS.
