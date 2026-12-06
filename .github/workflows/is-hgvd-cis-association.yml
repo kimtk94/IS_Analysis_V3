@@ -1,0 +1,168 @@
+name: IS HGVD fixed cis association extraction
+on:
+  pull_request:
+    paths: ['.github/workflows/is-hgvd-cis-association.yml']
+permissions:
+  contents: read
+jobs:
+  cis:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - name: Stream pinned aggregate archive and extract fixed probe rows
+        shell: python
+        run: |
+          import urllib.request, hashlib, tarfile, gzip, pathlib, json, time, re, math, io
+          url='https://www.hgvd.genome.med.kyoto-u.ac.jp/download/eQTL/version.8.1/HGVDeQTL-V8_1-cis.tar.gz'
+          tag='"1b38bd51-5fce4370e9980"'; total=456703313; prefix=2097152
+          oldhash='a212cdadd923883bf42138379b6d548e0040f64d8a5e33316d8d25285af73871'
+          snphash='fbcd70cebfe7fc1770c72bbc9de910025fe066fb861dbb5958a39591a89de56a'
+          probehash='1b8fe715145b1b217ea24bad1eeab8e43c757d44d77def1ef1d4a723fb07bc0e'
+          anchors={'rs12037987':('1',113042822,'CT'),'rs2129981':('4',111704199,'GT'),'rs7800053':('7',27316640,'AG'),'rs2767060':('10',36122291,'CT'),'rs76892135':('18',42710102,'AG'),'rs994544':('10',36399664,'AG')}
+          probes={'13975':'CCNY','16266':'FZD8'}
+          region=(35622291,36622291)
+          expected=['SNP','Expression','Condition','F_A','F_U','CHISQ','CHISQ.P','OR','Beta','SE','R2','T.Wald','P.Wald','BH_Q.cis','BH_Q.trans','N','CisFlag']
+          out={'status':'HOLD','coordinate_candidates':[],'nested_members':[],'target_files':[],'rows':[],'limits':'GRCh37 aggregate only; v8.0 README in v8.1 archive; effect allele and phenotype SD not certified; no formal coloc or new significance family'}
+          deadline=time.monotonic()+960
+          class Bound:
+              def __init__(self,r):self.r=r;self.n=0;self.h=hashlib.sha256();self.p=hashlib.sha256()
+              def read(self,n=-1):
+                  if time.monotonic()>deadline:raise TimeoutError('time bound')
+                  if n<0:n=65536
+                  n=min(n,total-self.n)
+                  if n<=0:return b''
+                  x=self.r.read(n);self.h.update(x)
+                  if self.n<prefix:self.p.update(x[:prefix-self.n])
+                  self.n+=len(x)
+                  if self.n>=prefix and self.p.hexdigest()!=oldhash:raise ValueError('prefix mismatch')
+                  return x
+          class Replay:
+              def __init__(self,b,src):self.buf=io.BytesIO(b);self.src=src
+              def read(self,n=-1):
+                  if n<0:n=65536
+                  b=self.buf.read(n)
+                  return b+self.src.read(n-len(b)) if len(b)<n else b
+          def parse(v):
+              r=dict(zip(expected,v))
+              if len(v)!=len(expected):raise ValueError('wrong row width')
+              beta,se,p,t=float(r['Beta']),float(r['SE']),float(r['P.Wald']),float(r['T.Wald'])
+              n=float(r['N'])
+              if not all(math.isfinite(x) for x in (beta,se,p,t,n)) or not (se>0 and 0<=p<=1 and 1<n<=300 and n.is_integer() and r['CisFlag'] in ('0','1')):raise ValueError('invalid numeric data')
+              return {'snp_id':r['SNP'],'probe_id':r['Expression'],'condition':r['Condition'],'beta':beta,'se':se,'p':p,'t':t,'n':int(n),'cisflag':r['CisFlag'],'source_bh_q_cis':r['BH_Q.cis'],'source_bh_q_trans':r['BH_Q.trans'],'abs_t_minus_beta_over_se':abs(t-beta/se)}
+          assert parse('1 13975 13 0 0 0 0 0 0.1 0.05 0.01 2 0.05 0.1 NA 298 1'.split())['n']==298
+          for x in ('0','nan'):
+              try:
+                  v='1 13975 13 0 0 0 0 0 0.1 0.05 0.01 2 0.05 0.1 NA 298 1'.split();v[9]=x;parse(v)
+              except ValueError:pass
+              else:raise AssertionError('invalid SE accepted')
+          assert len('ID KID chr pos rsID A1 A2 GENO MAF F_MISS HWE_P ref var QCflag'.split())==14
+          replay=Replay(b'abc',io.BytesIO(b'def'))
+          assert replay.read(2)==b'ab' and replay.read(3)==b'cde' and replay.read(3)==b'f'
+          out['synthetic_checks']=5
+          def shard_number(name):
+              m=re.fullmatch(r'sva\.corrected\.pheno\.RefSeq_NM_target\.([0-9]+)\.cis\.gz',name)
+              return int(m.group(1)) if m else None
+          assert [shard_number(x) for x in ('sva.corrected.pheno.RefSeq_NM_target.4.cis.gz','sva.corrected.pheno.RefSeq_NM_target.15.cis.gz','sva.corrected.pheno.lincRNA.10.cis.gz')]==[4,15,None]
+          assert len(expected)==17 and parse('K37123 13975 13 0 0 0 0 0 0.1 0.05 0.01 2 0.05 NA NA 298 1'.split())['snp_id']=='K37123'
+          out['synthetic_checks']=7
+          src=None; regional={}; keys=set(); shards=set(); all_kids=set(); duplicate_kids=set()
+          try:
+              req=urllib.request.Request(url,headers={'Range':f'bytes=0-{total-1}','If-Match':tag,'Accept-Encoding':'identity'})
+              with urllib.request.urlopen(req,timeout=25) as r:
+                  if r.status!=206 or r.headers.get('Content-Range')!=f'bytes 0-{total-1}/{total}' or r.headers.get('ETag')!=tag:raise ValueError('range/etag mismatch')
+                  src=Bound(r)
+                  first=src.read(prefix)
+                  if len(first)!=prefix or hashlib.sha256(first).hexdigest()!=oldhash:raise ValueError('unverified prefix')
+                  out['prefix_verified_before_parse']=True
+                  with tarfile.open(fileobj=Replay(first,src),mode='r|gz') as outer:
+                      for m in outer:
+                          name=pathlib.PurePosixPath(m.name).name
+                          if name=='snpID.table':
+                              assert m.size==311604792
+                              f=outer.extractfile(m);h=f.readline();cols=h.decode().strip().split('\t')
+                              assert cols==['ID','KID','chr','pos','rsID','A1','A2','GENO','MAF','F_MISS','HWE_P','ref','var','QCflag']
+                              sha=hashlib.sha256(h);count=0
+                              for line in f:
+                                  sha.update(line);count+=1
+                                  v=line.rstrip(b'\r\n').split(b'\t')
+                                  if len(v)!=len(cols):
+                                      out['snp_width_error']={'row':count,'observed':len(v),'expected':len(cols),'line_bytes':len(line),'newline':line.endswith(b'\n')}
+                                      raise ValueError('SNP table width')
+                                  if v[1] in all_kids:duplicate_kids.add(v[1])
+                                  all_kids.add(v[1])
+                                  ch=v[2].decode();pos=int(v[3]);rs=v[4].decode()
+                                  matches=[a for a,(c,p,al) in anchors.items() if ch==c and pos==p]
+                                  if matches or rs in anchors or (ch=='10' and region[0]<=pos<=region[1]):
+                                      row=dict(zip(cols,[x.decode() for x in v]));sid=row['KID']
+                                      if matches or rs in anchors:
+                                          out['coordinate_candidates'].append({'row':row,'position_targets':matches,'allele_set_targets':[a for a in matches if sorted([row['A1'],row['A2']])==list(anchors[a][2])]})
+                                      if ch=='10' and region[0]<=pos<=region[1]:
+                                          if sid in regional:raise ValueError('duplicate regional ID')
+                                          regional[sid]=row
+                              assert count==4428761 and sha.hexdigest()==snphash
+                              assert len(regional)==1360
+                              assert not any(k.encode() in duplicate_kids for k in regional)
+                              out.update(regional_snp_count=len(regional),global_duplicate_kid_count=len(duplicate_kids),regional_duplicate_kid_count=0)
+                              all_kids.clear();duplicate_kids.clear()
+                          elif name=='probeID.table':
+                              f=outer.extractfile(m);b=f.read();assert hashlib.sha256(b).hexdigest()==probehash
+                              lines=b.decode().splitlines()
+                              assert len(lines)==42406
+                              out['probe_rows']=[x for x in lines[1:] if x.split('\t')[0] in probes]
+                              assert len(out['probe_rows'])==2
+                          elif name=='local.SNP.all.results.tar.gz':
+                              assert m.size==361015775 and regional and len(out.get('probe_rows',[]))==2
+                              with tarfile.open(fileobj=outer.extractfile(m),mode='r|gz') as inner:
+                                  for q in inner:
+                                      qname=pathlib.PurePosixPath(q.name).name
+                                      out['nested_members'].append({'name':qname,'size':q.size})
+                                      shard=shard_number(qname)
+                                      if not q.isfile() or shard is None:continue
+                                      if shard not in range(1,16) or shard in shards:raise ValueError('unexpected or duplicate NM shard')
+                                      shards.add(shard)
+                                      stats={'name':qname,'rows':0,'matched_probe_rows':0,'regional_rows':0,'invalid_regional_rows':0,'p_gt_0_05':0,'fixed_probe_counts':{k:0 for k in probes},'regional_kid_rows_all_probes':0,'invalid_rows':[]}
+                                      out['target_files'].append(stats)
+                                      with gzip.GzipFile(fileobj=inner.extractfile(q),mode='rb') as g:
+                                          header=g.readline().decode('ascii').split()
+                                          stats['header']=header
+                                          if header!=expected:raise ValueError('association header mismatch; no inferred schema')
+                                          for line in g:
+                                              stats['rows']+=1
+                                              v=line.decode('ascii').split()
+                                              if len(v)!=len(expected):raise ValueError('association row width')
+                                              if v[0] in regional:stats['regional_kid_rows_all_probes']+=1
+                                              if v[1] not in probes:continue
+                                              stats['matched_probe_rows']+=1
+                                              stats['fixed_probe_counts'][v[1]]+=1
+                                              if v[0] not in regional:continue
+                                              try:record=parse(v)
+                                              except ValueError:
+                                                  stats['invalid_regional_rows']+=1
+                                                  stats['invalid_rows'].append(dict(zip(expected,v)))
+                                                  continue
+                                              key=(record['snp_id'],record['probe_id'],record['condition'])
+                                              if key in keys:raise ValueError('duplicate test key')
+                                              keys.add(key)
+                                              record['variant']=regional[v[0]];record['gene']=probes[v[1]]
+                                              out['rows'].append(record);stats['regional_rows']+=1
+                                              stats['p_gt_0_05']+=record['p']>.05
+                                              if len(out['rows'])>30000:raise ValueError('retained row cap')
+                                      stats['gzip_read_to_eof']=True
+                              out['nested_scan_complete']=True
+                              break
+                  while src.read(65536):pass
+                  if src.n!=total or src.h.hexdigest()!='f28a7bbfb03b88c41244e1e72ed4508b52ba5c572f2884c054251d2eecd4c3c8':raise ValueError('full source identity mismatch')
+                  if not out.get('nested_scan_complete') or shards!=set(range(1,16)):raise ValueError('incomplete NM shard family')
+                  out['status']='REGIONAL_AGGREGATE_EXTRACTED_SCIENTIFIC_HOLD' if out['rows'] else 'COMPLETE_SCAN_NO_VALID_FIXED_REGIONAL_ROWS_SCIENTIFIC_HOLD'
+          except Exception as e:out.update(error_type=type(e).__name__,error=str(e))
+          if src:out.update(transferred_bytes=src.n,transfer_sha256=src.h.hexdigest(),prior_prefix_match=src.n>=prefix and src.p.hexdigest()==oldhash)
+          pathlib.Path('cis_association.json').write_text(json.dumps(out,sort_keys=True,indent=2))
+          print(json.dumps({k:v for k,v in out.items() if k not in ('rows','nested_members','coordinate_candidates')}))
+          if out['status']=='HOLD':raise SystemExit(1)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-hgvd-cis-association
+          path: cis_association.json
+          if-no-files-found: error
+          retention-days: 90
