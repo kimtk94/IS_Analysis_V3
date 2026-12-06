@@ -1,0 +1,115 @@
+name: IS CAD HiC aggregate linkage qualification
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-cad-hic-aggregate-20261206.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  screen:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-cad-hic-aggregate-20261206'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    strategy:
+      fail-fast: false
+      matrix:
+        table: [27, 32, 33, 34, 35, 36, 50]
+    steps:
+      - name: Pinned selected public aggregate tables
+        env:
+          TABLE: ${{ matrix.table }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import csv, hashlib, io, json, os, re, struct, subprocess, urllib.parse, urllib.request, zipfile, zlib
+          from pathlib import Path
+          from collections import Counter
+          num=int(os.environ['TABLE'])
+          out={'table':num,'status':'HOLD','requests':[]}
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def pin(aid,digest):
+              raw=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{aid}/zip'],timeout=40)
+              assert len(raw)<10000000 and sha(raw)==digest
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  assert z.testzip() is None
+                  return json.loads(z.read('report.json'))
+          def get(a,b,etag,total):
+              assert 0<=a<=b<total and b-a+1<=2_000_000
+              url='https://static-content.springer.com/esm/art%3A10.1038%2Fs41586-026-11275-z/MediaObjects/41586_2026_11275_MOESM3_ESM.zip'
+              req=urllib.request.Request(url,headers={'Range':f'bytes={a}-{b}','If-Range':etag,'Accept-Encoding':'identity','User-Agent':'IS public aggregate source qualification/1.0'})
+              with urllib.request.urlopen(req,timeout=30) as r:
+                  assert r.status==206 and r.headers.get('Content-Range')==f'bytes {a}-{b}/{total}' and r.headers.get('ETag')==etag and r.headers.get('Content-Encoding','identity')=='identity' and urllib.parse.urlsplit(r.geturl()).scheme=='https'
+                  raw=r.read(b-a+2)
+              assert len(raw)==b-a+1
+              out['requests'].append({'range':[a,b],'bytes':len(raw),'sha256':sha(raw)})
+              return raw
+          def chrom(v):
+              v=re.sub(r'^chr','',v.strip(),flags=re.I)
+              if v not in [str(i) for i in range(1,23)]+['X','Y','M','MT']:raise ValueError('chromosome')
+              return v
+          def coord(v):
+              if not re.fullmatch('[0-9]+',v.strip()):raise ValueError('coordinate')
+              return int(v)
+          def region(c,a,b):
+              if a>b:raise ValueError('interval order')
+              return c=='10' and a<=36333363 and b>=35333363
+          prior={32:(15978991822,'75cdd9d64c7377dcb8b0d5867f2b4a8124542d07e5dedd4d568985a1cfccccce'),33:(15978598034,'76024826bcde34dadfb95e5256d9d51d78997b2dab8505d74279b4a8a80d50d3'),34:(15978717654,'25ebba5a4ac262c3f84386d9304781a02bfc43ff84c32b4d85c7d432d24408d2'),35:(15979260137,'544551d0ec9629690bfb6513f3e0f0ade99d66380d05699c3883f34cde35765a'),36:(15978054352,'056b8727e5f5644f145faafb2d7a3add8b0b1191d8170037801ba8171d814aa7')}
+          targets={'CCNY','CCNY-AS1','FZD8','ENSG00000108100','ENSG00000271335','rs2767060','rs2767061','rs994544','rs875656','rs9418151','rs118104206','rs369708659','rs4934759','rs10764054'}
+          try:
+              d=pin(15978871119,'a15733fe5dc0b2f65f95b113929d4fb49bc2b2c1ab5459d76e40753fd5e47666')
+              assert d['state']=='DIRECTORY_ONLY' and d['total_bytes']==76137038
+              members=[x for x in d['members'] if f'Supplementary_Table_{num}_-' in x['name']]
+              assert len(members)==1
+              m=members[0];off=m['offset'];cs=m['compressed'];us=m['expanded'];assert us<2_000_000 and cs<1_000_000
+              head=get(off,off+29,d['validator'],d['total_bytes'])
+              sig,ver,flags,method,tm,dt,crc,c0,u0,n,x=struct.unpack('<4s5H3L2H',head)
+              assert sig==b'PK\x03\x04' and flags==m['flags']==8 and method==m['method']==8 and n+x<=4096
+              raw=get(off+30,off+29+n+x+cs,d['validator'],d['total_bytes'])
+              assert raw[:n].decode()==m['name']
+              dec=zlib.decompressobj(-15);b=dec.decompress(raw[n+x:],us+1)
+              assert len(b)==us and dec.eof and not dec.unconsumed_tail and not dec.unused_data and f'{zlib.crc32(b)&0xffffffff:08x}'==m['crc32']
+              digest=sha(b);out.update(source_sha256=digest,member=m)
+              if num in prior:
+                  p=pin(*prior[num]);t=[x for x in p['tables'] if x['table']==num];assert len(t)==1 and t[0]['source_sha256']==digest
+                  out['prior_sha_verified']=True
+              reader=csv.DictReader(io.StringIO(b.decode('utf-8-sig')),delimiter='\t')
+              fields=reader.fieldnames;assert fields and len(set(fields))==len(fields) and len(fields)>1
+              out['columns']=fields
+              groups={}
+              if num in [33,34,35,36]:
+                  groups={'gwas':('chromosome','base_pair_location'),'peak':('chr','start','end')}
+              elif num==32:
+                  groups={'dynamic_peak':('chromosome','start_loc','end_loc'),'linked_peak':('chr_E2G','start_E2G','end_E2G')}
+              else:
+                  for label,cols in [('gwas',('chromosome','base_pair_location')),('peak',('chr','start','end')),('tag',('tag_chr','tag_pos')),('snp',('chrom','pos'))]:
+                      if set(cols)<=set(fields):groups[label]=cols
+              assert all(set(c)<=set(fields) for c in groups.values())
+              counts=Counter();errors=Counter();hits=[];nrow=0;exact=Counter()
+              for row in reader:
+                  nrow+=1;assert None not in row and all(v is not None for v in row.values())
+                  hit=[]
+                  for label,cols in groups.items():
+                      try:
+                          c=chrom(row[cols[0]]);a=coord(row[cols[1]]);e=coord(row[cols[2]]) if len(cols)==3 else a
+                          if region(c,a,e):counts[label]+=1;hit.append(label)
+                      except ValueError:errors[label]+=1
+                  toks=set().union(*(set(re.split(r'[;,|\s]+',v))&targets for v in row.values()))
+                  exact.update(toks)
+                  if hit or toks:
+                      assert len(hits)<5000
+                      hits.append({'row':nrow+1,'coordinate_hits':hit,'exact_tokens':sorted(toks),'values':row})
+              out.update(status='AGGREGATE_READBACK',rows=nrow,coordinate_groups=groups,coordinate_counts=dict(counts),parse_errors=dict(errors),target_counts=dict(exact),selected=hits)
+              # New small aggregate tables retained for independently grounded schema interpretation; no clinical data.
+              if num in (27,50):Path('aggregate.tsv').write_bytes(b)
+          except Exception as e:out.update(error_type=type(e).__name__,error=re.sub(r'https?://\S+','[url omitted]',str(e))[:250])
+          Path('report.json').write_text(json.dumps(out,indent=2))
+          print(json.dumps({k:v for k,v in out.items() if k!='selected'}))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-cad-hic-S${{ matrix.table }}
+          path: |
+            report.json
+            aggregate.tsv
+          if-no-files-found: error
