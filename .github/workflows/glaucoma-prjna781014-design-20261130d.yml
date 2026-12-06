@@ -1,0 +1,70 @@
+name: "Glaucoma: exact PRJNA781014 cohort and donor design audit"
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/glaucoma-prjna781014-design-20261130d.yml']
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          python -u - <<'PY'
+          import collections as C,csv,gzip,hashlib,io,json,os,pathlib,re,urllib.request,urllib.parse,xml.etree.ElementTree as ET,math,zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          report={'task_id':"GLAU-EXT-04",'prior_run':46296613915,'run_id':os.environ['GITHUB_RUN_ID'],'commit':os.environ['GITHUB_SHA'],'scientific_status':'HOLD','sources':{}}
+          def get(url,label,cap=8_000_000):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}),timeout=60) as f:b=f.read(cap+1)
+              if len(b)>cap:raise ValueError('transfer cap')
+              report['sources'][label]={'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}
+              return b
+          def norm(v):return re.sub(r'[^a-z0-9]','',str(v or '').lower())
+          def ena(project,fields):
+              url='https://www.ebi.ac.uk/ena/portal/api/filereport?'+urllib.parse.urlencode({'accession':project,'result':'read_run','fields':fields,'format':'tsv','download':'false'})
+              r=csv.DictReader(io.StringIO(get(url,'ena_'+project,4_000_000).decode()),delimiter='\t')
+              if not set(fields.split(','))<=set(r.fieldnames or []):raise ValueError('manifest schema')
+              rows=list(r)
+              if not rows or len(rows)>150 or len({x['run_accession'] for x in rows})!=len(rows):raise ValueError('manifest cardinality')
+              return rows
+          
+          try:
+              fields='run_accession,sample_accession,experiment_accession,library_layout,library_strategy'
+              a=ena('PRJNA781014',fields);b=ena('PRJNA729873',fields)
+              s={x['sample_accession'] for x in a};s0={x['sample_accession'] for x in b}
+              report['manifest']={'runs':len(a),'samples':len(s),'experiments':len({x['experiment_accession'] for x in a}),'previous_project_sample_overlap':len(s&s0),'previous_project_run_overlap':len({x['run_accession'] for x in a}&{x['run_accession'] for x in b}),'layouts':dict(C.Counter(x['library_layout'] for x in a))}
+              groups={'donor':{'donor','donorid','patientid','subjectid','individualid'},'treatment':{'treatment','condition','drug','treatmentgroup'},'timepoint':{'timepoint','time','duration','treatmentduration','exposuretime'},'strain':{'strain','cellstrain','cellline','celllineid'},'tissue':{'tissue','celltype','source','sourcetissue'}}
+              data=[]
+              for sid in sorted(s):
+                  x=ET.fromstring(get('https://www.ebi.ac.uk/ena/browser/api/xml/'+sid,'sample_'+str(len(data)),1_000_000))
+                  sample=x.findall('.//SAMPLE')
+                  if len(sample)!=1:raise ValueError('sample XML cardinality')
+                  e=sample[0]
+                  if sid not in ({e.attrib.get('accession')}|{v.text for v in e.iter() if v.tag in ('PRIMARY_ID','EXTERNAL_ID','SECONDARY_ID')}):raise ValueError('sample identity')
+                  attrs=C.defaultdict(set)
+                  for at in e.iter('SAMPLE_ATTRIBUTE'):
+                      k=norm(at.findtext('TAG'));v=(at.findtext('VALUE') or '').strip()
+                      if v and norm(v) not in {'na','unknown','notprovided','notapplicable'}:attrs[k].add(v)
+                  data.append({g:{v for k in ks for v in attrs.get(k,set())} for g,ks in groups.items()})
+              report['coverage']={g:{'explicit':sum(len(d[g])==1 for d in data),'distinct_values':len({next(iter(d[g])) for d in data if len(d[g])==1})} for g in groups}
+              pairs=C.defaultdict(set)
+              for d in data:
+                  if len(d['donor'])==len(d['treatment'])==len(d['timepoint'])==1:pairs[(next(iter(d['donor'])),next(iter(d['timepoint'])))].add(next(iter(d['treatment'])))
+              report['explicit_donor_time_treatment_crossings']=sum(len(v)==2 for v in pairs.values())
+              report['technical_status']='TECHNICAL_PASS_EXPLICIT_METADATA_AUDIT'
+              report['limits']='No distinct donor proof from accession, no sample IDs or raw reads exported; metadata alone not replication.'
+          except Exception as e:
+              report.update(technical_status='HOLD_SOURCE_OR_SCHEMA',error_type=type(e).__name__,reason=str(e)[:150])
+          (out/'result.json').write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glaucoma-prjna781014-design-20261130d
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30
