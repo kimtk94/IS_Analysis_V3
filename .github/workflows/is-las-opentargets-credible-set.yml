@@ -1,0 +1,95 @@
+name: IS LAS Open Targets credible-set eligibility
+on:
+  push:
+    branches: [research/is-las-opentargets-credible-set-20261201]
+    paths: [.github/workflows/is-las-opentargets-credible-set.yml]
+permissions:
+  contents: read
+jobs:
+  inventory:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Read two exact public study records
+        shell: bash {0}
+        run: |
+          python - <<'PY'
+          import urllib.request, json, hashlib, pathlib
+          out = pathlib.Path("is-ot-evidence")
+          out.mkdir()
+          url = "https://api.platform.opentargets.org/api/v4/graphql"
+          ids = {"GCST90104542":"EUR LAS","GCST90104547":"EAS LAS"}
+          window = (34317740,36567620)
+          result = {"endpoint":url,"window_GRCh38":window,"studies":{},"scientific_status":"HOLD","scope":"Derivative Open Targets inventory only; no association, PP.H4 or independent replication."}
+          def get(query, name):
+              req=urllib.request.Request(url,data=json.dumps({"query":query}).encode(),headers={"Content-Type":"application/json","User-Agent":"IS-LAS-eligibility/1.0"})
+              try:
+                  with urllib.request.urlopen(req,timeout=20) as resp:
+                      data=resp.read(4_000_001)
+                      if len(data)>4_000_000:
+                          raise ValueError("response cap exceeded")
+                      (out/(name+".json")).write_bytes(data)
+                      parsed=json.loads(data)
+                      return parsed,{"http":resp.status,"bytes":len(data),"sha256":hashlib.sha256(data).hexdigest()}
+              except Exception as e:
+                  return {},{"error":type(e).__name__+": "+str(e)[:300]}
+          meta, result["meta_read"]=get("{ meta { dataVersion apiVersion } }","meta")
+          result["release_metadata"]=meta
+          for sid, label in ids.items():
+              item={"label":label,"pages":[],"rows":[]}
+              result["studies"][sid]=item
+              fields="studyLocusId variant { id chromosome position } finemappingMethod confidence locusStart locusEnd"
+              for index in range(3):
+                  def query(fields):
+                      return '{ study(studyId:"'+sid+'") { id traitFromSource credibleSets(page:{index:'+str(index)+',size:100}) { count rows { '+fields+' } } } }'
+                  obj,ev=get(query(fields),sid+"_"+str(index))
+                  item["pages"].append(ev)
+                  if index==0 and obj.get("errors"):
+                      fields="studyLocusId variant { id chromosome position }"
+                      obj,ev=get(query(fields),sid+"_minimal")
+                      item["pages"].append(ev)
+                  if obj.get("errors") or not obj.get("data"):
+                      item["status"]="REQUEST_OR_SCHEMA_HOLD"
+                      item["errors"]=obj.get("errors",[])
+                      break
+                  study=obj["data"].get("study")
+                  if not study:
+                      item["status"]="STUDY_NOT_RETURNED"
+                      break
+                  item["returned_id"]=study.get("id")
+                  item["trait"]=study.get("traitFromSource")
+                  if study.get("id")!=sid:
+                      item["status"]="IDENTITY_HOLD"
+                      break
+                  cs=study.get("credibleSets")
+                  if cs is None or not isinstance(cs.get("rows"),list) or not isinstance(cs.get("count"),int):
+                      item["status"]="CREDIBLE_SET_SCHEMA_HOLD"
+                      break
+                  item["count"]=cs["count"]
+                  item["rows"].extend(cs["rows"])
+                  if len(item["rows"])>=cs["count"]:
+                      keys=[x.get("studyLocusId") for x in item["rows"]]
+                      item["status"]="INVENTORY_COMPLETE" if len(keys)==cs["count"] and None not in keys and len(set(keys))==len(keys) else "COUNT_OR_DUPLICATE_HOLD"
+                      break
+                  if not cs["rows"]:
+                      item["status"]="PAGINATION_HOLD"
+                      break
+              else:
+                  item["status"]="PAGE_CAP_HOLD"
+              item["chr10_leads"]=[x for x in item["rows"] if str((x.get("variant") or {}).get("chromosome"))=="10"]
+              item["window_leads"]=[x for x in item["chr10_leads"] if isinstance((x.get("variant") or {}).get("position"),int) and window[0]<=x["variant"]["position"]<=window[1]]
+              item["window_overlap"]=[x for x in item["chr10_leads"] if isinstance(x.get("locusStart"),int) and isinstance(x.get("locusEnd"),int) and x["locusStart"]<=window[1] and x["locusEnd"]>=window[0]]
+              item["chr10_bounds_missing"]=sum(not isinstance(x.get("locusStart"),int) or not isinstance(x.get("locusEnd"),int) for x in item["chr10_leads"])
+          (out/"inventory.json").write_text(json.dumps(result,indent=2))
+          for sid,item in result["studies"].items():
+              print(sid,item.get("trait"),item["status"],"count",item.get("count"),"rows",len(item["rows"]),"chr10",len(item["chr10_leads"]),"window leads",len(item["window_leads"]),"window overlap",len(item["window_overlap"]),"chr10 bounds missing",item["chr10_bounds_missing"])
+          print("Scientific HOLD; absence of a reported significant credible set is not evidence of a null association or lack of causal sharing.")
+          PY
+      - name: Preserve raw source and inventory
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: is-las-opentargets-inventory
+          path: is-ot-evidence/
+          if-no-files-found: error
+          retention-days: 90
