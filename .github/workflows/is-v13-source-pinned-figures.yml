@@ -1,0 +1,109 @@
+name: IS v13 source-pinned figures S23-S25
+on:
+  push:
+    branches: [research/is-manuscript-v13-evidence-20261202]
+    paths: ['.github/workflows/is-v13-source-pinned-figures.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  figures:
+    if: github.repository == 'kimtk94/IS_Analysis_V3' && github.ref == 'refs/heads/research/is-manuscript-v13-evidence-20261202'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install matplotlib==3.10.3
+      - name: Reconstruct and validate frozen figure inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import csv, io, json, math, pathlib, hashlib, zipfile, subprocess, statistics as st, collections
+          import matplotlib
+          matplotlib.use("Agg")
+          import matplotlib.pyplot as plt
+          p=pathlib.Path("verified_figures");p.mkdir()
+          def digest(b):return hashlib.sha256(b).hexdigest()
+          def put(n,r):
+              with (p/n).open("w",newline="",encoding="utf8") as f:
+                  w=csv.DictWriter(f,fieldnames=list(r[0]));w.writeheader();w.writerows(r)
+          def save(fig,n):
+              for ext in ("png","svg"):fig.savefig(p/f"{n}.{ext}",dpi=300,bbox_inches="tight")
+              plt.close(fig)
+          manuscript=pathlib.Path("docs/research/is_unified_review_manuscript_v13_20261202.md").read_bytes()
+          assert hashlib.sha1(b"blob "+str(len(manuscript)).encode()+b"\0"+manuscript).hexdigest()=="a4139ae7a08e3ff3c512ba6af978fa4cd3e05bef"
+          correction=pathlib.Path("docs/research/is_unified_review_manuscript_v13_s23_correction_20261202.md").read_text()
+          assert all(x in correction for x in ("922/1099","176/1099","rs708434","1e-12"))
+          pins={15453024391:"980efc75fbe4dbfe33e1b58e71e5ed076cae03b4449805e95608e093f368e22b",15527224635:"926460e489147b266ea13e1a6fa23603c5b59d2a73188fad76423c1c00c7b720",15518040205:"647d7fbdb93c10652b682181ac1e333481803bdc68ee2f4e6a0130953ca3278b",15516103652:"1e4c362d331dd04459a9bfa5bb28ef1718e8c5cac0dd1cbb95efd3cda2c5ee41"}
+          archives={}
+          for i,h in pins.items():
+              b=subprocess.check_output(["gh","api",f"repos/kimtk94/IS_Analysis_V3/actions/artifacts/{i}/zip"],timeout=45)
+              assert len(b)<2_000_000 and digest(b)==h
+              z=zipfile.ZipFile(io.BytesIO(b));assert z.testzip() is None;archives[i]=z
+          def read(i,n):return archives[i].read(n)
+          def rows(i,n,d=","):return list(csv.DictReader(io.StringIO(read(i,n).decode()),delimiter=d))
+          r=rows(15453024391,"IS_regional_las_precision_decomposition.tsv","\t")
+          assert len(r)==len({x["rsid"] for x in r})==1099
+          s=[]
+          for x in r:
+              a,b=[float(x[k]) for k in ("EAS_eaf","EUR_eaf")]
+              F=math.sqrt(b*(1-b)/(a*(1-a)));ratio=float(x["EAS_se"])/float(x["EUR_se"]);R=ratio/F
+              assert abs(F-float(x["frequency_factor"]))<1e-10 and abs(R-float(x["residual_precision_factor"]))<1e-10
+              d=abs(math.log(R))-abs(math.log(F));s.append(dict(rsid=x["rsid"],F=F,R=R,SE_ratio=ratio,dominance="tie" if abs(d)<=1e-12 else ("R" if d>0 else "F")))
+          c=collections.Counter(x["dominance"] for x in s);assert c=={"R":922,"F":176,"tie":1}
+          assert [x["rsid"] for x in s if x["dominance"]=="tie"]==["rs708434"]
+          assert sum(x["SE_ratio"]>1 for x in s)==962 and sum(x["R"]>1 for x in s)==1097
+          anchor=next(x for x in s if x["rsid"]=="rs2767060");put("S23.csv",s)
+          fig,ax=plt.subplots(figsize=(6.6,4.5));ax.scatter([math.log(x["F"]) for x in s],[math.log(x["R"]) for x in s],s=8,alpha=.45);ax.scatter(math.log(anchor["F"]),math.log(anchor["R"]),marker="*",s=100,label="rs2767060");ax.axhline(0,ls="--",lw=.6);ax.axvline(0,ls="--",lw=.6);ax.set(xlabel="log frequency factor",ylabel="log residual precision factor",title="S23 | Regional precision decomposition (n=1,099)");ax.legend();save(fig,"S23")
+          i=15527224635
+          for n,h in json.loads(read(i,"audit.json"))["sha256"].items():assert digest(read(i,n))==h
+          rr=rows(i,"two_signal_predictions.csv");assert len(rr)==len({(x["release"],x["model"],x["pop"],x["rsid"]) for x in rr})==21740
+          g=collections.defaultdict(list)
+          for x in rr:
+              if x["rsid"] not in ("rs2767060","rs994544"):g[x["release"],x["model"],x["pop"]].append(float(x["residual"]))
+          ss=[dict(release=k[0],model=k[1],pop=k[2],n=len(v),rmse=math.sqrt(st.mean(x*x for x in v))) for k,v in sorted(g.items())]
+          assert len(ss)==20 and all(x["n"]==1085 for x in ss)
+          ref={(x["release"],x["model"],x["pop"]):float(x["rmse"]) for x in rows(i,"two_signal_summary.csv") if x["stratum"]=="nonanchors"}
+          err=max(abs(x["rmse"]-ref[x["release"],x["model"],x["pop"]]) for x in ss);assert err<1e-10;put("S24.csv",ss)
+          fig,axes=plt.subplots(1,2,figsize=(10,4.5),sharey=True)
+          mods=["M0_zero","M1_shared_anchor1","M2_shared_two","M3_specific_two","M2_EAS_transfer"]
+          for ax,rel in zip(axes,["phase3","30x"]):
+              for j,pop in enumerate(["EAS","EUR"]):ax.bar([k+(j-.5)*.36 for k in range(5)],[next(x["rmse"] for x in ss if (x["release"],x["model"],x["pop"])==(rel,m,pop)) for m in mods],width=.36,label=pop)
+              ax.set_xticks(range(5),["M0","M1","M2","M3","Transfer"]);ax.set_title(rel);ax.legend()
+          axes[0].set_ylabel("Nonanchor standardized residual RMSE");fig.suptitle("S24 | Retrospective fixed-anchor models; not independent validation");save(fig,"S24")
+          q=json.loads(read(15518040205,"selected_rows.json"));gw=json.loads(read(15516103652,"audit.json"))["gwas_rows"];pairs=json.loads(read(15516103652,"pairs.json"))
+          assert len(q)==7 and len(gw)==14 and len(pairs)==504
+          gz={(tuple(x["key"]),x["ancestry"]):None if x["gwas_row"] is None else float(x["gwas_row"]["z"]) for x in gw}
+          assert len(gz)==14
+          res=[]
+          for x in q:
+              assert x["fields"][0]=="CCNY" and x["fields"][5]=="chr10:35501535:35525964:clu_4032_+"
+              k=tuple(x["key"]);res.append(dict(key=":".join(map(str,k)),rsid=x["rsid_candidate"] or "unmapped",nominal_p=float(x["fields"][13]),EAS_Z=gz[k,"EAS"],EUR_Z=gz[k,"EUR"]))
+          paired=[x for x in res if x["EAS_Z"] is not None and x["EUR_Z"] is not None];assert len(paired)==5 and all(abs(x["EAS_Z"])>abs(x["EUR_Z"]) for x in paired)
+          assert sum(x["r2"] is not None for x in pairs)==376;put("S25.csv",res)
+          fig,axes=plt.subplots(1,2,figsize=(11,4.5));labels=[x["rsid"] for x in res]
+          axes[0].scatter(range(7),[-math.log10(x["nominal_p"]) for x in res]);axes[0].set_ylabel("-log10 nominal sQTL P")
+          for pop in ("EAS","EUR"):
+              xy=[(j,x[pop+"_Z"]) for j,x in enumerate(res) if x[pop+"_Z"] is not None];axes[1].scatter([x[0] for x in xy],[x[1] for x in xy],label=pop)
+          axes[1].set_ylabel("Reported LAS Z (missing omitted)");axes[1].legend()
+          for ax in axes:ax.set_xticks(range(7),labels,rotation=55,ha="right")
+          fig.suptitle("S25 | Selected CCNY memory B-cell rows; no formal colocalization");save(fig,"S25")
+          audit=dict(scientific_status="HOLD",source_archives=pins,manuscript_blob="a4139ae7a08e3ff3c512ba6af978fa4cd3e05bef",S23=dict(n=len(s),dominance=dict(c),anchor=anchor),S24=dict(rows=len(rr),groups=len(ss),max_rmse_delta=err),S25=dict(selected=len(q),paired=len(paired),LD_observed=376,LD_planned=504),scope="Derived archived rows only. S26/S27 not verified. No independent replication or formal coloc.")
+          (p/"audit.json").write_text(json.dumps(audit,indent=2))
+          (p/"correction.md").write_text(correction)
+          (p/"workflow.yml").write_bytes(pathlib.Path(".github/workflows/is-v13-source-pinned-figures.yml").read_bytes())
+          manifest={x.name:digest(x.read_bytes()) for x in p.iterdir()};(p/"manifest.json").write_text(json.dumps(manifest,indent=2))
+          with zipfile.ZipFile("IS_v13_S23-S25_verified.zip","w",zipfile.ZIP_DEFLATED) as z:
+              for x in sorted(p.iterdir()):z.write(x,x.name)
+          with zipfile.ZipFile("IS_v13_S23-S25_verified.zip") as z:assert z.testzip() is None and all(digest(z.read(n))==h for n,h in manifest.items())
+          print(json.dumps(audit,indent=2))
+          print("PACKAGE_SHA256",digest(pathlib.Path("IS_v13_S23-S25_verified.zip").read_bytes()))
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-v13-source-pinned-figures-S23-S25
+          path: IS_v13_S23-S25_verified.zip
+          if-no-files-found: error
