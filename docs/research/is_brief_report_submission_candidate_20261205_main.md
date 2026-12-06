@@ -27,6 +27,8 @@ In the regional panel, we compared precision using a descriptive HWE variance pr
 
 Molecular context used restricted QTL sensitivity analyses, source-qualified public QTL summaries and two processed human vascular expression references [4,5]. Positive processed values defined detection; repeated donor/region/depth contrasts were descriptive. Expanded regional LD, HTRA1 diagnostics, HAEC treatment summaries, immune-cell QTL, GTEx splicing and r8 author credible sets were evaluated separately; full procedures and all negative or incomplete results are retained in the separate Supplementary evidence file. No eligible observed multi-signal colocalization or independently replicated LAS estimate was obtained.
 
+We distinguished the historical comparison allele from the genomic REF and selected ALT using forward GRCh38 Ensembl variation and sequence records, with a previously pinned dbSNP record for rs7989823. Reference-oriented transformations were kept separate from original reported effects and were restricted to the source allele pair.
+
 ## Results
 
 ### Conditional coefficient contrasts
@@ -50,6 +52,8 @@ Restricted CCNY ABF sensitivity on identical 2,480-variant sets gave maximum con
 In r8 author QTL outputs, five of eight signals met the descriptive bilateral common-variant BF-support threshold in both reference releases against an expanded quarantined EAS GWAS model. None of the eight published QTL credible sets directly intersected the 18-variant exploratory EAS LAS set. The expanded GWAS model was unqualified, and no PP.H4 was calculated. Other incomplete and negative molecular observations, including AIDA, OneK1K, GTEx, FZD8, CCNY-AS1 and HTRA1, are retained in the detailed supplement. No independent comparable LAS target estimates or qualified formal colocalization were established.
 
 The additional coronary atlas [16] identified predicted E2G links for CCNY and FZD8, but the selected caQTL and CAD-linked inventories did not establish a strong LD bridge to the fixed LAS anchors. Direct reference querying recovered 18 polymorphic population–variant cells in three shared predicted intervals; only one matched strict discovery LAS statistics. In the selected coronary splicing credible sets, 45 paired discovery variants were highly correlated, and the expanded HAEC screen retained substantial unmapped coverage. These limitations and all negative or unavailable observations are detailed in Supplement S40.
+
+The 24 historical comparison allele pairs were consistent with GRCh38 identity records; 11 comparison alleles were genomic REF and 13 were the selected genomic ALT. Reorientation preserved all 158 evaluable contrast P values and all four conditional threshold crossings. Selected Japanese whole-blood eQTL, coronary splicing and published chromatin-to-expression SMR analyses did not establish a strong reference-LD bridge to the focal LAS signal. The molecular SMR coefficients were arithmetically reproduced, not independently estimated for stroke. A separate CAD–stroke overlap at rs7989823 had COL4A1/COL4A2 chromatin contacts but was not evidence of focal LAS mediation. Details, missingness and source qualifications are retained in Supplement S40.4.
 
 ## Discussion
 
