@@ -1,0 +1,113 @@
+name: Glaucoma 16 quantification artifact integration and reference map
+on:
+  push:
+    branches: [research/glau-16-quant-integration-20261204]
+    paths: ['.github/workflows/glau-16-quant-integration.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify frozen quantification artifacts and transcript-to-gene map
+        shell: bash {0}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python -u - <<'PY'
+          import csv, gzip, hashlib, io, json, math, os, pathlib, re, subprocess, urllib.request, urllib.parse, zipfile
+          from collections import defaultdict
+          pins = [[77,15651868767,"064c3a030e8ca91153ceefae69f15db014a3c9eb2194816498f7a426c4817dcc",2812880],[78,15595640416,"3cdabcd14c559798c73691b38dea3a494d7df05423b38563e43b34403d2a6118",2862866],[79,15657280771,"ec23f84fdb76c0be894f566c7d38aaa2d51502857a62260033d37d6add5f8f77",2887995],[80,15643812695,"f7579b0ce98cd0f98dfb554b511a40cc445aefddeaf7ae3ebbef9b98fe55fafd",2747017],[81,15656071595,"59226c40e9c377cd6e1f2917e3953366c4c942593fe197c69c45341b5631d7eb",2919343],[82,15647802110,"939a244e32b28e1f633e4ef6a7e105217434b7df38dfbc425a9bd1a170536827",2828245],[83,15653927681,"faa71709b0829cc6b509666f90c969b53e66bdb55bb2a97a4b1dac1a4a4df9e7",2935316],[84,15646512894,"6f00d4bbadbbf0e833168ed211bc9b455dfae3d2ac86b8c7237e602100527ee2",2903737],[85,15593459905,"e556474685ed4ee913e8d3422d73aac0185171c5d8c9b5875b970b326e8f1c16",2916978],[86,15649465133,"32e3dbbe507a3a82bfa486b1f0cdae15605d2205fa742f3d83422afa42e70244",2850307],[87,15658380777,"75f9e337d88e38ffc915a77f4be8eb521bbc675b161bdb503d8c667307a82ad5",2918112],[88,15591162177,"201f29a4461cb34546ac40f3727ddabb8a9ea2bae1302d16564fe1afbbfe45c8",2853645],[89,15650985434,"22ccad8d3af8f31a0f950a6dd5ae54738de878b25f474709302928855aec9010",2886284],[90,15644669572,"7ff9b61a9bfae8191c9b52ae795bb1cac03cda711d3587b1ec8b5e8a0a67e3e1",2765995],[91,15651101928,"78bae433db6352a5c2d2ee390137264b6ef787cdd28ae32b0ffeff8e7564899b",2924361],[92,15642778990,"dd4b36177721f571c61b3cad362a06c114c74e3bae7e9f31f8944612a59c6816",2865299]]
+          out=pathlib.Path("evidence"); out.mkdir(exist_ok=True)
+          work=pathlib.Path("quant-integration"); work.mkdir()
+          report={"project":"PRJNA729873","technical_status":"HOLD","scientific_status":"HOLD_DONOR_DESIGN_AND_DE","samples":[]}
+          def need(ok,msg):
+              if not ok: raise ValueError(msg)
+          def sha(b): return hashlib.sha256(b).hexdigest()
+          def save(): (out/"integration.json").write_text(json.dumps(report,indent=2)+"\n")
+          try:
+              # Existing artifacts only; no raw SRA downloads.
+              genes=None
+              target_ref=None
+              for suffix,aid,dig,size in pins:
+                  run="SRR145350"+str(suffix)
+                  path=work/(run+".zip")
+                  subprocess.run(["curl","--fail","--silent","--show-error","--location","--max-time","180","--max-filesize","10000000","-H","Authorization: Bearer "+os.environ["GH_TOKEN"],"-H","Accept: application/vnd.github+json","https://api.github.com/repos/kimtk94/IS_Analysis_V3/actions/artifacts/"+str(aid)+"/zip","-o",str(path)],check=True)
+                  b=path.read_bytes()
+                  need(len(b)==size and sha(b)==dig,"artifact byte/digest mismatch "+run)
+                  with zipfile.ZipFile(io.BytesIO(b)) as z:
+                      names=z.namelist()
+                      need(set(names)=={"result.json","run_info.json","abundance.tsv"} and len(names)==3,"unexpected artifact members "+run)
+                      need(sum(i.file_size for i in z.infolist())<50000000 and z.testzip() is None,"artifact expansion/CRC "+run)
+                      q=json.loads(z.read("result.json")); info=json.loads(z.read("run_info.json"))
+                      need(q["run"]==run and q["project"]=="PRJNA729873" and q["technical_status"]=="TECHNICAL_PASS_SINGLE_RUN_TRANSCRIPT_QUANT","source report "+run)
+                      need(q["reference"]["release"]==113 and q["reference"]["sha256"]=="34f848e2dd9c2a4e30d6ff2c7918a3e06c51fe1716c1e955e71e0c36ce28d5ad","reference pin "+run)
+                      need(q["index"]["sha256"]=="e69cabc41b41bba2a8c2b391ceba8bd4e8d11c62bf1c33cad4b7c66b97d0a952","index pin "+run)
+                      need(info["n_processed"]==q["paired"]["read_pairs"] and 0<info["n_pseudoaligned"]<=info["n_processed"],"read parity "+run)
+                      tsv=z.read("abundance.tsv")
+                      rd=csv.DictReader(io.StringIO(tsv.decode()),delimiter="\t")
+                      need(rd.fieldnames==["target_id","length","eff_length","est_counts","tpm"],"abundance schema")
+                      seen={}; tpm=0.; counts=0.
+                      for row in rd:
+                          k=row["target_id"]; l,e,c,t=(float(row[v]) for v in ["length","eff_length","est_counts","tpm"])
+                          need(k not in seen and all(math.isfinite(v) for v in (l,e,c,t)) and l>0 and e>=0 and c>=0 and t>=0,"abundance row "+run)
+                          seen[k]=l; tpm+=t;counts+=c
+                      need(len(seen)==207133 and info["n_targets"]==len(seen) and abs(tpm-1e6)<=200,"target/TPM parity "+run)
+                      if target_ref is None: target_ref=seen
+                      need(seen==target_ref,"cross-run transcript/length mismatch "+run)
+                      report["samples"].append({"run":run,"artifact_id":aid,"zip_sha256":dig,"abundance_sha256":sha(tsv),"transcripts":len(seen),"pseudoalignment_percent":info["p_pseudoaligned"],"read_pairs":info["n_processed"],"tpm_sum":tpm,"estimated_count_sum":counts})
+                      (work/(run+".tsv")).write_bytes(tsv)
+                      save()
+              need(len(report["samples"])==16,"fixed denominator")
+              report["artifact_integration"]="PASS"
+              # Reference-identical transcript-to-gene map from pinned Ensembl cDNA header.
+              ref=work/"cdna.fa.gz"
+              subprocess.run(["curl","--fail","--silent","--show-error","--location","--max-time","240","--max-filesize","600000000","https://ftp.ensembl.org/pub/release-113/fasta/homo_sapiens/cdna/Homo_sapiens.GRCh38.cdna.all.fa.gz","-o",str(ref)],check=True)
+              with ref.open("rb") as f:
+                  h=hashlib.file_digest(f,"sha256").hexdigest()
+              need(h=="34f848e2dd9c2a4e30d6ff2c7918a3e06c51fe1716c1e955e71e0c36ce28d5ad","cDNA digest")
+              tx2gene={}
+              with gzip.open(ref,"rt") as f:
+                  for line in f:
+                      if line.startswith(">"):
+                          key=line[1:].split()[0]; m=re.search(r"(?:^| )gene:([^ ]+)",line.rstrip())
+                          need(m is not None and key not in tx2gene,"reference gene header")
+                          tx2gene[key]=m.group(1)
+              need(set(tx2gene)==set(target_ref),"exact transcript-to-gene coverage")
+              with (out/"tx2gene.tsv").open("w") as f:
+                  w=csv.writer(f,delimiter="\t");w.writerow(["transcript_id","gene_id"]);w.writerows(sorted(tx2gene.items()))
+              report["reference_mapping"]={"transcripts":len(tx2gene),"genes":len(set(tx2gene.values())),"reference_sha256":h,"tx2gene_sha256":sha((out/"tx2gene.tsv").read_bytes())}
+              report["technical_status"]="TECHNICAL_PASS_16_ARTIFACTS_AND_TX2GENE"
+              # Public metadata retrieval is independent of quantification; never infer pairs from order.
+              params={"accession":"PRJNA729873","result":"read_run","fields":"run_accession,sample_accession,experiment_accession,sample_alias,sample_title,experiment_title,library_name","format":"tsv"}
+              url="https://www.ebi.ac.uk/ena/portal/api/filereport?"+urllib.parse.urlencode(params)
+              try:
+                  with urllib.request.urlopen(url,timeout=60) as f: data=f.read(500001)
+                  need(len(data)<=500000,"metadata cap")
+                  rows=list(csv.DictReader(io.StringIO(data.decode()),delimiter="\t"))
+                  need(len(rows)==16 and {r["run_accession"] for r in rows}=={x["run"] for x in report["samples"]},"ENA run bijection")
+                  (out/"ena_public_sample_metadata.tsv").write_bytes(data)
+                  report["metadata"]={"status":"PASS_RUN_BIJECTION_ONLY","rows":len(rows),"sha256":sha(data),"source":url,"donor_pairing":"NOT_CERTIFIED"}
+              except Exception as e:
+                  report["metadata"]={"status":"HOLD_SOURCE_OR_SCHEMA","error_type":type(e).__name__,"donor_pairing":"NOT_CERTIFIED"}
+          except Exception as e:
+              report["error"]=type(e).__name__+": "+str(e)[:180]
+              raise
+          finally:
+              report["limits"]="No raw SRA download or DE inference. Public ENA run identity is not proof of donor pairing or response phenotype. Artifact byte verification and exact cDNA transcript-to-gene mapping only; separate length-aware tximport and paired model require explicit design certification."
+              save()
+              print(json.dumps(report,indent=2))
+          
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-16-quant-integration
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: warn
