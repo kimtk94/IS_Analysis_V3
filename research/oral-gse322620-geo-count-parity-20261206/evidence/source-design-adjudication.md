@@ -17,8 +17,9 @@ Preserve an aggregate-only eligibility and provenance assessment. This is not an
 - 83,137 cells; 31,366 genes; 193,212,166 sparse stored values.
 - RNA counts layer is nonnegative integer-valued.
 - 10 unique sample labels and exact internal sample/lineage count parity.
-- Third-party SingleR Human Primary Cell Atlas cluster predictions with manual marker review; no author labels are available. Broad lineages only; malignancy is not inferred. Unresolved identities are retained.
+- Third-party SingleR Human Primary Cell Atlas cluster predictions with manual marker review; no author labels are available. Broad lineages only; malignancy is not inferred. Unresolved identities are retained (2,268 cells).
 - Endpoint exclusion for SPP1/CXCR4 from annotation is not certified.
+- GEO GSM processing description reports CellRanger 3.1.0 and QC thresholds >500 detected genes and <25% mitochondrial reads. P2Mdb processing_parameters records min.features=200, nCount_RNA>200 and percent.mt<15, plus doublet detection and Harmony. The RDS is therefore a further processed object, not an assumed cell-identical copy of the GEO matrices.
 
 ## Sample-level descriptive composition
 - Primary: T-cell mean 33.98%, median 37.36%; macrophage mean 8.14%, median 7.57%.
