@@ -1,0 +1,74 @@
+name: Ocular PPAR OPTN public source qualification
+on:
+  push:
+    branches: [research/ocular-optn-source-20261204]
+    paths: ['.github/workflows/ocular-optn-source.yml']
+permissions:
+  contents: read
+jobs:
+  inventory:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Audit exact public sources and experiment design
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import concurrent.futures, csv, hashlib, io, json, pathlib, urllib.request, urllib.parse, xml.etree.ElementTree as ET, re
+          out=pathlib.Path("evidence");out.mkdir()
+          def fetch(url,cap):
+              req=urllib.request.Request(url,headers={"User-Agent":"public-research-audit/1.0","Accept-Encoding":"identity"})
+              with urllib.request.urlopen(req,timeout=60) as f:b=f.read(cap+1)
+              if len(b)>cap:raise ValueError("source size cap")
+              return b
+          fields="study_accession,run_accession,sample_accession,experiment_accession,scientific_name,library_strategy,library_layout,experiment_title,sample_alias,library_name,fastq_bytes"
+          ena="https://www.ebi.ac.uk/ena/portal/api/filereport?"+urllib.parse.urlencode({"accession":"PRJNA1416612","result":"read_run","fields":fields,"format":"tsv"})
+          items=[("ena",ena,3000000),("paper","https://www.ebi.ac.uk/europepmc/webservices/rest/PMC13019496/fullTextXML",10000000),("omix","https://ngdc.cncb.ac.cn/omix/release/OMIX014836",3000000)]
+          def audit(item):
+              name,url,cap=item
+              r={"status":"HOLD","source":url}
+              try:
+                  b=fetch(url,cap);r.update(bytes=len(b),sha256=hashlib.sha256(b).hexdigest())
+                  if name=="ena":
+                      rows=list(csv.DictReader(io.StringIO(b.decode()),delimiter="\t"))
+                      if not rows or len(rows)>500 or not set(fields.split(",")).issubset(rows[0]):raise ValueError("empty or unexpected run schema")
+                      if len({x["run_accession"] for x in rows})!=len(rows) or any(not re.fullmatch(r"[SED]RR\d+",x["run_accession"]) for x in rows):raise ValueError("run identity")
+                      r["n_runs"]=len(rows);r["n_unique_biosamples"]=len({x["sample_accession"] for x in rows});r["study_accessions"]=sorted({x["study_accession"] for x in rows});r["species"]=sorted({x["scientific_name"] for x in rows});r["library_strategies"]=sorted({x["library_strategy"] for x in rows})
+                      r["public_run_metadata"]=[{k:x[k] for k in fields.split(",")} for x in rows]
+                      r["status"]="RUN_METADATA_INVENTORY_PASS"
+                  elif name=="paper":
+                      root=ET.fromstring(b)
+                      txt=" ".join(root.itertext())
+                      if not all(x in txt for x in ["PRJNA1416612","OMIX014836"]):raise ValueError("accession not found in XML")
+                      r["title"]=" ".join(root.find(".//article-title").itertext())
+                      r["relevant_sections"]=[]
+                      for sec in root.iter("sec"):
+                          title=sec.find("title")
+                          if title is None:continue
+                          t=" ".join(title.itertext())
+                          if re.search(r"cell culture|RNA.seq|transcriptom|proteom|mass spectrom|sequencing",t,re.I):
+                              r["relevant_sections"].append({"heading":t,"text":" ".join(sec.itertext())[:4000]})
+                      r["status"]="PAPER_ACCESSION_MATCH_PASS"
+                  else:
+                      t=b.decode("utf-8",errors="replace")
+                      if "OMIX014836" not in t:raise ValueError("accession not found on landing page")
+                      r["landing_page_identity"]=True
+                      r["status"]="LANDING_PAGE_IDENTITY_ONLY"
+                      r["limits"]="No file retrieval, permission inference or quantitative sample linkage."
+              except Exception as e:r.update(error_type=type(e).__name__,error=str(e)[:180])
+              return name,r
+          with concurrent.futures.ThreadPoolExecutor(max_workers=3) as p: sources=dict(p.map(audit,items))
+          report={"sources":sources,"scientific_status":"HOLD","limits":"No inferred donor pairing, no raw reads or spectra transferred, no controlled access, no DE or panel scoring. RNA and protein units and independent biological replicates need explicit verification."}
+          (out/"result.json").write_text(json.dumps(report,indent=2)+"\n")
+          print(json.dumps({k:{x:y for x,y in v.items() if x not in ("public_run_metadata","relevant_sections")} for k,v in sources.items()},indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ocular-optn-source
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
