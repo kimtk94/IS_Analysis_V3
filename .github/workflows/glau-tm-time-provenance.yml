@@ -17,26 +17,32 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: pip install openpyxl==3.1.5
+      - run: pip install openpyxl==3.1.5 requests==2.32.4
       - name: Existing workbook and run metadata provenance
         shell: bash {0}
         run: |
           python -u - <<'PY'
           import csv,hashlib,io,json,os,re,urllib.request,urllib.parse,zipfile
+          import requests
           from pathlib import Path
           from openpyxl import load_workbook
           out=Path("evidence");out.mkdir()
           report={"status":"HOLD","scientific_status":"HOLD_DONOR_TIME_PROVENANCE"}
           def sha(x):return hashlib.sha256(x).hexdigest()
           def get(url,cap,headers=None):
-              with urllib.request.urlopen(urllib.request.Request(url,headers=headers or {}),timeout=90) as f:
-                  if f.status!=200:raise RuntimeError("HTTP contract")
-                  b=f.read(cap+1)
-                  if len(b)>cap:raise RuntimeError("transfer cap")
-                  return b
+              # requests drops Authorization across a cross-host redirect.
+              # No token forwarding to the signed artifact storage URL.
+              with requests.get(url,headers=headers,timeout=(15,90),stream=True) as r:
+                  r.raise_for_status()
+                  b=bytearray()
+                  for chunk in r.iter_content(1048576):
+                      b.extend(chunk)
+                      if len(b)>cap:raise RuntimeError("transfer cap")
+                  return bytes(b)
           def require(ok,msg):
               if not ok:raise ValueError(msg)
           try:
+              report["stage"]="download_workbook_artifact"
               raw=get("https://api.github.com/repos/kimtk94/IS_Analysis_V3/actions/artifacts/15867406897/zip",17654822,{"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json"})
               require(len(raw)==17654822 and sha(raw)=="a0abe3d19a79af913387d08669d20fbe2f8defcb567df9924013fbaa7dae1f83","existing archive integrity")
               with zipfile.ZipFile(io.BytesIO(raw)) as z:
@@ -55,6 +61,7 @@ jobs:
               report["workbook_header_hits"]=len(header_hits)
               (out/"workbook_header_hits.json").write_text(json.dumps(header_hits,indent=2))
               query=urllib.parse.urlencode({"accession":"PRJNA1243143","result":"read_run","fields":"run_accession,sample_accession,experiment_accession,sample_alias,library_name,read_count,library_layout","format":"tsv"})
+              report["stage"]="ena_inventory"
               b=get("https://www.ebi.ac.uk/ena/portal/api/filereport?"+query,2*1024*1024)
               (out/"ena_metadata.tsv").write_bytes(b)
               rows=list(csv.DictReader(io.StringIO(b.decode("utf-8-sig")),delimiter="\t"))
@@ -98,5 +105,91 @@ jobs:
         with:
           name: glau-tm-time-provenance
           path: evidence/
+          if-no-files-found: error
+          retention-days: 30
+  quant_readback:
+    if: github.ref == 'refs/heads/research/glau-tm-time-provenance-20261207'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install requests==2.32.4
+      - name: Independently verify new TM151 DEX abundance and exact mapping
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import csv,gzip,hashlib,io,json,math,os,re,zipfile
+          from pathlib import Path
+          import requests
+          out=Path("readback");out.mkdir()
+          report={"status":"HOLD","run":"SRR32897723","artifact":16015278568,"scientific_status":"HOLD_DONOR_TIME_PROVENANCE"}
+          def require(ok,msg):
+              if not ok:raise ValueError(msg)
+          def get(url,cap,headers=None):
+              with requests.get(url,headers=headers,stream=True,timeout=(15,90)) as r:
+                  r.raise_for_status()
+                  b=bytearray()
+                  for chunk in r.iter_content(1048576):
+                      b.extend(chunk)
+                      require(len(b)<=cap,"transfer cap")
+                  return bytes(b)
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def art(i,n,h):
+              b=get(f"https://api.github.com/repos/kimtk94/IS_Analysis_V3/actions/artifacts/{i}/zip",n,{"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json"})
+              require(len(b)==n and sha(b)==h,"archive identity")
+              z=zipfile.ZipFile(io.BytesIO(b));require(z.testzip() is None,"archive CRC")
+              return z
+          try:
+              report["stage"]="artifact_readback"
+              with art(16015278568,2713389,"1fad338916c23da18b06bb092b176b6638aa12eac7899a6f350cc7835f9b3059") as z:
+                  q=json.loads(z.read("result.json"));i=json.loads(z.read("run_info.json"))
+                  raw=z.read("abundance.tsv")
+              require(q["run"]=="SRR32897723" and q["technical_status"]=="TECHNICAL_PASS_SINGLE_RUN_TRANSCRIPT_QUANT","run identity")
+              require(q["index"]["sha256"]=="e69cabc41b41bba2a8c2b391ceba8bd4e8d11c62bf1c33cad4b7c66b97d0a952","index identity")
+              require(q["paired"]["read_pairs"]==i["n_processed"]==29632367 and i["n_targets"]==207133,"read accounting")
+              rows=list(csv.DictReader(io.StringIO(raw.decode()),delimiter="\t"))
+              require(len(rows)==207133 and len({r["target_id"] for r in rows})==207133,"target count")
+              for r in rows:
+                  require(all(math.isfinite(float(r[k])) and float(r[k])>=0 for k in ("tpm","est_counts","length","eff_length")),"numeric")
+              tpm=sum(float(r["tpm"]) for r in rows);counts=sum(float(r["est_counts"]) for r in rows)
+              require(abs(tpm-1e6)<=200 and abs(counts-i["n_pseudoaligned"])<=200,"abundance totals")
+              report.update(zip_crc="PASS",abundance_sha256=sha(raw),transcripts=len(rows),tpm=tpm,estimated_counts=counts,readback="PASS")
+              (out/"abundance_readback.json").write_text(json.dumps(report,indent=2))
+              report["stage"]="reference_mapping"
+              b=get("https://ftp.ensembl.org/pub/release-113/fasta/homo_sapiens/cdna/Homo_sapiens.GRCh38.cdna.all.fa.gz",79685174)
+              require(len(b)==79685174 and sha(b)=="34f848e2dd9c2a4e30d6ff2c7918a3e06c51fe1716c1e955e71e0c36ce28d5ad","reference identity")
+              m={}
+              with gzip.GzipFile(fileobj=io.BytesIO(b)) as fh:
+                  for line in fh:
+                      if line.startswith(b">"):
+                          s=line.decode().strip();tid=s[1:].split()[0];g=re.search(r"\bgene:(ENSG\d+)(?:\.\d+)?\b",s)
+                          require(g is not None and tid not in m,"header mapping");m[tid]=g.group(1)
+              require(len(m)==207133 and set(m)=={r["target_id"] for r in rows} and len(set(m.values()))==41130,"exact reference universe")
+              agg={}
+              for r in rows:
+                  a=agg.setdefault(m[r["target_id"]],[0.,0.]);a[0]+=float(r["tpm"]);a[1]+=float(r["est_counts"])
+              require(abs(sum(a[0] for a in agg.values())-tpm)<1e-5 and abs(sum(a[1] for a in agg.values())-counts)<1e-4,"conservation")
+              with (out/"gene_abundance.tsv").open("w") as f:
+                  w=csv.writer(f,delimiter="\t");w.writerow(["gene_id","tpm","est_counts"])
+                  for k,a in sorted(agg.items()):w.writerow([k,*a])
+              with gzip.open(out/"tx2gene.tsv.gz","wt") as f:
+                  w=csv.writer(f,delimiter="\t");w.writerow(["transcript_id","gene_id"]);w.writerows(sorted(m.items()))
+              report.update(genes=len(agg),nonzero_genes=sum(a[0]>0 for a in agg.values()),mapping="PASS",status="TECHNICAL_PASS_SINGLE_SAMPLE_GENE_READBACK")
+          except Exception as e:
+              report["error"]=type(e).__name__+": "+str(e)[:200]
+          finally:
+              (out/"summary.json").write_text(json.dumps(report,indent=2))
+              print(json.dumps(report,indent=2))
+          if report["status"]!="TECHNICAL_PASS_SINGLE_SAMPLE_GENE_READBACK":raise SystemExit(2)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-tm151-dex-gene-readback
+          path: readback/
           if-no-files-found: error
           retention-days: 30
