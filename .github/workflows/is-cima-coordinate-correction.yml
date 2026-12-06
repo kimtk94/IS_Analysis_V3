@@ -1,0 +1,97 @@
+name: IS CIMA coordinate identity correction
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/is-cima-coordinate-correction.yml'
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        source: [lead, smr, ancestry]
+    env:
+      SOURCE: ${{ matrix.source }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install openpyxl==3.1.5
+      - name: Verify pinned source and exact coordinate plus allele
+        shell: bash
+        run: |
+          python - <<'PY'
+          import csv, io, json, hashlib, os, pathlib, re, time, urllib.request
+          import openpyxl
+          sources = {
+            'lead': ('CIMA_Lead_cis-xQTL.csv', 63223500, '7c1764fe3c4f9fce2c0dc4a0a11c8474d686f74d229c6508f9ea715b1b3a0584', 223405),
+            'smr': ('CIMA_caQTL_eQTL_SMR.csv', 3641935, '21f80ccb917f59ae17cd26636ffa08cbac51686cf28c19074eea933939703a5a', 13826),
+            'ancestry': ('CIMA_Ancestry-specific_loci_in_cis-xQTLs.xlsx', 1305474, '5b2501f91ea7bac7ec3417f8eb1da5fc73b7122f9e7d90abfce72c7994f4291b', 13176)}
+          anchors = {'rs994544': ('10', 36110736, {'A','G'}), 'rs2129981': ('4', 110783043, {'G','T'})}
+          def coordinate(value):
+              m = re.fullmatch(r'(?:chr)?([0-9]+)[_:]([0-9]+)', str(value).strip(), re.I)
+              return (m.group(1), int(m.group(2))) if m else None
+          def classify(coord, a1, a2, anchor):
+              if coordinate(coord) != anchor[:2]: return None
+              return 'coordinate_and_unordered_allele' if {str(a1).upper(),str(a2).upper()} == anchor[2] else 'coordinate_only_allele_mismatch'
+          assert classify('chr10_36110736','G','A',anchors['rs994544']) == 'coordinate_and_unordered_allele'
+          assert classify('chr10_36110736','A','T',anchors['rs994544']) == 'coordinate_only_allele_mismatch'
+          assert classify('chr10_36110737','G','A',anchors['rs994544']) is None
+          assert classify('chr4:110783043','T','G',anchors['rs2129981']) == 'coordinate_and_unordered_allele'
+          assert coordinate('chr10_36110736_A_G') is None
+          key = os.environ['SOURCE']
+          file, size, expected, expected_rows = sources[key]
+          out = {'source':key,'expected_sha256':expected,'expected_rows':expected_rows,'synthetic_checks':5,'source_build':'not independently certified; GRCh38-coordinate hypothesis only','matches':[],'status':'HOLD'}
+          dest = pathlib.Path('result.json')
+          try:
+              url = 'https://ftp.cngb.org/pub/SciRAID/trueblood/cima/CIMA_Resource/xQTL/' + file
+              start = time.monotonic()
+              parts=[]; count=0
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'IS-research-source-audit/1.0'}), timeout=45) as response:
+                  if response.status != 200: raise ValueError('unexpected HTTP status')
+                  while True:
+                      chunk=response.read(1024*1024)
+                      if not chunk: break
+                      count+=len(chunk)
+                      if count>size or time.monotonic()-start>850: raise ValueError('bounded transfer exceeded')
+                      parts.append(chunk)
+              b=b''.join(parts)
+              out.update(bytes=len(b),sha256=hashlib.sha256(b).hexdigest())
+              if len(b)!=size or out['sha256']!=expected: raise ValueError('source identity mismatch')
+              if key=='ancestry':
+                  rows=iter(openpyxl.load_workbook(io.BytesIO(b),read_only=True,data_only=True).active.values)
+                  header=next(rows)
+                  records=(dict(zip(header,row)) for row in rows if any(x is not None and str(x).strip() for x in row))
+                  columns=('variant_id','ALT','REF')
+              else:
+                  records=csv.DictReader(io.StringIO(b.decode('utf-8-sig')))
+                  columns=('variant_id','A1(ALT/effect allele)','A2(REF)') if key=='lead' else ('topSNP','A1','A2')
+              n=0
+              for row in records:
+                  n+=1
+                  if any(c not in row for c in columns): raise ValueError('schema mismatch')
+                  for rs, anchor in anchors.items():
+                      outcome=classify(*(row[c] for c in columns),anchor)
+                      if outcome:
+                          out['matches'].append({'anchor':rs,'classification':outcome,'record':row})
+              out['rows']=n
+              if n!=expected_rows: raise ValueError('row count mismatch')
+              out['status']='SCREEN_COMPLETE_BUILD_HOLD'
+          except Exception as e:
+              out['error']=str(e)
+          finally:
+              dest.write_text(json.dumps(out,default=str,sort_keys=True,indent=2))
+          print(json.dumps({k:v for k,v in out.items() if k!='matches'}))
+          print('coordinate candidates:', len(out['matches']))
+          if out['status']=='HOLD': raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-cima-coordinate-${{ matrix.source }}
+          path: result.json
+          if-no-files-found: error
+          retention-days: 90
