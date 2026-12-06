@@ -1,0 +1,98 @@
+name: IS TenK10K targeted full nominal cell scan
+on:
+  push:
+    branches: [research/is-tenk10k-expression-qtl-20261207]
+    paths: ['.github/workflows/is-tenk10k-nominal-cell-scan.yml']
+permissions:
+  contents: read
+jobs:
+  scan:
+    if: github.repository == 'kimtk94/IS_Analysis_V3' && github.ref == 'refs/heads/research/is-tenk10k-expression-qtl-20261207'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        cell: [NK, NK_CD56bright]
+    steps:
+      - name: Verify exact member and scan selected gene rows
+        shell: python
+        env:
+          CELL: ${{ matrix.cell }}
+        run: |
+          import hashlib,json,os,pathlib,re,struct,time,urllib.request,urllib.parse,zlib
+          spec={"NK":("NK_common_all_cis_raw_pvalues.tsv",11749190239,556881415,2272841254,637120921),"NK_CD56bright":("NK_CD56bright_common_all_cis_raw_pvalues.tsv",10539594731,582298881,2368126259,2562894197)}
+          mode=os.environ["CELL"];name,offset,compressed,expanded,crc=spec[mode];total=16559137990
+          url="https://zenodo.org/records/18221260/files/common_all_cis_pvalues_100kb.zip?download=1"
+          out={"status":"HOLD","scientific_status":"HOLD","cell":mode,"archive_bytes":total,"inventory_artifact":16008955966,"inventory_sha256":"788f1df03ed78284b94c1b835a1df7334c8d8ec7b99718de83dd1344cbf25f80","member":{"name":name,"offset":offset,"compressed":compressed,"expanded":expanded,"crc32":crc},"requests":[],"matches":[]}
+          class Redirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,req,fp,code,msg,headers,newurl):
+                  p=urllib.parse.urlsplit(newurl)
+                  if p.scheme!="https" or p.hostname not in ("zenodo.org","www.zenodo.org") or p.username or p.password:raise ValueError("redirect gate")
+                  return super().redirect_request(req,fp,code,msg,headers,newurl)
+          op=urllib.request.build_opener(Redirect())
+          def get(lo,hi):
+              f=op.open(urllib.request.Request(url,headers={"Range":f"bytes={lo}-{hi}","Accept-Encoding":"identity"}),timeout=60)
+              if f.status!=206 or f.headers.get("Content-Range")!=f"bytes {lo}-{hi}/{total}":
+                  f.close();raise ValueError("partial response gate")
+              out["requests"].append({"lo":lo,"hi":hi})
+              return f
+          dec=zlib.decompressobj(-15);hc=hashlib.sha256();he=hashlib.sha256()
+          buf=b"";rows=0;nb=0;ne=0;actual_crc=0;header=None;start=time.monotonic();tokens=(b"ENSG00000108100",b"ENSG00000271335",b"ENSG00000177283",b"CCNY",b"FZD8")
+          def consume(raw):
+              global nb,ne,actual_crc,buf,rows,header
+              nb+=len(raw);hc.update(raw);assert nb<=compressed
+              data=dec.decompress(raw);ne+=len(data);assert ne<=expanded
+              he.update(data);actual_crc=zlib.crc32(data,actual_crc)
+              pieces=(buf+data).split(b"\n");buf=pieces.pop();assert len(buf)<=1_000_000
+              for line in pieces:
+                  if header is None:
+                      header=line.decode("utf-8-sig").rstrip("\r").split("\t")
+                      assert 2<=len(header)<=100 and len(set(header))==len(header)
+                      out["header"]=header
+                      norm={re.sub("[^a-z0-9]","",x.lower()) for x in header}
+                      if not norm&{"beta","b","effect","effectsize","effectestimate","estimate"} or not norm&{"se","stderr","standarderror","betase","seb","sebeta"}:
+                          raise ValueError("effect/SE schema not qualified; stop before full transfer")
+                      continue
+                  rows+=1
+                  if any(t in line for t in tokens):
+                      fields=line.decode("utf-8").rstrip("\r").split("\t");assert len(fields)==len(header)
+                      if any(re.fullmatch(r"(?:ENSG00000108100|ENSG00000271335|ENSG00000177283)(?:\.\d+)?|CCNY(?:-AS1)?|FZD8",x) for x in fields):
+                          assert len(out["matches"])<50000
+                          out["matches"].append({"line":rows+1,"fields":fields})
+              if time.monotonic()-start>780:raise ValueError("bounded runtime")
+          try:
+              with get(offset,offset+65535) as f:prefix=f.read(65537)
+              assert len(prefix)==65536 and prefix[:4]==b"PK\x03\x04"
+              sig,ver,flags,method,tm,dt,localcrc,cs,us,nl,xl=struct.unpack_from("<4s5H3I2H",prefix)
+              assert method==8 and not flags&1 and prefix[30:30+nl].decode("utf-8")==name
+              data_start=offset+30+nl+xl;assert data_start<offset+65536
+              consume(prefix[data_start-offset:])
+              assert header is not None,"header not recovered from bounded prefix"
+              lo=data_start+nb;hi=data_start+compressed-1
+              with get(lo,hi) as f:
+                  while True:
+                      block=f.read(1048576)
+                      if not block:break
+                      consume(block)
+              assert dec.eof and not dec.unused_data and not dec.unconsumed_tail
+              assert nb==compressed and ne==expanded and actual_crc==crc
+              if buf:
+                  rows+=1
+                  if any(t in buf for t in tokens):
+                      fields=buf.decode("utf-8").rstrip("\r").split("\t");assert len(fields)==len(header)
+                      if any(re.fullmatch(r"(?:ENSG00000108100|ENSG00000271335|ENSG00000177283)(?:\.\d+)?|CCNY(?:-AS1)?|FZD8",x) for x in fields):out["matches"].append({"line":rows+1,"fields":fields})
+              out.update(status="COMPLETE_NOMINAL_CELL_SCAN",rows_scanned=rows,compressed_sha256=hc.hexdigest(),uncompressed_sha256=he.hexdigest(),crc32_verified=True)
+          except Exception as e:
+              out["error"]={"type":type(e).__name__,"http_code":getattr(e,"code",None),"reason":str(e)[:200]}
+              out.update(rows_before_hold=rows,compressed_before_hold=nb,expanded_before_hold=ne)
+          out["limits"]="Two preselected cell types only, public aggregate statistics. Full member CRC and size, not entire archive MD5. Exact gene tokens are candidate rows until phenotype, allele, scale and N qualification; no formal coloc or independent replication."
+          pathlib.Path("report.json").write_text(json.dumps(out,indent=2)+"\n")
+          print(json.dumps({k:v for k,v in out.items() if k!="matches"}))
+          if out["status"]!="COMPLETE_NOMINAL_CELL_SCAN":raise SystemExit(1)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-tenk10k-nominal-${{ matrix.cell }}
+          path: report.json
+          if-no-files-found: error
