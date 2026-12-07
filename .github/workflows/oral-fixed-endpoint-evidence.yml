@@ -1,0 +1,82 @@
+name: MASTER oral fixed endpoint evidence comparison
+on:
+  push:
+    branches: ['research/oral-fixed-endpoint-evidence-20261207']
+    paths: ['.github/workflows/oral-fixed-endpoint-evidence.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install requests==2.32.4 pandas==2.2.3 numpy==2.1.3 scipy==1.14.1
+      - name: Compare fixed aggregate endpoints with conditional intervals
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import hashlib,io,json,os,zipfile
+          from pathlib import Path
+          import requests,pandas as pd,numpy as np
+          from scipy.stats import beta
+          out=Path("evidence");out.mkdir()
+          r={"status":"HOLD","scientific_status":"HOLD_INDEPENDENCE_AND_SOURCE_ELIGIBILITY"}
+          def need(x,msg):
+              if not x:raise ValueError(msg)
+          def sha(x):return hashlib.sha256(x).hexdigest()
+          def art(i,n,h):
+              with requests.get(f"https://api.github.com/repos/kimtk94/IS_Analysis_V3/actions/artifacts/{i}/zip",headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json"},stream=True,timeout=(15,90)) as a:
+                  a.raise_for_status();b=bytearray()
+                  for c in a.iter_content(1048576):
+                      b.extend(c);need(len(b)<=n,"transfer cap")
+              need(len(b)==n and sha(b)==h,"archive identity")
+              z=zipfile.ZipFile(io.BytesIO(b));need(z.testzip() is None,"CRC");return z
+          def read(z,name):
+              names=[x for x in z.namelist() if x.split("/")[-1]==name];need(len(names)==1,"member "+name);return z.read(names[0])
+          def interval(k,n):
+              # Conditional binomial confidence interval, assuming independent exchangeable pairs.
+              return [float(beta.ppf(.025,k,n-k+1)) if k else 0.,float(beta.ppf(.975,k+1,n-k)) if k<n else 1.]
+          try:
+              with art(15495748640,5700,"b63bc8c9d2b0a4f67eb0d057e6dccef26d6ad121ea8563c6a55e6de0eb78e54d") as z:
+                  status=read(z,"status.txt").decode();need("TECHNICAL_PASS_FIXED_CORRECTED_PAIR_ANALYSIS" in status,"corrected status")
+                  a=pd.read_csv(io.BytesIO(read(z,"aggregate.tsv")),sep="\t",index_col=0)
+              need(set(a.index)=={"T_cell_fraction","CXCR4_T_mean_log1p"} and (a.pairs==10).all(),"ten-pair contract")
+              with art(15470995476,9874,"3b6abd62e0a6f17263164059047987ba75b1cbb1bf7e8f26870df9a3b7d6f80d") as z:
+                  s=json.loads(read(z,"primary_clinical_summary.json"))
+                  need(s["primary_oral_pairs"]==6,"six-pair clinical contract")
+                  b=pd.read_csv(io.BytesIO(read(z,"paired-expression.tsv")),sep="\t")
+              need(len(b)==8 and set(b.gene)=={"SPP1","CXCR4"} and (b.pairs==6).all(),"six-pair expression contract")
+              rows=[]
+              def add(source,endpoint,n,k,mean,p,scale):
+                  need(0<=k<=n,"sign count")
+                  rows.append({"source":source,"endpoint":endpoint,"pairs":int(n),"positive":int(k),"positive_fraction":float(k/n),"conditional_exact_95ci":interval(int(k),int(n)),"mean":float(mean),"scale":scale,"archived_adjusted_p":float(p)})
+              for endpoint,x in a.iterrows():add("GSE198315",endpoint,x.pairs,x.positive,x["mean"],x.holm_two,"fraction" if endpoint=="T_cell_fraction" else "corrected_mean_log1p")
+              for x in s["composition"]:add("GSE188737",x["cell_type"]+"_fraction",x["pairs"],x["positive"],x["mean_fraction_delta"],x["holm_two"],"fraction")
+              for gene,x in b.groupby("gene"):
+                  need(set(x.pseudocount)=={.1,.5,1.,5.} and x.positive.nunique()==1 and x.negative.nunique()==1,"pseudocount invariance")
+                  y=x[x.pseudocount==1].iloc[0]
+                  add("GSE188737",gene,y.pairs,y.positive,y.mean_log2_cpm_delta,y.holm_signflip_p_all8,"log2_CPM_plus_1")
+              r["conditional_intervals"]=rows
+              r["sensitivity"]={}
+              for gene,x in b.groupby("gene"):
+                  r["sensitivity"][gene]={"mean_range":[float(x.mean_log2_cpm_delta.min()),float(x.mean_log2_cpm_delta.max())],"loo_range":[float(x.loo_mean_min.min()),float(x.loo_mean_max.max())],"adjusted_signflip_range":[float(x.holm_signflip_p_all8.min()),float(x.holm_signflip_p_all8.max())],"all_loo_same_direction":bool((x.loo_mean_min>0).all() or (x.loo_mean_max<0).all())}
+              r["design_resolution"]=[{"pairs":n,"min_two_sided_sign_p":2/2**n,"min_holm_two_first_p":min(1,4/2**n)} for n in [6,8,10,12]]
+              r.update(status="TECHNICAL_PASS_ARCHIVED_ENDPOINT_COMPARISON",limits=["No new expression fit, no patient-level export, no pooled meta-analysis.","Intervals are conditional on independent exchangeable pairs, not certified clinical CIs.","Composition and expression endpoints distinct; corrected log1p and log2 CPM scales not pooled.","Primary versus lymph-node tissue compartment confounding; cohort independence unresolved."])
+          except Exception as e:r["error"]=type(e).__name__+": "+str(e)[:240]
+          finally:
+              (out/"summary.json").write_text(json.dumps(r,indent=2,allow_nan=False));print(json.dumps(r,indent=2,allow_nan=False))
+          if r["status"]!="TECHNICAL_PASS_ARCHIVED_ENDPOINT_COMPARISON":raise SystemExit(2)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oral-fixed-endpoint-evidence
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
