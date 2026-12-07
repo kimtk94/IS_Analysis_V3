@@ -1,0 +1,104 @@
+name: MASTER GLAU TM16 fifteen-run artifact integration
+on:
+  push:
+    branches: ['research/glau-tm16-15run-aggregate-20261207']
+    paths: ['.github/workflows/glau-tm16-15run-aggregate.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  integrate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install requests==2.32.4
+      - name: Verify and integrate pinned successful artifacts
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import csv, gzip, hashlib, io, json, math, os, zipfile, collections, concurrent.futures
+          from pathlib import Path
+          import requests
+          out=Path("evidence");out.mkdir()
+          pins=[["SRR32897704",16016352870,2724488,"63cadf32ee5090daa9c88d0a3b52bc34ad8cbb0104a0aa1fedb3d15144254fc1"],["SRR32897705",16016480693,2757220,"2ec4a4e3a241579df9f37d721e2b5679c299662558ecfaf0dcd4412f38ca899e"],["SRR32897706",16014156835,2726931,"087e0b3ff38d7b340862bcfcc7a098d655554295989252b2a3188f37e9bbf8ae"],["SRR32897707",16013153536,2766648,"7b7d8ea8ed30a12a588cd8eb1706b13234403323ea7183a28ec647d16e618bbc"],["SRR32897709",16018011108,2736936,"8fdea6d72327b9cc236c593d04df71efeb9e5b6e58e08a05ed23e4f8f8eccded"],["SRR32897710",16019401495,2751635,"fa2431e9b4e98a5afddbf1c8f92fe82b1bfb7021539550575f75dcdc578fda5b"],["SRR32897711",16016603911,2730295,"1ca0ba948d1383050c8e573b996ef0c16e186ba6e93071369c676a456065895c"],["SRR32897712",16016528796,2749200,"da41f228977deef3f40e6c3744c41570908ef5278b6528905cd209aceb1243f8"],["SRR32897713",16016466163,2849779,"e6204dbd7a9e9e80e2a8901602edb69dff4c1d46b3779723aa3f4245e39083e7"],["SRR32897714",16016437774,2778519,"cfdd62a1405cdf56c6c1e8e3dd39495633be3822ea9112113dab99089c8449e0"],["SRR32897718",16017246398,2684544,"4acac0f1b29b7647a36b882ae2ba4ae08f002d135a50c7294af9ffc9630fbab1"],["SRR32897722",16016266946,2784472,"ddb2b3638fdcf8831fcb1bb33d43c8c027277ffa09b668889cbf343013d8c925"],["SRR32897723",16015278568,2713389,"1fad338916c23da18b06bb092b176b6638aa12eac7899a6f350cc7835f9b3059"],["SRR32897726",16012962659,2718810,"f83d206edda1581c36b1fbd0f92330548e49a434886971823e0341a3c287137b"],["SRR32897727",16014890065,2796848,"35cd9e8fe39f7398b840b27a0c09410d9bbec8d436b5506a8a27fc960020470e"]]
+          report={"status":"HOLD","scientific_status":"HOLD_DONOR_TIME_PROVENANCE","missing":["SRR32897717"],"runs":[]}
+          def require(ok,msg):
+              if not ok:raise ValueError(msg)
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def art(i,n,h):
+              url=f"https://api.github.com/repos/kimtk94/IS_Analysis_V3/actions/artifacts/{i}/zip"
+              with requests.get(url,headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json"},stream=True,timeout=(15,90)) as r:
+                  r.raise_for_status();b=bytearray()
+                  for c in r.iter_content(1048576):
+                      b.extend(c);require(len(b)<=n,"artifact transfer cap")
+              require(len(b)==n and sha(b)==h,"archive identity")
+              z=zipfile.ZipFile(io.BytesIO(b));require(z.testzip() is None,"CRC")
+              return z
+          def table(name,header,rows):
+              with (out/name).open("w",newline="") as f:
+                  w=csv.writer(f,delimiter="\t",lineterminator="\n");w.writerow(header);w.writerows(rows)
+          try:
+              require(len(pins)==15 and len({p[0] for p in pins})==15,"unique samples")
+              with art(16015194373,1512814,"88c3b35a6f468e75f9de33538707e4c5bfde8a081e7f7b459350415e2094f7c6") as z:
+                  raw=gzip.decompress(z.read("tx2gene.tsv.gz"))
+              m={r["transcript_id"]:r["gene_id"] for r in csv.DictReader(io.StringIO(raw.decode()),delimiter="\t")}
+              require(len(m)==207133 and len(set(m.values()))==41130,"mapping dimensions")
+              tx=sorted(m);genes=sorted(set(m.values()));gi={g:i for i,g in enumerate(genes)}
+              with art(16016280871,4783,"7cc476d941b21312052dac9711c6c62ffd5ac10c26c4ef26fef3de02ebfddbbc") as z:
+                  meta=json.loads(z.read("tm_run_inventory.json"))
+              md={r["run"]:r for r in meta};require(len(md)==len(meta),"metadata unique")
+              require(all(p[0] in md for p in pins),"metadata join")
+              def load(p):
+                  run,i,n,h=p
+                  with art(i,n,h) as z:
+                      q=json.loads(z.read("result.json"));info=json.loads(z.read("run_info.json"));raw=z.read("abundance.tsv")
+                  require(q["run"]==run and q.get("technical_status",q.get("status"))=="TECHNICAL_PASS_SINGLE_RUN_TRANSCRIPT_QUANT","run status "+run)
+                  idx=q.get("index",{}).get("sha256") or q.get("reference",{}).get("index_sha256")
+                  require(idx=="e69cabc41b41bba2a8c2b391ceba8bd4e8d11c62bf1c33cad4b7c66b97d0a952","index "+run)
+                  require(info["n_targets"]==207133 and info["kallisto_version"]=="0.48.0","quant version "+run)
+                  v={};gcounts=[0.]*len(genes);gtpm=[0.]*len(genes)
+                  for r in csv.DictReader(io.StringIO(raw.decode()),delimiter="\t"):
+                      t=r["target_id"];require(t in m and t not in v,"transcript identity "+run)
+                      c,tp,el=(float(r[k]) for k in ("est_counts","tpm","eff_length"))
+                      require(all(math.isfinite(x) and x>=0 for x in (c,tp,el)),"numeric "+run)
+                      v[t]=(c,tp,el);j=gi[m[t]];gcounts[j]+=c;gtpm[j]+=tp
+                  require(set(v)==set(m),"universe "+run)
+                  require(abs(math.fsum(gtpm)-1e6)<=200 and abs(math.fsum(gcounts)-info["n_pseudoaligned"])<=200,"abundance totals "+run)
+                  rec={"run":run,"artifact":i,"source":"ENA_FASTQ" if run in ("SRR32897707","SRR32897726") else "NCBI_SRA","abundance_sha256":sha(raw),"processed":info["n_processed"],"pseudo_pct":info["p_pseudoaligned"],"nonzero_genes":sum(x>0 for x in gtpm),"metadata_status":md[run]["status"]}
+                  return rec,gcounts,gtpm,[v[t] for t in tx]
+              with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+                  loaded=list(pool.map(load,pins))
+              runs=[p[0] for p in pins];report["runs"]=[r[0] for r in loaded]
+              for name,idx in [("gene_est_counts.tsv",1),("gene_tpm.tsv",2)]:
+                  table(name,["gene_id"]+runs,((g,*(r[idx][i] for r in loaded)) for i,g in enumerate(genes)))
+              for name,k in [("transcript_est_counts.tsv.gz",0),("transcript_tpm.tsv.gz",1),("transcript_eff_length.tsv.gz",2)]:
+                  with gzip.open(out/name,"wt",newline="") as f:
+                      w=csv.writer(f,delimiter="\t",lineterminator="\n");w.writerow(["transcript_id"]+runs)
+                      w.writerows((t,*(r[3][i][k] for r in loaded)) for i,t in enumerate(tx))
+              (out/"sample_metadata.json").write_text(json.dumps([md[r] for r in runs],indent=2))
+              groups=collections.defaultdict(lambda:collections.defaultdict(list))
+              for r in runs:
+                  a=md[r]
+                  if a["status"]=="LABEL_CONCORDANT_CONDITIONAL" and a["library_time_h"] is not None:
+                      groups[(a["strain"],a["library_time_h"])][a["arm"]].append(r)
+              pairs=[{"strain":s,"time_h":t,"DEX":g["DEX"][0],"CTRL":g["CTRL"][0]} for (s,t),g in sorted(groups.items()) if len(g["DEX"])==len(g["CTRL"])==1]
+              report.update(status="TECHNICAL_PASS_PARTIAL_15RUN_MATRIX",transcripts=len(tx),genes=len(genes),samples=len(runs),metadata_counts=dict(collections.Counter(md[r]["status"] for r in runs)),conditional_pair_candidates=pairs,limits=["No inferred time, no donor independence claim, no DE tests.","Mixed ENA and SRA source representations are not assumed equivalent.","Gene estimated count sums are descriptive; use transcript counts and effective lengths with tximport/appropriate offsets for DE."])
+              report["files"]={p.name:{"bytes":p.stat().st_size,"sha256":sha(p.read_bytes())} for p in out.iterdir()}
+          except Exception as e:
+              report["error"]=type(e).__name__+": "+str(e)[:240]
+          finally:
+              (out/"summary.json").write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          if report["status"]!="TECHNICAL_PASS_PARTIAL_15RUN_MATRIX":raise SystemExit(2)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-tm16-fifteen-run-integration
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
