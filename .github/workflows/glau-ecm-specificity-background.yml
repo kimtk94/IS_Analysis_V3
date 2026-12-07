@@ -1,0 +1,104 @@
+name: MASTER GLAU ECM47 descriptive background and strain sensitivity
+on:
+  push:
+    branches: ['research/glau-ecm-specificity-background-20261207']
+    paths: ['.github/workflows/glau-ecm-specificity-background.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  background:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install requests==2.32.4 pandas==2.2.3 numpy==2.1.3 scipy==1.14.1
+      - name: Fixed ECM47 and matched discovery background
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import hashlib,io,json,os,zipfile,itertools
+          from pathlib import Path
+          import requests,pandas as pd,numpy as np
+          out=Path("evidence");out.mkdir()
+          report={"status":"HOLD","scientific_status":"HOLD"}
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def art(i,n,h):
+              with requests.get(f"https://api.github.com/repos/kimtk94/IS_Analysis_V3/actions/artifacts/{i}/zip",headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json"},stream=True,timeout=(15,90)) as r:
+                  r.raise_for_status();b=bytearray()
+                  for c in r.iter_content(1048576):
+                      b.extend(c);need(len(b)<=n,"transfer cap")
+              need(len(b)==n and sha(b)==h,"archive identity")
+              z=zipfile.ZipFile(io.BytesIO(b));need(z.testzip() is None,"CRC");return z
+          def ids(s):return s.astype(str).str.replace(r"\.\d+$","",regex=True)
+          try:
+              with art(16021079946,27182762,"760d76925641355080de9fb830f423c96e51c44f70bb8f7d5e2af57459087bb4") as z:
+                  a=pd.read_csv(z.open("gene_tpm.tsv"),sep="\t")
+                  meta=json.loads(z.read("sample_metadata.json"))
+              need(a.shape==(41130,17) and a.gene_id.is_unique,"matrix")
+              with art(15819865143,810985,"3999d3cbec87f9ac8351e4f6800c343ae792c89bfbb1acaaad52f3c9462652f2") as z:
+                  q=pd.read_csv(z.open("paired_ql.tsv"),sep="\t")
+              q["id"]=ids(q.gene_id);need(len(q)==17420 and q.id.is_unique and (q.DEX_FDR<.05).sum()==1438,"QL")
+              with art(15925464851,40643,"2bcb29d4c24b8d11cf657dafad9c08f1647c83c1dc6e87af129db0770aaf0add") as z:
+                  b=pd.read_csv(z.open("ecm47_all.tsv"),sep="\t")
+              need(len(b)==47 and b.human_id.is_unique,"ECM47")
+              pairs={"TM135":("SRR32897707","SRR32897706"),"TM92":("SRR32897712","SRR32897711"),"TM96":("SRR32897710","SRR32897709")}
+              md={r["run"]:r for r in meta}
+              for s,(dex,ctrl) in pairs.items():
+                  for r,arm in [(dex,"DEX"),(ctrl,"CTRL")]:
+                      need(md[r]["strain"]==s and md[r]["arm"]==arm and md[r]["library_time_h"]==6 and md[r]["status"]=="LABEL_CONCORDANT_CONDITIONAL","pair")
+              a["id"]=ids(a.gene_id);need(a.id.is_unique,"ID")
+              d=q[["id","DEX_logFC","DEX_FDR"]].merge(a.drop(columns="gene_id"),on="id",how="left",validate="one_to_one",indicator=True)
+              d["ECM47"]=d.id.isin(b.human_id);need(d.ECM47.sum()==47 and (d.loc[d.ECM47,"DEX_FDR"]<.05).all(),"fixed membership")
+              arms=[r for p in pairs.values() for r in p]
+              d["mean_tpm"]=d[arms].mean(axis=1,skipna=False)
+              d["min_arm_tpm"]=d[[p[0] for p in pairs.values()]].mean(axis=1,skipna=False).combine(d[[p[1] for p in pairs.values()]].mean(axis=1,skipna=False),min)
+              for s,(dex,ctrl) in pairs.items():d[s]=np.log2((d[dex]+1)/(d[ctrl]+1))
+              subsets={"all3":list(pairs),"same_source2":["TM92","TM96"],"without_TM92":["TM135","TM96"],"without_TM96":["TM135","TM92"]}
+              for s,cs in subsets.items():d[s]=d[cs].mean(axis=1,skipna=False)
+              panel=d[d.ECM47].copy()
+              pool=d[(d.DEX_FDR<.05)&~d.ECM47&(d.mean_tpm>0)].copy()
+              # Deterministic nearest-neighbor matching, with replacement, by discovery direction, log abundance and abs discovery effect.
+              # This is an exploratory reference comparison, not a gene-level inferential null.
+              matches=[]
+              for _,r in panel.iterrows():
+                  if not np.isfinite(r.mean_tpm) or r.mean_tpm<=0:continue
+                  p=pool[np.sign(pool.DEX_logFC)==np.sign(r.DEX_logFC)].copy()
+                  p["distance"]=(np.log2(p.mean_tpm+1)-np.log2(r.mean_tpm+1))**2+(p.DEX_logFC.abs()-abs(r.DEX_logFC))**2
+                  for _,x in p.sort_values(["distance","id"]).head(5).iterrows():
+                      matches.append({"ecm_id":r.id,"control_id":x.id,"distance":float(x.distance),"ecm_mean_tpm":float(r.mean_tpm),"control_mean_tpm":float(x.mean_tpm),"ecm_abs_lfc":abs(float(r.DEX_logFC)),"control_abs_lfc":abs(float(x.DEX_logFC))})
+              m=pd.DataFrame(matches);need(len(m)>0,"no matched controls");m.to_csv(out/"matched_controls.tsv",sep="\t",index=False)
+              matched=m.merge(d,left_on="control_id",right_on="id",how="left",validate="many_to_one")
+              def summary(a,c):
+                  v=a[["DEX_logFC",c]].dropna();x=v.DEX_logFC*v[c];rho=v.DEX_logFC.corr(v[c],method="spearman") if len(v)>2 else np.nan
+                  return {"n":len(v),"same":int((x>0).sum()),"opposite":int((x<0).sum()),"zero":int((x==0).sum()),"rho":float(rho) if np.isfinite(rho) else None}
+              report["comparisons"]={}
+              for s in subsets:
+                  report["comparisons"][s]={}
+                  for floor in [0,0.1,1,5]:
+                      p=panel[panel.mean_tpm>0] if floor==0 else panel[panel.min_arm_tpm>=floor]
+                      ref=matched[matched.ecm_id.isin(p.id)]
+                      if floor>0:ref=ref[ref.min_arm_tpm>=floor]
+                      u=pool if floor==0 else pool[pool.min_arm_tpm>=floor]
+                      report["comparisons"][s][str(floor)]={"ECM47":summary(p,s),"non_ECM_DEG":summary(u,s),"matched_control_rows":summary(ref,s),"matched_unique":int(ref.control_id.nunique())}
+              d[["id","DEX_logFC","DEX_FDR","ECM47","mean_tpm","min_arm_tpm",*pairs,*subsets]].to_csv(out/"all_discovery_6h_background.tsv",sep="\t",index=False)
+              report.update(status="TECHNICAL_PASS_ECM_BACKGROUND_DESCRIPTIVE",fixed_ecm=47,matched_rows=len(m),unique_controls=int(m.control_id.nunique()),limits=["Descriptive matched reference, not a statistical significance test; correlated genes and reused controls.","All original fixed genes retained; no new discovery or post-hoc threshold optimization.","TM135 arm-source confounding, donor independence and time provenance unresolved.","Leave-one-strain-out descriptive only, not independent replication."],files={p.name:{"bytes":p.stat().st_size,"sha256":sha(p.read_bytes())} for p in out.iterdir()})
+          except Exception as e:
+              report["error"]=type(e).__name__+": "+str(e)[:240]
+          finally:
+              (out/"summary.json").write_text(json.dumps(report,indent=2,allow_nan=False));print(json.dumps(report,indent=2,allow_nan=False))
+          if report["status"]!="TECHNICAL_PASS_ECM_BACKGROUND_DESCRIPTIVE":raise SystemExit(2)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-ecm47-background-sensitivity
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
