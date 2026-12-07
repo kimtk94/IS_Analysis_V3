@@ -1,0 +1,168 @@
+name: MASTER GLAU complete TM16 and cross-context fixed panels
+on:
+  push:
+    branches: ['research/glau-tm16-complete-matrix-20261207']
+    paths: ['.github/workflows/glau-tm16-complete-matrix.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  append16:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install requests==2.32.4 pandas==2.2.3 numpy==2.1.3 scipy==1.14.1
+      - name: Verify pinned artifacts and analyze
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import csv,gzip,hashlib,io,json,math,os,zipfile
+          from pathlib import Path
+          import requests
+          import pandas as pd
+          import numpy as np
+          out=Path("evidence");out.mkdir()
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def art(i,n,h):
+              with requests.get(f"https://api.github.com/repos/kimtk94/IS_Analysis_V3/actions/artifacts/{i}/zip",headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json"},stream=True,timeout=(15,90)) as r:
+                  r.raise_for_status();b=bytearray()
+                  for c in r.iter_content(1048576):
+                      b.extend(c);need(len(b)<=n,"transfer cap")
+              need(len(b)==n and sha(b)==h,"archive identity")
+              z=zipfile.ZipFile(io.BytesIO(b));need(z.testzip() is None,"CRC")
+              return z
+          def inventory():
+              return {p.name:{"bytes":p.stat().st_size,"sha256":sha(p.read_bytes())} for p in out.iterdir()}
+          run="SRR32897717"
+          report={"status":"HOLD","scientific_status":"HOLD_DONOR_TIME_PROVENANCE"}
+          try:
+              with art(16021891088,2651274,"bb719253557ffb6130b193b9a243b1ebee8452a948ce9f63e97e3fed1a14c2ac") as z:
+                  q=json.loads(z.read("result.json"));i=json.loads(z.read("run_info.json"));raw=z.read("abundance.tsv")
+              need(q["run"]==run and q["technical_status"]=="TECHNICAL_PASS_SINGLE_RUN_TRANSCRIPT_QUANT","run")
+              need(q["index"]["sha256"]=="e69cabc41b41bba2a8c2b391ceba8bd4e8d11c62bf1c33cad4b7c66b97d0a952","index")
+              need(i["n_targets"]==207133 and i["n_processed"]==35953274 and i["kallisto_version"]=="0.48.0","quant contract")
+              v=pd.read_csv(io.BytesIO(raw),sep="\t").set_index("target_id")
+              need(v.index.is_unique and len(v)==207133,"transcripts")
+              need(np.isfinite(v.to_numpy()).all() and (v>=0).all().all(),"numeric")
+              need(abs(v.tpm.sum()-1e6)<=200 and abs(v.est_counts.sum()-i["n_pseudoaligned"])<=200,"totals")
+              with art(16015194373,1512814,"88c3b35a6f468e75f9de33538707e4c5bfde8a081e7f7b459350415e2094f7c6") as z:
+                  m=pd.read_csv(io.BytesIO(gzip.decompress(z.read("tx2gene.tsv.gz"))),sep="\t").set_index("transcript_id")
+              need(m.index.is_unique and len(m)==207133 and m.gene_id.nunique()==41130 and set(m.index)==set(v.index),"mapping")
+              g=v.join(m,how="left",validate="one_to_one").groupby("gene_id")[["tpm","est_counts"]].sum()
+              need(len(g)==41130 and abs(g.tpm.sum()-v.tpm.sum())<1e-5 and abs(g.est_counts.sum()-v.est_counts.sum())<1e-4,"gene sum")
+              with art(16016280871,4783,"7cc476d941b21312052dac9711c6c62ffd5ac10c26c4ef26fef3de02ebfddbbc") as z:
+                  meta=json.loads(z.read("tm_run_inventory.json"))
+              md=[x for x in meta if x["run"]==run];need(len(md)==1,"metadata")
+              with art(16021402397,25717107,"1a692cf43a9f9fc230adc011d41a8df59d0c2052eb95c986871142fca53ffc58") as z:
+                  sm=json.loads(z.read("summary.json"));need(sm["status"]=="TECHNICAL_PASS_PARTIAL_15RUN_MATRIX","base status")
+                  for name,info in sm["files"].items():
+                      b=z.read(name);need(len(b)==info["bytes"] and sha(b)==info["sha256"],"base file")
+                  for name,col,src in [("gene_est_counts.tsv","est_counts",g),("gene_tpm.tsv","tpm",g),("transcript_est_counts.tsv.gz","est_counts",v),("transcript_tpm.tsv.gz","tpm",v),("transcript_eff_length.tsv.gz","eff_length",v)]:
+                      # Preserve exact existing cell text rather than round-trip floating point formatting.
+                      b=z.read(name);b=gzip.decompress(b) if name.endswith(".gz") else b
+                      rd=csv.reader(io.StringIO(b.decode()),delimiter="\t");head=next(rd)
+                      need(len(head)==16 and run not in head,"base header")
+                      seen=set()
+                      fh=gzip.open(out/name,"wt",newline="") if name.endswith(".gz") else (out/name).open("w",newline="")
+                      with fh:
+                          w=csv.writer(fh,delimiter="\t",lineterminator="\n");newhead=sorted(head[1:]+[run]);order=[head.index(x) if x!=run else 16 for x in newhead];w.writerow([head[0]]+newhead)
+                          for row in rd:
+                              k=row[0];need(len(row)==16 and k in src.index and k not in seen,"row");seen.add(k)
+                              rr=row+[str(float(src.at[k,col]))];w.writerow([k]+[rr[j] for j in order])
+                      need(seen==set(src.index),"complete target universe")
+                  old=json.loads(z.read("sample_metadata.json"))
+              need(len(old)==15 and run not in [x["run"] for x in old],"metadata prior")
+              allmeta=sorted(old+md,key=lambda x:x["run"]);(out/"sample_metadata.json").write_text(json.dumps(allmeta,indent=2))
+              from collections import Counter
+              report.update(status="TECHNICAL_PASS_COMPLETE_16RUN_MATRIX",samples=16,transcripts=207133,genes=41130,appended_run=run,appended_metadata=md[0],metadata_counts=dict(Counter(x["status"] for x in allmeta)),new_abundance_sha256=sha(raw),processed=i["n_processed"],pseudoaligned=i["n_pseudoaligned"],source="NCBI_SRA",files=inventory(),limits=["No DE; donor and time provenance unresolved.","Original 15 sample cells preserved exactly; no requantification."])
+          except Exception as e:
+              report["error"]=type(e).__name__+": "+str(e)[:240]
+          finally:
+              (out/"summary.json").write_text(json.dumps(report,indent=2));print(json.dumps(report,indent=2))
+          if report["status"]!="TECHNICAL_PASS_COMPLETE_16RUN_MATRIX":raise SystemExit(2)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-tm16-append16
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
+  cross_context:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install requests==2.32.4 pandas==2.2.3 numpy==2.1.3 scipy==1.14.1
+      - name: Verify pinned artifacts and analyze
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import csv,gzip,hashlib,io,json,math,os,zipfile
+          from pathlib import Path
+          import requests
+          import pandas as pd
+          import numpy as np
+          out=Path("evidence");out.mkdir()
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def art(i,n,h):
+              with requests.get(f"https://api.github.com/repos/kimtk94/IS_Analysis_V3/actions/artifacts/{i}/zip",headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json"},stream=True,timeout=(15,90)) as r:
+                  r.raise_for_status();b=bytearray()
+                  for c in r.iter_content(1048576):
+                      b.extend(c);need(len(b)<=n,"transfer cap")
+              need(len(b)==n and sha(b)==h,"archive identity")
+              z=zipfile.ZipFile(io.BytesIO(b));need(z.testzip() is None,"CRC")
+              return z
+          def inventory():
+              return {p.name:{"bytes":p.stat().st_size,"sha256":sha(p.read_bytes())} for p in out.iterdir()}
+          report={"status":"HOLD","scientific_status":"HOLD_DONOR_TIME_PROVENANCE"}
+          try:
+              with art(16020634218,308934,"7cbb01ca1c3a74c3cfdb30f62007441b688d1fa544ed5d816211aa37cfe6cb76") as z:
+                  sm=json.loads(z.read("summary.json"));need(sm["status"]=="TECHNICAL_PASS_CONDITIONAL_DESCRIPTIVE_6H","6h status")
+                  for name,info in sm["files"].items():
+                      b=z.read(name);need(len(b)==info["bytes"] and sha(b)==info["sha256"],"6h file")
+                  panels={n:pd.read_csv(z.open(n+"_pc1.0.tsv"),sep="\t") for n in ["fixed1438","fixed241","ECM16"]}
+              with art(15939420897,658159,"47a2c44444c292958d7195e5bf42df544b44b6a1fd8ac7f57cc9b36d263dcbe1") as z:
+                  prior=pd.read_csv(z.open("all_joint_genes.tsv"),sep="\t")
+              need(prior.id.is_unique and {"id","discovery_lfc","iovs48h_lfc","gse301517_pc1"}<=set(prior),"prior contract")
+              def compare(d,a,b):
+                  v=d[[a,b]].dropna();r=v[a].corr(v[b],method="spearman") if len(v)>2 else np.nan
+                  return {"joint":len(v),"same":int((v[a]*v[b]>0).sum()),"opposite":int((v[a]*v[b]<0).sum()),"zero":int((v[a]*v[b]==0).sum()),"rho":float(r) if np.isfinite(r) else None}
+              report["panels"]={}
+              for n,d in panels.items():
+                  need(d.id.is_unique and len(d)=={"fixed1438":1438,"fixed241":241,"ECM16":16}[n],"panel")
+                  d=d.merge(prior[["id","discovery_lfc","iovs48h_lfc","gse301517_pc1"]],on="id",how="left",validate="one_to_one")
+                  # Keep all frozen IDs and report joint availability separately; distinct study contrasts, not a trajectory.
+                  cols=["mean3","same_source2","iovs48h_lfc","gse301517_pc1","discovery_lfc"]
+                  d["all_four_direction"]=(d[["mean3","iovs48h_lfc","gse301517_pc1"]].mul(d.discovery_lfc,axis=0)>0).all(axis=1)
+                  d["all_four_same_source"]=(d[["same_source2","iovs48h_lfc","gse301517_pc1"]].mul(d.discovery_lfc,axis=0)>0).all(axis=1)
+                  joint=d[cols].notna().all(axis=1)
+                  report["panels"][n]={"fixed":len(d),"joint":int(joint.sum()),"6h_vs_48h":compare(d,"mean3","iovs48h_lfc"),"same_source_6h_vs_48h":compare(d,"same_source2","iovs48h_lfc"),"6h_vs_7d":compare(d,"mean3","gse301517_pc1"),"same_source_6h_vs_7d":compare(d,"same_source2","gse301517_pc1"),"all_four_same":int(d.all_four_direction.sum()),"all_four_same_source":int(d.all_four_same_source.sum())}
+                  d.to_csv(out/(n+"_cross_context.tsv"),sep="\t",index=False)
+              report.update(status="TECHNICAL_PASS_DESCRIPTIVE_CROSS_CONTEXT",files=inventory(),limits=["Distinct datasets/estimators; no longitudinal trajectory inference.","6h and IOVS 48h from same study; not independent replication.","No biological independence certification, no DE or p-values.","Fixed panels unchanged; discordance retained."])
+          except Exception as e:
+              report["error"]=type(e).__name__+": "+str(e)[:240]
+          finally:
+              (out/"summary.json").write_text(json.dumps(report,indent=2,allow_nan=False));print(json.dumps(report,indent=2,allow_nan=False))
+          if report["status"]!="TECHNICAL_PASS_DESCRIPTIVE_CROSS_CONTEXT":raise SystemExit(2)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-tm16-cross_context
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
