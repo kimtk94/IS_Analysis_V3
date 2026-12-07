@@ -112,3 +112,7 @@ Public sources: 39117878, 40287427, 38747160
 ## Execution
 
 Public engine branch: research/public-evidence-batch-20261207-111402 at ee2467d645ee5941673a20896bc45fc579f5ff3b. Explicit new IDs only. Prior results reusable by task hash. Scientific jobs remain waiting_gate until acceptance is independently evidenced.
+
+## Verified queue tooling
+
+Public engine retry: https://github.com/kimtk94/Codex/actions/runs/47808278674 (in progress at recording); first attempt failed fixed-size registry test, corrected without changing registry content. Execute the queue planner with a downloaded public registry and cumulative summary. The planner checks IDs, task SHA256, source, adapter type, checkpoints and evidence tier; it emits only methods/design review packets, not analysis authorization. Each scientific adapter must still be implemented/qualified and independently reviewed. Run offline unit tests before use.
