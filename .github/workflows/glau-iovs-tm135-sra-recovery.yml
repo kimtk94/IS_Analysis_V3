@@ -1,20 +1,20 @@
-name: MASTER GLAU IOVS TM16 SRA remaining twelve
+name: MASTER GLAU IOVS TM16 toolkit 3.4.1 failed three
 on:
   push:
-    branches: [research/glau-iovs-tm16-sra-remaining12-20261207]
+    branches: [research/glau-iovs-tm16-toolkit341-failed3-20261207]
     paths: ['.github/workflows/glau-iovs-tm135-sra-recovery.yml']
 permissions:
   contents: read
 jobs:
   quant:
-    if: github.ref == 'refs/heads/research/glau-iovs-tm16-sra-remaining12-20261207'
+    if: github.ref == 'refs/heads/research/glau-iovs-tm16-toolkit341-failed3-20261207'
     strategy:
       fail-fast: false
-      max-parallel: 4
+      max-parallel: 3
       matrix:
-        run: [SRR32897722, SRR32897723, SRR32897704, SRR32897705, SRR32897713, SRR32897714, SRR32897711, SRR32897712, SRR32897718, SRR32897717, SRR32897709, SRR32897710]
+        run: [SRR32897704, SRR32897710, SRR32897717]
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 180
     steps:
       - uses: actions/setup-python@v5
         with:
@@ -25,7 +25,7 @@ jobs:
           TARGET_RUN: ${{ matrix.run }}
         run: |
           python -u - <<'PY'
-          import csv,math,gzip,hashlib,itertools,json,os,pathlib,re,shutil,subprocess,urllib.parse,urllib.request
+          import csv,math,gzip,hashlib,itertools,json,os,pathlib,re,shutil,subprocess,tarfile,urllib.parse,urllib.request
           out=pathlib.Path("evidence");out.mkdir(exist_ok=True)
           work=pathlib.Path("glau-pilot");work.mkdir()
           # Pinned source: Run47709122647 Job146270426243 Artifact16012453237, SHA256 1eae10ab06faeb7be0740f170cded2802a75372de212b4b581fd1ffd1b2f9932.
@@ -66,15 +66,23 @@ jobs:
               need(n>0,"empty paired data")
               return {"read_pairs":n,"r1_bases":ba,"r2_bases":bb}
           try:
-              # Resolve the Ubuntu package version once and record it; no unreported toolkit substitution.
+              # Official NCBI versioned distribution; publisher MD5 fixed from release checksum list.
               cmd(["sudo","apt-get","update","-qq"],600)
-              policy=subprocess.check_output(["apt-cache","policy","sra-toolkit"],text=True)
-              m=re.search(r"Candidate:\s+(\S+)",policy);need(m and m.group(1)!="(none)","toolkit package unavailable")
-              version="3.0.3+dfsg-6ubuntu5"
-              need(m.group(1)==version,"SRA toolkit candidate drift")
-              cmd(["sudo","apt-get","install","-y","--no-install-recommends","sra-toolkit="+version],900)
-              report["toolkit_package_version"]=subprocess.check_output(["dpkg-query","-W","-f=${Version}","sra-toolkit"],text=True).strip()
+              toolkit=work/"sratoolkit.3.4.1-ubuntu64.tar.gz"
+              toolkit_url="https://ftp-trace.ncbi.nlm.nih.gov/sra/sdk/3.4.1/"+toolkit.name
+              cmd(["curl","--fail","--silent","--show-error","--location","--max-time","600","--output",str(toolkit),toolkit_url],650)
+              md5=hashlib.md5()
+              with toolkit.open("rb") as f:
+                  for b in iter(lambda:f.read(1048576),b""):md5.update(b)
+              need(md5.hexdigest()=="ec6e9056a2bfebcf23c6cd6e02951ef2","publisher toolkit MD5 mismatch")
+              report["toolkit"]={"version":"3.4.1","publisher_md5":md5.hexdigest(),"sha256":digest(toolkit),"url":toolkit_url}
+              with tarfile.open(toolkit,"r:gz") as tf:tf.extractall(work,filter="data")
+              bin_dir=(work/"sratoolkit.3.4.1-ubuntu64"/"bin").resolve()
+              need((bin_dir/"fasterq-dump").exists(),"toolkit binary missing")
+              os.environ["PATH"]=str(bin_dir)+os.pathsep+os.environ["PATH"]
               report["fasterq_version"]=subprocess.check_output(["fasterq-dump","--version"],text=True).strip()
+              need("3.4.1" in report["fasterq_version"],"toolkit version drift")
+              report["stages"]["toolkit_preflight"]="PASS";save()
               # Fail before multi-GB transfer if the previously resolved quantifier is unavailable.
               pol=subprocess.check_output(["apt-cache","policy","kallisto"],text=True)
               km=re.search(r"Candidate:\s+(\S+)",pol);need(km and km.group(1)=="0.48.0+dfsg-4build1","kallisto candidate drift or unavailable")
@@ -98,7 +106,8 @@ jobs:
               need(prefix==expected_prefix,"independent source preflight prefix mismatch")
               report["same_run_prefix_sha256"]=prefix
               report["stages"]["range_probe"]="PASS";save()
-              src=work/(run+".sra")
+              acc=work/run;acc.mkdir()
+              src=acc/(run+".sra")
               h=hashlib.sha256();n=0
               req=urllib.request.Request(url,headers={"If-Match":etag,"Accept-Encoding":"identity"})
               with urllib.request.urlopen(req,timeout=90) as f,src.open("wb") as w:
@@ -111,11 +120,15 @@ jobs:
               need(digest(src)==h.hexdigest(),"full source disk readback SHA256")
               report["source"]={"bytes":n,"sha256":h.hexdigest(),"etag":etag,"prefix_sha256":prefix,"prefix_independently_prepinned":True}
               report["stages"]["full_transfer"]="PASS";save()
+              # Resolve missing dependencies against the already verified local SRA.
+              cmd(["prefetch","--max-size","10G",str(src.resolve())],1800)
+              need(src.stat().st_size==size and digest(src)==report["source"]["sha256"],"source changed during dependency prefetch")
+              report["stages"]["dependency_prefetch"]="PASS";save()
               cmd(["vdb-validate",str(src)],1200)
               report["stages"]["vdb_validate"]="PASS";save()
               reads=work/"reads";reads.mkdir()
               tmp=work/"scratch";tmp.mkdir()
-              cmd(["fasterq-dump",str(src),"--split-3","-e","4","-O",str(reads),"-t",str(tmp)],2700)
+              cmd(["fasterq-dump",str(acc.resolve()),"--split-3","-e","4","-O",str(reads),"-t",str(tmp)],2700)
               files=sorted(reads.glob("*.fastq"))
               expected={run+"_1.fastq",run+"_2.fastq"}
               names={p.name for p in files}
@@ -181,14 +194,14 @@ jobs:
               report["reason"]=type(e).__name__+": "+str(e)[:200]
               raise
           finally:
-              report["limits"]="Remaining twelve preflight-pinned NCBI normalized SRA runs for TM151, TM92 and TM96; four TM135 runs excluded. No assumed byte equivalence to ENA FASTQ. Fixed reference and quantifier; unstranded. Technical only, time and biological donor provenance unresolved; No biological claims; source and biological metadata qualification remain separate."
+              report["limits"]="Only three previously failed preflight-pinned NCBI normalized SRA runs; thirteen existing successes excluded. Updated extractor with dependency prefetch, fixed downstream quantifier. No assumed byte equivalence to ENA FASTQ. Fixed reference and quantifier; unstranded. Technical only, time and biological donor provenance unresolved; No biological claims; source and biological metadata qualification remain separate."
               save()
               print(json.dumps(report,indent=2))
           PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: glau-iovs-tm16-sra-${{ matrix.run }}
+          name: glau-iovs-tm16-toolkit341-${{ matrix.run }}
           path: evidence/
           retention-days: 30
           if-no-files-found: warn
