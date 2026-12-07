@@ -1,0 +1,98 @@
+name: MASTER GLAU TM16 conditional six-hour fixed-panel effects
+on:
+  push:
+    branches: ['research/glau-tm16-6h-fixed-panel-20261207']
+    paths: ['.github/workflows/glau-tm16-6h-fixed-panel.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  effects:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install requests==2.32.4 pandas==2.2.3 numpy==2.1.3 scipy==1.14.1
+      - name: Frozen panels and same-source sensitivity
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import csv, hashlib, io, json, math, os, zipfile
+          from pathlib import Path
+          import requests
+          import pandas as pd
+          import numpy as np
+          out=Path("evidence");out.mkdir()
+          report={"status":"HOLD","scientific_status":"HOLD_DONOR_TIME_PROVENANCE"}
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def art(i,n,h):
+              with requests.get(f"https://api.github.com/repos/kimtk94/IS_Analysis_V3/actions/artifacts/{i}/zip",headers={"Authorization":"Bearer "+os.environ["GH_TOKEN"],"Accept":"application/vnd.github+json"},stream=True,timeout=(15,90)) as r:
+                  r.raise_for_status();b=bytearray()
+                  for c in r.iter_content(1048576):
+                      b.extend(c);need(len(b)<=n,"transfer cap")
+              need(len(b)==n and sha(b)==h,"archive identity")
+              z=zipfile.ZipFile(io.BytesIO(b));need(z.testzip() is None,"CRC")
+              return z
+          def ids(s):return s.astype(str).str.replace(r"\.\d+$","",regex=True)
+          try:
+              with art(16021402397,25717107,"1a692cf43a9f9fc230adc011d41a8df59d0c2052eb95c986871142fca53ffc58") as z:
+                  sm=json.loads(z.read("summary.json"));need(sm["status"]=="TECHNICAL_PASS_PARTIAL_15RUN_MATRIX","input status")
+                  for name,info in sm["files"].items():
+                      b=z.read(name);need(len(b)==info["bytes"] and sha(b)==info["sha256"],"matrix file "+name)
+                  a=pd.read_csv(z.open("gene_tpm.tsv"),sep="\t")
+                  md=json.loads(z.read("sample_metadata.json"))
+              need(a.shape==(41130,16) and a.gene_id.is_unique,"matrix dimensions")
+              need(np.isfinite(a.iloc[:,1:].to_numpy()).all() and (a.iloc[:,1:]>=0).all().all(),"numeric")
+              pairs=sm["conditional_pair_candidates"]
+              expected={"TM135":("SRR32897707","SRR32897706"),"TM92":("SRR32897712","SRR32897711"),"TM96":("SRR32897710","SRR32897709")}
+              need(len(pairs)==3 and {x["strain"]:(x["DEX"],x["CTRL"]) for x in pairs}==expected and all(x["time_h"]==6 for x in pairs),"fixed pairs")
+              with art(15819865143,810985,"3999d3cbec87f9ac8351e4f6800c343ae792c89bfbb1acaaad52f3c9462652f2") as z:
+                  q=pd.read_csv(z.open("paired_ql.tsv"),sep="\t")
+              q["id"]=ids(q.gene_id);need(len(q)==17420 and q.id.is_unique and (q.DEX_FDR<.05).sum()==1438,"discovery contract")
+              with art(14916031829,23650,"a3d324c1168e9a06a43725e1264ae306412d387042125f5a98a20ed76f9130d5") as z:
+                  p=pd.read_csv(z.open("frozen_241_directional_results.tsv"),sep="\t")
+              p["id"]=ids(p.gene_id);need(len(p)==241 and p.id.is_unique and p.ecm_member.isin([0,1,False,True]).all() and p.ecm_member.sum()==16,"panel contract")
+              a=a.rename(columns={"gene_id":"id"});a["id"]=ids(a.id);need(a.id.is_unique,"unique")
+              # Descriptive TPM log ratios only. Fixed pseudocount and source sensitivity; never fit DE or infer donor independence.
+              panels={"fixed1438":q.loc[q.DEX_FDR<.05,["id","DEX_logFC"]].rename(columns={"DEX_logFC":"discovery"}),"fixed241":p[["id","acute_log2fc"]].rename(columns={"acute_log2fc":"discovery"}),"ECM16":p.loc[p.ecm_member.astype(bool),["id","acute_log2fc"]].rename(columns={"acute_log2fc":"discovery"})}
+              report["panels"]={}
+              for name,panel in panels.items():
+                  d=panel.merge(a,on="id",how="left",validate="one_to_one",indicator=True)
+                  available=d["_merge"].eq("both")
+                  need(np.isfinite(d.discovery).all(),"discovery numeric")
+                  results={}
+                  for pc in [.1,1.,5.]:
+                      for s,(dex,ctrl) in expected.items():d[s]=np.log2((d[dex]+pc)/(d[ctrl]+pc))
+                      d["mean3"]=d[list(expected)].mean(axis=1,skipna=False)
+                      d["same_source2"]=d[["TM92","TM96"]].mean(axis=1,skipna=False)
+                      d["all3_same"]=(d[list(expected)].mul(d.discovery,axis=0)>0).all(axis=1)&available
+                      d["both_sra_same"]=(d[["TM92","TM96"]].mul(d.discovery,axis=0)>0).all(axis=1)&available
+                      expressed=available & (d[[r for pair in expected.values() for r in pair]].sum(axis=1)>0)
+                      def compare(col):
+                          v=d.loc[expressed,["discovery",col]]
+                          rho=v.discovery.corr(v[col],method="spearman") if len(v)>2 else np.nan
+                          return {"n_expressed":len(v),"same_direction":int((v.discovery*v[col]>0).sum()),"opposite":int((v.discovery*v[col]<0).sum()),"zero":int((v.discovery*v[col]==0).sum()),"spearman":float(rho) if np.isfinite(rho) else None}
+                      results[str(pc)]={"all3":compare("mean3"),"same_source2":compare("same_source2"),"each_strain":{s:compare(s) for s in expected},"all3_same":int(d.all3_same.sum()),"both_sra_same":int(d.both_sra_same.sum())}
+                      d[["id","discovery","_merge",*expected,"mean3","same_source2","all3_same","both_sra_same"]].to_csv(out/f"{name}_pc{pc}.tsv",sep="\t",index=False)
+                  report["panels"][name]={"fixed_n":len(panel),"mapped":int(available.sum()),"results":results}
+              report.update(status="TECHNICAL_PASS_CONDITIONAL_DESCRIPTIVE_6H",pairs=pairs,limits=["No donor certification or biological independence.","TM135 arm and source representation confounded; TM92/TM96 same-source sensitivity included.","TPM log-ratios descriptive only; no DE p-values/FDR or clinical claims.","Fixed panels retained; no selection on validation data."])
+              report["files"]={p.name:{"bytes":p.stat().st_size,"sha256":sha(p.read_bytes())} for p in out.iterdir()}
+          except Exception as e:
+              report["error"]=type(e).__name__+": "+str(e)[:240]
+          finally:
+              (out/"summary.json").write_text(json.dumps(report,indent=2,allow_nan=False));print(json.dumps(report,indent=2,allow_nan=False))
+          if report["status"]!="TECHNICAL_PASS_CONDITIONAL_DESCRIPTIVE_6H":raise SystemExit(2)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-tm16-6h-fixed-panel
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
