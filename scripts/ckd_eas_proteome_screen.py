@@ -9,6 +9,12 @@ import math
 import re
 import csv
 from pathlib import Path
+import sys
+from pathlib import Path as _Path
+sys.path.insert(0, str(_Path(__file__).resolve().parents[1]))
+from genepi.harmonize import harmonize_alleles  # noqa: E402
+from genepi.mr import wald_ratio  # noqa: E402
+from genepi.stats import bh_adjust, p_from_z  # noqa: E402
 
 EXPOSURE_SOURCE = "c6a6f4cfa58a2ee886a86482d7e08913c5c2aed4e42c3aa07f17c625d4fd6764"
 SOURCES = {"egfr":(42774049,111041990,"TWB2_BBJ_eGFR_hg19_METAL_FUMA_noNA.gz"),
@@ -20,22 +26,17 @@ def digest(path, algorithm="sha256"):
         return hashlib.file_digest(fh,algorithm).hexdigest()
 
 def orient(ea,oa,out_ea,out_oa):
-    if {ea,oa} in ({"A","T"},{"C","G"}):
-        return None
-    if (ea,oa)==(out_ea,out_oa):
-        return 1
-    if (ea,oa)==(out_oa,out_ea):
-        return -1
-    return None
+    """Strict orientation via genepi: palindromes and strand flips are dropped."""
+    status,sign=harmonize_alleles(ea,oa,out_ea,out_oa)
+    return sign if status in ("direct","swapped") else None
 
 def wald(bx,sx,by,sy):
     if not all(math.isfinite(x) for x in (bx,sx,by,sy)) or bx==0 or min(sx,sy)<=0:
         raise ValueError("Invalid effect estimates")
-    b=by/bx
-    se=math.sqrt((sy/bx)**2+(by*sx/bx**2)**2)
-    p=math.erfc(abs(b)/se/math.sqrt(2))
-    return dict(mr_beta=b,mr_se_delta_independence=se,mr_ci95=[b-1.959964*se,b+1.959964*se],mr_p=p,
-                mr_p_first_order=math.erfc(abs(by/sy)/math.sqrt(2)),
+    r=wald_ratio(bx,by,sy,se_exposure=sx,second_order=True)
+    b,se=r.beta,r.se
+    return dict(mr_beta=b,mr_se_delta_independence=se,mr_ci95=[b-1.959964*se,b+1.959964*se],mr_p=r.p,
+                mr_p_first_order=p_from_z(by/sy),
                 mr_se_worst_covariance=abs(sy/bx)+abs(by*sx/bx**2))
 
 def checked_chain(root,name,manifest):
@@ -264,14 +265,8 @@ def mapping(path):
     return pairs,{"unique_edges":len(edges),"strict_one_to_one":len(pairs)}
 
 def bh(pvalues):
-    """Include untestable assays with p=1 in the denominator."""
-    ordered=sorted(enumerate(pvalues),key=lambda item:(item[1],item[0]))
-    out=[1.0]*len(pvalues)
-    running=1.0
-    for j,(i,p) in reversed(list(enumerate(ordered,1))):
-        running=min(running,p*len(ordered)/j)
-        out[i]=running
-    return out
+    """Include untestable assays with p=1 in the denominator (genepi.stats.bh_adjust)."""
+    return [1.0 if q is None else q for q in bh_adjust([1.0 if p is None else p for p in pvalues])]
 
 def summarize(rows,families,pairs):
     by={}
