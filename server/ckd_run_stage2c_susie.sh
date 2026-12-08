@@ -60,7 +60,7 @@ Rscript "$ROOT/scripts/run_ckd_stage2c_susie.R" \
 
 if [[ "${SYNC_DRIVE:-0}" == "1" ]]; then
   RCLONE_REMOTE="${RCLONE_REMOTE:-gdrive}"
-  DEST="${RCLONE_REMOTE}:IS_Analysis_V3/results/ckd/stage2c_susie"
+  DEST="${RCLONE_REMOTE}:Master_Degree/results/ckd/stage2c_susie"
 
   if [[ "${STAGE2C_SYNC_FULL:-0}" == "1" ]]; then
     rclone copy "$OUT" "$DEST" \

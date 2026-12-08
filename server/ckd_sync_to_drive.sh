@@ -7,12 +7,12 @@ set -euo pipefail
 # Example:
 #   RCLONE_REMOTE=gdrive \
 #   LOCAL_CKD_ROOT=/srv/is-analysis/data/ckd \
-#   DRIVE_BASE='IS_Analysis_V3/data' \
+#   DRIVE_BASE='Master_Degree/data' \
 #   server/ckd_sync_to_drive.sh
 
 RCLONE_REMOTE="${RCLONE_REMOTE:-gdrive}"
 LOCAL_CKD_ROOT="${LOCAL_CKD_ROOT:-/srv/is-analysis/data/ckd}"
-DRIVE_BASE="${DRIVE_BASE:-IS_Analysis_V3/data}"
+DRIVE_BASE="${DRIVE_BASE:-Master_Degree/data}"
 RAW_LOCAL="${RAW_LOCAL:-$LOCAL_CKD_ROOT/rawdata}"
 READY_LOCAL="${READY_LOCAL:-$LOCAL_CKD_ROOT/analysis_ready}"
 RAW_REMOTE="${RCLONE_REMOTE}:${DRIVE_BASE}/rawdata/ckd"

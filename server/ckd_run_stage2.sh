@@ -58,9 +58,9 @@ fi
 
 if [[ "${SYNC_DRIVE:-0}" == "1" ]]; then
   RCLONE_REMOTE="${RCLONE_REMOTE:-gdrive}"
-  rclone copy "$STAGE2" "${RCLONE_REMOTE}:IS_Analysis_V3/results/ckd/stage2" --checksum --progress
+  rclone copy "$STAGE2" "${RCLONE_REMOTE}:Master_Degree/results/ckd/stage2" --checksum --progress
   if [[ "${STAGE2_DOWNLOAD:-0}" == "1" ]]; then
-    rclone copy "$PQTL" "${RCLONE_REMOTE}:IS_Analysis_V3/data/rawdata/ckd/stage2_pqtl" --checksum --progress
+    rclone copy "$PQTL" "${RCLONE_REMOTE}:Master_Degree/data/rawdata/ckd/stage2_pqtl" --checksum --progress
   fi
   echo "CKD_STAGE2_DRIVE_SYNC_PASS"
 fi

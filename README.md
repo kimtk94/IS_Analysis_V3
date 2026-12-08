@@ -27,7 +27,7 @@ the separate, immutable legacy checkout described in the cleanup record.
 
 ```bash
 export CODE_ROOT=/content/IS_Analysis_V3
-export WORK_ROOT=/content/drive/MyDrive/IS_Analysis_V3
+export WORK_ROOT=/content/drive/MyDrive/Master_Degree
 export SOURCE_WORK_ROOT=/content/drive/MyDrive/IS_Analysis_V2
 cd "$CODE_ROOT"
 bash scripts/setup_ido1_test_drive.sh
@@ -53,7 +53,7 @@ layout and load the generated environment variables with:
 
 ```bash
 export CODE_ROOT=/content/IS_Analysis_V3
-export WORK_ROOT=/content/drive/MyDrive/IS_Analysis_V3
+export WORK_ROOT=/content/drive/MyDrive/Master_Degree
 export SOURCE_WORK_ROOT=/content/drive/MyDrive/IS_Analysis_V2
 
 bash "$CODE_ROOT/scripts/setup_ido1_test_drive.sh"

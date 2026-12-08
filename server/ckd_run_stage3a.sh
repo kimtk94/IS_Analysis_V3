@@ -42,7 +42,7 @@ fi
 
 if [[ "${SYNC_DRIVE:-0}" == "1" ]]; then
   RCLONE_REMOTE="${RCLONE_REMOTE:-gdrive}"
-  DEST="${RCLONE_REMOTE}:IS_Analysis_V3/results/ckd/stage3a_kidney"
+  DEST="${RCLONE_REMOTE}:Master_Degree/results/ckd/stage3a_kidney"
   rclone copy "$OUT" "$DEST" \
     --checksum --transfers 1 --checkers 2 --progress \
     --filter '+ /STAGE3A_*.tsv' \

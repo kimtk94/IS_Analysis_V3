@@ -2,7 +2,7 @@
 set -euo pipefail
 
 : "${CODE_ROOT:=/content/IS_Analysis_V3}"
-: "${WORK_ROOT:=/content/drive/MyDrive/IS_Analysis_V3}"
+: "${WORK_ROOT:=/content/drive/MyDrive/Master_Degree}"
 : "${SOURCE_WORK_ROOT:=/content/drive/MyDrive/IS_Analysis_V2}"
 
 case "$WORK_ROOT" in
