@@ -1,4 +1,6 @@
-# IS Analysis V3
+# Master_Degree (formerly IS Analysis V3)
+
+> 연구 문서 목차는 [docs/INDEX.md](docs/INDEX.md)를 보세요.
 
 Reproducible UKB-PPP EUR/EAS pQTL preparation and downstream-analysis scaffolding.
 The repository deliberately separates ephemeral code (`CODE_ROOT`) from persistent
