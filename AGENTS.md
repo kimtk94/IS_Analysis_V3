@@ -5,6 +5,8 @@
 - Python code uses the standard library where practical and must expose a CLI `main`.
 - Tests must use only the small files under `tests/fixtures`.
 - Run `bash scripts/codex_smoke_test.sh` before committing.
+- Reuse `genepi/` (harmonization, MR, coloc ABF, bounded downloads, column aliases);
+  do not re-implement these in study scripts or inline workflow YAML.
 
 
 <!-- managed-project-governance:start -->
