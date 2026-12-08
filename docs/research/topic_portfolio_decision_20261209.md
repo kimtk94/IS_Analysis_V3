@@ -8,9 +8,9 @@
 
 | 주제 | 결정 | 근거 |
 |---|---|---|
-| IS Track B (EAS/EUR 아형 이질성, rs2767060 LAS) | 계속 (학위 메인) | EAS LAS 특이 신호의 선행 연구가 드묾(LAS + EAS GWAS 4건). 독립 EAS 재현 코호트 확보가 유일한 병목 |
-| IS Track A (FGF5, ALDH2, SH3PXD2A, COL4A2) | Track B의 보조 장으로 축소 | 알려진 혈압·음주 경로 locus. provenance 재검증 후 보조 분석으로만 사용 |
-| 뇌졸중 혈장 pQTL MR (brain_research) | IS 논문의 한 장으로 합침 | 혈장 단백질 MR + 허혈성 뇌졸중 + coloc 논문 20건. 단독 논문 경쟁력 낮음 |
+| IS Track B (EAS/EUR 아형 이질성, rs2767060 LAS) | 계속, 단 1장 안의 탐색적 사례로 축소 | 158개 중 1개 대비가 보정 P 0.033, 선택 단계에서 같은 EAS LAS 재사용, EAS LAS 1,331/1,735명 코호트 연결 미확인. 독립 재현 코호트 없이는 단독 메인으로 약함 |
+| IS Track A (FGF5, ALDH2, SH3PXD2A, COL4A2) | 선행 연구 재현으로만 언급 | CKB·UKB 단백체 MR([Yao et al., Stroke 2025](https://doi.org/10.1161/STROKEAHA.125.050982))이 EAS·EUR 모두에서 FGF5·ALDH2를 IS 원인 단백질로 보고(coloc H4 ≥ 0.7) |
+| 뇌졸중 혈장 pQTL MR (brain_research) | 단독 논문 중단, 학위 장에서 제외 | 같은 설계를 Yao et al. Stroke 2025가 EAS 22,664명·EUR 62,100명 사례로 수행. 관련 논문 20건 |
 | CKD 단백체 MR | 계속 (두 번째 논문) | 혈장 단백질 MR + CKD/eGFR 논문 25건. EAS 재현, 신장 조직 근거, 한국인 검증을 묶어야 차별화 |
 | MUSCLE | 보류 | MoTrPAC·MetaMEx 단계 미착수, 학위 축과 거리 |
 | Ocular / Glaucoma | 보류 | 마스터 문서 없음, 학위 축과 연결 약함 |
@@ -63,7 +63,7 @@
 
 ## 학위 구성
 
-1. 1장: IS Track B (Track A와 pQTL MR은 보조 분석)
+1. 1장: IS 아형별 위험요인(LDL, 혈압, 당뇨, 흡연, BMI) MR의 EAS·EUR 비교. rs2767060 Track B 결과는 이 장 안의 탐색적 사례로 축소 (Brief Report 후보 원고 기준 158개 중 1개 대비, 보정 P 0.033, 선택 편향 미보정)
 2. 2장: CKD 단백체 MR (EAS 재현 + 신장 조직 + 한국인 검증)
 3. 3장(선택): 공동연구가 성사된 외부 후보 1개. 성사되지 않으면 Metabolic Resilience 질문을 CKD 장 확장으로 처리
 
