@@ -1,0 +1,71 @@
+name: MASTER glaucoma bovine tximport technical pilot
+on:
+  push:
+    branches: [research/glau-bovine-source-20261204]
+    paths: ['.github/workflows/glau-bovine-tximport-technical.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Verify exact pinned transcript estimates and design
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import pathlib,subprocess,json,zipfile,io,hashlib,csv,math
+          out=pathlib.Path('evidence');out.mkdir()
+          def need(x,m):
+              if not x:raise ValueError(m)
+          def get(i,n,h):
+              b=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{i}/zip'],timeout=90)
+              need(len(b)==n and hashlib.sha256(b).hexdigest()==h,'artifact pin')
+              z=zipfile.ZipFile(io.BytesIO(b));need(z.testzip() is None,'CRC');return z
+          with get(15859108727,372005,'52d426864e531f2eb3b82adfadf057f04226b9b78e0022aae8e553d0a39a645e') as z:
+              p=json.loads(z.read('result.json'))
+              need(p['technical_status']=='TECHNICAL_PASS_BOVINE_GENE_DESIGN_INPUT','design status')
+              for f in ('tx2gene.tsv','fixed50_membership.tsv'):
+                  b=z.read(f);need(hashlib.sha256(b).hexdigest()==p['sha256'][f],'member pin')
+                  pathlib.Path(f).write_bytes(b)
+          with get(15856202329,916547,'92565d86f495abbba669357ca7317a11c91bcf460bdc31c3f50863803ecaa7f9') as z:
+              q=json.loads(z.read('result.json'))
+              need(q['technical_status']=='TECHNICAL_PASS_SINGLE_RUN_SRA_RECOVERY' and q['run']=='SRR5126229' and q['quantification']['n_targets']==60362,'unstranded pilot')
+              pathlib.Path('abundance.tsv').write_bytes(z.read('abundance.tsv'))
+          with open('tx2gene.tsv') as f:tx=list(csv.DictReader(f,delimiter='\t'))
+          with open('abundance.tsv') as f:a=list(csv.DictReader(f,delimiter='\t'))
+          need(len(a)==len(tx)==60362 and len({v['target_id'] for v in a})==60362 and {v['target_id'] for v in a}=={v['transcript_id'] for v in tx},'exact target mapping')
+          (out/'scope.json').write_text(json.dumps({'source':'UNSTRANDED_TECHNICAL_PILOT_ONLY','not_for_DE':True,'quant_artifact':15856202329,'design_artifact':15859108727,'scientific_status':'HOLD'},indent=2)+'\n')
+          PY
+      - name: Install Ubuntu Bioconductor packages
+        shell: bash {0}
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends r-base-core r-bioc-tximport r-bioc-edger
+      - name: Actual length scaled gene aggregation on isolated technical sample
+        shell: bash {0}
+        run: |
+          Rscript --vanilla - <<'RS'
+          suppressPackageStartupMessages(library(tximport))
+          m <- read.delim("tx2gene.tsv",check.names=FALSE,stringsAsFactors=FALSE)
+          p <- read.delim("fixed50_membership.tsv",check.names=FALSE,stringsAsFactors=FALSE)
+          q <- read.delim("abundance.tsv",check.names=FALSE)
+          stopifnot(nrow(m)==60362,length(unique(m$gene_id))==24368,identical(sort(m$transcript_id),sort(q$target_id)))
+          a <- tximport(c(SRR5126229="abundance.tsv"),type="kallisto",tx2gene=m,countsFromAbundance="lengthScaledTPM",ignoreTxVersion=FALSE)
+          stopifnot(nrow(a$counts)==24368,ncol(a$counts)==1,all(is.finite(a$counts)),all(a$counts>=0),abs(sum(a$abundance)-1e6)<200,abs(sum(a$counts)-sum(q$est_counts))<100)
+          eligible <- p[p$release116_status=="PASS" & p$release113_membership=="PASS",]
+          stopifnot(nrow(eligible)==40,all(eligible$bovine_id %in% rownames(a$counts)))
+          out <- data.frame(genes=nrow(a$counts),transcripts=nrow(m),positive_genes=sum(a$counts>0),TPM_sum=sum(a$abundance),count_sum=sum(a$counts),transcript_count_sum=sum(q$est_counts),eligible_orthologs=nrow(eligible),positive_orthologs=sum(a$counts[eligible$bovine_id,1]>0),tximport=as.character(packageVersion("tximport")),scope="UNSTRANDED_TECHNICAL_ONLY_NOT_FOR_DE")
+          print(out,row.names=FALSE)
+          write.table(out,"evidence/aggregation_qc.tsv",sep="\t",row.names=FALSE,quote=FALSE)
+          cat("TECHNICAL_PASS_SINGLE_SAMPLE_AGGREGATION; no final FR matrix or differential expression.\n")
+          RS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-bovine-tximport-technical
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error

@@ -1,0 +1,123 @@
+name: MASTER glaucoma bounded ENA versus SRA read identity
+on:
+  push:
+    branches: [research/glau-bovine-source-20261204]
+    paths: ['.github/workflows/glau-bovine-ena-sra-prefix-identity.yml']
+permissions:
+  contents: read
+concurrency:
+  group: master-glau-bovine-ena-sra-prefix-identity
+  cancel-in-progress: false
+jobs:
+  compare:
+    if: github.repository == 'kimtk94/IS_Analysis_V3' && github.ref == 'refs/heads/research/glau-bovine-source-20261204'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Install SRA toolkit
+        shell: bash {0}
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends sra-toolkit
+      - name: Compare bounded paired FASTQ prefixes on exact spot IDs
+        shell: python
+        run: |
+          import csv, gzip, hashlib, io, json, pathlib, re, subprocess, tempfile, urllib.parse, urllib.request, zlib
+          OUT=pathlib.Path("evidence"); OUT.mkdir()
+          RUNS=("SRR5126229","SRR5126230","SRR5126232")
+          CAP=8*1024*1024
+          N=1000
+          report={"scope":"ENA archive-generated FASTQ vs SRA-derived sequence identity; not submitted original FASTQ provenance or orientation correction","scientific_status":"HOLD","technical_status":"HOLD","runs":[],"limits":{"max_compressed_prefix_per_mate":CAP,"max_spots_per_run":N,"remote_dump_timeout_seconds":90,"no_retry":True}}
+          def need(ok,msg):
+              if not ok: raise ValueError(msg)
+          def sha(x): return hashlib.sha256(x).hexdigest()
+          def open_url(url,headers=None):
+              return urllib.request.urlopen(urllib.request.Request(url,headers={"User-Agent":"bounded-public-research-audit/1.0","Accept-Encoding":"identity",**(headers or {})}),timeout=25)
+          def parse(b,run,mate):
+              lines=b.splitlines()
+              out={}
+              for i in range(0,len(lines)-3,4):
+                  h,s,k,q=lines[i:i+4]
+                  if not(h.startswith(b"@") and k.startswith(b"+") and len(s)==len(q) and len(s)>0): break
+                  token=h[1:].split()[0].decode("ascii")
+                  m=re.fullmatch(re.escape(run)+r"\.(\d+)(?:/[12])?",token)
+                  if not m: raise ValueError("unrecognized spot header")
+                  spot=int(m.group(1))
+                  if spot>N: break
+                  need(spot not in out,"duplicate spot ID")
+                  out[spot]=s.upper()
+              return out
+          def prefix(path,run,mate):
+              need(path.startswith("ftp.sra.ebi.ac.uk/vol1/fastq/"),"unexpected generated file host/path")
+              url="https://"+path
+              with open_url(url,{"Range":"bytes=0-"+str(CAP-1)}) as f:
+                  need(f.status==206 and urllib.parse.urlsplit(f.geturl()).hostname=="ftp.sra.ebi.ac.uk","range request not honored; stop")
+                  cr=f.headers.get("Content-Range","")
+                  need(re.fullmatch(r"bytes 0-\d+/\d+",cr),"invalid Content-Range")
+                  data=f.read(CAP+1)
+                  need(0<len(data)<=CAP,"compressed cap")
+              # A partial gzip stream can end inside a record or member.
+              # Decompress at most 2 MiB; parse only complete records.
+              d=zlib.decompressobj(16+zlib.MAX_WBITS)
+              plain=d.decompress(data,2*1024*1024)
+              out=parse(plain,run,mate)
+              return out,{"url":url,"range":cr,"bytes":len(data),"prefix_sha256":sha(data),"parsed_spots":len(out)}
+          def rev(s): return s.translate(bytes.maketrans(b"ACGTN",b"TGCAN"))[::-1]
+          def compare(e1,e2,s1,s2):
+              ids=sorted(set(e1)&set(e2)&set(s1)&set(s2))
+              counts={"same_mates":0,"swapped_mates":0,"both_reverse_complemented":0,"swapped_and_reverse_complemented":0,"ambiguous_transform":0,"other":0}
+              for i in ids:
+                  a,b=e1[i],e2[i];c,d=s1[i],s2[i]
+                  hits=[k for k,v in [("same_mates",a==c and b==d),("swapped_mates",a==d and b==c),("both_reverse_complemented",a==rev(c) and b==rev(d)),("swapped_and_reverse_complemented",a==rev(d) and b==rev(c))] if v]
+                  counts[hits[0] if len(hits)==1 else "ambiguous_transform" if hits else "other"]+=1
+              return {"matched_spots":len(ids),"counts":counts,"spot_set_sha256":sha(",".join(map(str,ids)).encode())}
+          try:
+              fields="run_accession,fastq_ftp,fastq_md5,fastq_bytes,submitted_ftp,submitted_md5,submitted_bytes,submitted_format,sra_ftp"
+              url="https://www.ebi.ac.uk/ena/portal/api/filereport?"+urllib.parse.urlencode({"accession":"PRJNA315985","result":"read_run","fields":fields,"format":"tsv","limit":0})
+              with open_url(url) as f:
+                  need(f.status==200,"manifest HTTP")
+                  raw=f.read(100001)
+              need(len(raw)<=100000,"manifest cap")
+              rows=list(csv.DictReader(io.StringIO(raw.decode()),delimiter="\t"))
+              need(len(rows)==12 and len({r["run_accession"] for r in rows})==12,"fixed 12-run manifest")
+              need(set(fields.split(","))<=set(rows[0]),"manifest schema")
+              (OUT/"ena_file_inventory.tsv").write_bytes(raw)
+              report["manifest"]={"url":url,"bytes":len(raw),"sha256":sha(raw),"submitted_files_listed":sum(bool(r["submitted_ftp"].strip()) for r in rows)}
+              report["fastq_dump_version"]=subprocess.check_output(["fastq-dump","--version"],text=True,timeout=10).strip()
+              for run in RUNS:
+                  rec={"run":run,"status":"HOLD"}
+                  report["runs"].append(rec)
+                  try:
+                      r=next(r for r in rows if r["run_accession"]==run)
+                      rec["submitted_files_listed"]=bool(r["submitted_ftp"].strip())
+                      rec["submitted_format"]=r["submitted_format"]
+                      paths=r["fastq_ftp"].split(";")
+                      need(len(paths)==2 and all(paths),"generated paired FASTQ unavailable")
+                      matepaths={int(re.search(r"_[12]\.fastq\.gz$",p).group()[1]):p for p in paths}
+                      need(set(matepaths)=={1,2},"generated mate paths")
+                      e1,m1=prefix(matepaths[1],run,1);e2,m2=prefix(matepaths[2],run,2)
+                      rec["ena_prefixes"]=[m1,m2]
+                      need(len(set(e1)&set(e2))==N,"ENA prefix did not cover exact first 1000 paired spots")
+                      with tempfile.TemporaryDirectory() as td:
+                          proc=subprocess.run(["fastq-dump","-N","1","-X",str(N),"--split-files","--skip-technical","--outdir",td,run],capture_output=True,text=True,timeout=90)
+                          need(proc.returncode==0,"bounded SRA dump failed")
+                          s1=parse((pathlib.Path(td)/(run+"_1.fastq")).read_bytes(),run,1)
+                          s2=parse((pathlib.Path(td)/(run+"_2.fastq")).read_bytes(),run,2)
+                          rec["comparison"]=compare(e1,e2,s1,s2)
+                      need(rec["comparison"]["matched_spots"]==N,"incomplete exact spot comparison")
+                      rec["status"]="PASS_BOUNDED_IDENTITY_COMPARISON"
+                  except Exception as e:
+                      rec["reason"]=type(e).__name__+": "+str(e)[:200]
+              report["technical_status"]="PASS_BOUNDED_COMPARISON" if all(r["status"].startswith("PASS") for r in report["runs"]) else "HOLD_INCOMPLETE_COMPARISON"
+          except Exception as e:
+              report["reason"]=type(e).__name__+": "+str(e)[:200]
+          finally:
+              (OUT/"report.json").write_text(json.dumps(report,indent=2)+"\n")
+              print(json.dumps(report,indent=2))
+          if report["technical_status"]!="PASS_BOUNDED_COMPARISON": raise SystemExit(1)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-bovine-ena-sra-prefix-identity
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error

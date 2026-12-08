@@ -1,0 +1,130 @@
+name: MASTER glaucoma bovine SRA public-object recovery
+on:
+  push:
+    branches: [research/glau-bovine-source-20261204]
+    paths: ['.github/workflows/glau-bovine-sra-recovery.yml']
+permissions:
+  contents: read
+jobs:
+  recover:
+    if: github.repository == 'kimtk94/IS_Analysis_V3' && github.ref == 'refs/heads/research/glau-bovine-source-20261204'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Validate public object, extract paired reads and quantify
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import csv,gzip,hashlib,itertools,json,math,pathlib,re,shutil,subprocess,urllib.parse,urllib.request
+          out=pathlib.Path('evidence');out.mkdir()
+          work=pathlib.Path('pilot');work.mkdir()
+          run='SRR5126229';host='sra-pub-run-odp.s3.amazonaws.com'
+          url=f'https://{host}/sra/{run}/{run}'
+          r={'run':run,'project':'PRJNA315985','technical_status':'HOLD','scientific_status':'HOLD','stages':{},'prior_failed_run':47341341499}
+          def need(ok,msg):
+              if not ok: raise ValueError(msg)
+          def save():
+              (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False)+'\n')
+          def stage(k):
+              r['stages'][k]='PASS';save()
+          def cmd(a,t):
+              subprocess.run(a,check=True,timeout=t)
+          def digest(p):
+              h=hashlib.sha256()
+              with p.open('rb') as f:
+                  for b in iter(lambda:f.read(1048576),b''):h.update(b)
+              return h.hexdigest()
+          def fetch(req):
+              return urllib.request.urlopen(req,timeout=90)
+          def records(p):
+              with p.open('rb') as f:
+                  while True:
+                      h=f.readline()
+                      if not h:break
+                      s,k,q=f.readline(),f.readline(),f.readline()
+                      need(h.startswith(b'@') and k.startswith(b'+') and s.endswith(b'\n') and q.endswith(b'\n'),'FASTQ structure')
+                      s=s.rstrip(b'\r\n');q=q.rstrip(b'\r\n')
+                      need(len(s)>0 and len(s)==len(q),'FASTQ quality')
+                      yield re.sub(rb'/[12]$',b'',h[1:].split()[0]),len(s)
+          try:
+              with fetch(urllib.request.Request(url,method='HEAD')) as f:
+                  size=int(f.headers.get('Content-Length','0'));etag=f.headers.get('ETag')
+                  need(f.status==200 and urllib.parse.urlsplit(f.geturl()).hostname==host and 65536<=size<=8*1024**3 and bool(etag),'HEAD contract')
+              r['object']={'url':url,'bytes':size,'etag':etag};stage('head')
+              with fetch(urllib.request.Request(url,headers={'Range':'bytes=0-65535','If-Match':etag,'Accept-Encoding':'identity'})) as f:
+                  need(f.status==206 and f.headers.get('ETag')==etag and f.headers.get('Content-Range')==f'bytes 0-65535/{size}','range contract')
+                  prefix=f.read(65537)
+              need(len(prefix)==65536,'prefix length')
+              r['object']['prefix_sha256']=hashlib.sha256(prefix).hexdigest();stage('prefix')
+              free=shutil.disk_usage(work).free;required=17*size+5*1024**3
+              r.update(free_bytes=free,required_bytes=required);save()
+              need(free>=required,'disk planning gate')
+              stage('disk')
+              cmd(['sudo','apt-get','update','-qq'],600)
+              cmd(['sudo','apt-get','install','-y','--no-install-recommends','sra-toolkit=3.0.3+dfsg-6ubuntu5','kallisto=0.48.0+dfsg-4build1'],900)
+              r['toolkit']=subprocess.check_output(['fasterq-dump','--version'],text=True).strip()
+              r['kallisto']=subprocess.check_output(['kallisto','version'],text=True).strip();stage('environment')
+              src=work/(run+'.sra');h=hashlib.sha256();n=0
+              with fetch(urllib.request.Request(url,headers={'If-Match':etag,'Accept-Encoding':'identity'})) as f,src.open('wb') as w:
+                  need(f.status==200 and f.headers.get('ETag')==etag and int(f.headers.get('Content-Length','0'))==size and urllib.parse.urlsplit(f.geturl()).hostname==host,'GET contract')
+                  first=f.read(65536);need(first==prefix,'prefix drift')
+                  w.write(first);h.update(first);n+=len(first)
+                  for b in iter(lambda:f.read(1048576),b''):
+                      n+=len(b);need(n<=size,'source cap');h.update(b);w.write(b)
+              need(n==size and digest(src)==h.hexdigest(),'full transfer readback')
+              r['object']['sha256']=h.hexdigest();stage('full_transfer')
+              cmd(['vdb-validate',str(src)],1200);stage('vdb_validate')
+              reads=work/'reads';reads.mkdir();tmp=work/'scratch';tmp.mkdir()
+              cmd(['fasterq-dump',str(src),'--split-3','-e','4','-O',str(reads),'-t',str(tmp)],3600)
+              a=reads/(run+'_1.fastq');b=reads/(run+'_2.fastq');u=reads/(run+'.fastq')
+              need(a.exists() and b.exists() and set(p.name for p in reads.glob('*.fastq'))<={a.name,b.name,u.name},'FASTQ roles')
+              n=ba=bb=0
+              for x,y in itertools.zip_longest(records(a),records(b)):
+                  need(x is not None and y is not None and x[0]==y[0],'pair identity')
+                  n+=1;ba+=x[1];bb+=y[1]
+              need(n>0,'no paired reads')
+              r['paired']={'read_pairs':n,'r1_bases':ba,'r2_bases':bb,'unpaired_reads':sum(1 for _ in records(u)) if u.exists() else 0,'r1_sha256':digest(a),'r2_sha256':digest(b)};stage('pair_qc')
+              ref=work/'Bos_taurus.ARS-UCD1.3.cdna.all.fa.gz'
+              with fetch(urllib.request.Request('https://ftp.ensembl.org/pub/release-113/fasta/bos_taurus/cdna/'+ref.name,headers={'Accept-Encoding':'identity'})) as f,ref.open('wb') as w:
+                  need(f.status==200 and urllib.parse.urlsplit(f.geturl()).hostname=='ftp.ensembl.org','reference host')
+                  nref=0
+                  for chunk in iter(lambda:f.read(1048576),b''):
+                      nref+=len(chunk);need(nref<=33575813,'reference cap');w.write(chunk)
+              need(ref.stat().st_size==33575813 and digest(ref)=='f94a28f7934393d45fe4751394a8f28b3e1a1aecfbed242510d279d6c5aec4ed','reference digest')
+              with gzip.open(ref,'rb') as f: names={l[1:].split()[0].decode() for l in f if l.startswith(b'>')}
+              need(len(names)==60362,'reference target count');stage('reference')
+              idx=work/'transcripts.idx';cmd(['kallisto','index','-i',str(idx),str(ref)],1800)
+              need(digest(idx)=='90b94645269255dba868fc4e94c00ea56f68ea8a58da2ea6cc18257c47087dc9','index drift');stage('index')
+              q=work/'quant';cmd(['kallisto','quant','-i',str(idx),'-o',str(q),'-t','4','--plaintext',str(a),str(b)],3600)
+              info=json.loads((q/'run_info.json').read_text())
+              need(info['n_processed']==n and 0<info['n_pseudoaligned']<=n and info['n_targets']==len(names),'read accounting')
+              seen=set();tpm=0.;counts=0.
+              with (q/'abundance.tsv').open() as f:
+                  rd=csv.DictReader(f,delimiter='\t')
+                  need(rd.fieldnames==['target_id','length','eff_length','est_counts','tpm'],'abundance schema')
+                  for row in rd:
+                      k=row['target_id'];need(k in names and k not in seen,'target ID');seen.add(k)
+                      x,y=float(row['est_counts']),float(row['tpm'])
+                      need(math.isfinite(x) and math.isfinite(y) and min(x,y)>=0,'numeric abundance')
+                      counts+=x;tpm+=y
+              need(seen==names and abs(tpm-1000000)<=200,'target/TPM contract')
+              r['quantification']={**info,'tpm_sum':tpm,'estimated_count_sum':counts}
+              for name in ['abundance.tsv','run_info.json']:shutil.copyfile(q/name,out/name)
+              r['technical_status']='TECHNICAL_PASS_SINGLE_RUN_SRA_RECOVERY';stage('quantification')
+          except Exception as e:
+              r['reason']=type(e).__name__+': '+str(e)[:250]
+              raise
+          finally:
+              r['limitations']=['SRA normalized object, not byte-identical ENA gzip','same-run HEAD/prefix and full digest recorded, not independent prepins','unstranded technical pilot only; unpaired reads excluded','no donor or differential expression inference','no raw sequence export']
+              save();print(json.dumps(r,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-bovine-SRR5126229-sra-recovery
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error

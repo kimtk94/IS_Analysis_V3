@@ -1,0 +1,392 @@
+name: MASTER glaucoma bovine empirically FR stranded quantification
+on:
+  push:
+    branches: [research/glau-bovine-source-20261204]
+    paths: ['.github/workflows/glau-bovine-fr-quantification.yml']
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: master-glau-bovine-fr-quantification
+  cancel-in-progress: false
+jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Validate fixed direction conflict and preflight evidence
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import hashlib,io,json,zipfile,subprocess,pathlib
+          root='repos/kimtk94/IS_Analysis_V3/actions'
+          def need(ok,msg):
+              if not ok:raise ValueError(msg)
+          def get(i,n,h):
+              b=subprocess.check_output(['gh','api',root+'/artifacts/'+str(i)+'/zip'],timeout=60)
+              need(len(b)==n and hashlib.sha256(b).hexdigest()==h,'artifact pin')
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  need(z.testzip() is None,'CRC')
+                  return json.loads(z.read('result.json'))
+          out=pathlib.Path('evidence');out.mkdir()
+          r={'status':'HOLD','scientific_status':'HOLD','rf_failure_artifact':15858376321,'source_pins':15857980628}
+          try:
+              p=get(15858376321,1184,'7ad2ac8f970c22f5af520fce8bcfafa209bdfb628c2a7b0e5808d2363e0cf08a')
+              need(p['run']=='SRR5126229' and p['reason']=='ValueError: empirical RF orientation gate' and p['stages']['pair_qc']=='PASS','RF failure identity')
+              n=p['strandedness']['pseudoaligned']
+              need(n=={'unstranded':81958,'rf':2510,'fr':81070},'observed counts drift')
+              need(n['fr']/(n['fr']+n['rf'])>=.9 and n['fr']/n['unstranded']>=.8,'FR evidence')
+              a=get(15857980628,2495,'e62c09f5f553ce49613f2a60c160610214336712e4bd229fb5a22a21997279e0')
+              need(a['technical_status']=='TECHNICAL_PASS_BATCH_SOURCE_PINS' and a['pin_pass']==a['disk_fit']==12,'source gate')
+              r.update(status='PASS_EMPIRICAL_FR_GATE',fr_fraction=n['fr']/(n['fr']+n['rf']),fr_retention=n['fr']/n['unstranded'])
+          except Exception as e:
+              r['reason']=str(e)[:250];raise
+          finally:
+              (out/'result.json').write_text(json.dumps(r,indent=2)+'\n');print(json.dumps(r,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-bovine-fr-gate
+          path: evidence/
+          retention-days: 30
+  pilot:
+    needs: gate
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        run: [SRR5126229]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TARGET_RUN: ${{ matrix.run }}
+    if: github.repository == 'kimtk94/IS_Analysis_V3' && github.ref == 'refs/heads/research/glau-bovine-source-20261204'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Validate public object, extract paired reads and quantify
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import csv,gzip,hashlib,itertools,json,math,pathlib,re,shutil,subprocess,urllib.parse,urllib.request,os,io,zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          work=pathlib.Path('pilot');work.mkdir()
+          run=os.environ['TARGET_RUN'];host='sra-pub-run-odp.s3.amazonaws.com'
+          url=f'https://{host}/sra/{run}/{run}'
+          r={'run':run,'project':'PRJNA315985','technical_status':'HOLD','scientific_status':'HOLD','stages':{},'prior_failed_run':47341341499}
+          def need(ok,msg):
+              if not ok: raise ValueError(msg)
+          def save():
+              (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False)+'\n')
+          def stage(k):
+              r['stages'][k]='PASS';save()
+          def cmd(a,t):
+              subprocess.run(a,check=True,timeout=t)
+          def digest(p):
+              h=hashlib.sha256()
+              with p.open('rb') as f:
+                  for b in iter(lambda:f.read(1048576),b''):h.update(b)
+              return h.hexdigest()
+          def fetch(req):
+              return urllib.request.urlopen(req,timeout=90)
+          def records(p):
+              with p.open('rb') as f:
+                  while True:
+                      h=f.readline()
+                      if not h:break
+                      s,k,q=f.readline(),f.readline(),f.readline()
+                      need(h.startswith(b'@') and k.startswith(b'+') and s.endswith(b'\n') and q.endswith(b'\n'),'FASTQ structure')
+                      s=s.rstrip(b'\r\n');q=q.rstrip(b'\r\n')
+                      need(len(s)>0 and len(s)==len(q),'FASTQ quality')
+                      yield re.sub(rb'/[12]$',b'',h[1:].split()[0]),len(s)
+          try:
+              raw=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/15857980628/zip'],timeout=60)
+              need(len(raw)==2495 and hashlib.sha256(raw).hexdigest()=='e62c09f5f553ce49613f2a60c160610214336712e4bd229fb5a22a21997279e0','preflight artifact digest')
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  need(z.testzip() is None,'preflight CRC')
+                  pre=json.loads(z.read('result.json'))
+              pins=[v for v in pre['objects'] if v['run']==run and v['status']=='PASS_OBJECT_PIN']
+              need(len(pins)==1,'unique run pin')
+              pin=pins[0];r['preflight_artifact']=15857980628
+              with fetch(urllib.request.Request(url,method='HEAD')) as f:
+                  size=int(f.headers.get('Content-Length','0'));etag=f.headers.get('ETag')
+                  need(f.status==200 and urllib.parse.urlsplit(f.geturl()).hostname==host and 65536<=size<=8*1024**3 and bool(etag),'HEAD contract')
+              need(size==pin['bytes'] and etag==pin['etag'],'preflight HEAD pin')
+              r['object']={'url':url,'bytes':size,'etag':etag};stage('head')
+              with fetch(urllib.request.Request(url,headers={'Range':'bytes=0-65535','If-Match':etag,'Accept-Encoding':'identity'})) as f:
+                  need(f.status==206 and f.headers.get('ETag')==etag and f.headers.get('Content-Range')==f'bytes 0-65535/{size}','range contract')
+                  prefix=f.read(65537)
+              need(len(prefix)==65536,'prefix length')
+              r['object']['prefix_sha256']=hashlib.sha256(prefix).hexdigest()
+              need(r['object']['prefix_sha256']==pin['prefix_sha256'],'preflight prefix pin');stage('prefix')
+              free=shutil.disk_usage(work).free;required=17*size+5*1024**3
+              r.update(free_bytes=free,required_bytes=required);save()
+              need(free>=required,'disk planning gate')
+              stage('disk')
+              cmd(['sudo','apt-get','update','-qq'],600)
+              cmd(['sudo','apt-get','install','-y','--no-install-recommends','sra-toolkit=3.0.3+dfsg-6ubuntu5','kallisto=0.48.0+dfsg-4build1'],900)
+              r['toolkit']=subprocess.check_output(['fasterq-dump','--version'],text=True).strip()
+              r['kallisto']=subprocess.check_output(['kallisto','version'],text=True).strip();stage('environment')
+              src=work/(run+'.sra');h=hashlib.sha256();n=0
+              with fetch(urllib.request.Request(url,headers={'If-Match':etag,'Accept-Encoding':'identity'})) as f,src.open('wb') as w:
+                  need(f.status==200 and f.headers.get('ETag')==etag and int(f.headers.get('Content-Length','0'))==size and urllib.parse.urlsplit(f.geturl()).hostname==host,'GET contract')
+                  first=f.read(65536);need(first==prefix,'prefix drift')
+                  w.write(first);h.update(first);n+=len(first)
+                  for b in iter(lambda:f.read(1048576),b''):
+                      n+=len(b);need(n<=size,'source cap');h.update(b);w.write(b)
+              need(n==size and digest(src)==h.hexdigest(),'full transfer readback')
+              r['object']['sha256']=h.hexdigest()
+              if run=='SRR5126229':need(h.hexdigest()=='52277cafb6abb8e54778acad710001ab5682c139fc965fb4983ca5387963e980','pilot full SHA256')
+              stage('full_transfer')
+              cmd(['vdb-validate',str(src)],1200);stage('vdb_validate')
+              reads=work/'reads';reads.mkdir();tmp=work/'scratch';tmp.mkdir()
+              cmd(['fasterq-dump',str(src),'--split-3','-e','4','-O',str(reads),'-t',str(tmp)],3600)
+              a=reads/(run+'_1.fastq');b=reads/(run+'_2.fastq');u=reads/(run+'.fastq')
+              need(a.exists() and b.exists() and set(p.name for p in reads.glob('*.fastq'))<={a.name,b.name,u.name},'FASTQ roles')
+              n=ba=bb=0
+              for x,y in itertools.zip_longest(records(a),records(b)):
+                  need(x is not None and y is not None and x[0]==y[0],'pair identity')
+                  n+=1;ba+=x[1];bb+=y[1]
+              need(n>0,'no paired reads')
+              r['paired']={'read_pairs':n,'r1_bases':ba,'r2_bases':bb,'unpaired_reads':sum(1 for _ in records(u)) if u.exists() else 0,'r1_sha256':digest(a),'r2_sha256':digest(b)};stage('pair_qc')
+              ref=work/'Bos_taurus.ARS-UCD1.3.cdna.all.fa.gz'
+              with fetch(urllib.request.Request('https://ftp.ensembl.org/pub/release-113/fasta/bos_taurus/cdna/'+ref.name,headers={'Accept-Encoding':'identity'})) as f,ref.open('wb') as w:
+                  need(f.status==200 and urllib.parse.urlsplit(f.geturl()).hostname=='ftp.ensembl.org','reference host')
+                  nref=0
+                  for chunk in iter(lambda:f.read(1048576),b''):
+                      nref+=len(chunk);need(nref<=33575813,'reference cap');w.write(chunk)
+              need(ref.stat().st_size==33575813 and digest(ref)=='f94a28f7934393d45fe4751394a8f28b3e1a1aecfbed242510d279d6c5aec4ed','reference digest')
+              with gzip.open(ref,'rb') as f: names={l[1:].split()[0].decode() for l in f if l.startswith(b'>')}
+              need(len(names)==60362,'reference target count');stage('reference')
+              idx=work/'transcripts.idx';cmd(['kallisto','index','-i',str(idx),str(ref)],1800)
+              need(digest(idx)=='90b94645269255dba868fc4e94c00ea56f68ea8a58da2ea6cc18257c47087dc9','index drift');stage('index')
+              need(n>=100000,'orientation subset size')
+              if run=='SRR5126229':need(n==27783825 and r['paired']['r1_sha256']=='7d302bc3d607ded5e4ff9cd8a4291f1e45acb9600787db4487d57db01e2df9a3' and r['paired']['r2_sha256']=='ff653194ddddfa46b63070c553fe7bf0cb6ba613c520a3338f063e8b00d7d7fd','pilot FASTQ pins')
+              # Deterministic systematic sample of read pairs spanning the full run.
+              import random
+              selected=set(random.Random(20261205).sample(range(n),100000))
+              sa=work/'subset_1.fastq';sb=work/'subset_2.fastq'
+              kept=0
+              with a.open('rb') as fa,b.open('rb') as fb,sa.open('wb') as wa,sb.open('wb') as wb:
+                  for i in range(n):
+                      aa=[fa.readline() for _ in range(4)];bb=[fb.readline() for _ in range(4)]
+                      if i in selected:wa.writelines(aa);wb.writelines(bb);kept+=1
+              need(kept==100000,'subset accounting')
+              modes={'unstranded':[],'rf':['--rf-stranded'],'fr':['--fr-stranded']}
+              stats={}
+              for mode,flag in modes.items():
+                  dest=work/('sub_'+mode)
+                  cmd(['kallisto','quant','-i',str(idx),'-o',str(dest),'-t','4','--plaintext',*flag,str(sa),str(sb)],600)
+                  v=json.loads((dest/'run_info.json').read_text())
+                  need(v['n_processed']==kept,'subset quant accounting')
+                  stats[mode]=v['n_pseudoaligned']
+              den=stats['rf']+stats['fr']
+              need(den>0 and stats['unstranded']>0,'informative subset')
+              r['strandedness']={'source_doi':'10.1371/journal.pone.0169671','protocol':'TruSeq Stranded mRNA','sampled_pairs':kept,'seed':20261205,'pseudoaligned':stats,'fr_fraction_of_directional':stats['fr']/den,'fr_retention_vs_unstranded':stats['fr']/stats['unstranded'],'gate_fr_fraction':.9,'gate_retention':.8}
+              save()
+              need(stats['fr']/den>=.9 and stats['fr']/stats['unstranded']>=.8,'empirical FR orientation gate')
+              stage('strand_orientation')
+              q=work/'quant';cmd(['kallisto','quant','-i',str(idx),'-o',str(q),'-t','4','--plaintext','--fr-stranded',str(a),str(b)],3600)
+              info=json.loads((q/'run_info.json').read_text())
+              need(info['n_processed']==n and 0<info['n_pseudoaligned']<=n and info['n_targets']==len(names),'read accounting')
+              seen=set();tpm=0.;counts=0.
+              with (q/'abundance.tsv').open() as f:
+                  rd=csv.DictReader(f,delimiter='\t')
+                  need(rd.fieldnames==['target_id','length','eff_length','est_counts','tpm'],'abundance schema')
+                  for row in rd:
+                      k=row['target_id'];need(k in names and k not in seen,'target ID');seen.add(k)
+                      x,y=float(row['est_counts']),float(row['tpm'])
+                      need(math.isfinite(x) and math.isfinite(y) and min(x,y)>=0,'numeric abundance')
+                      counts+=x;tpm+=y
+              need(seen==names and abs(tpm-1000000)<=200,'target/TPM contract')
+              r['quantification']={**info,'tpm_sum':tpm,'estimated_count_sum':counts}
+              for name in ['abundance.tsv','run_info.json']:shutil.copyfile(q/name,out/name)
+              r['technical_status']='TECHNICAL_PASS_FR_STRANDED_RUN';stage('quantification')
+          except Exception as e:
+              r['reason']=type(e).__name__+': '+str(e)[:250]
+              raise
+          finally:
+              r['limitations']=['SRA normalized object, not byte-identical ENA gzip','HEAD and prefix pinned by prior preflight; full source SHA256 newly recorded, not independently pre-pinned','empirical FR orientation despite reported TruSeq protocol; reason unresolved; no mate swapping; operational gate not a confidence interval','no donor or differential expression inference','no raw sequence export']
+              save();print(json.dumps(r,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-bovine-${{ matrix.run }}-fr
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
+  remaining:
+    needs: pilot
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        run: [SRR5126228, SRR5126230, SRR5126231, SRR5126232, SRR5126233, SRR5126234, SRR5126235, SRR5126236, SRR5126237, SRR5126238, SRR5126239]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TARGET_RUN: ${{ matrix.run }}
+    if: github.repository == 'kimtk94/IS_Analysis_V3' && github.ref == 'refs/heads/research/glau-bovine-source-20261204'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Validate public object, extract paired reads and quantify
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import csv,gzip,hashlib,itertools,json,math,pathlib,re,shutil,subprocess,urllib.parse,urllib.request,os,io,zipfile
+          out=pathlib.Path('evidence');out.mkdir()
+          work=pathlib.Path('pilot');work.mkdir()
+          run=os.environ['TARGET_RUN'];host='sra-pub-run-odp.s3.amazonaws.com'
+          url=f'https://{host}/sra/{run}/{run}'
+          r={'run':run,'project':'PRJNA315985','technical_status':'HOLD','scientific_status':'HOLD','stages':{},'prior_failed_run':47341341499}
+          def need(ok,msg):
+              if not ok: raise ValueError(msg)
+          def save():
+              (out/'result.json').write_text(json.dumps(r,indent=2,allow_nan=False)+'\n')
+          def stage(k):
+              r['stages'][k]='PASS';save()
+          def cmd(a,t):
+              subprocess.run(a,check=True,timeout=t)
+          def digest(p):
+              h=hashlib.sha256()
+              with p.open('rb') as f:
+                  for b in iter(lambda:f.read(1048576),b''):h.update(b)
+              return h.hexdigest()
+          def fetch(req):
+              return urllib.request.urlopen(req,timeout=90)
+          def records(p):
+              with p.open('rb') as f:
+                  while True:
+                      h=f.readline()
+                      if not h:break
+                      s,k,q=f.readline(),f.readline(),f.readline()
+                      need(h.startswith(b'@') and k.startswith(b'+') and s.endswith(b'\n') and q.endswith(b'\n'),'FASTQ structure')
+                      s=s.rstrip(b'\r\n');q=q.rstrip(b'\r\n')
+                      need(len(s)>0 and len(s)==len(q),'FASTQ quality')
+                      yield re.sub(rb'/[12]$',b'',h[1:].split()[0]),len(s)
+          try:
+              raw=subprocess.check_output(['gh','api','repos/kimtk94/IS_Analysis_V3/actions/artifacts/15857980628/zip'],timeout=60)
+              need(len(raw)==2495 and hashlib.sha256(raw).hexdigest()=='e62c09f5f553ce49613f2a60c160610214336712e4bd229fb5a22a21997279e0','preflight artifact digest')
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  need(z.testzip() is None,'preflight CRC')
+                  pre=json.loads(z.read('result.json'))
+              pins=[v for v in pre['objects'] if v['run']==run and v['status']=='PASS_OBJECT_PIN']
+              need(len(pins)==1,'unique run pin')
+              pin=pins[0];r['preflight_artifact']=15857980628
+              with fetch(urllib.request.Request(url,method='HEAD')) as f:
+                  size=int(f.headers.get('Content-Length','0'));etag=f.headers.get('ETag')
+                  need(f.status==200 and urllib.parse.urlsplit(f.geturl()).hostname==host and 65536<=size<=8*1024**3 and bool(etag),'HEAD contract')
+              need(size==pin['bytes'] and etag==pin['etag'],'preflight HEAD pin')
+              r['object']={'url':url,'bytes':size,'etag':etag};stage('head')
+              with fetch(urllib.request.Request(url,headers={'Range':'bytes=0-65535','If-Match':etag,'Accept-Encoding':'identity'})) as f:
+                  need(f.status==206 and f.headers.get('ETag')==etag and f.headers.get('Content-Range')==f'bytes 0-65535/{size}','range contract')
+                  prefix=f.read(65537)
+              need(len(prefix)==65536,'prefix length')
+              r['object']['prefix_sha256']=hashlib.sha256(prefix).hexdigest()
+              need(r['object']['prefix_sha256']==pin['prefix_sha256'],'preflight prefix pin');stage('prefix')
+              free=shutil.disk_usage(work).free;required=17*size+5*1024**3
+              r.update(free_bytes=free,required_bytes=required);save()
+              need(free>=required,'disk planning gate')
+              stage('disk')
+              cmd(['sudo','apt-get','update','-qq'],600)
+              cmd(['sudo','apt-get','install','-y','--no-install-recommends','sra-toolkit=3.0.3+dfsg-6ubuntu5','kallisto=0.48.0+dfsg-4build1'],900)
+              r['toolkit']=subprocess.check_output(['fasterq-dump','--version'],text=True).strip()
+              r['kallisto']=subprocess.check_output(['kallisto','version'],text=True).strip();stage('environment')
+              src=work/(run+'.sra');h=hashlib.sha256();n=0
+              with fetch(urllib.request.Request(url,headers={'If-Match':etag,'Accept-Encoding':'identity'})) as f,src.open('wb') as w:
+                  need(f.status==200 and f.headers.get('ETag')==etag and int(f.headers.get('Content-Length','0'))==size and urllib.parse.urlsplit(f.geturl()).hostname==host,'GET contract')
+                  first=f.read(65536);need(first==prefix,'prefix drift')
+                  w.write(first);h.update(first);n+=len(first)
+                  for b in iter(lambda:f.read(1048576),b''):
+                      n+=len(b);need(n<=size,'source cap');h.update(b);w.write(b)
+              need(n==size and digest(src)==h.hexdigest(),'full transfer readback')
+              r['object']['sha256']=h.hexdigest()
+              if run=='SRR5126229':need(h.hexdigest()=='52277cafb6abb8e54778acad710001ab5682c139fc965fb4983ca5387963e980','pilot full SHA256')
+              stage('full_transfer')
+              cmd(['vdb-validate',str(src)],1200);stage('vdb_validate')
+              reads=work/'reads';reads.mkdir();tmp=work/'scratch';tmp.mkdir()
+              cmd(['fasterq-dump',str(src),'--split-3','-e','4','-O',str(reads),'-t',str(tmp)],3600)
+              a=reads/(run+'_1.fastq');b=reads/(run+'_2.fastq');u=reads/(run+'.fastq')
+              need(a.exists() and b.exists() and set(p.name for p in reads.glob('*.fastq'))<={a.name,b.name,u.name},'FASTQ roles')
+              n=ba=bb=0
+              for x,y in itertools.zip_longest(records(a),records(b)):
+                  need(x is not None and y is not None and x[0]==y[0],'pair identity')
+                  n+=1;ba+=x[1];bb+=y[1]
+              need(n>0,'no paired reads')
+              r['paired']={'read_pairs':n,'r1_bases':ba,'r2_bases':bb,'unpaired_reads':sum(1 for _ in records(u)) if u.exists() else 0,'r1_sha256':digest(a),'r2_sha256':digest(b)};stage('pair_qc')
+              ref=work/'Bos_taurus.ARS-UCD1.3.cdna.all.fa.gz'
+              with fetch(urllib.request.Request('https://ftp.ensembl.org/pub/release-113/fasta/bos_taurus/cdna/'+ref.name,headers={'Accept-Encoding':'identity'})) as f,ref.open('wb') as w:
+                  need(f.status==200 and urllib.parse.urlsplit(f.geturl()).hostname=='ftp.ensembl.org','reference host')
+                  nref=0
+                  for chunk in iter(lambda:f.read(1048576),b''):
+                      nref+=len(chunk);need(nref<=33575813,'reference cap');w.write(chunk)
+              need(ref.stat().st_size==33575813 and digest(ref)=='f94a28f7934393d45fe4751394a8f28b3e1a1aecfbed242510d279d6c5aec4ed','reference digest')
+              with gzip.open(ref,'rb') as f: names={l[1:].split()[0].decode() for l in f if l.startswith(b'>')}
+              need(len(names)==60362,'reference target count');stage('reference')
+              idx=work/'transcripts.idx';cmd(['kallisto','index','-i',str(idx),str(ref)],1800)
+              need(digest(idx)=='90b94645269255dba868fc4e94c00ea56f68ea8a58da2ea6cc18257c47087dc9','index drift');stage('index')
+              need(n>=100000,'orientation subset size')
+              if run=='SRR5126229':need(n==27783825 and r['paired']['r1_sha256']=='7d302bc3d607ded5e4ff9cd8a4291f1e45acb9600787db4487d57db01e2df9a3' and r['paired']['r2_sha256']=='ff653194ddddfa46b63070c553fe7bf0cb6ba613c520a3338f063e8b00d7d7fd','pilot FASTQ pins')
+              # Deterministic systematic sample of read pairs spanning the full run.
+              import random
+              selected=set(random.Random(20261205).sample(range(n),100000))
+              sa=work/'subset_1.fastq';sb=work/'subset_2.fastq'
+              kept=0
+              with a.open('rb') as fa,b.open('rb') as fb,sa.open('wb') as wa,sb.open('wb') as wb:
+                  for i in range(n):
+                      aa=[fa.readline() for _ in range(4)];bb=[fb.readline() for _ in range(4)]
+                      if i in selected:wa.writelines(aa);wb.writelines(bb);kept+=1
+              need(kept==100000,'subset accounting')
+              modes={'unstranded':[],'rf':['--rf-stranded'],'fr':['--fr-stranded']}
+              stats={}
+              for mode,flag in modes.items():
+                  dest=work/('sub_'+mode)
+                  cmd(['kallisto','quant','-i',str(idx),'-o',str(dest),'-t','4','--plaintext',*flag,str(sa),str(sb)],600)
+                  v=json.loads((dest/'run_info.json').read_text())
+                  need(v['n_processed']==kept,'subset quant accounting')
+                  stats[mode]=v['n_pseudoaligned']
+              den=stats['rf']+stats['fr']
+              need(den>0 and stats['unstranded']>0,'informative subset')
+              r['strandedness']={'source_doi':'10.1371/journal.pone.0169671','protocol':'TruSeq Stranded mRNA','sampled_pairs':kept,'seed':20261205,'pseudoaligned':stats,'fr_fraction_of_directional':stats['fr']/den,'fr_retention_vs_unstranded':stats['fr']/stats['unstranded'],'gate_fr_fraction':.9,'gate_retention':.8}
+              save()
+              need(stats['fr']/den>=.9 and stats['fr']/stats['unstranded']>=.8,'empirical FR orientation gate')
+              stage('strand_orientation')
+              q=work/'quant';cmd(['kallisto','quant','-i',str(idx),'-o',str(q),'-t','4','--plaintext','--fr-stranded',str(a),str(b)],3600)
+              info=json.loads((q/'run_info.json').read_text())
+              need(info['n_processed']==n and 0<info['n_pseudoaligned']<=n and info['n_targets']==len(names),'read accounting')
+              seen=set();tpm=0.;counts=0.
+              with (q/'abundance.tsv').open() as f:
+                  rd=csv.DictReader(f,delimiter='\t')
+                  need(rd.fieldnames==['target_id','length','eff_length','est_counts','tpm'],'abundance schema')
+                  for row in rd:
+                      k=row['target_id'];need(k in names and k not in seen,'target ID');seen.add(k)
+                      x,y=float(row['est_counts']),float(row['tpm'])
+                      need(math.isfinite(x) and math.isfinite(y) and min(x,y)>=0,'numeric abundance')
+                      counts+=x;tpm+=y
+              need(seen==names and abs(tpm-1000000)<=200,'target/TPM contract')
+              r['quantification']={**info,'tpm_sum':tpm,'estimated_count_sum':counts}
+              for name in ['abundance.tsv','run_info.json']:shutil.copyfile(q/name,out/name)
+              r['technical_status']='TECHNICAL_PASS_FR_STRANDED_RUN';stage('quantification')
+          except Exception as e:
+              r['reason']=type(e).__name__+': '+str(e)[:250]
+              raise
+          finally:
+              r['limitations']=['SRA normalized object, not byte-identical ENA gzip','HEAD and prefix pinned by prior preflight; full source SHA256 newly recorded, not independently pre-pinned','empirical FR orientation despite reported TruSeq protocol; reason unresolved; no mate swapping; operational gate not a confidence interval','no donor or differential expression inference','no raw sequence export']
+              save();print(json.dumps(r,indent=2,allow_nan=False))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-bovine-${{ matrix.run }}-fr
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error
