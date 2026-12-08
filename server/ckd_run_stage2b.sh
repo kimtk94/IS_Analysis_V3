@@ -19,7 +19,7 @@ mkdir -p "$OUT" "$REFROOT" "$R_LIB"
 
 if [[ ! -f "$COORDS" ]]; then
   command -v rclone >/dev/null
-  rclone copyto "gdrive:IS_Analysis_V3/data/reference/gene_coordinates_hg38.tsv" "$COORDS"
+  rclone copyto "gdrive:Master_Degree/data/reference/gene_coordinates_hg38.tsv" "$COORDS"
 fi
 
 if [[ ! -f "$CHAIN" ]]; then
@@ -56,7 +56,7 @@ Rscript "$ROOT/scripts/run_ckd_stage2b_coloc.R" "$OUT/coloc_input" "$OUT/coloc_r
 
 if [[ "${SYNC_DRIVE:-0}" == "1" ]]; then
   RCLONE_REMOTE="${RCLONE_REMOTE:-gdrive}"
-  rclone copy "$OUT" "${RCLONE_REMOTE}:IS_Analysis_V3/results/ckd/stage2b_coloc" \
+  rclone copy "$OUT" "${RCLONE_REMOTE}:Master_Degree/results/ckd/stage2b_coloc" \
     --checksum --transfers 1 --checkers 2 --progress
   echo "CKD_STAGE2B_DRIVE_SYNC_PASS"
 fi

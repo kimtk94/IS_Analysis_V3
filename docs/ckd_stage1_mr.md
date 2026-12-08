@@ -85,7 +85,7 @@ CKD_READY_ROOT=/srv/is-analysis/data/ckd/analysis_ready \
 CKD_STAGE1_ROOT=/srv/is-analysis/results/ckd/stage1 \
 SYNC_DRIVE=1 \
 RCLONE_REMOTE=gdrive \
-DRIVE_RESULTS_BASE='IS_Analysis_V3/results/ckd/stage1' \
+DRIVE_RESULTS_BASE='Master_Degree/results/ckd/stage1' \
   server/ckd_run_stage1_mr.sh
 ```
 

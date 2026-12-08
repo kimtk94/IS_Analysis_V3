@@ -43,7 +43,7 @@ echo "RESULT=$RESULT"
 
 if [[ "${SYNC_DRIVE:-0}" == "1" ]]; then
   RCLONE_REMOTE="${RCLONE_REMOTE:-gdrive}"
-  DRIVE_RESULTS_BASE="${DRIVE_RESULTS_BASE:-IS_Analysis_V3/results/ckd/stage1}"
+  DRIVE_RESULTS_BASE="${DRIVE_RESULTS_BASE:-Master_Degree/results/ckd/stage1}"
   command -v rclone >/dev/null
   rclone copy "$RESULT" "${RCLONE_REMOTE}:${DRIVE_RESULTS_BASE}" \
     --create-empty-src-dirs \
