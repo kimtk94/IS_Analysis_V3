@@ -1,0 +1,122 @@
+# Reported genetic effect heterogeneity across ischemic stroke subtypes and ancestries: a retrospective regional analysis of linkage disequilibrium compatibility and molecular QTL evidence
+
+**Internal review draft — 2026-12-01. Exploratory secondary analysis; not submission-ready.**
+
+## Abstract
+Background: Ancestry and subtype differences in marginal GWAS coefficients do not necessarily imply different causal biology.
+Methods: We retrospectively compared 24 historically EAS-selected regional markers using eight ancestry/subtype summary datasets and a fixed 192-contrast family. We bounded contrast variance using reported SEs, assessed shared-effect tagging compatibility across two external LD reference releases, and reviewed regional molecular QTL and published fine-mapping evidence.
+Results: 158 contrasts were evaluable; 11 passed Bonferroni under zero covariance and four under the maximum-variance bound. The reported rs2767060 LAS coefficient differed by 0.3672 (EAS minus EUR; adjusted P=0.03283). Five regional candidate variants met three descriptive held-out coefficient bands in both reference releases under a simplified shared-effect model. Neither evaluated coronary splicing credible set supported a strong observed anchor LD relationship. No matching published chromosome 10 LAS credible-set entry was identified.
+Conclusions: The results motivate testing ancestry-dependent tagging and effect heterogeneity, but do not establish causal differences, a causal gene, or independent LAS replication.
+
+## Introduction
+Ischemic stroke comprises etiologically distinct subtypes, and genetic associations may differ according to both phenotype and ancestry. MEGASTROKE and GIGASTROKE established large-scale multiancestry analyses of stroke and its subtypes, while GIGASTROKE also evaluated cross-ancestry effect correlations, heterogeneity and fine mapping [1,2]. However, a difference in marginal GWAS coefficients does not by itself distinguish causal effect heterogeneity from differences in linkage disequilibrium, allele frequency, ascertainment or statistical precision [3,4]. Recent stroke studies have also examined cross-ancestry genetic correlations, molecular targets and the transferability of genetic risk to Japanese patients [5–8]. Thus neither multiancestry comparison nor molecular integration is intrinsically novel.
+
+We conducted a retrospective secondary analysis of a historically EAS-selected set of 24 regional representatives across eight ancestry–phenotype summary datasets. The aims were to characterize reported coefficient contrasts under explicit covariance bounds, evaluate a simplified shared-effect tagging model using two external LD reference releases, and determine whether available molecular QTL and published fine-mapping evidence could support further mechanistic analysis. Independent replication and causal inference were separate eligibility gates rather than assumed properties of the analysis.
+
+## Methods
+### Study design and data
+We used the publicly deposited GIGASTROKE harmonised GRCh38 summary statistics (Mishra et al., Nature 2022, DOI 10.1038/s41586-022-05165-3). EUR AIS/CES/LAS/SVS accessions GCST90104540–GCST90104543; EAS counterparts GCST90104545–GCST90104548. Ancestry and outcome definitions follow the source metadata rather than inferred individual identities. The original study-level published LAS case totals (EAS 1735, EUR 6399; #851) are not SNP-level sample sizes or effective N. Source cohort regression/ascertainment differences and overlap remain unresolved. No new patient recruitment or individual-level analysis was performed; institutional ethics determination for the secondary study remains to be confirmed.
+
+### Marker selection and harmonisation
+The historical 180-row EAS regional source table (blob b34b4ae84ea4e5b0c72e3982d530a048cc9be5ca) yielded 24 nonpalindromic regional representatives; four palindromic candidates were withheld and two archived leads absent. This selection was EAS-based and retrospective, not genome-wide independent or LD-pruned. Unique positive-strand hg19-to-hg38 conversion used the pinned UCSC chain SHA256 5c0598e500ceb5a78c73086929e8ef993aec309bcafb595139b53d440b125a1d. Metadata checked accession, phenotype, ancestry and assembly; exact coordinate, unordered allele pair, unique rsID and historical EAS AIS ALT-oriented beta/P/EAF parity were required. Other sources were oriented to historical ALT (reverse beta and EAF when necessary; retain SE/P). Indexed BGZF reads retained header/index/range hashes; they do not constitute independent whole-file checksum or reference-FASTA validation. Missing records stayed HOLD, not zero.
+
+### Fixed comparison family and statistical inference
+Eight contrasts per marker: EAS minus EUR for each of AIS, CES, LAS, SVS; within each ancestry SVS minus CES and SVS minus LAS. Full family 24 x 8 = 192; 170 observed marker-study cells (EAS 24 each; EUR AIS 20, each subtype 18); 158 evaluable contrasts. Let d=b1-b2 and s1,s2 be reported SEs. Conditional on a common estimand and valid sampling variances, Var(d)=s1^2+s2^2-2 rho s1 s2. Zero covariance uses sqrt(s1^2+s2^2); worst-case standard error s1+s2 follows Cauchy-Schwarz at rho=-1. Two-sided normal P=erfc(|d|/(sqrt(2)*SE)). Adjust P by min(1,192P), including missing contrasts in denominator. Ordinary conservative 95% interval d ± 1.959964(s1+s2); family-wise Bonferroni interval d ± 3.651792105371016(s1+s2). No assumption of independent contrasts is needed for Bonferroni conditional coverage; retrospective selection, model noncomparability, ascertainment and winner's curse remain uncorrected. The subtype coefficient difference is not a direct case-case OR. No project-wide multiplicity control claim.
+
+### Regional LD and descriptive compatibility
+For 1099 matched LAS regional variants, effect-aligned signed dosage LD from Phase3 and phased 30x reference archives yielded common 1087 variants (#911); shared samples mean releases are sensitivity references, not independent cohorts. For two coronary QTL event-specific sets, common nonpalindromic GWAS/QTL variants were matched to signed ALT-coded dosage LD (#886/#888/#894); 2281 and 2470 retained. For each event, ancestry GWAS and each ancestry LD matrix R, and lambda in {0.05,0.10,0.20}, let A=(1-lambda)R+lambda I, Omega=A^{-1}; report residual e_i=(Omega z)_i/sqrt(Omega_ii) with z_i=beta_i/SE_i. Eigenvalues with small numerical negative values truncated only after PSD tolerance check. RMS and |e_i|>=4 counts are descriptive; no calibrated outlier inference, automatic allele flip or removal.
+
+For candidate c and tag t in population a, approximate loading L(a,t,c)=r(a,t,c)*sqrt[2 f(a,c)(1-f(a,c))/ (2 f(a,t)(1-f(a,t)))], with reported GWAS EAF f and external signed dosage r. Calibrate a single common per-allele effect gamma=b(EAS,rs2767060)/L(EAS,rs2767060,c); retain candidates with absolute calibration r>=0.1. For EUR rs2767060 and EAS/EUR rs994544, predicted beta=k*b(EAS,rs2767060), where k=L(target)/L(calibration). Gap scale is target SE+|k|*calibration SE. Count abs(gap)/scale<=1.96 as descriptive compatibility only; not a confidence interval or calibrated test because LD/EAF uncertainty, selection, model and ascertainment are not incorporated. Linear approximation is not exact for logistic marginal effects. Sweep all 1087 candidates per release; rs2767061 Phase3-only comparison reported separately. No causal ranking or attribution fraction.
+
+### Molecular evidence
+Official eQTL Catalogue GTEx coronary LeafCutter QTD000140 nominal and SuSiE files were evaluated for exact event IDs with fixed source variants; allele-resolved regional intersection and missingness were retained. Report unique CS coverage, ratio of retained to full within-CS marginal PIP sums (not signal posterior mass), and maximum observed r-squared for two fixed anchors in ancestry external reference LD. Reconstruct 95% sets using normalized exp(LBF-max LBF) in each of ten LBF columns and compare membership to official CS; empirical LBF1 correspondence does not prove exporter index mapping. FZD8 arterial subset-selected eQTL leads and exact UKB-PPP assay tokens were reviewed; significant-list absence cannot establish a null nominal pQTL. Published GIGASTROKE Tables 17–19 were inventoried using numeric chromosome/position rows. Formal multi-signal coloc not run: no matching published chr10 LAS signal LBF/CS, no qualified cohort-matched GWAS LD, incomplete coverage. No PP.H4 fabricated. Single-causal sensitivity would require separately justified inputs and assumptions.
+
+### External validation and reporting
+Require clinical LAS/LAA case-control phenotype, ancestry, exact variant and effect allele, comparable beta/SE/estimand, ascertainment and overlap audit before independent replication. Spanish LAA linear-regression estimates and EOSC candidate rows are descriptive external evidence, not pooled or independent EAS replication. No proxy AIS, ICAD/ICAS, case-case or multi-ancestry substitution. No new eligible source identified (#912).
+
+STREGA (PMID 19189221, 2009) informs reporting rather than certifying study validity. Report source selection and retrospective variant selection, missing cells, multiplicity, external LD assumptions and replication status. Participant flow/genotyping call rates, per-variant INFO/N, HWE, relatedness and source-specific stratification controls are not independently observable from the extracted summary rows; cite original study and label residual gaps rather than inventing values. Ethics determination and final data/code availability statement require investigator review.
+
+## Results
+### fixed effect contrasts
+170/192 marker-study cells observed; 158/192 comparisons evaluable; 34 not evaluable. Selection was retrospective and EAS-based. The original correction denominator remains 192. Under unknown correlation, Var(b1-b2) <= (SE1+SE2)^2 conditional on comparable reported scales and valid SEs. The ordinary and simultaneous intervals below differ. For the latter use z=3.651792105371016 = Phi^-1(1-0.05/(2*192)), with SE bound recovered from exact archived ordinary intervals divided by 2*1.959964. Simultaneous coverage is conditional on fixed-family normal approximation and is not selection-adjusted.
+
+| Marker | Contrast | Delta beta | Ordinary 95% CI | Bonferroni simultaneous interval | Adjusted P |
+|---|---|---:|---|---|---:|
+| rs2129981 | EUR SVS−CES | -0.2983 | [-0.402178,-0.194422] | [-0.491845,-0.104755] | 3.494253e-6 |
+| rs2129981 | EAS SVS−CES | -0.3118 | [-0.444882,-0.178718] | [-0.559757,-0.063843] | 8.427249e-4 |
+| rs2767060 | EAS−EUR LAS | 0.3672 | [0.175712,0.558688] | [0.010420,0.723980] | 0.03282684 |
+| rs7203740 | EAS SVS−CES | -0.2945 | [-0.451101,-0.137899] | [-0.586278,-0.002722] | 0.04376333 |
+
+These are reported coefficient contrasts, not direct case-case odds ratios, confirmatory ancestry interactions or a new genome-wide discovery. For rs2767060 T/C, EAS beta/SE/EAF=0.3582/0.0680/0.0596; EUR=-0.0090/0.0297/0.1603. Frequency and precision differ; neither demonstrates causal explanation. Component table and external source raw coefficients remain in #909.
+
+### LD compatibility
+In the two prespecified coronary event regions, ancestry-matched external LD reduced residual RMS in 12/12 comparisons (33.905–42.033%; 2281/2470 variants). Under one approximate equal per-allele effect calibrated to EAS rs2767060, 1087 candidate variants per release yielded 253 stable calibrations each (252 shared), 71/69 EUR anchor band matches and 7/5 all-three descriptive band matches. Five shared all-three matches: rs10827532, rs12251391, rs34796844, rs4534521, rs606623. This is not a ranking, posterior, calibrated test or independent validation. rs2767060 and Phase3-only rs2767061 failed EUR-anchor compatibility; rs994544 weak calibration HOLD. Both reference releases share samples and are not independent replications.
+
+### molecular evidence and formal coloc
+QTD000140: 55 distinct event-specific CS variants, 45 retained in common LD. Event clu_48285_- (ENSG00000271335): 36/44 retained, marginal PIP-sum fraction 0.704496, highest PIP variant missing. Event clu_22991_+ (ENSG00000108100): 9/11 retained, fraction 0.925303, highest PIP retained. Across 180 observed anchor–CS comparisons (40 missing), max r2 0.012684. Neither fixed lead rs2767060 nor rs994544 is a member. In both events normalized exp(LBF1) 95% sets exactly match published sets (44/44 and 11/11), unlike the nine other columns. This is an empirical correspondence, not authoritative export index or PIP/PP.H4 reconstruction.
+FZD8 direct rs2767060 eQTL P>=0.05 in five observed tissues; two subset-selected eQTL leads have LAS P>=0.1528 and reference r2<=0.006649 to anchors. UKB-PPP FZD8 assay identified, no exact significant-list signal or qualified instrument; nominal pQTL unavailable. No causal exclusion.
+Published GIGASTROKE Tables 17/18 comprise 1510 EUR and 364 EAS variant entries; LAS entries 25/0, all EUR ABO chr9. No chr10 LAS entry or three frozen anchor rsIDs in these tables. Full regional GWAS-side signal LBF, suitable cohort LD and coverage not established; no formal PP.H4.
+
+### external evidence
+Spanish EUR LAA: 521 cases/5588 controls, 3/3 exact anchor keys, reported raw P 0.430869–0.777401, linear-regression scale, independence unresolved. EOSC six coordinate candidates not harmonized due to source scale/allele/overlap gaps. Public source review did not identify an eligible independent EAS LAS dataset. No pooled effect, no claim of replication failure from nonsignificance, no AIS/ICAS/ICAD or proxy promotion.
+
+## Discussion
+Four of 192 fixed comparisons survived the maximum-variance Bonferroni analysis, conditional on reported SE validity and comparable estimands. The EAS-minus-EUR LAS coefficient difference at rs2767060 was 0.3672 (adjusted P=0.03283). The historical EAS-based selection and uncertain ascertainment prevent interpreting this as a confirmatory ancestry interaction. The CES–SVS contrasts are differences between reported disease-versus-control coefficients, not directly estimated case-case effects.
+
+In the shared-effect diagnostic, five candidates met all three descriptive held-out coefficient bands in both reference releases. All five lacked nominal LAS association in either ancestry. This establishes compatibility of a restricted model with selected observations, not evidence for those variants as causal or an estimate of the fraction of heterogeneity explained by LD. The diagnostic is related to established approaches to distinguishing marginal tagging effects from causal effects [3,4,9]; it does not introduce a general statistical method. The same-reference residual RMS improvement does not identify causal sharing. The reference releases are not independent and neither is cohort-matched.
+
+The two evaluated coronary splicing events showed limited observed LD with the fixed anchors, with 40 of 220 comparisons unavailable. Incomplete credible-set coverage and absence of a matching published chr10 LAS signal prevented qualified multi-signal colocalization. The FZD8 eQTL and assay results do not establish an absence of molecular regulation or a causal mechanism. Prior proteogenomic and cell-type studies already integrate molecular QTL evidence for stroke [7,8]; our limited negative/hold evidence is not a discovery claim.
+
+External evidence did not establish independent EAS LAS replication. Broad AIS, early-onset IS, case-only risk score studies and mixed-ancestry results are not interchangeable with clinically adjudicated LAS case-control replication. Spanish LAA coefficient scale and EOSC harmonisation/overlap remain unresolved. Future analyses require independent comparable summary data and qualified regional GWAS signal information. No clinical risk prediction, drug target or ancestry-specific treatment recommendation is supported.
+
+### Table 1. Component coefficients
+
+All coefficients and EAF refer to historical ALT in the GIGASTROKE harmonised source. The original family is 192, 158 evaluable, 170 matched marker-study cells. Four contrasts passed Bonferroni at maximum covariance variance. The selection of 24 regional markers was historical EAS-based; contrasts remain conditional and exploratory, not confirmatory ancestry interactions.
+
+| SNP | ALT/REF | Study | Accession | Beta | SE | P | ALT EAF |
+|---|---|---|---|---:|---:|---:|---:|
+| rs2129981 | T/G | EUR SVS | GCST90104543 | 0.0297 | 0.0302 | 0.3258 | 0.1226 |
+| rs2129981 | T/G | EUR CES | GCST90104541 | 0.3280 | 0.0228 | 5.286e-47 | 0.1256 |
+| rs2129981 | T/G | EAS SVS | GCST90104548 | -0.0018 | 0.0204 | 0.9304 | 0.4499 |
+| rs2129981 | T/G | EAS CES | GCST90104546 | 0.3100 | 0.0475 | 6.963e-11 | 0.4505 |
+| rs2767060 | T/C | EAS LAS | GCST90104547 | 0.3582 | 0.0680 | 1.38e-7 | 0.0596 |
+| rs2767060 | T/C | EUR LAS | GCST90104542 | -0.0090 | 0.0297 | 0.7604 | 0.1603 |
+| rs7203740 | T/C | EAS SVS | GCST90104548 | -0.0173 | 0.0234 | 0.4587 | 0.5594 |
+| rs7203740 | T/C | EAS CES | GCST90104546 | 0.2772 | 0.0565 | 9.198e-7 | 0.5622 |
+
+rs2767060 EAS LAS minus EUR LAS: delta 0.3672, ordinary maximum-variance 95% CI [0.1757115172, 0.5586884828], Bonferroni P 0.0328268438176387. ALT EAF differs by -0.1007 (EAS minus EUR), while reported EAS SE is larger; frequency and precision differ, but neither demonstrates a causal explanation for the contrast.
+
+## Figure legends
+
+**Figure 1.** Four contrasts passing the maximal-variance Bonferroni threshold. Ordinary and Bonferroni simultaneous intervals are conditional on reported SEs and comparable estimands. The selected display is not the whole family; all 192 comparisons including 34 HOLDs are retained in Supplementary Table S1. No selection-adjusted confidence coverage is asserted.
+
+**Figure 2.** Regional LAS associations in 1,099 matched variants, descriptive shared-effect compatibility counts in two external LD releases, and maximum standardized discrepancies for rs2767060 and five common compatible candidates. All five have nominal P >= 0.495 in EAS and >= 0.07278 in EUR. Bands are not calibrated confidence intervals. CI run 46575628742, artifact 15452666108.
+
+**Figure 3.** Coronary splicing credible-set retention, observed anchor-LD maxima, FZD8 arterial eQTL lead associations and unresolved molecular gates. Marginal PIP sums are not signal mass. Missing variants remain unresolved. CI run 46576120208, artifact 15452438957.
+
+## Supplementary material
+S1: 192 contrast rows, including 158 evaluable and 34 HOLD; S2: full tagging candidate sweep (2,174 candidate/reference groups); S3: event-specific QTL coverage and LBF reconstruction; S4: external source raw coefficients and published fine-mapping inventory. See immutable artifact index below.
+
+## Declarations — pending investigator review
+Public aggregate data only in the present secondary analysis; ethics determination, author contributions, conflicts, funding and journal-specific data/code statements are not established by this draft. No submission authorized.
+
+
+## References (public source identity)
+[1] https://doi.org/10.1038/s41588-018-0058-3
+[2] https://doi.org/10.1038/s41586-022-05165-3
+[3] https://pmc.ncbi.nlm.nih.gov/articles/PMC6939869/
+[4] https://pmc.ncbi.nlm.nih.gov/articles/PMC8283210/
+[5] https://www.sciencedirect.com/science/article/pii/S2667325824002115
+[6] https://doi.org/10.3389/fneur.2026.1664594
+[7] https://doi.org/10.1093/braincomms/fcaf457
+[8] https://doi.org/10.1038/s43856-026-01734-z
+[9] https://pmc.ncbi.nlm.nih.gov/articles/PMC10257009/
+
+Search scope: targeted public searches for stroke ancestry/subtype heterogeneity, LD tagging and shared effects, molecular QTL integration and Japanese cohort risk. Evidence based on publisher/PMC abstracts and indexed text. Full-text eligibility and systematic search completeness not established for all papers. PMC full-text read for [5] failed in this session; indexed abstract/snippet and publisher listing used. No negative novelty certification or absence-of-prior-work claim.
+
+## Evidence register
+#349 / run 45534891070 / artifact 14987743346; #894 / 46554938758 / 15443575310; #895 / 46556314935 / 15442219036; #896 / 46557033582 / 15443672805; #900 / 46558273637 / 15443599949; #908 / 46562981543 / 15447021083; #911 / 46564668656 / 15446743953; #913 / 46573638004 / 15451576496; #914 / 46574212096 / 15452386124. First, LD RMS, coverage, tagging, LBF reconstruction and published fine-map archives re-read locally in this turn; other results retained from #902/#909 readback. See earlier addenda for hashes and source qualifications.
+
+## Source and verification record
+
+Compiled from immutable #916/#920/#921/#909 commits. Seven local archive SHA256/CRC checks and 192-row comparison against original #349 data were performed in this turn; 158 evaluable, 34 HOLD, maximum component-level comparison error 1.11e-16. Figure 2/3 successful CI bundles retained; Figure 1 local only. No new association, causal inference, external submission, main merge or schedule change. Targeted reference list requires final bibliography verification.
