@@ -10,6 +10,9 @@
 | **CKD** (만성 콩팥병) | 학위 연구 | [ckd_data_acquisition_status.md](ckd_data_acquisition_status.md) | UKB-PPP cis-pQTL 기반 단백체 MR 스크리닝 (EUR 발견, EAS 재현) |
 | **MUSCLE** (저항운동 반응) | 비-IS | [MUSCLE_MASTER.md](MUSCLE_MASTER.md) | 저항운동 trainability 유전자좌의 골격근 멀티오믹스 수렴 |
 | **Ocular** (안과) | 비-IS | [ocular/](ocular/) | GEO 단일세포 데이터 기반 Gate 감사 |
+| **CKM→IS** (교수 제안서 P0–P6) | 제안서 | 마스터 문서 없음 | CKM 위험요인 → 뇌졸중 GWAS 근거 게이트. 상태는 [is/IS_SCIENTIFIC_GATE_AUDIT_20261122.md](is/IS_SCIENTIFIC_GATE_AUDIT_20261122.md) 참고 |
+| **Glaucoma** (녹내장) | 비-IS | 마스터 문서 없음 | 공개 SRA 전사체 정량화와 GC responder 소스 검증, 결과는 열린 PR에만 있음 |
+| **Oral, HCC, Skin, Radiomics** | 미정 | 마스터 문서 없음 | 탐색 단계. 결과는 열린 PR에만 있고 학위 범위 포함 여부 미정 |
 
 연구 방향과 기준은 [RESEARCH_DIRECTION_WON_HIGH_IMPACT_20261015.md](RESEARCH_DIRECTION_WON_HIGH_IMPACT_20261015.md)와 [HIGH_IMPACT_WORKFLOW_BASELINE_20261015.md](HIGH_IMPACT_WORKFLOW_BASELINE_20261015.md), 범위 점검은 [RESEARCH_SCOPE_COVERAGE_AUDIT_20261015.md](RESEARCH_SCOPE_COVERAGE_AUDIT_20261015.md)를 보세요.
 
