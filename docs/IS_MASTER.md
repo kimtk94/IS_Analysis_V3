@@ -25,10 +25,10 @@ This section records where the IS work stands as of 2026-12-08. It adds no new a
   - **Track B (EAS/EUR subtype heterogeneity, exploratory):** fixed 24 markers × 8 contrasts = 192 cells; 158 evaluable, 34 HOLD. rs2767060 LAS is the only cross-ancestry conditional threshold survivor (max-variance Bonferroni P ≈ 0.033); formal coloc and independent LAS replication remain HOLD. See [research/is_fixed24_evidence_matrix_20261202.md](research/is_fixed24_evidence_matrix_20261202.md).
 - **Scientific state:** Scientific HOLD overall. No locus is promoted to a validated causal gene.
 - **Main blockers (data, not methods):** an independent EAS LAS cohort that does not overlap BBJ, GIGASTROKE LAS source-level beta/SE with cohort model and phenotype linkage, and cohort-matched LD.
-- **Pending investigator decisions (D1–D5):** paper goal (Track A vs Track B), first data to secure, independent validation plan, conditions to reopen molecular mechanism work, ethics and data release. Draft memo: PR #1003 (not merged).
-- **Manuscript drafts (internal, not merged):** v13 evidence addendum PR #1044; condensed Brief Report PR #1001.
-- **Phase 10 cell-type work:** vascular localization summary PR #1047 (descriptive; not merged).
-- **Repository note:** about 250 IS PRs are open with Scientific HOLD and no main merge; results recorded only in open PRs are not reflected in this master until merged.
+- **Pending investigator decisions (D1–D5):** paper goal (Track A vs Track B), first data to secure, independent validation plan, conditions to reopen molecular mechanism work, ethics and data release. Memo merged 2026-12-08 via PR #1003 (docs/research/is_investigator_decision_brief_20261201.md); decisions still pending.
+- **Manuscript drafts (internal, merged 2026-12-08 as records):** v10–v13 chain incl. v13 evidence addendum PR #1044 and external molecular addendum PR #1071; condensed Brief Report PR #1001. Not submitted.
+- **Phase 10 cell-type work:** vascular localization summary PR #1047 (descriptive; merged 2026-12-08).
+- **Repository note:** on 2026-12-08 the open-PR backlog was triaged. Execution-only and superseded PRs were closed with labels `triage-closed-20261208` / `triage-reviewed-closed-20261208` (branches kept); PRs carrying evidence documents were merged with their HOLD status unchanged.
 
 ## Current phase
 
