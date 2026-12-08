@@ -1,0 +1,104 @@
+name: IS original LAS frozen missing variant audit
+on:
+  push:
+    branches: [research/is-manuscript-v13-evidence-20261202]
+    paths: ['.github/workflows/is-las-original-missing-rsid-audit.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  original:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        accession: [GCST90104547, GCST90104542]
+    steps:
+      - name: Verify publisher original and extract frozen rsID candidates
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACC: ${{ matrix.accession }}
+        run: |
+          import csv,collections,gzip,hashlib,io,json,os,pathlib,re,subprocess,urllib.request,zipfile
+          p=pathlib.Path("original_audit");p.mkdir()
+          acc=os.environ["ACC"]
+          expected={"GCST90104547":243980204,"GCST90104542":230156887}[acc]
+          root="https://ftp.ebi.ac.uk/pub/databases/gwas/summary_statistics/GCST90104001-GCST90105000/"+acc+"/"
+          name=acc+"_buildGRCh37.tsv.gz"
+          audit={"status":"HOLD","scientific_status":"HOLD","accession":acc,"source":root+name,"scope":"Original GRCh37 rsID candidate lookup only; absence of rsID is not absence of biological variant. No liftOver, allele orientation inference, H4 or restored membership."}
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def bounded(url,limit):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={"Accept-Encoding":"identity"}),timeout=30) as r:
+                  b=r.read(limit+1);assert r.status==200 and len(b)<=limit
+              return b
+          try:
+              raw=subprocess.check_output(["gh","api","repos/kimtk94/IS_Analysis_V3/actions/artifacts/15547140813/zip"],timeout=45)
+              assert len(raw)==2983 and sha(raw)=="4ab5820b399e5028f2f633d400fcff80d5f6db2af840cbe6639c8439a7a8b4fe"
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  assert z.testzip() is None
+                  m=json.loads(z.read("manifest.json"));assert all(sha(z.read(k))==v for k,v in m.items())
+                  records=json.loads(z.read("raw_candidates.json"))
+              assert len(records)==38
+              ids={r for x in records for r in x["rsids"] if re.fullmatch(r"rs[0-9]+",r)}
+              ids.update(("rs60401382","rs2672592","rs2767060","rs994544"))
+              audit["frozen_rsids"]=sorted(ids)
+              meta=bounded(root+name+"-meta.yaml",200000)
+              sums=bounded(root+"md5sum.txt",100000)
+              audit.update(metadata_sha256=sha(meta),metadata_text=meta.decode(),checksum_listing_sha256=sha(sums))
+              checks=[]
+              for line in sums.decode().splitlines():
+                  parts=line.strip().split(maxsplit=1)
+                  if len(parts)==2 and parts[1].lstrip("*").removeprefix("./")==name and re.fullmatch(r"[0-9a-fA-F]{32}",parts[0]):checks.append(parts[0].lower())
+              assert len(checks)==1,"Exact publisher MD5 missing or ambiguous"
+              audit["expected_md5"]=checks[0]
+              tmp=pathlib.Path("source.tsv.gz")
+              md5=hashlib.md5();h=hashlib.sha256();n=0
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(root+name,headers={"Accept-Encoding":"identity"}),timeout=60) as r,tmp.open("wb") as f:
+                      assert r.status==200
+                      while True:
+                          b=r.read(1024*1024)
+                          if not b:break
+                          n+=len(b);assert n<=expected
+                          md5.update(b);h.update(b);f.write(b)
+                  audit.update(bytes=n,md5=md5.hexdigest(),sha256=h.hexdigest())
+                  assert n==expected and md5.hexdigest()==checks[0],"Source checksum or size mismatch"
+                  audit["source_integrity"]="PASS"
+                  with gzip.open(tmp,"rt",encoding="utf-8",newline="") as f:
+                      reader=csv.reader(f,delimiter="\t");header=next(reader)
+                      audit["header"]=header
+                      norm=[x.strip().lower().lstrip("#") for x in header]
+                      assert len(set(norm))==len(norm)
+                      aliases={"rsid":{"rsid","rs_id","snp","snpid","variant_id","rs_number","markername","marker_name"},"chrom":{"chromosome","chr","chrom"},"pos":{"base_pair_location","bp","pos","position","bp_hg19"}}
+                      ix={k:[i for i,x in enumerate(norm) if x in v] for k,v in aliases.items()}
+                      assert all(len(v)==1 for v in ix.values()),"Ambiguous or absent rsID/coordinate schema"
+                      ix={k:v[0] for k,v in ix.items()}
+                      hits=[];count=0;chr10=0
+                      for row in reader:
+                          count+=1
+                          assert count<=15000000 and len(row)==len(header),"Invalid row or row limit"
+                          chrom=row[ix["chrom"]].lower().removeprefix("chr")
+                          if chrom!="10":continue
+                          chr10+=1
+                          if row[ix["rsid"]].lower() in ids:
+                              hits.append(dict(zip(header,row)))
+                      audit.update(status="RSID_LOOKUP_PASS",source_rows=count,chr10_rows=chr10,matched_rows=len(hits),matched_rsids=sorted({x[header[ix["rsid"]]].lower() for x in hits}))
+                      audit["absent_rsids"]=sorted(ids-set(audit["matched_rsids"]))
+                      (p/"candidates.json").write_text(json.dumps(hits,indent=2))
+              finally:
+                  tmp.unlink(missing_ok=True)
+          except Exception as e:
+              audit["error"]=type(e).__name__+": "+str(e)[:250]
+          (p/"audit.json").write_text(json.dumps(audit,indent=2))
+          (p/"manifest.json").write_text(json.dumps({f.name:sha(f.read_bytes()) for f in p.iterdir()}))
+          print(json.dumps({k:v for k,v in audit.items() if k!="metadata_text"},indent=2))
+          if audit["status"]!="RSID_LOOKUP_PASS":raise SystemExit(1)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-las-original-missing-${{ matrix.accession }}
+          path: original_audit/
+          if-no-files-found: error
