@@ -4,6 +4,12 @@ Reproducible UKB-PPP EUR/EAS pQTL preparation and downstream-analysis scaffoldin
 The repository deliberately separates ephemeral code (`CODE_ROOT`) from persistent
 Google Drive data (`WORK_ROOT`). See [the migration and execution guide](docs/v3_migration_guide.md).
 
+## Shared toolkit
+
+Reusable analysis code (allele harmonization, MR, coloc ABF, bounded
+downloads, column standardization) lives in [`genepi/`](genepi/README.md).
+Study scripts import it instead of keeping their own copies.
+
 ## Reviewed source and execution cleanup
 
 The [2026-11-24 cleanup record](docs/repository_cleanup_20261124.md) describes
