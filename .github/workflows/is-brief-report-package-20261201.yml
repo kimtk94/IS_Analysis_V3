@@ -1,0 +1,90 @@
+name: IS brief report evidence package
+on:
+  push:
+    branches: [research/is-brief-report-v10-20261201]
+    paths: [.github/workflows/is-brief-report-package-20261201.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Verify frozen manuscript, figure and supporting records
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import base64,hashlib,io,json,os,re,struct,subprocess,zipfile
+          from pathlib import Path
+          repo=os.environ['GITHUB_REPOSITORY']
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def gh(ep):return subprocess.check_output(['gh','api',ep],timeout=90)
+          def zread(b):
+              z=zipfile.ZipFile(io.BytesIO(b));assert z.testzip() is None and len(z.namelist())==len(set(z.namelist()));return z
+          def manifest(z):
+              m=json.loads(z.read('manifest.json'))
+              assert set(z.namelist())=={x['path'] for x in m['members']}|{'manifest.json'}
+              for x in m['members']:
+                  b=z.read(x['path']);assert len(b)==x['bytes'] and sha(b)==x['sha256']
+              return m
+          pins=[('v10',15491384270,10040558,'780b1294b758ae602964d19052c9193f6c5390342866d4da7f2c9ca70ac508d9'),('figure',15452666108,510482,'c2a92f6517bc1e99a71b1e4ff3d4acced4d9cca7d3a9e10a8c5cd242285611b4'),('qtl_index',15493721763,502,'0d2cb1a9acf2cd3b0173322329661d7eab9b9065bd0f1f285863434601f8dc0c')]
+          out={};opened={};sources=[]
+          for label,aid,n,d in pins:
+              b=gh(f'repos/{repo}/actions/artifacts/{aid}/zip')
+              assert len(b)==n and sha(b)==d
+              opened[label]=zread(b);p=f'sources/{label}_{aid}.zip';out[p]=b;sources.append(dict(path=p,artifact_id=aid,bytes=n,sha256=d))
+          v10b=opened['v10'].read('IS_manuscript_v10_review.zip')
+          assert len(v10b)==10037580 and sha(v10b)=='82697a7cc1ff6efcac8424656d2abf6dcadecd68e86b891ba569d17399321255'
+          v10=zread(v10b);m10=manifest(v10)
+          assert len(m10['members'])==5 and (m10['fixed'],m10['evaluable'],m10['hold'],m10['scientific_status'])==(192,158,34,'HOLD')
+          q=json.loads(opened['qtl_index'].read('index_gate.json'))
+          assert q['scientific_status']=='HOLD' and q['source_file_exact_execution_revision']=='UNVERIFIED' and len(q['events'])==2
+          fig=opened['figure'];audit=json.loads(fig.read('IS_Figure2_audit.json'))
+          assert audit['regional_variants']==1099 and audit['counts']=={'phase3':[253,71,7],'30x':[253,69,5]} and len(audit['common_candidates'])==5 and audit['scientific_status']=='HOLD'
+          png=fig.read('IS_Figure2_shared_tagging.png');svg=fig.read('IS_Figure2_shared_tagging.svg')
+          assert png[:8]==b'\x89PNG\r\n\x1a\n' and b'<svg' in svg
+          width,height=struct.unpack('>II',png[16:24]);assert width>=1200 and height>=800
+          out['figures/Figure1.png']=png;out['figures/Figure1.svg']=svg
+          docs=[
+            ('brief_report_frozen.md','docs/research/is_brief_report_v10_20261201.md','7b57f54a2a829beed589507b890f7e0cfb2d61ea','76d471ec87c807cab5b705ef8dc4e3a3372b5747'),
+            ('evidence/reviewer.md','docs/research/is_reviewer_v10_submission_scope_20261201.md','9ca8ae15f8b5453c827cd8c243638331bf05df2b','b4afe57f30e61045b3479cfda4adc5b322330ac6'),
+            ('evidence/replication.md','docs/research/is_eas_las_targeted_source_stop_20261201.md','315918808bc67b01ea9693a9487356d0d8ae351c','d79cce40ac3d7019036b5a0233f1b62e860e9332'),
+            ('evidence/coloc_gate.md','docs/research/is_signal_coloc_reopen_gate_20261201.md','d96c88fdcb9cb16ce8b4da088bae2042c6dca342','3db2848ecc891027f60d82b45d3a5afd7607ffb0')]
+          dr=[]
+          for dest,p,ref,blob in docs:
+              d=json.loads(gh(f'repos/{repo}/contents/{p}?ref={ref}'));b=base64.b64decode(d['content'])
+              assert d['sha']==blob and hashlib.sha1(b'blob '+str(len(b)).encode()+b'\0'+b).hexdigest()==blob
+              out[dest]=b;dr.append(dict(path=dest,commit=ref,blob=blob))
+          s=out['brief_report_frozen.md'].decode();old=v10.read('manuscript_v10.md').decode()
+          assert len(s.split())<=3000 and len(re.findall(r'^## (?:Table|Figure) \d\.',s,re.M))==3
+          def rows(t,n):
+              return [[x.strip() for x in a.split('|')[1:-1]] for a in t.splitlines() if re.match(r'^\| rs\d+ \|',a) and len(a.split('|')[1:-1])==n]
+          assert len(rows(s,5))==4 and rows(s,5)==[[x[0],x[1],x[2],x[4],x[5]] for x in rows(old,6)]
+          for token in ['not selection-adjusted','comparable reported estimands','No eligible independent EAS LAS','Formal multi-signal colocalization was not performed','Scientific HOLD','formal submission approval remain pending investigator review']:
+              assert token in s
+          for token in ['0.073413','0.167992','0.166998','-0.039818','-0.038773','-0.038631','-0.041931','0.029410','-0.101891','0.899378','0.960298','0.962484','0.959243','0.103070','0.208609']:
+              assert token in s and token in old
+          refs=re.findall(r'https://doi.org/([^\s]+)',s);assert len(refs)==len(set(refs))==6
+          out['reference_identity.json']=(json.dumps(dict(doi=refs,status='IDENTIFIERS_ONLY_NOT_FINAL_BIBLIOGRAPHY'),indent=2)+'\n').encode()
+          anchor='## Figure 1. Regional LAS association and reference-tagging sensitivity\n'
+          assert s.count(anchor)==1
+          linked=s.replace(anchor,anchor+'\n![Figure 1. Regional LAS association and reference-tagging sensitivity](figures/Figure1.png)\n\n')
+          assert linked.replace('\n![Figure 1. Regional LAS association and reference-tagging sensitivity](figures/Figure1.png)\n\n','')==s
+          out['brief_report.md']=linked.encode()
+          out['README.txt']=b'Internal review only. Open brief_report.md with relative figures/ path; frozen draft and original figure preserved. DOI identifiers are not a verified journal bibliography. No external submission approval. Scientific HOLD.\n'
+          m=dict(status='TECHNICAL_PACKAGE_PASS',scientific_status='HOLD',fixed=192,evaluable=158,hold=34,formal_coloc='HOLD',independent_replication='HOLD',source_archives=sources,documents=dr,v10_verified_members=5,words=len(s.split()),main_displays=3,figure_dimensions=[width,height],reference_status='IDENTIFIERS_ONLY',members=[dict(path=p,bytes=len(b),sha256=sha(b)) for p,b in sorted(out.items())])
+          out['manifest.json']=(json.dumps(m,indent=2)+'\n').encode()
+          p=Path('IS_brief_report_review.zip')
+          with zipfile.ZipFile(p,'w',zipfile.ZIP_DEFLATED) as z:
+              for name,b in sorted(out.items()):z.writestr(name,b)
+          assert manifest(zread(p.read_bytes()))==m
+          print(json.dumps(dict(files=len(out),manifest_members=len(m['members']),words=m['words'],figure_dimensions=m['figure_dimensions'],package_bytes=p.stat().st_size,package_sha256=sha(p.read_bytes()),scientific_status='HOLD')))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-brief-report-review
+          path: IS_brief_report_review.zip
+          if-no-files-found: error
+          retention-days: 90

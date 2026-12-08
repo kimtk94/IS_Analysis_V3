@@ -1,0 +1,121 @@
+name: IS actual robust RSS input QTL coverage
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-las-rrss-qtl-overlap.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  overlap:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-las-rrss-qtl-overlap-20261202'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Compute exact signal coverage on frozen fit inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import csv,hashlib,io,json,math,subprocess,zipfile
+          from pathlib import Path
+          repo='kimtk94/IS_Analysis_V3'
+          pins={
+            'phase3':(15462953783,'b1f3ed7d1442256cda432b3cef8a429f45befdc944db5424f19df7560725dd49'),
+            '30x':(15460741507,'07ff69b1de7fdd4737d72c4501f9870402b89c92f1b0ef7c8b0bb29184c098ef'),
+            'qtl':(15435379921,'9b17c635bdbd54e3791ae513d69e6f1d2a6ca0fb35503a4becaf585eb6142063'),
+            'grid':(15437253593,'4cca8489e90ae46dc893e16cd001712a6ac3553e9e49c47bffb25cf24196e5a0')}
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def get(label):
+              i,h=pins[label]
+              raw=subprocess.check_output(['gh','api',f'repos/{repo}/actions/artifacts/{i}/zip'],timeout=180)
+              assert len(raw)<100_000_000 and sha(raw)==h
+              z=zipfile.ZipFile(io.BytesIO(raw));assert z.testzip() is None
+              return z
+          def rows(z,name):return list(csv.DictReader(io.StringIO(z.read(name).decode()),delimiter='\t'))
+          def key(pos,a,b):return (int(pos),*sorted((a,b)))
+          def qkey(v):
+              c,p,a,b=v.split('_');assert c=='chr10'
+              return key(p,a,b)
+          def strict(k):return k[1] in 'ACGT' and k[2] in 'ACGT' and len(k[1])==len(k[2])==1 and k[1]!=k[2] and set(k[1:]) not in ({'A','T'},{'C','G'})
+          def order(z,pop):
+              a=json.loads(z.read('regional-audit.json'));assert a['status']=='ANCESTRY_SPECIFIC_REFERENCE_LD_READBACK'
+              raw=z.read(pop+'-variant-order.tsv')
+              assert sha(raw)==a['matrix_qc'][pop]['order_sha256']
+              d={}
+              for x in rows(z,pop+'-variant-order.tsv'):
+                  k=(int(x['pos38']),x['rsid'],x['effect_allele'],x['other_allele'])
+                  assert k not in d and math.isfinite(float(x['z']))
+                  d[k]=float(x['z'])
+              return d
+          fit={}
+          with get('phase3') as a,get('30x') as b:
+              for pop,n in [('EAS',3500),('EUR',3560)]:
+                  x,y=order(a,pop),order(b,pop)
+                  c=sorted(x.keys()&y.keys());assert len(c)==n and all(x[k]==y[k] for k in c)
+                  fit[pop]={}
+                  for p,r,ea,oa in c:
+                      k=key(p,ea,oa);assert strict(k) and k not in fit[pop]
+                      fit[pop][k]=(r,ea,x[(p,r,ea,oa)])
+          with get('qtl') as q:
+              lbf=rows(q,'lbf_events.tsv');cs=rows(q,'credible_sets.tsv')
+              assert len(lbf)==12118 and len(cs)==64
+          with get('grid') as g:
+              raw=g.read('qtl_las_coverage.tsv')
+              a=json.loads(g.read('audit.json'))
+              assert sha(raw)==a['grid_sha256'] and a['status']=='FULL_REGION_COVERAGE_READBACK'
+              grid=rows(g,'qtl_las_coverage.tsv');assert len(grid)==24236
+          events={'10:35316409:35335928:clu_48285_-':('CCNY-AS1',5899,44),'10:35566185:35569054:clu_22991_+':('CCNY',6219,11)}
+          result=[];details=[]
+          for e,(gene,n,ncs) in events.items():
+              q={qkey(x['variant']):x for x in lbf if x['molecular_trait_id']==e}
+              assert len(q)==n
+              c={}
+              for x in cs:
+                  if x['molecular_trait_id']!=e:continue
+                  k=qkey(x['variant']);assert k in q and x['cs_id']==e+'_L1'
+                  p=float(x['pip']);assert math.isfinite(p) and 0<=p<=1
+                  if k not in c:c[k]={'pip':p,'rsids':set()}
+                  assert c[k]['pip']==p;c[k]['rsids'].add(x['rsid'])
+              assert len(c)==ncs
+              L={k:float(x['lbf_variable1']) for k,x in q.items()}
+              assert all(math.isfinite(x) for x in L.values())
+              m=max(L.values());w={k:math.exp(v-m) for k,v in L.items()};den=math.fsum(w.values());lead=max(L,key=L.get)
+              matched={}
+              for pop in ('EAS','EUR'):
+                  gg={qkey(x['variant']):x for x in grid if x['event']==e and x['study']==pop+'_LAS'}
+                  assert set(gg)==set(q)
+                  old={k for k,x in gg.items() if x['status']=='MATCHED_COORD_ALLELE'}
+                  matched[pop]=set(q)&set(fit[pop])
+                  assert matched[pop]<=old
+                  for k in matched[pop]:
+                      r,ea,z=fit[pop][k];x=gg[k]
+                      alt=x['variant'].split('_')[3]
+                      assert x['gwas_rsid']==r and x['strict_nonpal']=='True'
+                      assert math.isclose(z if ea==alt else -z,float(x['gwas_beta_qtl_ALT'])/float(x['gwas_se']),rel_tol=0,abs_tol=1e-11)
+                  for k in sorted(q):
+                      if k in c or k==lead:
+                          details.append(dict(event=e,gene=gene,ancestry=pop,variant=q[k]['variant'],is_cs=k in c,is_lbf_lead=k==lead,prior_strict=k in old,fit_retained=k in matched[pop],cs_alias_match=(fit[pop][k][0] in c[k]['rsids']) if k in c and k in matched[pop] else None,weight=w[k]/den))
+                  def report(label,keep,prior):
+                      frac=math.fsum(w[k] for k in keep)/den
+                      cp=math.fsum(c[k]['pip'] for k in keep&set(c));pd=math.fsum(x['pip'] for x in c.values())
+                      oldfrac=math.fsum(w[k] for k in prior)/den
+                      return dict(event=e,gene=gene,scope=label,qtl_n=n,fit_overlap_n=len(keep),prior_strict_n=len(prior),cs_n=ncs,cs_retained=len(keep&set(c)),source_cs_pip_fraction=cp/pd,weight_fraction=frac,prior_weight_fraction=oldfrac,weight_lost=oldfrac-frac,lead_retained=lead in keep,thresholds={str(t):frac>=t for t in [.5,.7,.8,.9,.95]})
+                  result.append(report(pop,matched[pop],old))
+              old_common=set.intersection(*[{qkey(x['variant']) for x in grid if x['event']==e and x['study']==p+'_LAS' and x['status']=='MATCHED_COORD_ALLELE'} for p in ('EAS','EUR')])
+              result.append(report('cross_ancestry_common',matched['EAS']&matched['EUR'],old_common))
+          assert len(result)==6
+          out=Path('results');out.mkdir()
+          payload=dict(status='FIT_INPUT_QTL_COVERAGE_READBACK',scientific_status='HOLD',formal_coloc='HOLD',source_pins=pins,fit_sizes={k:len(v) for k,v in fit.items()},rows=result,cs_details=details,limits='Actual frozen input key intersection only; QTL L1 normalized exp(LBF) support, not GWAS posterior, formal coloc, causal gene or independent replication. No model fit output consumed; no new SNP inclusion or allele changes.')
+          (out/'coverage.json').write_text(json.dumps(payload,indent=2,allow_nan=False)+'\n')
+          for x in result:print(json.dumps(x),flush=True)
+          PY
+          rc=$?
+          if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-las-rrss-qtl-overlap
+          path: results/
+          if-no-files-found: warn

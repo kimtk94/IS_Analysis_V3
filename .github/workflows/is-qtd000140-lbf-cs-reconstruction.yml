@@ -1,0 +1,68 @@
+name: IS QTD000140 LBF credible-set reconstruction
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-qtd000140-lbf-cs-reconstruction.yml']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  reconstruction:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Reconstruct source CS from all ten LBF columns
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          mkdir -p results
+          gh api "repos/$REPO/actions/artifacts/15435379921/zip" > source.zip
+          python - <<'PY'
+          import csv, hashlib, io, json, math, zipfile
+          from pathlib import Path
+          p=Path("source.zip")
+          expected="9b17c635bdbd54e3791ae513d69e6f1d2a6ca0fb35503a4becaf585eb6142063"
+          assert hashlib.sha256(p.read_bytes()).hexdigest()==expected
+          with zipfile.ZipFile(p) as z:
+              assert z.testzip() is None
+              def table(name):
+                  return list(csv.DictReader(io.StringIO(z.read(name).decode()),delimiter="\t"))
+              cs=table("credible_sets.tsv")
+              lbf=table("lbf_events.tsv")
+          assert len(cs)==64 and len(lbf)==12118
+          events={"10:35316409:35335928:clu_48285_-":(5899,44),
+                  "10:35566185:35569054:clu_22991_+":(6219,11)}
+          results=[]
+          for event,(n,k) in events.items():
+              rows=[r for r in lbf if r["molecular_trait_id"]==event]
+              members={r["variant"] for r in cs if r["molecular_trait_id"]==event}
+              assert len(rows)==n and len({r["variant"] for r in rows})==n and len(members)==k
+              for j in range(1,11):
+                  col=f"lbf_variable{j}"
+                  x=[float(r[col]) for r in rows]
+                  assert all(map(math.isfinite,x))
+                  m=max(x)
+                  w=[math.exp(t-m) for t in x]
+                  total=math.fsum(w)
+                  order=sorted(range(n),key=lambda i:(-w[i],i))
+                  selected=set()
+                  accum=0.
+                  for i in order:
+                      selected.add(rows[i]["variant"])
+                      accum+=w[i]/total
+                      if accum>=.95: break
+                  intersection=len(members & selected)
+                  exact=members==selected
+                  assert exact==(j==1)
+                  results.append(dict(event=event,column=col,n=n,source_cs=k,reconstructed_cs=len(selected),intersection=intersection,source_cs_weight=math.fsum(v for r,v in zip(rows,w) if r["variant"] in members)/total,exact_set_match=exact))
+          assert len(results)==20
+          with open("results/reconstruction.tsv","w",newline="") as f:
+              writer=csv.DictWriter(f,fieldnames=list(results[0]),delimiter="\t")
+              writer.writeheader();writer.writerows(results)
+          Path("results/audit.json").write_text(json.dumps(dict(status="EMPIRICAL_CS_LBF_RECONSTRUCTION",source_artifact=15435379921,source_sha256=expected,exact_matches=2,formal_coloc="HOLD",scientific_validation=False,limits="Uniform normalized BF diagnostic; not PIP reconstruction, authoritative export index mapping, GWAS fine mapping or colocalization. Fixed192/158 unchanged."),indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-qtd000140-lbf-cs-reconstruction
+          path: results/

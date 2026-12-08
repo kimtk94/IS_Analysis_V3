@@ -1,0 +1,143 @@
+name: IS TenK10K selected cross-cell caQTL screen
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/is-tenk10k-selected-cross-cell.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  screen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Screen frozen targets across published selected QTL files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          python - <<'PY'
+          import csv, hashlib, io, json, pathlib, re, subprocess, urllib.request, urllib.parse, zipfile
+          out=pathlib.Path("results");out.mkdir()
+          rev="1f5ba7b13d0fa8e92b44169234781dd53d01b4d1"
+          base="https://huggingface.co/datasets/anglixue/TenK10K_multiome/"
+          api="https://huggingface.co/api/datasets/anglixue/TenK10K_multiome/revision/"+rev
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def get(url,cap):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={"User-Agent":"IS-aggregate-research/1.0"}),timeout=60) as r:
+                  data=r.read(cap+1)
+                  if len(data)>cap:raise ValueError("byte cap exceeded")
+                  return data
+          def key(s):
+              m=re.fullmatch(r"(?:chr)?([0-9]+):([1-9][0-9]*):([ACGT]+):([ACGT]+)",s)
+              if not m or m[3]==m[4]:return None
+              return (int(m[1]),int(m[2]),*sorted((m[3],m[4])))
+          assert key("10:51728:TCTC:T")==key("chr10:51728:T:TCTC")
+          assert key("4:110783043:G:T")== (4,110783043,"G","T")
+          assert key("10:1:C:C") is None
+          audit={"status":"HOLD","scientific_status":"HOLD","formal_coloc":"HOLD","revision":rev,"files":[],"limits":"selected rows only; predominantly EUR; unordered allele identity, not effect harmonization"}
+          hits=[]
+          def parse_table(text):
+              required={"phenotype_id","variant_id","slope","slope_se","pval_nominal"}
+              options=[]
+              for sep in (",","\t"):
+                  r=csv.DictReader(io.StringIO(text),delimiter=sep)
+                  cols=r.fieldnames or []
+                  if required.issubset(cols) and len(cols)==len(set(cols)):
+                      options.append((sep,r,cols))
+              assert len(options)==1,"ambiguous or unsupported header"
+              return options[0]
+          header="phenotype_id,variant_id,slope,slope_se,pval_nominal\n"
+          assert parse_table(header)[0]==","
+          assert parse_table(header.replace(",","\t"))[0]=="\t"
+          assert list(parse_table(header)[1])==[]
+          try:
+              b=subprocess.check_output(["gh","api","repos/kimtk94/IS_Analysis_V3/actions/artifacts/15522941201/zip"],timeout=90)
+              assert sha(b)=="a0a280db0f45bcb0f2d5c253112362f0b04e85724b395edc0a7d892c08b75b80" and len(b)<100000
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  assert z.testzip() is None
+                  old=json.loads(z.read("audit.json"))
+              assert old["status"]=="SELECTED_SCREEN_EXECUTED" and old["revision"]==rev and old["cs"]["status"]=="VERIFIED"
+              assert len(old["cs"]["variants"])==18 and all(x["parsed"]==x["rows"] for x in old["files"])
+              targets={(10,int(x["pos38"]),*sorted(x["alleles"])):x["rsid"] for x in old["cs"]["variants"]}
+              assert len(targets)==18 and targets[(10,35833363,"C","T")]=="rs2767060"
+              targets[(10,36110736,"A","G")]="rs994544"
+              assert old["targets"]["rs2129981"]["keys"]==["4:110783043:G:T"]
+              targets[(4,110783043,"G","T")]="rs2129981"
+              audit["target_count"]=len(targets)
+              b=get(api,4*1024*1024);meta=json.loads(b);assert meta["sha"]==rev
+              audit["metadata_sha256"]=sha(b)
+              pattern=re.compile(r"caQTL_common_TensorQTL/([^/]+)/TenK10K\.(independent|sig)_cis_qtl_pairs\.chr(4|10)\.csv")
+              inventory=[]
+              for obj in meta["siblings"]:
+                  f=obj["rfilename"];m=pattern.fullmatch(f)
+                  if m:
+                      cell,kind,chrom=m.groups()
+                      if (chrom=="10" and cell!="CD14_Mono") or (chrom=="4" and cell=="CD14_Mono"):
+                          inventory.append((f,cell,kind,int(chrom)))
+              assert len(inventory)==len(set(inventory)) and inventory
+              # Frozen selection: all published non-CD14 chr10 selected tables,
+              # plus CD14 chr4. No significance-based cell-type selection.
+              inventory.sort(key=lambda x:(x[3]!=4,x[1],x[2]))
+              audit["inventory_count"]=len(inventory)
+              audit["inventory"]=[x[0] for x in inventory]
+              # Prior failed run downloaded all 49 tables; require byte-identical recovery.
+              b=subprocess.check_output(["gh","api","repos/kimtk94/IS_Analysis_V3/actions/artifacts/15521981923/zip"],timeout=90)
+              assert len(b)<100000 and sha(b)=="a75e64c8c939fd4e4832a58a2fa945999b983f2b5c9006398880a36f278ba2ce"
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  assert z.testzip() is None
+                  prev=json.loads(z.read("audit.json"))
+              assert prev["revision"]==rev and prev["status"]=="PARTIAL_HOLD"
+              pins={x["file"]:(x["bytes"],x["sha256"]) for x in prev["files"]}
+              assert len(pins)==49 and set(pins)==set(audit["inventory"])
+              audit["prior_failed_artifact"]=15521981923
+              cap=512*1024*1024;total=0
+              for f,cell,kind,chrom in inventory:
+                  entry={"file":f,"cell":cell,"kind":kind,"chrom":chrom,"status":"HOLD","match_counts":{rs:0 for k,rs in targets.items() if k[0]==chrom}}
+                  try:
+                      if cap-total<32*1024*1024:raise ValueError("aggregate cap")
+                      b=get(base+"resolve/"+rev+"/"+urllib.parse.quote(f,safe="/"),32*1024*1024)
+                      total+=len(b)
+                      entry.update(bytes=len(b),sha256=sha(b))
+                      assert (len(b),sha(b))==pins[f],"prior byte digest mismatch"
+                      text=b.decode("utf-8-sig")
+                      entry["header_preview"]=text.splitlines()[0][:500] if text else ""
+                      sep,reader,cols=parse_table(text)
+                      entry.update(delimiter="TAB" if sep=="\t" else "COMMA",columns=cols)
+                      n=parsed=0;unparsed=[]
+                      local=[]
+                      for row in reader:
+                          n+=1
+                          if None in row or any(v is None for v in row.values()):
+                              if len(unparsed)<10:unparsed.append("RAGGED_ROW")
+                              continue
+                          k=key(row["variant_id"])
+                          if k is None or k[0]!=chrom:
+                              if len(unparsed)<10:unparsed.append(row["variant_id"])
+                              continue
+                          parsed+=1
+                          if k in targets:
+                              rs=targets[k];entry["match_counts"][rs]+=1
+                              local.append({"cell":cell,"kind":kind,"rsid":rs,"row":row})
+                      entry.update(rows=n,parsed=parsed,unparsed=unparsed)
+                      assert n==parsed,"identifier schema or chromosome mismatch"
+                      entry["empty_table"]=(n==0)
+                      hits.extend(local)
+                      entry["status"]="SELECTED_SCREEN_EXECUTED"
+                  except Exception as e:entry.update(error=type(e).__name__,detail=str(e)[:160])
+                  audit["files"].append(entry)
+              audit["bytes_transferred"]=total
+              audit["status"]="SELECTED_SCREEN_EXECUTED" if all(x["status"]=="SELECTED_SCREEN_EXECUTED" for x in audit["files"]) else "PARTIAL_HOLD"
+          except Exception as e:audit.update(error=type(e).__name__,detail=str(e)[:180])
+          (out/"audit.json").write_text(json.dumps(audit,indent=2))
+          (out/"matches.json").write_text(json.dumps(hits,indent=2))
+          print(json.dumps({"status":audit["status"],"inventory":audit.get("inventory_count"),"files":[{k:v for k,v in x.items() if k!="unparsed"} for x in audit["files"]],"match_rows":len(hits),"error":audit.get("error")}))
+          if audit["status"]!="SELECTED_SCREEN_EXECUTED":raise SystemExit(1)
+          PY
+      - name: Preserve audit and matches
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: is-tenk10k-cross-cell-selected-recovery
+          path: results/
+          if-no-files-found: error

@@ -4,7 +4,7 @@ research: IS
 priority: thesis_main
 status: phase9d_complete
 next_stage: phase10_functional_celltype_atac
-updated: 2026-10-05
+updated: 2026-12-08
 generated: false
 ---
 
@@ -15,6 +15,20 @@ generated: false
 ## Research question
 
 Can East Asian ischemic-stroke loci be connected to reproducible gene-, protein-, and cell-level mechanisms suitable for thesis-grade target prioritization?
+
+## Status update — 2026-12-08 (documentation only)
+
+This section records where the IS work stands as of 2026-12-08. It adds no new analysis and changes no PASS/HOLD decision; each line points to the document or PR that holds the evidence. The Phase 9D sections below are kept as the historical record.
+
+- **Two working tracks.**
+  - **Track A (original thesis structure, four loci):** FGF5, ALDH2/rs671, SH3PXD2A, COL4A2. The 2026-11-22 audit classifies the FGF5 ABF H4 ≈ 0.779 and SuSiE H4 ≈ 0.752 as **historical / exploratory**; formal independent replication and MR causality are **NOT APPROVED** until source provenance (GTEx accession, build, QTL N, priors, LD) is re-verified. See [is/IS_FOUR_LOCUS_EVIDENCE_AUDIT_20261122.md](is/IS_FOUR_LOCUS_EVIDENCE_AUDIT_20261122.md) and [is/IS_SCIENTIFIC_GATE_AUDIT_20261122.md](is/IS_SCIENTIFIC_GATE_AUDIT_20261122.md).
+  - **Track B (EAS/EUR subtype heterogeneity, exploratory):** fixed 24 markers × 8 contrasts = 192 cells; 158 evaluable, 34 HOLD. rs2767060 LAS is the only cross-ancestry conditional threshold survivor (max-variance Bonferroni P ≈ 0.033); formal coloc and independent LAS replication remain HOLD. See [research/is_fixed24_evidence_matrix_20261202.md](research/is_fixed24_evidence_matrix_20261202.md).
+- **Scientific state:** Scientific HOLD overall. No locus is promoted to a validated causal gene.
+- **Main blockers (data, not methods):** an independent EAS LAS cohort that does not overlap BBJ, GIGASTROKE LAS source-level beta/SE with cohort model and phenotype linkage, and cohort-matched LD.
+- **Pending investigator decisions (D1–D5):** paper goal (Track A vs Track B), first data to secure, independent validation plan, conditions to reopen molecular mechanism work, ethics and data release. Draft memo: PR #1003 (not merged).
+- **Manuscript drafts (internal, not merged):** v13 evidence addendum PR #1044; condensed Brief Report PR #1001.
+- **Phase 10 cell-type work:** vascular localization summary PR #1047 (descriptive; not merged).
+- **Repository note:** about 250 IS PRs are open with Scientific HOLD and no main merge; results recorded only in open PRs are not reflected in this master until merged.
 
 ## Current phase
 

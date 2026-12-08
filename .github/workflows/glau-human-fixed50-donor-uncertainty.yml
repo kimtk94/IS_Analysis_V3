@@ -1,0 +1,117 @@
+name: MASTER glaucoma fixed ortholog human donor uncertainty
+on:
+  push:
+    branches: [research/glau-bovine-source-20261204]
+    paths: ['.github/workflows/glau-human-fixed50-donor-uncertainty.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  effects:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Load fixed human matrix and ortholog sources
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import pathlib,hashlib,io,json,zipfile,subprocess,csv
+          out=pathlib.Path('evidence');out.mkdir()
+          def need(x,msg):
+              if not x:raise ValueError(msg)
+          def get(i,n,h):
+              b=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{i}/zip'],timeout=120)
+              need(len(b)==n and hashlib.sha256(b).hexdigest()==h,'archive pin '+str(i))
+              z=zipfile.ZipFile(io.BytesIO(b));need(z.testzip() is None,'CRC');return z
+          with get(15804921082,13904513,'f7d9cd42ba62cfcff0036f5995ff33f576fcb49e3fb60bd8c34dc324755be0a0') as z:
+              for n in ('gene_lengthscaled_counts.tsv','ena_public_sample_metadata.tsv'):
+                  pathlib.Path(n).write_bytes(z.read(n))
+          with get(15819865143,810985,'3999d3cbec87f9ac8351e4f6800c343ae792c89bfbb1acaaad52f3c9462652f2') as z:
+              pathlib.Path('paired_ql.tsv').write_bytes(z.read('paired_ql.tsv'))
+              g=json.loads(z.read('source_gate.json'))
+              need(g['donor_certification']=='HOLD_EXACT_16_SOURCE_LINKAGE','conditional donor scope')
+          with get(15859108727,372005,'52d426864e531f2eb3b82adfadf057f04226b9b78e0022aae8e553d0a39a645e') as z:
+              b=z.read('fixed50_membership.tsv')
+              need(hashlib.sha256(b).hexdigest()=='b9d69f0250c1d89f19a82e54821a21df7c4e12f6f0546a5498ee40a6b4985e9b','fixed membership')
+              pathlib.Path('membership.tsv').write_bytes(b)
+              m=list(csv.DictReader(io.StringIO(b.decode()),delimiter='\t'))
+              need(len(m)==50 and len([v for v in m if v['release116_status']=='PASS' and v['release113_membership']=='PASS'])==40,'fixed panel count')
+          (out/'scope.json').write_text(json.dumps({'scientific_status':'HOLD','source_artifacts':[15804921082,15819865143,15859108727],'scope':'Human donor alias conditional; exploratory paired logCPM equal-group effects; not edgeR QL intervals; no independent validation; fixed panel selected from prior cross-species evidence'},indent=2)+'\n')
+          PY
+      - name: Install R edgeR
+        shell: bash {0}
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends r-base-core r-bioc-edger
+      - name: Estimate donor-level effects and pointwise uncertainty for fixed ortholog panel
+        shell: bash {0}
+        run: |
+          Rscript --vanilla - <<'RS'
+          suppressPackageStartupMessages(library(edgeR))
+          m <- read.delim("ena_public_sample_metadata.tsv",check.names=FALSE,stringsAsFactors=FALSE)
+          q <- read.delim("paired_ql.tsv",check.names=FALSE)
+          p <- read.delim("membership.tsv",check.names=FALSE,stringsAsFactors=FALSE)
+          x <- read.delim("gene_lengthscaled_counts.tsv",row.names=1,check.names=FALSE)
+          stopifnot(nrow(x)==41130,ncol(x)==16,nrow(m)==16,nrow(q)==17420,nrow(p)==50,all(q$gene_id %in% rownames(x)),setequal(colnames(x),m$run_accession),!anyDuplicated(m$run_accession),all(m$sample_alias==m$library_name))
+          m$pair <- sub("(DEX|ETH)$","",m$sample_alias)
+          m$treatment <- sub("^.*(DEX|ETH)$","\\1",m$sample_alias)
+          m$group <- ifelse(m$experiment_title=="NextSeq 500 sequencing: GC-Responder","R",ifelse(m$experiment_title=="NextSeq 500 sequencing: GC-nonResponder","NR",NA))
+          stopifnot(!anyNA(m$group),all(table(m$pair,m$treatment)==1),all(tapply(m$group,m$pair,function(v)length(unique(v)))==1))
+          ids <- sub("\\..*$","",q$gene_id)
+          stopifnot(!anyDuplicated(ids),!anyDuplicated(p$human_id))
+          p$eligible <- p$release116_status=="PASS" & p$release113_membership=="PASS"
+          stopifnot(sum(p$eligible)==40,all(p$human_id[p$eligible] %in% ids))
+          X <- as.matrix(x[q$gene_id,m$run_accession])
+          stopifnot(all(is.finite(X)),all(X>=0))
+          # Use group-balanced paired differences; each strain contributes once.
+          # Recompute TMM on the fixed tested universe in each prespecified scenario.
+          scenarios <- list(full=character(),code_conflict="18-49",read_outliers=c("18-53","19-04"),joint=c("18-49","18-53","19-04"))
+          ci <- function(a,b,interaction=FALSE){
+            n1 <- length(a);n2 <- length(b)
+            stopifnot(n1>=2,n2>=2)
+            w <- if(interaction) 1 else .5
+            est <- if(interaction) mean(a)-mean(b) else (mean(a)+mean(b))/2
+            v1 <- w^2*var(a)/n1;v2 <- w^2*var(b)/n2;v <- v1+v2
+            if(!is.finite(v)||v<=0)return(c(estimate=est,se=NA,df=NA,lo=NA,hi=NA))
+            df <- v^2/(v1^2/(n1-1)+v2^2/(n2-1))
+            h <- qt(.975,df)*sqrt(v)
+            c(estimate=est,se=sqrt(v),df=df,lo=est-h,hi=est+h)
+          }
+          results <- list()
+          for(s in names(scenarios)){
+            j <- which(!m$pair %in% scenarios[[s]]);mm <- m[j,]
+            y <- calcNormFactors(DGEList(counts=X[,j,drop=FALSE]),method="TMM")
+            lc <- cpm(y,log=TRUE,prior.count=2)
+            pairs <- sort(unique(mm$pair))
+            d <- sapply(pairs,function(v) lc[,which(mm$pair==v & mm$treatment=="DEX")]-lc[,which(mm$pair==v & mm$treatment=="ETH")])
+            g <- vapply(pairs,function(v)unique(mm$group[mm$pair==v]),character(1))
+            stopifnot(sum(g=="R")>=2,sum(g=="NR")>=2)
+            for(i in seq_len(nrow(p))){
+              k <- match(p$human_id[i],ids)
+              a <- b <- setNames(rep(NA_real_,5),c("estimate","se","df","lo","hi"))
+              if(p$eligible[i]){
+                a <- ci(d[k,g=="R"],d[k,g=="NR"])
+                b <- ci(d[k,g=="R"],d[k,g=="NR"],TRUE)
+              }
+              results[[length(results)+1]] <- data.frame(scenario=s,human_id=p$human_id[i],bovine_id=p$bovine_id[i],eligible=p$eligible[i],n_R=sum(g=="R"),n_NR=sum(g=="NR"),DEX_logCPM_effect=a["estimate"],DEX_se=a["se"],DEX_df=a["df"],DEX_lo95=a["lo"],DEX_hi95=a["hi"],interaction_logCPM_effect=b["estimate"],interaction_lo95=b["lo"],interaction_hi95=b["hi"],QL_full_DEX_logFC=q$DEX_logFC[k],QL_full_DEX_FDR=q$DEX_FDR[k],row.names=NULL)
+            }
+          }
+          z <- do.call(rbind,results)
+          stopifnot(nrow(z)==200,sum(z$eligible)==160)
+          summary <- do.call(rbind,lapply(split(z,z$scenario),function(a){
+            a<-a[a$eligible,]
+            data.frame(scenario=a$scenario[1],R_pairs=a$n_R[1],NR_pairs=a$n_NR[1],eligible=nrow(a),DEX_CI_available=sum(is.finite(a$DEX_lo95)),DEX_CI_excludes_zero=sum(a$DEX_lo95>0|a$DEX_hi95<0,na.rm=TRUE),interaction_CI_excludes_zero=sum(a$interaction_lo95>0|a$interaction_hi95<0,na.rm=TRUE),rho_vs_full_QL=cor(a$DEX_logCPM_effect,a$QL_full_DEX_logFC,method="spearman"),same_direction_vs_full_QL=sum(sign(a$DEX_logCPM_effect)==sign(a$QL_full_DEX_logFC)),median_CI_width=median(a$DEX_hi95-a$DEX_lo95,na.rm=TRUE))
+          }))
+          write.table(z,"evidence/fixed50_donor_effects.tsv",sep="\t",quote=FALSE,row.names=FALSE)
+          write.table(summary,"evidence/uncertainty_summary.tsv",sep="\t",quote=FALSE,row.names=FALSE)
+          print(summary,row.names=FALSE)
+          cat("TECHNICAL_PASS_HUMAN_DONOR_UNCERTAINTY; pointwise exploratory intervals, not FDR tests; donor linkage HOLD.\n")
+          RS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: glau-human-fixed50-donor-uncertainty
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error

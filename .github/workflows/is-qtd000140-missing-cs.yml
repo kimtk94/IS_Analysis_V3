@@ -1,0 +1,107 @@
+name: IS QTD000140 missing CS raw row audit
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-qtd000140-missing-cs.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-qtd000140-missing-cs-20261201'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dea5733170cebab70946721e4d599ddff91c13bd
+          path: source
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 81c9a0760c185f8c6f357a70e7c199f172df1015
+          path: source/indexed_helpers
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'PyYAML==6.0.2' 'pysam==0.23.3' 'pyliftover==0.4.1'
+      - name: Read original GWAS rows for ten fixed missing CS variants
+        working-directory: source
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import csv,hashlib,importlib,io,json,pathlib,re,subprocess,sys,zipfile
+          out=pathlib.Path("../evidence");out.mkdir(exist_ok=True)
+          audit={"status":"HOLD","formal_coloc":"HOLD","family":192,"evaluable":158,"stage":"pin","studies":{}}
+          def req(ok,msg):
+              if not ok:raise ValueError(msg)
+          def pin(aid,digest):
+              b=subprocess.check_output(["gh","api",f"repos/kimtk94/IS_Analysis_V3/actions/artifacts/{aid}/zip"],timeout=60)
+              req(len(b)<10000000 and hashlib.sha256(b).hexdigest()==digest,"artifact digest")
+              return zipfile.ZipFile(io.BytesIO(b))
+          def rows(z,n):
+              return list(csv.DictReader(io.StringIO(z.read(n).decode()),delimiter="\t"))
+          try:
+              sys.path.insert(0,str(pathlib.Path.cwd()))
+              base=importlib.import_module("scripts.is.plcg2_region_coverage_gate");base.CH="10"
+              g=pin(15437253593,"4cca8489e90ae46dc893e16cd001712a6ac3553e9e49c47bffb25cf24196e5a0")
+              q=pin(15435379921,"9b17c635bdbd54e3791ae513d69e6f1d2a6ca0fb35503a4becaf585eb6142063")
+              old=json.loads(g.read("audit.json"))
+              req(old["status"]=="FULL_REGION_COVERAGE_READBACK" and hashlib.sha256(g.read("qtl_las_coverage.tsv")).hexdigest()==old["grid_sha256"],"grid integrity")
+              cs={}
+              for r in rows(q,"credible_sets.tsv"):
+                  k=(r["molecular_trait_id"],r["variant"])
+                  v=cs.setdefault(k,{"pip":r["pip"],"aliases":set()})
+                  req(v["pip"]==r["pip"],"alias PIP conflict");v["aliases"].add(r["rsid"])
+              grid={}
+              for r in rows(g,"qtl_las_coverage.tsv"):
+                  if r["cs_member"]=="True":grid.setdefault((r["event"],r["variant"]),{})[r["study"]]=r
+              req(len(cs)==len(grid)==55 and set(cs)==set(grid),"CS denominator")
+              targets={k:cs[k] for k,v in grid.items() if any(r["status"]=="HOLD" for r in v.values())}
+              req(len(targets)==10,"missing denominator")
+              audit["stage"]="raw_source"
+              result=[]
+              for study in ("EAS_LAS","EUR_LAS"):
+                  src,info=base.gwas.open_source(study);prev=old["studies"][study]
+                  for field in ("source","metadata_sha256","index_sha256","header_range_sha256","source_total_bytes","publisher_full_file_md5"):
+                      req(info[field]==prev["source"][field],"source drift "+field)
+                  url,t,total,h,f=src;raw=[];ranges=[]
+                  for lo,hi in [(34817740,35317739),(35317740,35817739)]:
+                      rr,m=base.read_interval(url,t,h,total,lo,hi,f["chr"],f["pos"])
+                      p=[x for x in prev["ranges"] if x["region"]==[lo,hi]]
+                      req(len(p)==1 and m["sha256"]==p[0]["sha256"] and m["range"]==p[0]["range"],"range drift")
+                      raw.extend(rr);ranges.append(m)
+                  for (e,v),c in targets.items():
+                      _,pos,ref,alt=v.split("_");pos=int(pos)
+                      req(34817740+50<=pos<=35817739-50,"target outside raw intervals")
+                      nearby=[];exact=[];alias=[];same=[]
+                      for r in raw:
+                          p=int(r[f["pos"]]);ids=set(re.findall(r"rs[0-9]+",r[f["rsid"]]))
+                          by_alias=bool(ids&c["aliases"]);by_pos=p==pos
+                          by_pair=by_pos and sorted((r[f["ea"]].upper(),r[f["oa"]].upper()))==sorted((ref,alt))
+                          if by_pair:exact.append(r)
+                          if by_alias:alias.append(r)
+                          if by_pos:same.append(r)
+                          if by_alias or abs(p-pos)<=50:
+                              nearby.append({"position":p,"rsid":r[f["rsid"]],"effect_allele":r[f["ea"]],"other_allele":r[f["oa"]],"beta":r[f["beta"]],"se":r[f["se"]],"p":r[f["p"]],"eaf":r[f["eaf"]],"hm_code":r[f["code"]],"alias_match":by_alias,"same_position":by_pos,"exact_pair":by_pair})
+                      req((len(exact)==1)==(grid[e,v][study]["literal_key_present"]=="True"),"literal presence drift")
+                      result.append({"event":e,"variant":v,"study":study,"source_pip":c["pip"],"aliases":sorted(c["aliases"]),"same_position_rows":len(same),"exact_pair_rows":len(exact),"alias_rows_in_fixed_intervals":len(alias),"nearby_or_alias_rows":nearby,"harmonization":"HOLD"})
+                  audit["studies"][study]={"ranges":ranges,"raw_rows":len(raw)}
+              req(len(result)==20,"fixed grid")
+              p=out/"raw_candidates.json";p.write_text(json.dumps(result,indent=2)+"\n")
+              audit["result_sha256"]=hashlib.sha256(p.read_bytes()).hexdigest()
+              audit["status"]="RAW_CANDIDATE_INVENTORY"
+          except Exception as e:
+              audit.update(error_type=type(e).__name__,error=str(e)[:300])
+          audit["limits"]="Literal source rows and fixed +/-50bp candidates only; absence in the fixed intervals not genome-wide absence. No equivalent indel normalization, strand inference, causal claim, posterior or new association tests."
+          (out/"audit.json").write_text(json.dumps(audit,indent=2)+"\n")
+          print(json.dumps(audit,indent=2))
+          if audit["status"]!="RAW_CANDIDATE_INVENTORY":raise SystemExit(1)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: is-qtd000140-missing-cs
+          path: evidence/
+          if-no-files-found: error

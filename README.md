@@ -1,8 +1,16 @@
-# IS Analysis V3
+# Master_Degree (formerly IS Analysis V3)
+
+> 연구 문서 목차는 [docs/INDEX.md](docs/INDEX.md)를 보세요.
 
 Reproducible UKB-PPP EUR/EAS pQTL preparation and downstream-analysis scaffolding.
 The repository deliberately separates ephemeral code (`CODE_ROOT`) from persistent
 Google Drive data (`WORK_ROOT`). See [the migration and execution guide](docs/v3_migration_guide.md).
+
+## Shared toolkit
+
+Reusable analysis code (allele harmonization, MR, coloc ABF, bounded
+downloads, column standardization) lives in [`genepi/`](genepi/README.md).
+Study scripts import it instead of keeping their own copies.
 
 ## Reviewed source and execution cleanup
 
@@ -27,7 +35,7 @@ the separate, immutable legacy checkout described in the cleanup record.
 
 ```bash
 export CODE_ROOT=/content/IS_Analysis_V3
-export WORK_ROOT=/content/drive/MyDrive/IS_Analysis_V3
+export WORK_ROOT=/content/drive/MyDrive/Master_Degree
 export SOURCE_WORK_ROOT=/content/drive/MyDrive/IS_Analysis_V2
 cd "$CODE_ROOT"
 bash scripts/setup_ido1_test_drive.sh
@@ -53,7 +61,7 @@ layout and load the generated environment variables with:
 
 ```bash
 export CODE_ROOT=/content/IS_Analysis_V3
-export WORK_ROOT=/content/drive/MyDrive/IS_Analysis_V3
+export WORK_ROOT=/content/drive/MyDrive/Master_Degree
 export SOURCE_WORK_ROOT=/content/drive/MyDrive/IS_Analysis_V2
 
 bash "$CODE_ROOT/scripts/setup_ido1_test_drive.sh"

@@ -1,0 +1,96 @@
+name: IS TenK10K SMR LAS reference LD
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/is-tenk10k-smr-las-ld.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy==2.2.6
+      - name: Compare frozen SMR instruments with EAS LAS credible set
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          python - <<'PY'
+          import csv,hashlib,io,json,math,pathlib,subprocess,zipfile
+          import numpy as np
+          out=pathlib.Path("results");out.mkdir()
+          pins={"smr":(15522049191,"1ebd9c7a8910c4eb68d25887ee90c1998ca96de3a158ea9fd0a328421e8f78b1"),"cs":(15522941201,"a0a280db0f45bcb0f2d5c253112362f0b04e85724b395edc0a7d892c08b75b80"),"phase3":(15462953783,"b1f3ed7d1442256cda432b3cef8a429f45befdc944db5424f19df7560725dd49"),"30x":(15460741507,"07ff69b1de7fdd4737d72c4501f9870402b89c92f1b0ef7c8b0bb29184c098ef")}
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def get(label):
+              i,h=pins[label]
+              b=subprocess.check_output(["gh","api",f"repos/kimtk94/IS_Analysis_V3/actions/artifacts/{i}/zip"],timeout=180)
+              assert len(b)<100_000_000 and sha(b)==h
+              z=zipfile.ZipFile(io.BytesIO(b));assert z.testzip() is None
+              return z
+          def key(p,a,b):return (int(p),*sorted((a,b)))
+          audit={"status":"HOLD","scientific_status":"HOLD","formal_coloc":"HOLD","pins":pins,"summary":[],"limits":"External reference dosage r2 only. Palindromic instruments: unordered alleles and position only, no signed direction. EUR LD tags EAS CS, not EUR fine-mapping. No causal exclusion, no replication or PP.H4."}
+          records=[]
+          try:
+              with get("smr") as z:
+                  a=json.loads(z.read("audit.json"));assert a["status"]=="EXACT_TOKEN_SCREEN_EXECUTED"
+                  rr=json.loads(z.read("candidate_gene_and_anchor_rows.json"))
+              assert len(rr)==3
+              instruments=[]
+              for x in rr:
+                  r=x["row"];c,p,al,bl=r["topSNP"].split(":")
+                  assert c=="10" and int(p)==int(r["topSNP_bp"]) and {al,bl}=={r["A1"],r["A2"]}
+                  assert float(r["p_HEIDI"])>=.01 and int(r["nsnp_HEIDI"])==20
+                  instruments.append((key(p,al,bl),r))
+              assert {k for k,r in instruments}=={(35434176,"A","T"),(35412932,"C","T"),(35218125,"A","T")}
+              with get("cs") as z:
+                  a=json.loads(z.read("audit.json"));assert a["cs"]["status"]=="VERIFIED"
+                  gw={key(x["pos38"],*x["alleles"]):x["rsid"] for x in a["cs"]["variants"]}
+              assert len(gw)==18 and gw[(35833363,"C","T")]=="rs2767060"
+              for rel in ("phase3","30x"):
+                  try:
+                      with get(rel) as z:
+                          a=json.loads(z.read("regional-audit.json"));assert a["status"]=="ANCESTRY_SPECIFIC_REFERENCE_LD_READBACK"
+                          for pop in ("EAS","EUR"):
+                              t=z.read(pop+"-variant-order.tsv");m=z.read(pop+"-reference-ld.npz");qc=a["matrix_qc"][pop]
+                              assert sha(t)==qc["order_sha256"] and sha(m)==qc["matrix_sha256"]
+                              rr=list(csv.DictReader(io.StringIO(t.decode()),delimiter="\t"))
+                              lookup={key(x["pos38"],x["effect_allele"],x["other_allele"]):(j,x) for j,x in enumerate(rr)}
+                              assert len(lookup)==len(rr)
+                              with np.load(io.BytesIO(m),allow_pickle=False) as f:R=f["R"]
+                              assert R.shape==(len(rr),len(rr)) and np.isfinite(R).all()
+                              for q,y in instruments:
+                                  current=[]
+                                  for g,rs in sorted(gw.items()):
+                                      row={"release":rel,"ancestry":pop,"gene":y["Outco_Gene"],"cell":y["cell_type"],"instrument":y["topSNP"],"gwas_rsid":rs,"gwas_pos":g[0],"r2":None,"status":"HOLD_NOT_IN_REFERENCE"}
+                                      if q in lookup and g in lookup:
+                                          i,refg=lookup[g];j,refq=lookup[q]
+                                          assert refg["rsid"]==rs
+                                          r2=float(R[i,j])**2;assert 0<=r2<=1+1e-8
+                                          row.update(r2=r2,status="MATCHED",reference_instrument_rsid=refq["rsid"])
+                                      current.append(row)
+                                  records.extend(current)
+                                  obs=[x for x in current if x["status"]=="MATCHED"]
+                                  anchor=next(x for x in current if x["gwas_rsid"]=="rs2767060")
+                                  audit["summary"].append({"release":rel,"ancestry":pop,"gene":y["Outco_Gene"],"cell":y["cell_type"],"instrument":y["topSNP"],"matched":len(obs),"expected":18,"instrument_in_reference":q in lookup,"max_pair":max(obs,key=lambda x:x["r2"]) if obs else None,"anchor_r2":anchor["r2"],"r2_ge_0_2":sum(x["r2"]>=.2 for x in obs),"r2_ge_0_8":sum(x["r2"]>=.8 for x in obs)})
+                  except Exception as e:
+                      audit.setdefault("release_errors",[]).append({"release":rel,"error":type(e).__name__,"detail":str(e)[:200]})
+              assert len(records)==216 and len(audit["summary"])==12
+              audit["status"]="REFERENCE_LD_SCREEN_EXECUTED"
+          except Exception as e:audit.update(error=type(e).__name__,detail=str(e)[:200])
+          (out/"audit.json").write_text(json.dumps(audit,indent=2,allow_nan=False))
+          (out/"pairs.json").write_text(json.dumps(records,indent=2,allow_nan=False))
+          print(json.dumps(audit,allow_nan=False))
+          if audit["status"]!="REFERENCE_LD_SCREEN_EXECUTED":raise SystemExit(1)
+          PY
+      - name: Preserve result and missingness
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: is-tenk10k-smr-las-ld
+          path: results/
+          if-no-files-found: error

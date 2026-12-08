@@ -1,0 +1,123 @@
+name: IS QTD000140 bounded LBF stream
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-qtd000140-lbf-stream.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-qtd000140-lbf-stream-20261201'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Pin prior evidence and stream official data
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import csv,gzip,hashlib,io,json,math,pathlib,re,subprocess,time,urllib.request,zipfile
+          out=pathlib.Path("evidence");out.mkdir(exist_ok=True)
+          events={"10:35566185:35569054:clu_22991_+":"CCNY","10:35316409:35335928:clu_48285_-":"RP11-324I22.4"}
+          root="https://ftp.ebi.ac.uk/pub/databases/spot/eQTL/susie/QTS000015/QTD000140/"
+          cap=1024**3
+          summary={"status":"HOLD","formal_coloc":"HOLD","dataset":"QTD000140","family":192,"evaluable":158,"stage":"pin","compressed_cap":cap,"expanded_cap":8*1024**3}
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def pin(aid,digest,name):
+              raw=subprocess.check_output(["gh","api",f"repos/kimtk94/IS_Analysis_V3/actions/artifacts/{aid}/zip"],timeout=60)
+              if sha(raw)!=digest:raise ValueError("artifact digest mismatch")
+              with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                  matches=[n for n in z.namelist() if pathlib.Path(n).name==name]
+                  if len(matches)!=1:raise ValueError("artifact member identity")
+                  return json.loads(z.read(matches[0]))
+          def variant_key(v):
+              p=v.split("_")
+              if len(p)!=4 or p[2] not in "ACGT" or p[3] not in "ACGT" or len(p[2])!=1 or len(p[3])!=1 or p[2]==p[3]:return None
+              try:return (p[0].removeprefix("chr"),int(p[1]),"".join(sorted(p[2:])))
+              except ValueError:return None
+          class Meter(io.RawIOBase):
+              def __init__(self,r,limit,deadline):
+                  self.r=r;self.limit=limit;self.deadline=deadline;self.n=0;self.h=hashlib.sha256()
+              def readable(self):return True
+              def readinto(self,b):
+                  if time.monotonic()>self.deadline:raise TimeoutError("stream deadline")
+                  x=self.r.read(min(len(b),1024*1024))
+                  self.n+=len(x);self.h.update(x)
+                  if self.n>self.limit:raise ValueError("compressed cap")
+                  b[:len(x)]=x
+                  return len(x)
+          def extract(kind,url,limit):
+              a={"url":url,"status":"HOLD"};summary[kind]=a
+              with urllib.request.urlopen(urllib.request.Request(url,headers={"User-Agent":"IS-research-public-data/1.0","Accept-Encoding":"identity"}),timeout=40) as r:
+                  if r.geturl()!=url:raise ValueError("unexpected redirect")
+                  a["http_status"]=r.status;a["content_length"]=r.headers.get("Content-Length")
+                  if a["content_length"] and int(a["content_length"])>limit:raise ValueError("declared compressed size exceeds cap")
+                  meter=Meter(r,limit,time.monotonic()+1000)
+                  rows=[];expanded=0;n=0
+                  with gzip.GzipFile(fileobj=io.BufferedReader(meter)) as gz:
+                      def lines():
+                          nonlocal expanded
+                          while True:
+                              b=gz.readline(2*1024**2)
+                              if not b:break
+                              expanded+=len(b)
+                              if len(b)>=2*1024**2 or expanded>summary["expanded_cap"]:raise ValueError("expanded cap")
+                              yield b.decode("utf-8")
+                      reader=csv.DictReader(lines(),delimiter="\t");fields=reader.fieldnames or [];a["header"]=fields
+                      required={"molecular_trait_id","variant"}|({"cs_id","pip"} if kind=="cs" else {"region","chromosome","position","lbf_variable1"})
+                      if len(fields)!=len(set(fields)) or not required.issubset(fields):raise ValueError("unrecognized schema")
+                      lbfcols=[c for c in fields if re.fullmatch(r"lbf_variable[0-9]+",c)]
+                      a["lbf_columns"]=lbfcols
+                      for row in reader:
+                          n+=1
+                          if None in row or any(v is None for v in row.values()):raise ValueError("ragged row")
+                          if row["molecular_trait_id"] in events:
+                              if len(rows)>=500000:raise ValueError("target row cap")
+                              rows.append(row)
+                  a.update(compressed_bytes=meter.n,sha256=meter.h.hexdigest(),expanded_bytes=expanded,total_rows=n,matched_rows=len(rows))
+                  if a["content_length"] and meter.n!=int(a["content_length"]):raise ValueError("incomplete transfer")
+                  return a,rows,fields
+          try:
+              old=pin(15436136333,"8d6a545bfbc96dd6d7fbf6cbd06f074d00aca78e7d5525b5b71a2994d385be8b","audit.json")
+              assert old["dataset"]=="QTD000140" and old["files"]["cs"]["status"]=="COMPLETE_READ" and old["files"]["lbf"]["error"]=="compressed byte cap"
+              gw=pin(14998202102,"6553d594e883a5edc57a8533ff8e6b37432b3df8d6227e7838d22afd90874226","las-region.json")["rows"]
+              assert len(gw)==1099
+              keys={("10",int(r["pos"]),"".join(sorted([r["effect_allele"],r["other_allele"]]))):r["rsid"] for r in gw}
+              assert len(keys)==1099
+              summary["stage"]="credible_set"
+              a,rows,fields=extract("cs",root+"QTD000140.credible_sets.tsv.gz",8*1024**2)
+              assert a["sha256"]==old["files"]["cs"]["sha256"] and a["total_rows"]==46010
+              assert [sum(x["molecular_trait_id"]==e for x in rows) for e in events]==[12,52]
+              for r in rows:
+                  pip=float(r["pip"])
+                  assert math.isfinite(pip) and 0<=pip<=1
+              with (out/"credible_sets.tsv").open("w",newline="") as f:
+                  w=csv.DictWriter(f,fieldnames=fields,delimiter="\t");w.writeheader();w.writerows(rows)
+              a["status"]="COMPLETE_READ"
+              summary["stage"]="lbf"
+              b,lb,lf=extract("lbf",root+"QTD000140.lbf_variable.txt.gz",cap)
+              if not lb:raise ValueError("no exact event rows")
+              summary["event_results"]={}
+              for e in events:
+                  er=[r for r in lb if r["molecular_trait_id"]==e]
+                  if not er:raise ValueError("missing fixed event")
+                  pairs=[(r["region"],r["variant"]) for r in er]
+                  if len(pairs)!=len(set(pairs)):raise ValueError("duplicate event-region-variant")
+                  matches={keys[variant_key(r["variant"])] for r in er if variant_key(r["variant"]) in keys}
+                  summary["event_results"][e]={"rows":len(er),"regions":sorted(set(r["region"] for r in er)),"regional_gwas_overlap":len(matches),"anchors":sorted(matches&{"rs2767060","rs2767061","rs994544"}),"credible_set_rows":sum(r["molecular_trait_id"]==e for r in rows)}
+              with (out/"lbf_events.tsv").open("w",newline="") as f:
+                  w=csv.DictWriter(f,fieldnames=lf,delimiter="\t");w.writeheader();w.writerows(lb)
+              b["status"]="COMPLETE_READ";summary["status"]="EVENT_LBF_READBACK"
+          except Exception as e:
+              summary.update(error_type=type(e).__name__,error=str(e)[:300])
+          summary["limits"]="Exact event extraction only; no signal index inference, ancestry-specific QTL LD, calibrated posterior, or causal claim. Full cis coverage not asserted."
+          (out/"audit.json").write_text(json.dumps(summary,indent=2)+"\n")
+          print(json.dumps(summary,indent=2))
+          if summary["status"]!="EVENT_LBF_READBACK":raise SystemExit(1)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: is-qtd000140-lbf-stream
+          path: evidence/
+          if-no-files-found: error

@@ -1,0 +1,81 @@
+name: IS FZD8 arterial eQTL lead evidence
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-fzd8-arterial-lead-evidence.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-fzd8-arterial-lead-evidence-20261201'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install numpy==2.2.6
+      - name: Compare previously reported FZD8 regional leads with fixed LAS anchors
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import csv,io,zipfile,json,hashlib,subprocess,math
+          from pathlib import Path
+          import numpy as np
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def pin(aid,h,cap):
+              b=subprocess.check_output(['gh','api',f'repos/kimtk94/IS_Analysis_V3/actions/artifacts/{aid}/zip'],timeout=120)
+              assert len(b)<=cap and sha(b)==h
+              z=zipfile.ZipFile(io.BytesIO(b));assert z.testzip() is None
+              return z
+          out={'status':'HOLD','formal_coloc':'HOLD','family':192,'evaluable':158,'rows':[]}
+          try:
+              with pin(15357420248,'d2e5846af87984c34301b77b53d135881400df28d689492f2914127ce119f682',1000000) as z:
+                  q=json.loads(z.read('audit.json'))
+              assert q['status']=='ADDITIONAL_ARTERIAL_NOMINAL_REGION_VERIFIED'
+              leads={x['dataset']:x for x in q['cells'] if x['gene_id']=='ENSG00000177283'}
+              assert {k:x['lead_common_subset'] for k,x in leads.items()}=={'QTD000136':'rs315576','QTD000141':'rs141966476'}
+              with pin(14998202102,'6553d594e883a5edc57a8533ff8e6b37432b3df8d6227e7838d22afd90874226',2000000) as z:
+                  g=json.loads(z.read('las-region.json'))
+              gw={x['rsid']:x for x in g['rows']};assert len(gw)==1099 and g['exact_matched']==1099
+              with pin(15360021173,'445f956298faed0ba2a3267b12e876ea64152f0a815201134b7d1fa771cb9b83',30000000) as z:
+                  a=json.loads(z.read('regional-audit.json'));o=z.read('variant-order.tsv');m=z.read('reference30x-ld.npz')
+                  assert sha(o)==a['order_sha256'] and sha(m)==a['matrix_sha256']
+              order=list(csv.DictReader(io.StringIO(o.decode()),delimiter='\t'))
+              ix={x['rsid']:i for i,x in enumerate(order)};assert len(ix)==1087
+              with np.load(io.BytesIO(m),allow_pickle=False) as ld:
+                  for ds,x in sorted(leads.items()):
+                      v=x['lead_common_subset'];r=gw[v]
+                      for pop in ('EAS','EUR'):
+                          R=ld[pop];assert R.shape==(1087,1087)
+                          for anchor in ('rs2767060','rs994544'):
+                              rec={'dataset':ds,'gene_id':x['gene_id'],'lead':v,'lead_source_qtl_p':x['lead_source_p'],'anchor_qtl_p':x['anchor']['source_p'],'ancestry':pop,'anchor':anchor,'lead_las_beta':r[pop+'_beta'],'lead_las_se':r[pop+'_se'],'lead_las_p':r[pop+'_p'],'anchor_las_p':gw[anchor][pop+'_p'],'status':'HOLD_LD','r2':None}
+                              if v in ix and anchor in ix:
+                                  for rs in (v,anchor):
+                                      o=order[ix[rs]]
+                                      assert (o['effect_allele'],o['other_allele'])==(gw[rs]['effect_allele'],gw[rs]['other_allele'])
+                                  val=float(R[ix[v],ix[anchor]]);assert math.isfinite(val) and abs(val)<=1+1e-10
+                                  rec.update(status='OBSERVED_REFERENCE_LD',r2=val*val)
+                              out['rows'].append(rec)
+              assert len(out['rows'])==8
+              with open('fzd8-lead-evidence.tsv','w',newline='') as f:
+                  w=csv.DictWriter(f,fieldnames=list(out['rows'][0]),delimiter='\t');w.writeheader();w.writerows(out['rows'])
+              out['tsv_sha256']=sha(Path('fzd8-lead-evidence.tsv').read_bytes())
+              out['status']='FZD8_LEAD_EVIDENCE_COMPLETE'
+          except Exception as e:
+              out['reason']=type(e).__name__+': '+str(e)[:300]
+          out['limits']='Previously selected common-subset eQTL leads only, not independent replication, full cis lead or fine-mapped variant. External reference LD is descriptive. No new association tests, no causality, no posterior, no primary-family change. pQTL status remains unknown.'
+          Path('audit.json').write_text(json.dumps(out,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(out,indent=2,allow_nan=False))
+          if out['status']!='FZD8_LEAD_EVIDENCE_COMPLETE':raise SystemExit(1)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: is-fzd8-arterial-lead-evidence
+          path: |
+            audit.json
+            fzd8-lead-evidence.tsv
+          if-no-files-found: error

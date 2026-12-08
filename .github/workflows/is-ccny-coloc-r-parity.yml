@@ -1,0 +1,131 @@
+name: IS CCNY official R coloc parity
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-ccny-coloc-r-parity.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  parity:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-ccny-coloc-r-parity-20261201'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: '4.4.3'
+          use-public-rspm: true
+      - name: Initialize recovery audit
+        run: |
+          mkdir -p results
+          printf '%s\n' 'Previous runs 46585110386 and 46585421164 failed before analysis. Run 46585738534 installed official source and ran all 54 scenarios, but public wrapper did not forward custom effect_priors. Preserve failure artifact 15456538014. Scientific HOLD.' > results/install_status.txt
+      - name: Check out immutable public upstream source
+        uses: actions/checkout@v4
+        with:
+          repository: chr1swallace/coloc
+          ref: 27776b1bb14e19d1542798ac7477fa378fc2fc0d
+          path: upstream-coloc
+          persist-credentials: false
+      - name: Verify source identity and install local checkout
+        run: |
+          python3 - <<'PY'
+          import hashlib,subprocess
+          from pathlib import Path
+          root=Path('upstream-coloc')
+          expected='27776b1bb14e19d1542798ac7477fa378fc2fc0d'
+          assert subprocess.check_output(['git','-C',str(root),'rev-parse','HEAD'],text=True).strip()==expected
+          for file,blob in [('DESCRIPTION','688a507dea90c903bb9e14af08862e94bcf9d791'),('R/claudia.R','043783ac5ddec3477ff3b91e3e1faf271c51ce09')]:
+              data=(root/file).read_bytes()
+              assert hashlib.sha1(b'blob '+str(len(data)).encode()+b'\0'+data).hexdigest()==blob,file
+          Path('results/source_identity.txt').write_text(expected+'\nDESCRIPTION and R/claudia.R blob verification passed.\n')
+          PY
+          Rscript -e 'install.packages("remotes"); remotes::install_local("upstream-coloc", upgrade="never", dependencies=NA, build_vignettes=FALSE); stopifnot(as.character(packageVersion("coloc"))=="6.0.3"); writeLines(capture.output(packageDescription("coloc")),"results/coloc_package_description.txt")'
+          printf '%s\n' 'Installed verified local checkout, coloc 6.0.3.' > results/install_status.txt
+      - name: Download and verify immutable inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/15456086574/zip" > nominal.zip
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/15457220497/zip" > python.zip
+          python3 - <<'PY'
+          import hashlib,zipfile
+          from pathlib import Path
+          for p,h,n,target in [
+            ('nominal.zip','004bbd5c2c6781c81727e7edc4ca4aa7b213f9c177fbb1fa236ce3d301329998','ancestry_specific_nominal_grid.tsv','input'),
+            ('python.zip','4c3412b99c48c6bb4780c7b086f845367dd8e90228eec688abba14533f9a1388','ccny_restricted_abf_sensitivity.tsv','reference')]:
+              assert hashlib.sha256(Path(p).read_bytes()).hexdigest()==h
+              with zipfile.ZipFile(p) as z:
+                  assert z.testzip() is None
+                  Path(target).mkdir(exist_ok=True)
+                  (Path(target)/n).write_bytes(z.read(n))
+          Path('results').mkdir(exist_ok=True)
+          PY
+      - name: Compare package internals and public default controls separately
+        run: |
+          Rscript - <<'RS'
+          options(digits=17)
+          stopifnot(as.character(packageVersion("coloc"))=="6.0.3")
+          g <- read.delim("input/ancestry_specific_nominal_grid.tsv",check.names=FALSE,stringsAsFactors=FALSE)
+          p <- read.delim("reference/ccny_restricted_abf_sensitivity.tsv",check.names=FALSE,stringsAsFactors=FALSE)
+          stopifnot(nrow(g)==11695L,nrow(p)==54L)
+          keys <- c("study","assumed_qtl_sd","gwas_prior_sd","p12")
+          stopifnot(!anyDuplicated(p[keys]))
+          names_pp <- paste0("PP.H",0:4,".abf")
+          rows <- vector("list",nrow(p)); warns <- character()
+          for (i in seq_len(nrow(p))) {
+            x <- p[i,]
+            d <- g[g$event=="10:35566185:35569054:clu_22991_+" & g$study==x$study,]
+            stopifnot(nrow(d)==x$n, !anyDuplicated(d$variant), all(d$nominal_status=="MATCHED"),
+              all(is.finite(d$gwas_beta_qtl_ALT)),all(is.finite(d$qtl_beta_source)),
+              all(is.finite(d$gwas_se)),all(d$gwas_se>0),all(is.finite(d$qtl_se)),all(d$qtl_se>0))
+            D1 <- list(type="cc",snp=d$variant,beta=d$gwas_beta_qtl_ALT,varbeta=d$gwas_se^2)
+            D2 <- list(type="quant",snp=d$variant,beta=d$qtl_beta_source,varbeta=d$qtl_se^2,sdY=x$assumed_qtl_sd)
+            # Public wrapper in this pinned release does not forward effect_priors.
+            # Keep its unmodified default as a separate control for every scenario.
+            fit <- withCallingHandlers(coloc::coloc.abf(D1,D2,p1=x$p1,p2=x$p2,p12=x$p12),
+               warning=function(w){warns <<- c(warns,paste(i,conditionMessage(w)));invokeRestart("muffleWarning")})
+            stopifnot(as.integer(fit$summary[["nsnps"]])==x$n,all(names_pp %in% names(fit$summary)))
+            public <- unname(fit$summary[names_pp])
+            # Explicit custom priors through original, unmodified package internals.
+            abf <- getFromNamespace("approx.bf.estimates","coloc")
+            combine <- getFromNamespace("combine.abf","coloc")
+            priors <- c(quant=.15,cc=x$gwas_prior_sd)
+            aa <- abf(z=D1$beta/sqrt(D1$varbeta), V=D1$varbeta, type="cc",effect_priors=priors)
+            bb <- abf(z=D2$beta/sqrt(D2$varbeta), V=D2$varbeta, type="quant",sdY=D2$sdY,effect_priors=priors)
+            y <- unname(combine(aa$lABF,bb$lABF,x$p1,x$p2,x$p12,quiet=TRUE)[names_pp])
+            stopifnot(x$n*x$p1<1,x$n*x$p2<1,x$n*x$p12<1)
+            old <- as.numeric(unlist(x[paste0("conditional_H",0:4)]))
+            stopifnot(all(is.finite(y)),abs(sum(y)-1)<1e-10)
+            if(x$gwas_prior_sd==.2) stopifnot(max(abs(public-y))<1e-10)
+            delta <- abs(y-old)
+            rows[[i]] <- cbind(x,as.data.frame(as.list(setNames(y,paste0("R_H",0:4)))),
+                           as.data.frame(as.list(setNames(delta,paste0("abs_diff_H",0:4)))),max_abs_diff=max(delta),
+                           as.data.frame(as.list(setNames(public,paste0("public_default_H",0:4)))),public_max_abs_diff=max(abs(public-old)))
+          }
+          res <- do.call(rbind,rows)
+          write.table(res,"results/ccny_R_coloc_parity.tsv",sep="\t",row.names=FALSE,quote=FALSE)
+          writeLines(capture.output(sessionInfo()),"results/R_sessionInfo.txt")
+          writeLines(warns,"results/R_warnings.txt")
+          maxerr <- max(res$max_abs_diff)
+          default_pass <- sum(res$public_max_abs_diff<1e-10)
+          stopifnot(default_pass==18L,all(res$public_max_abs_diff[res$gwas_prior_sd==.2]<1e-10),all(res$public_max_abs_diff[res$gwas_prior_sd!=.2]>=1e-10))
+          writeLines(c("status: conditional implementation parity only; custom priors through unmodified R package internals, public wrapper default controls separately","previous failed parity run: 46585738534 / artifact 15456538014",paste("public_default_matching_scenarios:",default_pass),paste("internal_matching_scenarios:",sum(res$max_abs_diff<1e-10)),paste("scenarios:",nrow(res)),paste("max_abs_diff:",format(maxerr,digits=17)),paste("coloc:",packageVersion("coloc")),"scientific_status: HOLD","formal_coloc: HOLD","Assumed scale and one causal signal; incomplete variant coverage and QTL ancestry transferability unresolved."),"results/audit.txt")
+          stopifnot(maxerr<1e-10,all(res$R_H4<.8))
+          png("results/Supplementary_Figure4_CCNY.png",width=2100,height=1500,res=300)
+          par(mfrow=c(2,1),mar=c(4.2,5,2.8,1))
+          for (s in c("EAS_LAS","EUR_LAS")) {
+            q <- res[res$study==s,]
+            plot(log10(q$p12),q$R_H4*100,pch=16,col=as.integer(factor(q$gwas_prior_sd)),xlab="log10 per-variant shared prior (p12)",ylab="Conditional H4 (%)",main=paste(s,"restricted CCNY model"),ylim=c(0,100))
+            abline(h=80,lty=2,col="grey50")
+            legend("topleft",legend=paste("GWAS prior SD",sort(unique(q$gwas_prior_sd))),pch=16,col=1:3,bty="n",cex=.75)
+          }
+          dev.off()
+          
+          RS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-ccny-coloc-r-parity
+          path: results/
+          if-no-files-found: error

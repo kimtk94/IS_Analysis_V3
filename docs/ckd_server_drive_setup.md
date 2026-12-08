@@ -7,8 +7,8 @@ Recommended storage model:
 2. **Download staging + compute**: local server filesystem
    - default: `/srv/is-analysis/data/ckd`
 3. **Long-term public-data storage**: Google Drive via `rclone`
-   - `IS_Analysis_V3/data/rawdata/ckd`
-   - `IS_Analysis_V3/data/analysis_ready/ckd`
+   - `Master_Degree/data/rawdata/ckd`
+   - `Master_Degree/data/analysis_ready/ckd`
 4. **Restricted KoGES individual-level data**: do not sync to this public-data Drive tree.
 
 ## 1. Clone/update repository
@@ -80,14 +80,14 @@ rclone lsd gdrive:
 cd /srv/is-analysis/IS_Analysis_V3
 RCLONE_REMOTE=gdrive \
 LOCAL_CKD_ROOT=/srv/is-analysis/data/ckd \
-DRIVE_BASE='IS_Analysis_V3/data' \
+DRIVE_BASE='Master_Degree/data' \
   server/ckd_sync_to_drive.sh
 ```
 
 Resulting Drive layout:
 
 ```text
-IS_Analysis_V3/
+Master_Degree/
 └── data/
     ├── rawdata/
     │   └── ckd/

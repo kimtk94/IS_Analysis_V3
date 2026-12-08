@@ -1,0 +1,77 @@
+name: MASTER glaucoma bovine source qualification
+on:
+  push:
+    branches: [research/glau-bovine-source-20261204]
+    paths: ['.github/workflows/glau-bovine-source-20261204.yml']
+permissions:
+  contents: read
+jobs:
+  source:
+    if: github.repository == 'kimtk94/IS_Analysis_V3' && github.ref == 'refs/heads/research/glau-bovine-source-20261204'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Read official public source metadata and supplementary workbooks
+        shell: python
+        run: |
+          import csv, io, json, hashlib, urllib.request, urllib.parse, zipfile, pathlib, re, xml.etree.ElementTree as ET
+          out = pathlib.Path('evidence'); out.mkdir()
+          report = {'scientific_status':'HOLD','bioproject':'PRJNA315985','doi':'10.1371/journal.pone.0169671','expected_strains':{'BTM56':'R','BTM61':'R','BTM64':'R','BTM73':'NR','BTM80':'NR','BTM81':'NR'},'sources':{}}
+          def fetch(url,cap):
+              with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'public-research-audit/1.0','Accept-Encoding':'identity'}),timeout=45) as r:
+                  b=r.read(cap+1)
+                  if len(b)>cap: raise ValueError('size limit')
+                  return b,r.status
+          def sha(b): return hashlib.sha256(b).hexdigest()
+          fields='run_accession,sample_accession,sample_alias,experiment_title,library_name,scientific_name,library_strategy,library_layout,read_count,base_count'
+          url='https://www.ebi.ac.uk/ena/portal/api/filereport?'+urllib.parse.urlencode({'accession':'PRJNA315985','result':'read_run','fields':fields,'format':'tsv','limit':0})
+          try:
+              b,http=fetch(url,2000000)
+              rows=list(csv.DictReader(io.StringIO(b.decode('utf-8')),delimiter='\t'))
+              assert rows and set(fields.split(','))<=set(rows[0]), 'metadata schema'
+              assert all(re.fullmatch(r'[SED]RR\d+',x['run_accession']) for x in rows), 'run identity'
+              (out/'ena_public_run_metadata.tsv').write_bytes(b)
+              report['sources']['ena']={'http':http,'sha256':sha(b),'rows':len(rows),'unique_runs':len({x['run_accession'] for x in rows}),'unique_samples':len({x['sample_accession'] for x in rows}),'species':sorted({x['scientific_name'] for x in rows}),'layout':sorted({x['library_layout'] for x in rows}),'strategy':sorted({x['library_strategy'] for x in rows}),'status':'INVENTORY_READ','pairing':'HOLD_MANUAL_SOURCE_REVIEW'}
+          except Exception as e:
+              report['sources']['ena']={'status':'HOLD','error':type(e).__name__,'detail':str(e)[:200]}
+          ns={'m':'http://schemas.openxmlformats.org/spreadsheetml/2006/main'}
+          for suffix in ['s002','s004','s005','s006']:
+              url='https://journals.plos.org/plosone/article/file?id=10.1371/journal.pone.0169671.'+suffix+'&type=supplementary'
+              try:
+                  b,http=fetch(url,12000000)
+                  with zipfile.ZipFile(io.BytesIO(b)) as z:
+                      assert sum(i.file_size for i in z.infolist())<=100000000 and len(z.infolist())<1000, 'expansion limit'
+                      assert z.testzip() is None, 'CRC failure'
+                      wb=ET.fromstring(z.read('xl/workbook.xml'))
+                      sheets=[x.attrib.get('name') for x in wb.findall('.//m:sheet',ns)]
+                      shared=[]
+                      if 'xl/sharedStrings.xml' in z.namelist():
+                          ss=ET.fromstring(z.read('xl/sharedStrings.xml'))
+                          shared=[''.join(t.text or '' for t in si.findall('.//m:t',ns)) for si in ss.findall('m:si',ns)]
+                      inventory=[]
+                      for name in sorted(z.namelist()):
+                          if not re.fullmatch(r'xl/worksheets/sheet\d+\.xml',name): continue
+                          root=ET.fromstring(z.read(name)); rows=root.findall('.//m:sheetData/m:row',ns)
+                          first=[]
+                          for row in rows[:4]:
+                              cells=[]
+                              for c in row.findall('m:c',ns)[:25]:
+                                  v=c.findtext('m:v',default='',namespaces=ns)
+                                  if c.get('t')=='s' and v.isdigit(): v=shared[int(v)]
+                                  elif c.get('t')=='inlineStr': v=''.join(t.text or '' for t in c.findall('.//m:t',ns))
+                                  cells.append({'cell':c.get('r'),'value':v[:160]})
+                              first.append(cells)
+                          inventory.append({'member':name,'row_elements':len(rows),'first_rows':first})
+                  (out/f'plos_{suffix}.xlsx').write_bytes(b)
+                  report['sources'][suffix]={'status':'WORKBOOK_READ','http':http,'sha256':sha(b),'bytes':len(b),'sheets':sheets,'schema_inventory':inventory}
+              except Exception as e:
+                  report['sources'][suffix]={'status':'HOLD','error':type(e).__name__,'detail':str(e)[:200]}
+          report['limits']='Published selected DEG tables are not a full sample expression matrix. No inferred pairing, orthology, interaction inference, or scientific promotion.'
+          (out/'result.json').write_text(json.dumps(report,indent=2)+'\n')
+          print(json.dumps(report,indent=2))
+      - uses: actions/upload-artifact@v4
+        with:
+          name: glau-bovine-source-qualification
+          path: evidence/
+          retention-days: 30
+          if-no-files-found: error

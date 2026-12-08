@@ -20,8 +20,17 @@ import math
 from collections import Counter, defaultdict
 from pathlib import Path
 
-COMP = {"A": "T", "T": "A", "C": "G", "G": "C"}
-PAL = {frozenset(("A", "T")), frozenset(("C", "G"))}
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from genepi.harmonize import harmonize_alleles  # noqa: E402
+from genepi.harmonize import is_palindromic as is_pal  # noqa: E402,F401
+from genepi.harmonize import norm_allele  # noqa: E402,F401
+from genepi.mr import ivw_fixed, wald_ratio  # noqa: E402
+from genepi.stats import bh_adjust  # noqa: E402,F401
+from genepi.stats import p_from_z as p_norm  # noqa: E402,F401
+from genepi.tsvio import fnum, read_tsv, write_tsv  # noqa: E402,F401
+
 OUTCOMES = [
     ("EUR", "eGFRcrea"), ("EUR", "CKD"), ("EUR", "BUN"),
     ("EUR", "eGFRcys"), ("EUR", "UACR"),
@@ -31,105 +40,12 @@ SUPPORT = [("EUR", "CKD"), ("EUR", "BUN"), ("EUR", "eGFRcys"), ("EUR", "UACR")]
 RISK_SIGN = {"eGFRcrea": -1.0, "eGFRcys": -1.0, "CKD": 1.0, "BUN": 1.0, "UACR": 1.0}
 
 
-def fnum(x):
-    if x is None:
-        return None
-    s = str(x).strip()
-    if not s or s.lower() in {"na", "nan", ".", "none"}:
-        return None
-    try:
-        v = float(s)
-    except ValueError:
-        return None
-    return v if math.isfinite(v) else None
-
-
-def norm_allele(x):
-    return "" if x is None else str(x).strip().upper()
-
-
-def complement(a):
-    return COMP.get(a) if len(a) == 1 else None
-
-
-def is_pal(a, b):
-    return len(a) == 1 and len(b) == 1 and frozenset((a, b)) in PAL
-
-
-def read_tsv(path):
-    opener = gzip.open if path.suffix == ".gz" else open
-    with opener(path, "rt", encoding="utf-8", newline="") as fh:
-        yield from csv.DictReader(fh, delimiter="\t")
-
-
-def write_tsv(path, rows, fields):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    opener = gzip.open if path.suffix == ".gz" else open
-    with opener(path, "wt", encoding="utf-8", newline="") as fh:
-        w = csv.DictWriter(
-            fh, fieldnames=fields, delimiter="\t", lineterminator="\n",
-            extrasaction="ignore",
-        )
-        w.writeheader()
-        w.writerows(rows)
-
-
-def p_norm(z):
-    return math.erfc(abs(z) / math.sqrt(2.0))
-
-
-def bh_adjust(ps):
-    valid = [(i, p) for i, p in enumerate(ps) if p is not None and math.isfinite(p)]
-    out = [None] * len(ps)
-    if not valid:
-        return out
-    valid.sort(key=lambda x: x[1])
-    m = len(valid)
-    prev = 1.0
-    for rank_rev, (i, p) in enumerate(reversed(valid), start=1):
-        rank = m - rank_rev + 1
-        q = min(prev, p * m / rank, 1.0)
-        out[i] = q
-        prev = q
-    return out
-
-
 def harmonize(exp, out, maf_threshold, freq_tolerance):
     """Return (status, sign), orienting outcome beta to exposure ALT allele."""
-    alt, ref = norm_allele(exp["alt_allele"]), norm_allele(exp["ref_allele"])
-    ea, oa = norm_allele(out["effect_allele"]), norm_allele(out["other_allele"])
-    if not alt or not ref or not ea or not oa:
-        return "missing_allele", None
-
-    if is_pal(alt, ref):
-        # Palindromic variants cannot be strand-resolved from allele letters alone,
-        # but the outcome allele pair must still be the same biological pair.
-        if frozenset((ea, oa)) != frozenset((alt, ref)):
-            return "palindrome_allele_mismatch", None
-        afx, afo = fnum(exp.get("alt_freq")), fnum(out.get("eaf"))
-        if afx is None or afo is None:
-            return "palindrome_no_frequency", None
-        if min(afx, 1.0 - afx) > maf_threshold:
-            return "palindrome_ambiguous_maf", None
-        d_keep = abs(afo - afx)
-        d_flip = abs(afo - (1.0 - afx))
-        if min(d_keep, d_flip) > freq_tolerance:
-            return "palindrome_frequency_mismatch", None
-        if abs(d_keep - d_flip) < 0.05:
-            return "palindrome_frequency_ambiguous", None
-        return ("palindrome_freq_keep", 1) if d_keep < d_flip else ("palindrome_freq_flip", -1)
-
-    if (ea, oa) == (alt, ref):
-        return "direct", 1
-    if (ea, oa) == (ref, alt):
-        return "swapped", -1
-    cea, coa = complement(ea), complement(oa)
-    if cea is not None and coa is not None:
-        if (cea, coa) == (alt, ref):
-            return "strand", 1
-        if (cea, coa) == (ref, alt):
-            return "strand_swapped", -1
-    return "allele_mismatch", None
+    return harmonize_alleles(exp["alt_allele"], exp["ref_allele"],
+                             out["effect_allele"], out["other_allele"],
+                             exp.get("alt_freq"), out.get("eaf"),
+                             maf_threshold, freq_tolerance)
 
 
 def load_instruments(path, f_threshold):
@@ -167,28 +83,15 @@ def load_outcome(path):
 
 
 def wald(inst):
-    bx, by, sy = inst["beta_exposure"], inst["beta_outcome"], inst["se_outcome"]
-    beta = by / bx
-    se = sy / abs(bx)
-    return beta, se, p_norm(beta / se) if se > 0 else 0.0
+    r = wald_ratio(inst["beta_exposure"], inst["beta_outcome"], inst["se_outcome"])
+    return r.beta, r.se, r.p
 
 
 def ivw(insts):
-    good = [x for x in insts if x["se_outcome"] > 0 and x["beta_exposure"] != 0]
-    if not good:
+    r = ivw_fixed(insts)
+    if r is None:
         return None, None, None, None
-    den = sum((x["beta_exposure"] ** 2) / (x["se_outcome"] ** 2) for x in good)
-    if den <= 0:
-        return None, None, None, None
-    num = sum((x["beta_exposure"] * x["beta_outcome"]) / (x["se_outcome"] ** 2) for x in good)
-    beta = num / den
-    se = math.sqrt(1.0 / den)
-    p = p_norm(beta / se)
-    q = sum(
-        ((x["beta_outcome"] - beta * x["beta_exposure"]) ** 2) / (x["se_outcome"] ** 2)
-        for x in good
-    )
-    return beta, se, p, q
+    return r.beta, r.se, r.p, r.q
 
 
 def outcome_result(ancestry, phenotype, outcome, by_rsid, anchors, maf_threshold, freq_tolerance):

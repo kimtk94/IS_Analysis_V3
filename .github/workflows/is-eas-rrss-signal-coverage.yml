@@ -1,0 +1,117 @@
+name: IS EAS robust RSS signal coverage readback
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-eas-rrss-signal-coverage.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-eas-rrss-signal-coverage-20261202'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Read actual EAS signal and QTL L1 support
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import csv,hashlib,io,json,math,subprocess,zipfile
+          from pathlib import Path
+          repo='kimtk94/IS_Analysis_V3'
+          pins={
+            'eas':(15513906648,263401,'a37b2801e17fd470730c5f3531a41247fb193878cf5cf6fdada68e229cb755a6'),
+            'coverage':(15512882566,2458,'7c815c7278738bc6a82da77db72aa4a131f68312bc927a9365aefe967e11e88f'),
+            'qtl':(15435379921,None,'9b17c635bdbd54e3791ae513d69e6f1d2a6ca0fb35503a4becaf585eb6142063'),
+            'grid':(15437253593,None,'4cca8489e90ae46dc893e16cd001712a6ac3553e9e49c47bffb25cf24196e5a0')}
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def get(label):
+              i,n,h=pins[label]
+              b=subprocess.check_output(['gh','api',f'repos/{repo}/actions/artifacts/{i}/zip'],timeout=120)
+              assert len(b)<10_000_000 and (n is None or len(b)==n) and sha(b)==h
+              z=zipfile.ZipFile(io.BytesIO(b));assert z.testzip() is None;return z
+          def rows(z,name):return list(csv.DictReader(io.StringIO(z.read(name).decode()),delimiter='\t'))
+          def key(pos,a,b):return (int(pos),*sorted((a,b)))
+          def qkey(v):
+              c,p,a,b=v.split('_');assert c=='chr10'
+              return key(p,a,b)
+          def weights(d):
+              m=max(d.values());w={k:math.exp(v-m) for k,v in d.items()};den=math.fsum(w.values())
+              return {k:v/den for k,v in w.items()}
+          out=Path('results');out.mkdir()
+          with get('coverage') as c:
+              cv=json.loads(c.read('coverage.json'));assert cv['status']=='FIT_INPUT_QTL_COVERAGE_READBACK'
+          with get('qtl') as q:
+              lbf=rows(q,'lbf_events.tsv');cs=rows(q,'credible_sets.tsv')
+          with get('grid') as g:
+              raw=g.read('qtl_las_coverage.tsv');assert sha(raw)==json.loads(g.read('audit.json'))['grid_sha256']
+              grid=rows(g,'qtl_las_coverage.tsv')
+          assert (len(lbf),len(cs),len(grid))==(12118,64,24236)
+          fits={};meta={}
+          with get('eas') as z:
+              manifest=json.loads(z.read('manifest.json'))
+              assert set(z.namelist())==set(manifest)|{'manifest.json'}
+              for name,m in manifest.items():
+                  b=z.read(name);assert len(b)==m['bytes'] and sha(b)==m['sha256']
+              v=rows(z,'variants.tsv');assert len(v)==3500
+              k=[key(x['pos38'],x['ea'],x['oa']) for x in v]
+              assert len(set(k))==3500
+              source=json.loads(z.read('inputs.json'))
+              assert source['gwas_n'] is None and source['ancestry']=='EAS' and source['p']==3500 and source['B']==504
+              assert sha(z.read('variants.tsv'))==source['variant_order_sha256']
+              for release in ('phase3','30x'):
+                  a=json.loads(z.read(release+'-audit.json'))
+                  assert a['computational_gate'] is True and a['converged'] is True and a['fallback'] is False
+                  assert a['n_cs']==1 and a['lbf_shape']==[10,3500] and a['gwas_n_supplied'] is False
+                  c=a['credible_sets'][0];assert c['name']=='L1' and c['size']==18
+                  # Pinned upstream maps CS label L1 to original LBF row 1, not list order.
+                  indices=c['indices'];assert len(indices)==len(set(indices))==18 and all(1<=i<=3500 for i in indices)
+                  mat=[[float(x) for x in line.split('\t')] for line in z.read(release+'-quarantined-lbf.tsv').decode().splitlines()]
+                  assert len(mat)==10 and all(len(r)==3500 and all(map(math.isfinite,r)) for r in mat)
+                  d=dict(zip(k,mat[0]));w=weights(d);cskeys={k[i-1] for i in indices}
+                  pip=rows(z,release+'-exploratory-pip.tsv');assert len(pip)==3500
+                  assert all(key(x['pos38'],x['ea'],x['oa'])==kk and x['rsid']==y['rsid'] for x,kk,y in zip(pip,k,v))
+                  assert all(0<=float(x['pip'])<=1 for x in pip)
+                  peak=max(d,key=d.get);assert v[k.index(peak)]['rsid']=='rs2767060'
+                  assert peak in cskeys
+                  fits[release]=(d,w,cskeys)
+                  meta[release]=dict(cs_mass=math.fsum(w[j] for j in cskeys),peak_rsid=v[k.index(peak)]['rsid'],peak_weight=w[peak],cs_size=len(cskeys))
+          assert fits['phase3'][2]==fits['30x'][2]
+          idx=dict(zip(k,v));result=[]
+          for e,gene,n in [('10:35316409:35335928:clu_48285_-','CCNY-AS1',5899),('10:35566185:35569054:clu_22991_+','CCNY',6219)]:
+              q={qkey(x['variant']):float(x['lbf_variable1']) for x in lbf if x['molecular_trait_id']==e}
+              assert len(q)==n and all(map(math.isfinite,q.values()))
+              qcs={qkey(x['variant']) for x in cs if x['molecular_trait_id']==e and x['cs_id']==e+'_L1'}
+              qw=weights(q);overlap=set(k)&set(q)
+              gg={qkey(x['variant']):x for x in grid if x['event']==e and x['study']=='EAS_LAS'}
+              assert len(gg)==n
+              for j in overlap:
+                  x=gg[j];y=idx[j];assert x['status']=='MATCHED_COORD_ALLELE' and x['gwas_rsid']==y['rsid']
+                  alt=x['variant'].split('_')[3]
+                  assert math.isclose(float(y['z'])*(1 if y['ea']==alt else -1),float(x['gwas_beta_qtl_ALT'])/float(x['gwas_se']),abs_tol=1e-11,rel_tol=0)
+              qmass=math.fsum(qw[j] for j in overlap)
+              prev=[x for x in cv['rows'] if x['event']==e and x['scope']=='EAS']
+              assert len(prev)==1 and len(overlap)==prev[0]['fit_overlap_n'] and abs(qmass-prev[0]['weight_fraction'])<1e-12
+              for release,(d,w,c) in fits.items():
+                  gm=math.fsum(w[j] for j in overlap)
+                  # Unconditional normalized single-effect LBF support, not PP.H4.
+                  row=dict(event=e,gene=gene,release=release,overlap_n=len(overlap),gwas_weight_fraction=gm,qtl_weight_fraction=qmass,gwas_cs_retained=len(c&overlap),gwas_cs_total=len(c),qtl_cs_retained=len(qcs&overlap),qtl_cs_total=len(qcs),cs_intersection_n=len(c&qcs),gwas_lead_in_qtl=max(d,key=d.get) in overlap,qtl_lead_in_gwas=max(q,key=q.get) in overlap,bilateral_thresholds={str(t):min(gm,qmass)>=t for t in [.5,.7,.8,.9,.95]})
+                  result.append(row);print(json.dumps(row),flush=True)
+          assert len(result)==4
+          d1,w1,c1=fits['phase3'];d2,w2,c2=fits['30x']
+          delta=max(abs(d1[j]-d2[j]) for j in k)
+          tv=.5*math.fsum(abs(w1[j]-w2[j]) for j in k)
+          payload=dict(status='EAS_SIGNAL_COVERAGE_READBACK',scientific_status='HOLD',formal_coloc='HOLD',pins=pins,manifest_members=len(manifest),signal_component='L1',release_meta=meta,release_cs_jaccard=1.0,release_max_abs_lbf_difference=delta,release_normalized_weight_tv=tv,rows=result,limits='Same reference participants, not replication. Normalized exp(LBF) support only; no calibrated posterior, no PP.H4, no formal coloc, no causal inference. Actual no-N robust LBF calibration and mixed GWAS estimand remain unresolved.')
+          (out/'audit.json').write_text(json.dumps(payload,indent=2,allow_nan=False)+'\n')
+          print(json.dumps(payload),flush=True)
+          PY
+          rc=$?
+          if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-eas-rrss-signal-coverage
+          path: results/
+          if-no-files-found: warn

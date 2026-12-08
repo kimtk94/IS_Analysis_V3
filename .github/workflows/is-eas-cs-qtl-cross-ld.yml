@@ -1,0 +1,124 @@
+name: IS EAS full GWAS CS to QTL CS LD
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-eas-cs-qtl-cross-ld.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-eas-cs-qtl-cross-ld-20261202'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy==2.2.6
+      - name: Exact cross-CS tagging with frozen reference inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash {0}
+        run: |
+          python -u - <<'PY'
+          import csv,hashlib,io,json,math,subprocess,zipfile
+          from pathlib import Path
+          import numpy as np
+          repo='kimtk94/IS_Analysis_V3'
+          pins={'eas':(15513906648,'a37b2801e17fd470730c5f3531a41247fb193878cf5cf6fdada68e229cb755a6'),
+                'qtl':(15435379921,'9b17c635bdbd54e3791ae513d69e6f1d2a6ca0fb35503a4becaf585eb6142063'),
+                'coverage':(15514790094,'debc45d913001075392d8c5be792bc77c69d4011621479e31f634b8e47fb21e1'),
+                'phase3':(15462953783,'b1f3ed7d1442256cda432b3cef8a429f45befdc944db5424f19df7560725dd49'),
+                '30x':(15460741507,'07ff69b1de7fdd4737d72c4501f9870402b89c92f1b0ef7c8b0bb29184c098ef')}
+          def sha(b):return hashlib.sha256(b).hexdigest()
+          def get(label):
+              i,h=pins[label];b=subprocess.check_output(['gh','api',f'repos/{repo}/actions/artifacts/{i}/zip'],timeout=180)
+              assert len(b)<100_000_000 and sha(b)==h
+              z=zipfile.ZipFile(io.BytesIO(b));assert z.testzip() is None
+              return z
+          def rows(z,p):return list(csv.DictReader(io.StringIO(z.read(p).decode()),delimiter='\t'))
+          def key(p,a,b):return (int(p),*sorted((a,b)))
+          def qkey(v):
+              c,p,a,b=v.split('_');assert c=='chr10';return key(p,a,b)
+          with get('coverage') as z:
+              cv=json.loads(z.read('audit.json'));assert cv['status']=='EAS_SIGNAL_COVERAGE_READBACK' and cv['release_cs_jaccard']==1
+          with get('eas') as z:
+              manifest=json.loads(z.read('manifest.json'));assert set(z.namelist())==set(manifest)|{'manifest.json'}
+              for n,m in manifest.items():
+                  b=z.read(n);assert len(b)==m['bytes'] and sha(b)==m['sha256']
+              v=rows(z,'variants.tsv');assert len(v)==3500
+              k=[key(x['pos38'],x['ea'],x['oa']) for x in v];assert len(set(k))==3500
+              fits=[json.loads(z.read(r+'-audit.json')) for r in ('phase3','30x')]
+              for f in fits:assert f['computational_gate'] is True and f['n_cs']==1 and f['credible_sets'][0]['name']=='L1'
+              i=fits[0]['credible_sets'][0]['indices'];assert i==fits[1]['credible_sets'][0]['indices'] and len(i)==18
+              gw={k[j-1]:v[j-1] for j in i};assert len(gw)==18
+              w={}
+              for r in ('phase3','30x'):
+                  L=list(map(float,z.read(r+'-quarantined-lbf.tsv').decode().splitlines()[0].split('\t')))
+                  assert len(L)==3500 and all(map(math.isfinite,L))
+                  m=max(L);den=math.fsum(math.exp(x-m) for x in L)
+                  w[r]={kk:math.exp(L[j]-m)/den for j,kk in enumerate(k)}
+          ev={'10:35316409:35335928:clu_48285_-':('CCNY-AS1',44),'10:35566185:35569054:clu_22991_+':('CCNY',11)}
+          qcs={}
+          with get('qtl') as z:
+              rr=rows(z,'credible_sets.tsv');assert len(rr)==64
+              for e,(gene,n) in ev.items():
+                  d={}
+                  for x in rr:
+                      if x['molecular_trait_id']!=e:continue
+                      assert x['cs_id']==e+'_L1';kk=qkey(x['variant']);p=float(x['pip'])
+                      if kk not in d:d[kk]={'variant':x['variant'],'pip':p,'aliases':set()}
+                      assert d[kk]['pip']==p;d[kk]['aliases'].add(x['rsid'])
+                  assert len(d)==n and not(set(d)&set(gw));qcs[e]=d
+          out=Path('results');out.mkdir();allrows=[];summ=[]
+          for rel in ('phase3','30x'):
+              with get(rel) as z:
+                  a=json.loads(z.read('regional-audit.json'));assert a['status']=='ANCESTRY_SPECIFIC_REFERENCE_LD_READBACK'
+                  for pop in ('EAS','EUR'):
+                      t=z.read(pop+'-variant-order.tsv');m=z.read(pop+'-reference-ld.npz');qc=a['matrix_qc'][pop]
+                      assert sha(t)==qc['order_sha256'] and sha(m)==qc['matrix_sha256']
+                      rr=rows(z,pop+'-variant-order.tsv');lookup={}
+                      for j,x in enumerate(rr):
+                          kk=key(x['pos38'],x['effect_allele'],x['other_allele']);assert kk not in lookup
+                          lookup[kk]=(j,x)
+                      with np.load(io.BytesIO(m),allow_pickle=False) as f:R=f['R']
+                      assert R.shape==(len(rr),len(rr)) and np.isfinite(R).all()
+                      for e,(gene,n) in ev.items():
+                          records=[]
+                          for g,x in sorted(gw.items()):
+                              for q,y in sorted(qcs[e].items()):
+                                  row=dict(release=rel,ancestry=pop,event=e,gene=gene,gwas_rsid=x['rsid'],gwas_pos=g[0],qtl_variant=y['variant'],qtl_aliases=sorted(y['aliases']),gwas_lbf_weight=w[rel][g],qtl_source_pip=y['pip'],r=None,r2=None,status='HOLD_NOT_IN_REFERENCE')
+                                  if g in lookup and q in lookup:
+                                      gi,gx=lookup[g];qi,qx=lookup[q]
+                                      assert gx['rsid']==x['rsid']
+                                      # Coordinate/allele identity plus QTL CS alias corroboration.
+                                      if qx['rsid'] in y['aliases']:
+                                          alt=y['variant'].split('_')[3]
+                                          r=float(R[gi,qi])*(1 if gx['effect_allele']==x['ea'] else -1)*(1 if qx['effect_allele']==alt else -1)
+                                          assert abs(r)<=1+1e-10
+                                          row.update(r=r,r2=r*r,status='MATCHED')
+                                      else:row['status']='HOLD_QTL_ALIAS'
+                                  records.append(row)
+                          assert len(records)==18*n
+                          obs=[x for x in records if x['status']=='MATCHED']
+                          peak=max(obs,key=lambda x:x['r2']) if obs else None
+                          weight=lambda x:x['gwas_lbf_weight']*x['qtl_source_pip']
+                          den=math.fsum(map(weight,records));num=math.fsum(map(weight,obs))
+                          weighted=math.fsum(weight(x)*x['r2'] for x in obs)/num if num else None
+                          row=dict(release=rel,ancestry=pop,gene=gene,pairs=len(records),matched=len(obs),hold=len(records)-len(obs),max_pair=peak,r2_ge_0_2=sum(x['r2']>=.2 for x in obs),r2_ge_0_8=sum(x['r2']>=.8 for x in obs),observed_product_weight_fraction=num/den,conditional_weighted_r2=weighted)
+                          allrows.extend(records);summ.append(row);print(json.dumps(row),flush=True)
+          assert len(allrows)==3960 and len(summ)==8
+          payload=dict(status='CROSS_CS_LD_READBACK',scientific_status='HOLD',formal_coloc='HOLD',pins=pins,rows=summ,limits='EAS 18-SNP exploratory CS versus two QTL CSs. Same participants across releases; external reference LD only. EUR evaluates tagging of EAS CS, not EUR credible set. Weights descriptive, conditional on observed pairs; missing pairs not null. No PP.H4, causal exclusion, replication or new association.')
+          (out/'audit.json').write_text(json.dumps(payload,indent=2,allow_nan=False)+'\n')
+          with (out/'pairs.jsonl').open('w') as f:
+              for x in allrows:f.write(json.dumps(x,allow_nan=False)+'\n')
+          PY
+          rc=$?
+          if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-eas-cs-qtl-cross-ld
+          path: results/
+          if-no-files-found: warn

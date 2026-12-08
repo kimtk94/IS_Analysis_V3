@@ -1,0 +1,76 @@
+name: IS QTD000140 nominal coloc input gate
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/is-qtd000140-nominal-coloc-gate.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  gate:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'research/is-qtd000140-nominal-coloc-gate-20261201'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Verify nominal keys, reciprocal leads and conditional scale diagnostics
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/15456086574/zip" > nominal.zip
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/15437253593/zip" > region.zip
+          python - <<'PY'
+          import csv,io,json,hashlib,zipfile,math,statistics
+          from pathlib import Path
+          out=Path('results');out.mkdir()
+          def load(p,h):
+              b=Path(p).read_bytes();assert hashlib.sha256(b).hexdigest()==h
+              z=zipfile.ZipFile(io.BytesIO(b));assert z.testzip() is None;return z
+          def tab(z,n):return list(csv.DictReader(io.StringIO(z.read(n).decode()),delimiter='\t'))
+          with load('nominal.zip','004bbd5c2c6781c81727e7edc4ca4aa7b213f9c177fbb1fa236ce3d301329998') as z:
+              n=tab(z,'nominal_event_rows.tsv');g=tab(z,'ancestry_specific_nominal_grid.tsv');a=json.loads(z.read('audit.json'))
+          with load('region.zip','4cca8489e90ae46dc893e16cd001712a6ac3553e9e49c47bffb25cf24196e5a0') as z:
+              grid=tab(z,'qtl_las_coverage.tsv')
+          assert a['old_rows_parity']==2157 and len(n)==12118 and len(g)==11695 and len(grid)==24236
+          key=lambda r:(r['event'],r['variant'])
+          assert len({key(r) for r in n})==12118 and {key(r) for r in n}=={key(r) for r in grid}
+          assert len({(r['event'],r['study'],r['variant']) for r in g})==11695
+          assert all(r['nominal_status']=='MATCHED' for r in g)
+          assert all(0<int(r['an'])<=426 and 0<=int(r['ac'])<=int(r['an']) and abs(float(r['maf'])-min(int(r['ac'])/int(r['an']),1-int(r['ac'])/int(r['an'])))<1e-6 for r in n)
+          assert sum(int(r['an'])!=426 for r in n)==141
+          nominal={key(r):r for r in n}
+          assert all((float(r['qtl_beta_source']),float(r['qtl_se']),float(r['qtl_p']))==(float(nominal[key(r)]['beta_source']),float(nominal[key(r)]['se']),float(nominal[key(r)]['pvalue'])) for r in g)
+          summ=[];scales=[]
+          for e in sorted({r['event'] for r in n}):
+              allr=sorted((r for r in n if r['event']==e),key=lambda r:(float(r['pvalue']),r['variant']))
+              lead=allr[0]
+              assert sum(float(r['pvalue'])==float(lead['pvalue']) for r in allr)==1
+              # Sensitivity diagnostic only: assume N=213 and Var(X)=2MAF(1-MAF)
+              # on AN=426, MAF>=.05 subset; not a verified phenotype SD or effective N.
+              subset=[r for r in allr if int(r['an'])==426 and .05<=float(r['maf'])<=.5]
+              x=[1/float(r['se'])**2 for r in subset]
+              y=[213*2*float(r['maf'])*(1-float(r['maf'])) for r in subset]
+              scale=math.sqrt(sum(i*j for i,j in zip(x,y))/sum(i*i for i in x))
+              scales.append(dict(event=e,total=len(allr),an_min=min(int(r['an']) for r in allr),an_max=max(int(r['an']) for r in allr),an_not_426=sum(int(r['an'])!=426 for r in allr),diagnostic_n=len(subset),conditional_scale_proxy=scale))
+              for s in ['EAS_LAS','EUR_LAS']:
+                  q=[r for r in g if r['event']==e and r['study']==s];keys={r['variant'] for r in q}
+                  gw=min(q,key=lambda r:(float(r['gwas_p']),r['variant']))
+                  qt=min(q,key=lambda r:(float(r['qtl_p']),r['variant']))
+                  summ.append(dict(event=e,study=s,nominal_event_n=len(allr),strict_matched_n=len(q),full_qtl_lead=lead['rsid_aliases'],full_qtl_lead_variant=lead['variant'],full_qtl_lead_p=float(lead['pvalue']),full_qtl_lead_retained=lead['variant'] in keys,matched_qtl_lead=qt['rsid'],matched_qtl_lead_p=float(qt['qtl_p']),matched_qtl_lead_gwas_p=float(qt['gwas_p']),gwas_lead=gw['rsid'],gwas_lead_p=float(gw['gwas_p']),gwas_lead_qtl_p=float(gw['qtl_p'])))
+          assert [r['strict_matched_n'] for r in summ]==[2586,3076,2802,3231]
+          assert [r['full_qtl_lead_retained'] for r in summ]==[False,False,True,True]
+          assert [r['diagnostic_n'] for r in scales]==[3799,3951]
+          assert all(abs(r['conditional_scale_proxy']-v)<1e-10 for r,v in zip(scales,[.9736867800518988,.8298319148520381]))
+          for name,rows in [('lead_coverage.tsv',summ),('conditional_scale.tsv',scales)]:
+              with (out/name).open('w',newline='') as f:
+                  w=csv.DictWriter(f,fieldnames=list(rows[0]),delimiter='\t');w.writeheader();w.writerows(rows)
+          audit=dict(status='NOMINAL_INPUT_DIAGNOSTIC_COMPLETE',scientific_status='HOLD',formal_coloc='HOLD',source_artifacts=[15456086574,15437253593],nominal_unique=12118,matched_grid=11695,nominal_key_parity=True,an_not_426=141,lead_coverage=summ,scale_diagnostics=scales,limitations=['Conditional scale proxies use metadata N=213 and a complete-AN subset; do not establish residual or population sdY, actual per-variant model N or effective N.','Single-causal assumption and dense GWAS-QTL coverage unresolved; missing indel and palindromic variants not inferred.','No posterior, causal inference or independent replication. Fixed192/158 unchanged.'])
+          (out/'audit.json').write_text(json.dumps(audit,indent=2)+'\n');print(json.dumps(audit,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-qtd000140-nominal-coloc-gate
+          path: results/
+          if-no-files-found: error
