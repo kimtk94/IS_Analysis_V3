@@ -1,0 +1,103 @@
+name: IS external LAA and E2G manuscript replay
+on:
+  push:
+    branches: [research/is-brief-report-external-molecular-20261207]
+    paths: ['.github/workflows/is-external-molecular-manuscript-replay.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  replay:
+    if: github.repository == 'kimtk94/IS_Analysis_V3' && github.ref == 'refs/heads/research/is-brief-report-external-molecular-20261207'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [spanish, e2g]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify exact input archives and reproduce manuscript evidence
+        shell: python
+        env:
+          MODE: ${{ matrix.mode }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import csv,io,json,math,os,subprocess,zipfile,hashlib,pathlib
+          PINS={16005837515:"c86b032a210b02fe40190f8dfc8cccec7d075d6c80b6d639d5c471f9f1f26a15",14998202102:"6553d594e883a5edc57a8533ff8e6b37432b3df8d6227e7838d22afd90874226",15978598034:"76024826bcde34dadfb95e5256d9d51d78997b2dab8505d74279b4a8a80d50d3",15978717654:"25ebba5a4ac262c3f84386d9304781a02bfc43ff84c32b4d85c7d432d24408d2",15979260137:"544551d0ec9629690bfb6513f3e0f0ade99d66380d05699c3883f34cde35765a",15978054352:"056b8727e5f5644f145faafb2d7a3add8b0b1191d8170037801ba8171d814aa7",15978991822:"75cdd9d64c7377dcb8b0d5867f2b4a8124542d07e5dedd4d568985a1cfccccce",15927270787:"f3e4bd3597dddae42439153b8c3c2a19b8d960f97ee99488e5e17209c1be2051",15927135726:"c5245cb757f155d1b2c79b02116058387c52dc607b89b1183408b883b9ca17a9"}
+          used={}
+          def read(i,n):
+              b=subprocess.check_output(["gh","api",f"repos/kimtk94/IS_Analysis_V3/actions/artifacts/{i}/zip"],timeout=45)
+              assert hashlib.sha256(b).hexdigest()==PINS[i],i
+              used[i]=PINS[i]
+              with zipfile.ZipFile(io.BytesIO(b)) as z:
+                  assert z.testzip() is None
+                  return z.read(n)
+          def load(i,n="report.json"):return json.loads(read(i,n))
+          main=pathlib.Path("docs/research/is_brief_report_submission_candidate_20261205_main.md")
+          supp=pathlib.Path("docs/research/is_brief_report_submission_candidate_20261205_supplement.md")
+          for p,h in [(main,"8b8091bffecae962ca956c6a083b7257be178070"),(supp,"696281a995bd6d2c5fb6948610894d6b07234efb")]:
+              assert subprocess.check_output(["git","hash-object",str(p)]).decode().strip()==h
+          assert "Scientific HOLD" in main.read_text() and "192" in main.read_text()
+          out={"status":"DESCRIPTIVE_REPLAY_ONLY","mode":os.environ["MODE"],"manuscript_blobs":"PASS","scientific_status":"HOLD"}
+          if os.environ["MODE"]=="spanish":
+              d=load(16005837515,"audit.json")["archive"]["scan"]
+              assert d["status"]=="COMPLETE_MEMBER_SCAN" and d["rows"]==6948822
+              f=load(14998202102,"las-region.json")
+              idx={r["rsid"]:r for r in f["rows"]};assert len(idx)==1099
+              rows=[]
+              for x in d["candidate_rows"]:
+                  r=dict(zip(d["header"],x["raw_fields"]));s=idx[r["ID"]]
+                  assert int(r["POS"])-288928==s["pos"]
+                  assert set((r["A1"],r["A2"]))==set((s["effect_allele"],s["other_allele"]))
+                  p=math.erfc(abs(float(r["BETA"])/float(r["SE"]))/math.sqrt(2))
+                  assert abs(p-float(r["P"]))<2e-6
+                  assert (int(r["N_ca"]),int(r["N_co"]))==(521,5588)
+                  assert abs(float(r["Neff"])-4/(1/521+1/5588))<1e-8
+                  flip=r["A1"]!=s["effect_allele"]
+                  rows.append({"rsid":r["ID"],"linear_beta":float(r["BETA"])*(-1 if flip else 1),"p":float(r["P"]),"flipped":flip})
+              assert {x["rsid"] for x in rows}=={"rs2767060","rs2767061","rs994544"}
+              assert all(x["p"]>.05 for x in rows)
+              assert sum(x["flipped"] for x in rows)==1
+              out["rows"]=rows
+          else:
+              peaks=[]
+              for i in (15978598034,15978717654,15979260137,15978054352,15978991822):
+                  for t in load(i)["tables"]:
+                      if "TargetGene" not in t["columns"]:continue
+                      for item in t["selected"]:
+                          r=dict(zip(t["columns"],item["values"]))
+                          assert r["chr"]=="chr10" and r["TargetGene"] in ("CCNY","FZD8")
+                          peaks.append((r["TargetGene"],r["CellType"],int(r["start"]),int(r["end"]),r["isSelfPromoter"]=="True"))
+              assert len(peaks)==len(set(peaks))==23
+              sets={};summary=[]
+              for pop,i in (("EAS",15927270787),("EUR",15927135726)):
+                  rows=list(csv.DictReader(io.StringIO(read(i,"regional_source.tsv").decode()),delimiter="\t"))
+                  idx={(r["chromosome"],int(r["base_pair_location"]),r["rsid"],tuple(sorted((r["effect_allele"],r["other_allele"])))):r for r in rows}
+                  assert len(idx)==len(rows)==(1924 if pop=="EAS" else 1992)
+                  for gene in ("ALL","CCNY","FZD8"):
+                      for group in ("ALL","self","nonself"):
+                          pp=[p for p in peaks if (gene=="ALL" or p[0]==gene) and (group=="ALL" or p[4]==(group=="self"))]
+                          a={k:tuple(p for p in pp if p[2]<=k[1]<=p[3]) for k in idx}
+                          b={k:tuple(p for p in pp if p[2]<k[1]<=p[3]) for k in idx}
+                          assert a==b
+                          h={k:v for k,v in a.items() if v};sets[pop,gene,group]=set(h)
+                          summary.append({"population":pop,"gene":gene,"group":group,"unique":len(h),"links_observed":len({p for v in h.values() for p in v}),"nominal":sum(float(idx[k]["p_value"])<=.05 for k in h) if h else None})
+              a,b=sets["EAS","ALL","ALL"],sets["EUR","ALL","ALL"]
+              assert (len(a),len(b),len(a&b),len(a|b))==(9,6,2,13)
+              assert {k[2] for k in a&b}=={"rs2504354","rs56668170"}
+              assert len(sets["EUR","FZD8","ALL"])==0
+              assert all(x["nominal"] in (0,None) for x in summary)
+              out["strata"]=summary
+              out["shared_rsids"]=sorted(k[2] for k in a&b)
+          out["input_sha256"]=used
+          out["limits"]="Archived aggregate inputs only; no independent cohort, model equivalence, or formal colocalization."
+          pathlib.Path("result.json").write_text(json.dumps(out,indent=2)+"\n")
+          print(json.dumps(out,indent=2))
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: is-external-molecular-replay-${{ matrix.mode }}
+          path: result.json
+          if-no-files-found: error
