@@ -12,9 +12,10 @@
 | **Ocular** (안과) | 비-IS | [ocular/](ocular/) | GEO 단일세포 데이터 기반 Gate 감사 |
 | **CKM→IS** (교수 제안서 P0–P6) | 제안서 | 마스터 문서 없음 | CKM 위험요인 → 뇌졸중 GWAS 근거 게이트. 상태는 [is/IS_SCIENTIFIC_GATE_AUDIT_20261122.md](is/IS_SCIENTIFIC_GATE_AUDIT_20261122.md) 참고 |
 | **Glaucoma** (녹내장) | 비-IS | 마스터 문서 없음 | 공개 SRA 전사체 정량화와 GC responder 소스 검증, 결과는 열린 PR에만 있음 |
-| **Oral, HCC, Skin, Radiomics** | 미정 | 마스터 문서 없음 | 탐색 단계. 결과는 열린 PR에만 있고 학위 범위 포함 여부 미정 |
+| **Skin**, **Metabolic Resilience** | 보류 | 마스터 문서 없음 | Skin은 짧은 부속 논문 후보, Metabolic Resilience는 CKD·CKM 장에 흡수. [포트폴리오 결정](research/topic_portfolio_decision_20261209.md) |
+| **Oral, HCC, Radiomics** | 중단 (2026-12-09) | 마스터 문서 없음 | 신규성·실현 가능성 부족으로 중단. 브랜치는 보존. [포트폴리오 결정](research/topic_portfolio_decision_20261209.md) |
 
-연구 방향과 기준은 [RESEARCH_DIRECTION_WON_HIGH_IMPACT_20261015.md](RESEARCH_DIRECTION_WON_HIGH_IMPACT_20261015.md)와 [HIGH_IMPACT_WORKFLOW_BASELINE_20261015.md](HIGH_IMPACT_WORKFLOW_BASELINE_20261015.md), 범위 점검은 [RESEARCH_SCOPE_COVERAGE_AUDIT_20261015.md](RESEARCH_SCOPE_COVERAGE_AUDIT_20261015.md)를 보세요.
+주제별 계속·보류·중단 결정과 외부 후보 주제 파일럿은 [research/topic_portfolio_decision_20261209.md](research/topic_portfolio_decision_20261209.md)에 있습니다. 연구 방향과 기준은 [RESEARCH_DIRECTION_WON_HIGH_IMPACT_20261015.md](RESEARCH_DIRECTION_WON_HIGH_IMPACT_20261015.md)와 [HIGH_IMPACT_WORKFLOW_BASELINE_20261015.md](HIGH_IMPACT_WORKFLOW_BASELINE_20261015.md), 범위 점검은 [RESEARCH_SCOPE_COVERAGE_AUDIT_20261015.md](RESEARCH_SCOPE_COVERAGE_AUDIT_20261015.md)를 보세요.
 
 ## IS 문서
 
