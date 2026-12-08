@@ -1,0 +1,26 @@
+# Functional evidence context for CCNY, CCNY-AS1 and FZD8
+2026-12-01 | Internal Discussion addendum to immutable manuscript v7 (#964/#965); Scientific HOLD.
+
+## Scope and distinction from prior work
+The prior molecular evidence synthesis (#902/#919/#934/#951) is preserved. This bounded literature review addresses tissue-specific functional plausibility and counterevidence, not new QTL statistics, replication, or formal colocalization. Repository PR searches for 606989, 20059949 and 34571979 returned no hits; this does not prove exhaustive novelty. Original candidate set, fixed192/158/34 and all prior results remain unchanged.
+
+| Candidate | Existing project molecular evidence (reported, not rerun here) | Independent experimental context | Interpretation and missing link |
+|---|---|---|---|
+| CCNY (ENSG00000108100) | Coronary event clu_22991_+: 9/11 unique CS variants retained in common LD; lead rs2013188 sQTL P=1.10746e-22, LAS P=.6708 EAS/.3503 EUR. Restricted CCNY ABF on common 2480 SNPs: max conditional H4 .03168 EAS/.13757 EUR | Cyclin Y/CDK14-LRP6 cell-cycle-dependent Wnt signaling, including animal developmental models. Tissue-specific counterexample: CCNY depletion reduced Wnt reporter activity in 293T but not HCT116 cells; conditional intestinal knockout study did not demonstrate a requirement for epithelial homeostasis | Biological plausibility only; no target allele-to-splice-to-protein-to-LAS chain. No extrapolation from intestinal or embryonic models to arterial cells. |
+| CCNY-AS1 (ENSG00000271335) | Coronary event clu_48285_-: 36/44 CS variants retained; highest PIP variant missing; nominal lead chr10_35328722_A_AG absent in strict GWAS subsets | No gene-specific vascular perturbation study established in this bounded review; antisense annotation does not establish regulation of CCNY | Candidate splice event only. No assumption of sense-gene regulation or protein product; missing lead prevents full comparison. |
+| FZD8 (ENSG00000177283) | Direct rs2767060 eQTL P>=.05 in five observed tissues; two subset-selected arterial eQTL leads LAS P>=.1528, external anchor r2<=.006649; UKB-PPP assay identified but no qualified nominal pQTL | Yan et al. 2020 used SD-rat VSMCs and bone-marrow EPCs: FZD8 siRNA reduced endothelial differentiation markers and tube formation (Fig 6, reported n=5; biological replicate unit not independently validated). The carotid-injury and Matrigel experiments tested CTGF-related vascular repair; not direct in-vivo FZD8 knockout or stroke susceptibility | Contextual vascular-function support, not human LAS genetic mechanism. Repair/angiogenesis and plaque-related susceptibility are distinct endpoints. |
+
+## Primary sources reviewed
+- Davidson et al. Cell Cycle Control of Wnt Receptor Activation, Dev Cell 2009, PMID 20059949, DOI https://doi.org/10.1016/j.devcel.2009.11.006; PubMed abstract directly inspected.
+- Human CCNY phosphorylation by CDK14, PMID 24794231, https://pubmed.ncbi.nlm.nih.gov/24794231/; indexed abstract.
+- The Candidate IBD Risk Gene CCNY Is Dispensable for Intestinal Epithelial Homeostasis, Cells 2021, PMID 34571979, DOI https://doi.org/10.3390/cells10092330; indexed abstract and indexed Figure 3 text, direct PMC/PubMed access encountered browser challenge. No original raw data or figure quantification.
+- Yan et al. Cyclic Stretch Induces Vascular Smooth Muscle Cells to Secrete Connective Tissue Growth Factor and Promote Endothelial Progenitor Cell Differentiation and Angiogenesis, Front Cell Dev Biol 2020, DOI https://doi.org/10.3389/fcell.2020.606989; publisher Methods, Results and Figure 6 caption inspected.
+- CCNY-AS1 exact-name functional literature search yielded no verified gene-specific vascular perturbation evidence; not an exhaustive systematic review.
+
+## Candidate interpretation and manuscript use
+CCNY and FZD8 converge on a broad Wnt-related context, but this does not demonstrate a shared pathway in the investigated LAS locus. CCNY-AS1 must remain a separate transcript-level hypothesis. Do not use pathway proximity, expression, nominal sQTL, or perturbation in unrelated cells as a causal-gene score. These studies are Discussion context, not new Results. Neither candidate exclusion nor ranking is justified.
+
+Proposed Discussion sentence: Experimental studies implicate cyclin Y in context-dependent Wnt receptor signaling and FZD8 in endothelial progenitor differentiation in a rodent vascular repair model. These observations provide biological context, but neither establishes a regulatory effect of the investigated LAS-associated alleles, a shared causal signal, or a mechanism specific to human large-artery stroke.
+
+## Resume gates
+Only revisit candidate molecular mechanism upon new allele-resolved human arterial/cerebrovascular QTL evidence, suitable GWAS signal inputs, or relevant functional experiments. For a future perturbation study, distinguish transcript abundance from splice-junction effects and require allele-specific genotype/isoform evidence plus matched vascular-cell readouts; no experiment was initiated. No new genotype, QTL, formal coloc, association, replication, CI, or independent biological validation. No external contact, main merge, schedule change, or other-worker edits. Scientific HOLD.
