@@ -109,12 +109,15 @@ def select(stage1_root: Path, manifest: Path, out: Path, q_max=0.05, controls=Fa
 
 
 def chromosome_member(tar, chrom):
-    """Per-chromosome member of a UKB-PPP archive; EUR uses ``discovery_chrN_``, other
-    ancestry archives may omit the ``discovery_`` prefix."""
-    pat = re.compile(rf"(^|/)(discovery_)?chr{re.escape(str(chrom))}_", re.I)
-    hits = [x for x in tar.getmembers() if x.isfile() and pat.search(x.name)]
+    """Per-chromosome member of a UKB-PPP archive. EUR members are ``discovery_chrN_*``;
+    other ancestry archives use different prefixes, so match ``chrN`` as a token in the
+    basename (not followed by a digit) and require exactly one hit."""
+    pat = re.compile(rf"(?<![0-9A-Za-z])chr{re.escape(str(chrom))}(?![0-9A-Za-z])", re.I)
+    files = [x for x in tar.getmembers() if x.isfile()]
+    hits = [x for x in files if pat.search(x.name.rsplit("/", 1)[-1])]
     if len(hits) != 1:
-        raise SystemExit(f"expected one chr{chrom} member, got {[x.name for x in hits[:10]]}")
+        raise SystemExit(f"expected one chr{chrom} member, got {[x.name for x in hits[:5]]}; "
+                         f"archive members e.g. {[x.name for x in files[:5]]}")
     return hits[0]
 
 

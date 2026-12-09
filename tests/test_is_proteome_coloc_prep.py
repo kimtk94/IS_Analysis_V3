@@ -38,13 +38,16 @@ class MemberTest(unittest.TestCase):
         import io, tarfile
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w") as tf:
-            for name in ("X/discovery_chr1_A.gz", "X/discovery_chr11_A.gz", "Y/chr4_B.gz"):
+            for name in ("X/discovery_chr1_A.gz", "X/discovery_chr11_A.gz", "Y/chr4_B.gz",
+                         "Z/EAS_chr12_ALDH2.gz", "Z/ALDH2_chr2.regenie.gz"):
                 info = tarfile.TarInfo(name)
                 tf.addfile(info, io.BytesIO(b""))
         buf.seek(0)
         with tarfile.open(fileobj=buf) as tf:
             self.assertEqual(m.chromosome_member(tf, "1").name, "X/discovery_chr1_A.gz")
             self.assertEqual(m.chromosome_member(tf, "4").name, "Y/chr4_B.gz")
+            self.assertEqual(m.chromosome_member(tf, "12").name, "Z/EAS_chr12_ALDH2.gz")
+            self.assertEqual(m.chromosome_member(tf, "2").name, "Z/ALDH2_chr2.regenie.gz")
 
 
 class CaseFractionTest(unittest.TestCase):
