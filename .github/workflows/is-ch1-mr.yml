@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        exposure: [ldl_eas, ldl_eur, sbp_eas, sbp_eur, bmi_eas, bmi_eur, t2d_eas]
+        exposure: [ldl_eas, ldl_eur, sbp_eas, sbp_eur, bmi_eas, bmi_eur, t2d_eas, sbp_eur2eas, ldl_eur2eas, bmi_eur2eas]
     steps:
       - uses: actions/checkout@v4
       - name: Download exposure
@@ -30,14 +30,65 @@ jobs:
         run: |
           mkdir -p out
           python3 scripts/is_ch1/mr_pipeline.py instruments --exposure-id "${{ matrix.exposure }}" \
-            --input "$RUNNER_TEMP/exposure.bin" --out "out/inst_${{ matrix.exposure }}.tsv"
+            --input "$RUNNER_TEMP/exposure.bin" --out "out/pruned_${{ matrix.exposure }}.tsv" \
+            --gws-out "out/gws_${{ matrix.exposure }}.tsv"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gws-${{ matrix.exposure }}
+          path: out/
+
+  clump:
+    needs: instruments
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        exposure: [ldl_eas, ldl_eur, sbp_eas, sbp_eur, bmi_eas, bmi_eur, t2d_eas, sbp_eur2eas, ldl_eur2eas, bmi_eur2eas]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: gws-${{ matrix.exposure }}
+          path: gws/
+      - name: PLINK 1.9 and 1000G phase 3 reference (MRC-IEU ld panel)
+        run: |
+          set -euo pipefail
+          curl -fLsS --retry 4 https://s3.amazonaws.com/plink1-assets/plink_linux_x86_64_20231211.zip -o plink.zip
+          unzip -q -o plink.zip plink -d "$RUNNER_TEMP"
+          for i in $(seq 1 8); do
+            curl -fLsS -C - --connect-timeout 30 --max-time 1800 http://fileserve.mrcieu.ac.uk/ld/1kg.v3.tgz -o "$RUNNER_TEMP/1kg.tgz" && gzip -t "$RUNNER_TEMP/1kg.tgz" && break
+            sleep $((i*5)); [ "$i" = 8 ] && exit 1
+          done
+          anc=$(awk -F'\t' -v id="${{ matrix.exposure }}" '$1==id{print ($8!="" ? $8 : $2)}' config/is_ch1/exposures.tsv)
+          mkdir -p "$RUNNER_TEMP/ld"
+          tar -xzf "$RUNNER_TEMP/1kg.tgz" -C "$RUNNER_TEMP/ld" "$anc.bed" "$anc.bim" "$anc.fam"
+          # chr:pos IDs (GRCh37) to match the GWS table; drop duplicated positions
+          awk 'BEGIN{OFS="\t"}{$2=$1":"$4; print}' "$RUNNER_TEMP/ld/$anc.bim" > "$RUNNER_TEMP/ld/$anc.bim.tmp"
+          mv "$RUNNER_TEMP/ld/$anc.bim.tmp" "$RUNNER_TEMP/ld/$anc.bim"
+          cut -f2 "$RUNNER_TEMP/ld/$anc.bim" | sort | uniq -d > "$RUNNER_TEMP/ld/dups.txt"
+          echo "ANC=$anc" >> "$GITHUB_ENV"
+      - name: Clump (r2 < 0.001, 10 Mb, P < 5e-8)
+        run: |
+          set -euo pipefail
+          g="gws/gws_${{ matrix.exposure }}.tsv"
+          awk -F'\t' 'NR==1{for(i=1;i<=NF;i++)h[$i]=i; print "SNP\tP"; next}{print $h["snp"]"\t"$h["p"]}' "$g" > clump_in.tsv
+          "$RUNNER_TEMP/plink" --bfile "$RUNNER_TEMP/ld/$ANC" --exclude "$RUNNER_TEMP/ld/dups.txt" \
+            --clump clump_in.tsv --clump-p1 5e-8 --clump-p2 5e-8 --clump-r2 0.001 --clump-kb 10000 \
+            --out clump_out
+          mkdir -p out
+          python3 scripts/is_ch1/mr_pipeline.py apply-clump --gws "$g" --clumped clump_out.clumped \
+            --out "out/inst_${{ matrix.exposure }}.tsv"
+          grep -c . clump_out.clumped || true
+          grep -E "variants? (missing|not)|warning" clump_out.log | head -5 || true
       - uses: actions/upload-artifact@v4
         with:
           name: inst-${{ matrix.exposure }}
           path: out/
 
   lookup:
-    needs: instruments
+    needs: clump
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -57,7 +108,12 @@ jobs:
           set -euo pipefail
           url=$(awk -F'\t' -v id="gigastroke_${{ matrix.outcome }}" '$1==id{print $6}' config/is_ch1/sources.tsv)
           echo "$url"
-          curl -fLsS --retry 5 --retry-all-errors --connect-timeout 30 --max-time 3600 "$url" -o "$RUNNER_TEMP/outcome.gz"
+          # EBI drops long transfers; resume with -C - until gzip verifies (max 12 tries).
+          for i in $(seq 1 12); do
+            curl -fLsS -C - --connect-timeout 30 --max-time 1800 "$url" -o "$RUNNER_TEMP/outcome.gz" && gzip -t "$RUNNER_TEMP/outcome.gz" && break
+            echo "attempt $i interrupted; resuming"; sleep $((i*5))
+            [ "$i" = 12 ] && exit 1
+          done
           ls -l "$RUNNER_TEMP/outcome.gz"; sha256sum "$RUNNER_TEMP/outcome.gz"
       - name: Look up instruments
         run: |

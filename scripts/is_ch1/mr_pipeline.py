@@ -138,8 +138,11 @@ def select_instruments(lines, meta: dict, overrides: dict | None = None,
                      "eaf": fnum(v[idx["eaf"]]) if "eaf" in idx else None,
                      "beta": beta, "se": se, "p": max(p, 1e-300), "f_stat": (beta / se) ** 2})
     kept = distance_prune(hits, window)
+    betas = sorted(abs(r["beta"]) for r in kept)
     counts.update(instruments=len(kept), columns={k: v for k, v in col.items() if v},
+                  median_abs_beta=betas[len(betas) // 2] if betas else None,
                   mean_f=round(sum(r["f_stat"] for r in kept) / len(kept), 2) if kept else None)
+    counts["_hits"] = hits
     return kept, counts
 
 
@@ -237,9 +240,40 @@ def cmd_instruments(a) -> int:
     fh, member = open_text(a.input, meta_row.get("zip_member", ""))
     with fh:
         kept, counts = select_instruments(iter(fh), meta, parse_overrides(meta_row.get("columns", "")))
+    hits = counts.pop("_hits")
     write_tsv(a.out, kept, INST_FIELDS)
+    if a.gws_out:
+        for h in hits:
+            h["snp"] = f"{h['chr']}:{h['pos']}"  # IDs matched to the LD panel by position
+        write_tsv(a.gws_out, hits, INST_FIELDS)
     counts.update(member=member, exposure_id=a.exposure_id)
     print(json.dumps(counts))
+    return 0 if kept else 1
+
+
+def apply_clump(gws_rows: list[dict], clumped_lines) -> list[dict]:
+    """Keep GWS rows whose chr:pos ID is an index SNP in a PLINK ``.clumped`` file."""
+    lines = iter(clumped_lines)
+    header = None
+    for line in lines:
+        if line.strip():
+            header = line.split()
+            break
+    if header is None:
+        return []
+    i = header.index("SNP")
+    index = {line.split()[i] for line in lines if line.strip() and len(line.split()) > i}
+    return [r for r in gws_rows if r["snp"] in index]
+
+
+def cmd_apply_clump(a) -> int:
+    rows = list(read_tsv(a.gws))
+    with open(a.clumped) as fh:
+        kept = apply_clump(rows, fh)
+    for r in kept:
+        r.pop(None, None)
+    write_tsv(a.out, kept, INST_FIELDS)
+    print(json.dumps({"gws": len(rows), "clumped_instruments": len(kept)}))
     return 0 if kept else 1
 
 
@@ -295,7 +329,13 @@ def main(argv=None) -> int:
     s.add_argument("--exposure-id", required=True)
     s.add_argument("--input", type=Path, required=True)
     s.add_argument("--out", type=Path, required=True)
+    s.add_argument("--gws-out", type=Path, help="also write every GWS hit (for LD clumping)")
     s.set_defaults(fn=cmd_instruments)
+    s = sub.add_parser("apply-clump")
+    s.add_argument("--gws", type=Path, required=True)
+    s.add_argument("--clumped", type=Path, required=True)
+    s.add_argument("--out", type=Path, required=True)
+    s.set_defaults(fn=cmd_apply_clump)
     s = sub.add_parser("lookup")
     s.add_argument("--instruments", type=Path, nargs="+", required=True)
     s.add_argument("--outcome", type=Path, required=True)
