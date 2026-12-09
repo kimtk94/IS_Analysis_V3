@@ -24,3 +24,11 @@ Hits → full cis-region coloc/SuSiE with UKB-PPP EAS/EUR (existing Synapse mani
 - `scripts/is/run_is_proteome_coloc.R`: coloc.abf with the stroke outcome as `type="cc"` (CKD stage 2b used `quant` for eGFR), p12 ∈ {1e-6, 5e-6, 1e-5}.
 - Server runner: `server/is_run_proteome_stage2.sh` (Synapse auth from `SYNAPSE_ENV_FILE`; `IS_CASE_FRACTIONS` must be set from the GIGASTROKE tables).
 - Not yet: SuSiE/LD (CKD stage 2c pattern) for multi-signal loci; UKB-PPP EAS n≈900 limits EAS coloc power.
+
+## Stage 4: FGF5 and blood pressure
+
+`scripts/is/is_proteome_stage4_bp.py` checks whether the FGF5 → EAS AIS signal runs through
+blood pressure. SBP source: BBJ SBP from PheWeb.jp (Sakaue 2021, n=145,505, GRCh37,
+`https://pheweb.jp/download/SBP`). GWAS Catalog GCST005979 has no summary-statistics folder.
+The script stops if fewer than 20% of FGF5-window positions match, which usually means a
+build mismatch. Run it from the Colab notebook's stage 4 cell; set `SBP_PATH` for a local file.

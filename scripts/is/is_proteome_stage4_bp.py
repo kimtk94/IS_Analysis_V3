@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Stage 4: is the FGF5 -> ischaemic stroke signal carried by blood pressure?
 
-FGF5 is a known blood-pressure locus. Using BBJ SBP (Kanai 2018, GRCh37, inverse-normal
-units; GWAS Catalog GCST005979) this script:
+FGF5 is a known blood-pressure locus. Using BBJ SBP (default: PheWeb.jp SBP from Sakaue
+2021, n=145,505, GRCh37, https://pheweb.jp/download/SBP; any GRCh37 SBP file with
+chr/pos/alleles/beta/se/p works) this script:
 
 1. colocalises the UKB-PPP FGF5 cis-pQTL with SBP, and SBP with GIGASTROKE EAS AIS, over
    the stage 2 FGF5 window (``genepi.coloc``; quantitative prior 0.15, case-control 0.2);
@@ -52,7 +53,10 @@ def open_text(path: Path):
 def read_sumstats(path: Path, keep):
     """Stream a whitespace/tab summary file; yield canonical dicts where ``keep(row)``."""
     with open_text(path) as fh:
-        header = fh.readline().split()
+        first = fh.readline().rstrip("\r\n")
+        # tab files may hold empty fields (PheWeb rsids/nearest_genes): split on tabs then
+        sep = "\t" if "\t" in first else None
+        header = first.split(sep)
         m = resolve(header)
         if m["eaf"] is None:
             low = {h.lower(): h for h in header}
@@ -62,7 +66,7 @@ def read_sumstats(path: Path, keep):
             raise SystemExit(f"{path}: cannot map columns {header}")
         idx = {k: header.index(v) for k, v in m.items() if v is not None}
         for line in fh:
-            v = line.split()
+            v = line.rstrip("\r\n").split(sep)
             if len(v) < len(header):
                 continue
             try:
@@ -147,6 +151,12 @@ def run(pqtl_file: Path, sbp_file: Path, outcome_file: Path, fgf5_lead: str, fgf
             sbp_local.append(r)
         if r["p"] < GWS:
             sbp_gws.append(r)
+    hit = len({(r["chr"], r["pos"]) for r in sbp_local} & {(r["chr"], r["pos"]) for r in pq})
+    print(f"SBP: {len(sbp_local)} variants in FGF5 window, {hit}/{len(pq)} pQTL positions matched, "
+          f"{len(sbp_gws)} genome-wide significant", file=sys.stderr)
+    if hit < 0.2 * len(pq):
+        raise SystemExit(f"{sbp_file}: only {hit}/{len(pq)} FGF5-window positions match; "
+                         "SBP file is probably not GRCh37 or not chr:pos keyed")
     # exclude the FGF5 window itself so SBP->AIS does not reuse the locus under test
     inst = prune([r for r in sbp_gws if not (r["chr"] == chrom and lo - window <= r["pos"] <= hi + window)])
     want = {(r["chr"], r["pos"]) for r in inst} | {(r["chr"], r["pos"]) for r in pq}
@@ -199,7 +209,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--pqtl-locus", type=Path, required=True,
                     help="stage 2 coloc_input file, e.g. EAS__eas_ais__FGF5__*.tsv.gz")
-    ap.add_argument("--sbp", type=Path, required=True, help="BBJ SBP summary statistics (GRCh37)")
+    ap.add_argument("--sbp", type=Path, required=True, help="EAS SBP summary statistics, GRCh37 (e.g. https://pheweb.jp/download/SBP)")
     ap.add_argument("--outcome", type=Path, required=True, help="GIGASTROKE EAS AIS GRCh37 file")
     ap.add_argument("--lead", default="4:81182554", help="stage 3 FGF5 lead chr:pos (GRCh37)")
     ap.add_argument("--total", required=True, help="stage 3 FGF5->AIS 'beta,se' (log OR per SD)")

@@ -56,6 +56,19 @@ class Stage4Test(unittest.TestCase):
                 {"chr": "1", "pos": 2_000_000, "p": 1e-8}]
         self.assertEqual([r["pos"] for r in m.prune(rows)], [500_000, 2_000_000])
 
+    def test_pheweb_tab_layout_with_empty_fields(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "SBP.gz"
+            with gzip.open(f, "wt") as fh:
+                fh.write("chrom\tpos\tref\talt\trsids\tnearest_genes\tpval\tbeta\tsebeta\taf\n")
+                fh.write("4\t81182554\tG\tA\t\t\t1e-12\t0.03\t0.004\t0.21\n")
+            rows = list(m.read_sumstats(f, lambda r: True))
+        self.assertEqual(len(rows), 1)
+        r = rows[0]
+        self.assertEqual((r["chr"], r["pos"], r["ea"], r["oa"]), ("4", 81182554, "A", "G"))
+        self.assertAlmostEqual(r["se"], 0.004)
+        self.assertAlmostEqual(r["eaf"], 0.21)
+
 
 if __name__ == "__main__":
     unittest.main()
