@@ -248,7 +248,9 @@ def run(key: str, root: Path, out: Path) -> dict:
         w = csv.DictWriter(f, fields, delimiter="\t", extrasaction="ignore")
         w.writeheader()
         w.writerows(sorted(rows, key=lambda r: (r["platform"], r["assay_id"])))
-    print(json.dumps({"outcome": key, "platform_summary": by}, indent=2))
+    print(json.dumps({"outcome": key, "platform_summary": by, "top_bonferroni": top[:20],
+                      "positive_controls_yao2025": result["positive_controls_yao2025"],
+                      "paired_platform": {k: v for k, v in ps.items() if k != "joint_hits"}}, indent=2, default=str))
     return result
 
 
@@ -284,7 +286,7 @@ def combine(root: Path, out: Path) -> dict:
             w = csv.DictWriter(f, list(matrix[0]), delimiter="\t")
             w.writeheader()
             w.writerows(matrix)
-    print(json.dumps({k: result[k] for k in ("outcomes", "hits_any_eas_bh05")}))
+    print(json.dumps({k: result[k] for k in ("outcomes", "hits_any_eas_bh05", "matrix")}, indent=2))
     return result
 
 
