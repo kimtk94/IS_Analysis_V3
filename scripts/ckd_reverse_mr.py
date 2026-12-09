@@ -46,6 +46,9 @@ INSTRUMENT_FIELDS = ["snp", "chr", "pos37", "effect_allele", "other_allele", "ea
 CKDGEN_ALIASES = {**ALIASES,
                   "pos": ALIASES["pos"] + ("pos_b37", "position_b37", "bp_hg19"),
                   "other_allele": ALIASES["other_allele"] + ("allele2",),
+                  # Stanzick 2021 ships genomic-control corrected columns; prefer them.
+                  "se": ("stderr.gc",) + ALIASES["se"],
+                  "p_value": ("p.value.gc", "p.value") + ALIASES["p_value"],
                   "rsid": ("rsid", "rs_id", "markername", "snp")}
 TSMR_FIELDS = ["SNP", "chr", "pos37", "beta.exposure", "se.exposure", "effect_allele.exposure",
                "other_allele.exposure", "eaf.exposure", "pval.exposure", "samplesize.exposure",

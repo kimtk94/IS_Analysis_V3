@@ -66,5 +66,17 @@ class ReverseMRTests(unittest.TestCase):
         self.assertEqual((s["cis_excluded"], s["n_snps"]), (1, 3))
 
 
+    def test_stanzick_header_prefers_gc_columns(self):
+        lines = iter([
+            "MarkerName\tAllele1\tAllele2\tn\tFreq1\tEffect\tStdErr\tP.value\tDirection\tmac\tchr\tpos\tP.value.GC\tStdErr.GC\tRSID\n",
+            "1:1000:A_G\ta\tg\t800000\t0.3\t-0.01\t0.001\t1e-23\t--\t1\t1\t1000\t1e-9\t0.0016\trs1\n",
+            "1:5000000:C_T\tc\tt\t800000\t0.3\t-0.01\t0.001\t1e-10\t--\t1\t1\t5000000\t1e-7\t0.002\trs2\n",
+        ])
+        kept, counts = rmr.select_instruments(lines)
+        self.assertEqual([r["snp"] for r in kept], ["rs1"])  # rs2 fails on GC P
+        self.assertAlmostEqual(kept[0]["se"], 0.0016)
+        self.assertEqual((kept[0]["effect_allele"], kept[0]["other_allele"]), ("A", "G"))
+
+
 if __name__ == "__main__":
     unittest.main()
