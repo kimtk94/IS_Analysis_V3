@@ -1,0 +1,92 @@
+name: IS ch1 risk-factor -> stroke subtype MR (EAS vs EUR)
+
+# Manual only. Downloads public summary statistics to the runner, keeps only
+# instruments and per-instrument outcome rows. Reported numbers come from the
+# R re-run; this is the screening pass (distance-pruned instruments).
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  instruments:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        exposure: [ldl_eas, ldl_eur, sbp_eas, sbp_eur, bmi_eas, bmi_eur, t2d_eas]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download exposure
+        run: |
+          set -euo pipefail
+          url=$(awk -F'\t' -v id="${{ matrix.exposure }}" '$1==id{print $4}' config/is_ch1/exposures.tsv)
+          echo "$url"
+          curl -fLsS --retry 4 --retry-all-errors --connect-timeout 30 --max-time 3600 "$url" -o "$RUNNER_TEMP/exposure.bin"
+          ls -l "$RUNNER_TEMP/exposure.bin"; sha256sum "$RUNNER_TEMP/exposure.bin"
+      - name: Select instruments
+        run: |
+          mkdir -p out
+          python3 scripts/is_ch1/mr_pipeline.py instruments --exposure-id "${{ matrix.exposure }}" \
+            --input "$RUNNER_TEMP/exposure.bin" --out "out/inst_${{ matrix.exposure }}.tsv"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: inst-${{ matrix.exposure }}
+          path: out/
+
+  lookup:
+    needs: instruments
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        outcome: [eur_ais, eur_ces, eur_las, eur_svs, eas_ais, eas_ces, eas_las, eas_svs]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: inst-*
+          merge-multiple: true
+          path: inst/
+      - name: Download outcome
+        run: |
+          set -euo pipefail
+          url=$(awk -F'\t' -v id="gigastroke_${{ matrix.outcome }}" '$1==id{print $6}' config/is_ch1/sources.tsv)
+          echo "$url"
+          curl -fLsS --retry 5 --retry-all-errors --connect-timeout 30 --max-time 3600 "$url" -o "$RUNNER_TEMP/outcome.gz"
+          ls -l "$RUNNER_TEMP/outcome.gz"; sha256sum "$RUNNER_TEMP/outcome.gz"
+      - name: Look up instruments
+        run: |
+          mkdir -p harm
+          python3 scripts/is_ch1/mr_pipeline.py lookup --instruments inst/*.tsv \
+            --outcome "$RUNNER_TEMP/outcome.gz" --outcome-id "gigastroke_${{ matrix.outcome }}" \
+            --out "harm/harm_${{ matrix.outcome }}.tsv"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: harm-${{ matrix.outcome }}
+          path: harm/
+
+  mr:
+    needs: lookup
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: harm-*
+          merge-multiple: true
+          path: harm/
+      - name: IVW and EAS minus EUR
+        run: python3 scripts/is_ch1/mr_pipeline.py mr --harmonized harm/*.tsv --out results/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-ch1-mr-screen
+          path: |
+            results/
+            harm/

@@ -32,6 +32,7 @@ import tarfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from genepi.clump import distance_prune  # noqa: E402
 from genepi.columns import ALIASES, resolve  # noqa: E402
 from genepi.harmonize import harmonize_alleles, norm_allele  # noqa: E402
 from genepi.mr import ivw_fixed  # noqa: E402
@@ -77,12 +78,7 @@ def parse_region(text: str | None):
 
 
 def prune(rows: list[dict], window: int) -> list[dict]:
-    """Greedy distance pruning by P value (ties broken by chr/pos for determinism)."""
-    kept: list[dict] = []
-    for r in sorted(rows, key=lambda x: (x["p"], x["chr"], x["pos37"])):
-        if all(k["chr"] != r["chr"] or abs(k["pos37"] - r["pos37"]) > window for k in kept):
-            kept.append(r)
-    return sorted(kept, key=lambda x: (x["chr"].zfill(2), x["pos37"]))
+    return distance_prune(rows, window, pos_key="pos37")
 
 
 def select_instruments(lines, window: int = 1_000_000, p_max: float = GWS) -> tuple[list[dict], dict]:
