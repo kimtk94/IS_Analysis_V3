@@ -165,7 +165,10 @@ def scan(path: Path, rows, families, ancestry: str, min_rows: int = MIN_ROWS):
         matches = []
         for q in cands:
             status, sign = harmonize_alleles(r["ea37"], r["oa37"], q["effect_allele"], q["other_allele"],
-                                             exp_eaf=r["eaf"], out_eaf=q["effect_allele_frequency"])
+                                             # EAF orientation only within ancestry: EAS exposure EAF
+                                             # cannot orient a palindrome in an EUR outcome.
+                                             exp_eaf=r["eaf"] if ancestry == "EAS" else None,
+                                             out_eaf=q["effect_allele_frequency"])
             if status in ACCEPTED:
                 matches.append((q, status, sign))
         r["outcome_coordinate_rows"] = len(cands)
@@ -322,6 +325,13 @@ def selftest() -> None:
     assert s["CCC"]["harmonise_status"] == "palindrome_freq_flip" and abs(s["CCC"]["mr_beta"] - .2) < 1e-12
     assert s["DDD"]["status"] == "HOLD_PALINDROMIC_UNRESOLVED"
     assert s["EEE"]["status"] == "HOLD_EAF_DISCORDANT"
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d) / "o.tsv.gz"
+        with gzip.open(p, "wt") as f:
+            f.write("\n".join(lines) + "\n")
+        _, _, _, eur = scan(p, [dict(a) for a in anchors], {"Olink": 5}, "EUR", min_rows=1)
+    e = {r["assay_id"]: r for r in eur}
+    assert e["CCC"]["status"] == "HOLD_PALINDROMIC_UNRESOLVED" and e["AAA"]["status"] == "EXPLORATORY_WALD"
     assert abs(s["AAA"]["bonferroni_p"] - min(1, s["AAA"]["mr_p"] * 5)) < 1e-15
     pc = positive_controls(rows)
     assert len(pc) == len(POSITIVE_CONTROLS) and all(x["olink"]["status"] is None for x in pc)
