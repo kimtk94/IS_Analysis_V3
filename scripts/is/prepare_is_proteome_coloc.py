@@ -56,7 +56,8 @@ def write_tsv(path: Path, rows, fields, gz=False):
         w.writerows(rows)
 
 
-def select(stage1_root: Path, manifest: Path, out: Path, q_max=0.05, controls=False):
+def select(stage1_root: Path, manifest: Path, out: Path, q_max=0.05, controls=False, genes=()):
+    genes = {g.upper() for g in genes}
     hits = {}
     for key in ANCESTRY_OF:
         if not key.startswith("eas"):
@@ -65,15 +66,19 @@ def select(stage1_root: Path, manifest: Path, out: Path, q_max=0.05, controls=Fa
         if p is None:
             continue
         for r in read_tsv(p):
-            if r["platform"] != "Olink" or r["status"] != "EXPLORATORY_WALD":
+            forced = r["platform"] == "Olink" and r["assay_id"].upper() in genes
+            if r["platform"] != "Olink" or (r["status"] != "EXPLORATORY_WALD" and not forced):
+                continue
+            if forced and not re.fullmatch(r"chr\d+:\d+:[ACGT]+:[ACGT]+", r.get("sentinel") or ""):
                 continue
             q = r.get("bh_q_conservative_full_family") or ""
             ctrl = controls and r["assay_id"].upper() in stage1.POSITIVE_CONTROLS
-            if (q and float(q) < q_max) or ctrl:
+            if (q and float(q) < q_max) or ctrl or forced:
                 m = re.fullmatch(r"chr(\d+):(\d+):[ACGT]+:[ACGT]+", r["sentinel"])
                 g = r["assay_id"].upper()
                 h = hits.setdefault(g, {"gene_symbol": g, "chr38": m[1], "sentinel_pos38": int(m[2]),
-                                        "sentinel": r["sentinel"], "outcomes_bh05": [], "positive_control": ctrl})
+                                        "sentinel": r["sentinel"], "outcomes_bh05": [], "positive_control": ctrl,
+                                        "forced": forced})
                 if q and float(q) < q_max:
                     h["outcomes_bh05"].append(key)
     if not hits:
@@ -101,6 +106,19 @@ def select(stage1_root: Path, manifest: Path, out: Path, q_max=0.05, controls=Fa
     (out / "select_summary.json").write_text(json.dumps(meta, indent=2) + "\n")
     print(json.dumps(meta, indent=2))
     return rows, sub, meta
+
+
+def chromosome_member(tar, chrom):
+    """Per-chromosome member of a UKB-PPP archive; EUR uses ``discovery_chrN_``, other
+    ancestry archives may omit the ``discovery_`` prefix."""
+    pat = re.compile(rf"(^|/)(discovery_)?chr{re.escape(str(chrom))}_", re.I)
+    hits = [x for x in tar.getmembers() if x.isfile() and pat.search(x.name)]
+    if len(hits) != 1:
+        raise SystemExit(f"expected one chr{chrom} member, got {[x.name for x in hits[:10]]}")
+    return hits[0]
+
+
+ckd2b.chromosome_member = chromosome_member  # extract_locus resolves it from its module
 
 
 def load_outcome(path: Path, wanted):
@@ -217,6 +235,27 @@ def prepare(hits_path: Path, pqtl_root: Path, chain: Path, outcomes: dict, out: 
     return results
 
 
+def case_fraction(sample_text: str) -> tuple[int, int, float]:
+    """Cases/controls from a GWAS Catalog ``initialSampleSize`` string."""
+    num = r"(\d[\d,]*)\s+[^,;]*?"
+    cases = sum(int(x.replace(",", "")) for x in re.findall(num + r"\bcases\b", sample_text))
+    controls = sum(int(x.replace(",", "")) for x in re.findall(num + r"\bcontrols\b", sample_text))
+    if cases <= 0 or controls <= 0:
+        raise ValueError("cannot parse cases/controls: " + sample_text)
+    return cases, controls, cases / (cases + controls)
+
+
+def case_fractions(study_json: dict[str, Path]) -> str:
+    """``key=s`` tokens for run_is_proteome_coloc.R from GWAS Catalog study JSON files."""
+    out = []
+    for key, path in sorted(study_json.items()):
+        text = json.loads(path.read_text()).get("initialSampleSize") or ""
+        c, k, f = case_fraction(text)
+        print(f"{key}: cases={c} controls={k} s={f:.5f}", file=sys.stderr)
+        out.append(f"{key}={f:.6f}")
+    return " ".join(out)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -226,6 +265,7 @@ def main(argv=None):
     s.add_argument("--out", type=Path, required=True)
     s.add_argument("--q-max", type=float, default=0.05)
     s.add_argument("--include-positive-controls", action="store_true")
+    s.add_argument("--genes", default="", help="comma-separated Olink genes to include regardless of q")
     p = sub.add_parser("prepare")
     p.add_argument("--hits", type=Path, required=True)
     p.add_argument("--pqtl-root", type=Path, required=True, help="<root>/<EAS|EUR>/<GENE>/*.tar")
@@ -236,9 +276,14 @@ def main(argv=None):
     p.add_argument("--window-bp", type=int, default=500_000)
     p.add_argument("--min-info", type=float, default=0.3)
     p.add_argument("--min-shared-snps", type=int, default=50)
+    cf = sub.add_parser("case-fractions")
+    cf.add_argument("study", nargs="+", metavar="KEY=STUDY_JSON")
     a = ap.parse_args(argv)
-    if a.cmd == "select":
-        select(a.stage1_root, a.manifest, a.out, a.q_max, a.include_positive_controls)
+    if a.cmd == "case-fractions":
+        print(case_fractions({k: Path(v) for k, _, v in (x.partition("=") for x in a.study)}))
+    elif a.cmd == "select":
+        select(a.stage1_root, a.manifest, a.out, a.q_max, a.include_positive_controls,
+               [g for g in a.genes.split(",") if g])
     else:
         outs = {}
         for item in a.outcome:

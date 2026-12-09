@@ -1,0 +1,129 @@
+name: IS proteome stage 2 UKB-PPP x GIGASTROKE coloc
+# Needs repository secret SYNAPSE_AUTH_TOKEN (UKB-PPP access approved on Synapse).
+# Only coloc summaries and QC are uploaded; UKB-PPP archives and coloc inputs stay on the runner.
+on:
+  push:
+    branches: [research/is-eas-proteome-screen-20261209]
+    paths: ['scripts/is/prepare_is_proteome_coloc.py','scripts/is/run_is_proteome_coloc.R','.github/workflows/is-proteome-stage2-coloc.yml']
+  workflow_dispatch:
+    inputs:
+      stage1_run_id:
+        description: Stage 1 run id (is-eas-proteome-screen) providing *_assays.tsv
+        default: '48232841186'
+      genes:
+        description: Olink genes always included (comma-separated)
+        default: 'ALDH2,F11,PROCR,FGF5,MMP12'
+concurrency:
+  group: is-proteome-stage2-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+  actions: read
+env:
+  STAGE1_RUN_ID: ${{ inputs.stage1_run_id || '48232841186' }}
+  GENES: ${{ inputs.genes || 'ALDH2,F11,PROCR,FGF5,MMP12' }}
+jobs:
+  coloc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          use-public-rspm: true
+      - name: Install dependencies
+        run: |
+          python3 -m pip install pyliftover==0.4.1 openpyxl==3.1.5 synapseclient
+          Rscript -e 'install.packages("coloc")' -e 'library(coloc)'
+      - run: python3 -m unittest tests.test_is_proteome_coloc_prep
+      - name: Check Synapse credential
+        env:
+          SYNAPSE_AUTH_TOKEN: ${{ secrets.SYNAPSE_AUTH_TOKEN }}
+        run: |
+          if [ -z "${SYNAPSE_AUTH_TOKEN}" ]; then echo "::error::Repository secret SYNAPSE_AUTH_TOKEN is not set"; exit 3; fi
+          python3 -c 'import synapseclient; synapseclient.login(silent=True)' >/dev/null
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: is-eas-proteome-*
+          path: stage1
+          run-id: ${{ env.STAGE1_RUN_ID }}
+          github-token: ${{ github.token }}
+      - name: Select loci and UKB-PPP subset
+        run: python3 -m scripts.is.prepare_is_proteome_coloc select --stage1-root stage1 --out work --genes "$GENES"
+      - name: Download UKB-PPP archives (EAS + EUR, MD5-checked)
+        env:
+          SYNAPSE_AUTH_TOKEN: ${{ secrets.SYNAPSE_AUTH_TOKEN }}
+        run: python3 scripts/download_ckd_stage2_pqtl.py --manifest work/ukb_ppp_subset_manifest.tsv --dest "$RUNNER_TEMP/ukbppp" --ancestry BOTH --progress work/pqtl_download_progress.tsv
+      - name: Restore cached GCST90104545 (from stage 1)
+        uses: actions/cache/restore@v4
+        with:
+          path: gwas/
+          key: gigastroke-GCST90104545-grch37-v1
+      - name: Restore cached GCST90104546 (from stage 1)
+        uses: actions/cache/restore@v4
+        with:
+          path: gwas/
+          key: gigastroke-GCST90104546-grch37-v1
+      - name: Restore cached GCST90104547 (from stage 1)
+        uses: actions/cache/restore@v4
+        with:
+          path: gwas/
+          key: gigastroke-GCST90104547-grch37-v1
+      - name: Restore cached GCST90104548 (from stage 1)
+        uses: actions/cache/restore@v4
+        with:
+          path: gwas/
+          key: gigastroke-GCST90104548-grch37-v1
+      - name: Restore cached GCST90104540 (from stage 1)
+        uses: actions/cache/restore@v4
+        with:
+          path: gwas/
+          key: gigastroke-GCST90104540-grch37-v1
+      - name: Fetch GIGASTROKE files, UCSC chain and GWAS Catalog sample sizes
+        run: |
+          set -eu
+          mkdir -p gwas
+          root="pub/databases/gwas/summary_statistics/GCST90104001-GCST90105000"
+          for acc in GCST90104545 GCST90104546 GCST90104547 GCST90104548 GCST90104540; do
+            f="gwas/${acc}_buildGRCh37.tsv.gz"
+            if [ ! -s "$f" ]; then
+              curl -fLsS --retry 4 --retry-all-errors --retry-delay 20 --continue-at - --connect-timeout 20 --max-time 900 --max-filesize 320000000 "https://ftp.ebi.ac.uk/$root/$acc/${acc}_buildGRCh37.tsv.gz" -o "$f" \
+                || { rm -f "$f"; curl -fLsS --retry 4 --retry-all-errors --connect-timeout 20 --max-time 900 "ftp://ftp.ebi.ac.uk/$root/$acc/${acc}_buildGRCh37.tsv.gz" -o "$f"; }
+            fi
+            curl -fLsS --retry 4 --retry-all-errors --connect-timeout 15 --max-time 60 --max-filesize 200000 "https://www.ebi.ac.uk/gwas/rest/api/studies/$acc" -o "gwas/$acc.study.json"
+          done
+          curl -fLsS --retry 3 --connect-timeout 15 --max-time 60 --max-filesize 10000000 "https://hgdownload.soe.ucsc.edu/goldenPath/hg38/liftOver/hg38ToHg19.over.chain.gz" -o "$RUNNER_TEMP/hg38ToHg19.over.chain.gz"
+      - name: Prepare coloc inputs
+        run: |
+          python3 -m scripts.is.prepare_is_proteome_coloc prepare --hits work/hits.tsv --pqtl-root "$RUNNER_TEMP/ukbppp" \
+            --chain "$RUNNER_TEMP/hg38ToHg19.over.chain.gz" \
+            --outcome eas_ais=gwas/GCST90104545_buildGRCh37.tsv.gz --outcome eas_ces=gwas/GCST90104546_buildGRCh37.tsv.gz \
+            --outcome eas_las=gwas/GCST90104547_buildGRCh37.tsv.gz --outcome eas_svs=gwas/GCST90104548_buildGRCh37.tsv.gz \
+            --outcome eur_ais=gwas/GCST90104540_buildGRCh37.tsv.gz --out work
+      - name: Run coloc.abf (stroke outcome as case-control)
+        run: |
+          s=$(python3 -m scripts.is.prepare_is_proteome_coloc case-fractions \
+            eas_ais=gwas/GCST90104545.study.json eas_ces=gwas/GCST90104546.study.json eas_las=gwas/GCST90104547.study.json \
+            eas_svs=gwas/GCST90104548.study.json eur_ais=gwas/GCST90104540.study.json)
+          echo "case fractions: $s"
+          Rscript scripts/is/run_is_proteome_coloc.R work/coloc_input work/coloc $s
+          column -t -s $'\t' work/coloc/IS_PROTEOME_COLOC_SUMMARY.tsv | awk 'NR==1 || /5e-06/'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: is-proteome-stage2-coloc
+          path: |
+            work/hits.tsv
+            work/select_summary.json
+            work/pqtl_download_progress.tsv
+            work/extract_qc.tsv
+            work/match_qc.tsv
+            work/prepare_summary.json
+            work/coloc/
+          if-no-files-found: warn
+          retention-days: 90
