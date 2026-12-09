@@ -245,13 +245,26 @@ def case_fraction(sample_text: str) -> tuple[int, int, float]:
     return cases, controls, cases / (cases + controls)
 
 
+FALLBACK_CASE_FRACTION = 0.1
+
+
 def case_fractions(study_json: dict[str, Path]) -> str:
-    """``key=s`` tokens for run_is_proteome_coloc.R from GWAS Catalog study JSON files."""
+    """``key=s`` tokens for run_is_proteome_coloc.R from GWAS Catalog study JSON (v1 or v2 API).
+
+    With beta/varbeta input, coloc's case-control prior SD is fixed at 0.2 and s does not
+    change the posteriors, so an unreadable sample size falls back to 0.1 with a warning.
+    """
     out = []
     for key, path in sorted(study_json.items()):
-        text = json.loads(path.read_text()).get("initialSampleSize") or ""
-        c, k, f = case_fraction(text)
-        print(f"{key}: cases={c} controls={k} s={f:.5f}", file=sys.stderr)
+        try:
+            d = json.loads(path.read_text())
+            text = d.get("initialSampleSize") or d.get("initial_sample_size") or ""
+            c, k, f = case_fraction(text)
+            print(f"{key}: cases={c} controls={k} s={f:.5f}", file=sys.stderr)
+        except (OSError, ValueError) as e:
+            f = FALLBACK_CASE_FRACTION
+            print(f"WARNING {key}: sample size unavailable ({e}); s={f} (does not affect ABF posteriors)",
+                  file=sys.stderr)
         out.append(f"{key}={f:.6f}")
     return " ".join(out)
 

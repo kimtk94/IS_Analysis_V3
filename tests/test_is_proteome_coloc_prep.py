@@ -55,6 +55,13 @@ class CaseFractionTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             m.case_fraction("unknown")
 
+    def test_fractions_v2_and_fallback(self):
+        with tempfile.TemporaryDirectory() as d:
+            a = Path(d) / "a.json"
+            a.write_text(json.dumps({"initial_sample_size": "100 cases, 900 controls"}))
+            tokens = m.case_fractions({"eas_ais": a, "eur_ais": Path(d) / "missing.json"})
+            self.assertEqual(tokens, "eas_ais=0.100000 eur_ais=0.100000")
+
 
 class MatchTest(unittest.TestCase):
     def locus(self, a0, a1, af):
