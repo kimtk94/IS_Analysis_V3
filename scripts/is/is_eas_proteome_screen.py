@@ -12,7 +12,8 @@ cross-ancestry outcome check of the same EAS instruments.
 
 Differences from the CKD screen:
 * GWAS-SSF outcome schema (chromosome/base_pair_location/...).
-* Palindromic sentinels are kept when ``genepi.harmonize_alleles`` can orient
+* Per assay the strongest non-palindromic eligible sentinel is preferred
+  (exposure-only rule, fixed before outcome access); palindromic sentinels are kept when ``genepi.harmonize_alleles`` can orient
   them by EAF (GIGASTROKE reports EAF); otherwise held.
 * EAS outcome EAF discordance gate for non-palindromic SNPs.
 * Fixed positive-control panel (Yao 2025 Stroke EAS proteome-MR proteins).
@@ -224,7 +225,7 @@ def run(key: str, root: Path, out: Path) -> dict:
     from pyliftover import LiftOver
     spec = OUTCOMES[key]
     meta = outcome_meta(root, key)
-    anchors, held, families, counts = ckd.assay_anchors(root / "ckb.xlsx")
+    anchors, held, families, counts = ckd.assay_anchors(root / "ckb.xlsx", prefer_non_palindromic=True)
     pairs, pair_counts = ckd.mapping(root / "mapping.xlsx")
     fwd = LiftOver(str(ckd.checked_chain(root, "hg38ToHg19.over.chain.gz", "hg38.md5")))
     rev = LiftOver(str(ckd.checked_chain(root, "hg19ToHg38.over.chain.gz", "hg19.md5")))
