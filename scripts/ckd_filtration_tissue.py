@@ -10,6 +10,12 @@ import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
+import sys
+from pathlib import Path as _Path
+sys.path.insert(0, str(_Path(__file__).resolve().parents[1]))
+from genepi.harmonize import harmonize_alleles  # noqa: E402
+from genepi.mr import wald_ratio  # noqa: E402
+from genepi.stats import bh_adjust, p_from_z  # noqa: E402
 
 PIN="ad0d9181d3d1b4d598b7c9e5a3d5be11825db8681a877069a4410c96834328c5"
 EXPECTED={"rs16846391","rs2070600","rs4390169","rs17050272","rs77924615","rs10185736","rs11162405"}
@@ -45,18 +51,16 @@ def anchors(root):
             raise ValueError("Anchor discordance")
     return dict(sorted(out.items()))
 
-def orient(ea,oa,a,b):
-    if {ea,oa} in ({"A","T"},{"C","G"}):return None
-    if (ea,oa)==(a,b):return 1
-    if (ea,oa)==(b,a):return -1
-    return None
+def orient(ea,oa,out_ea,out_oa):
+    """Strict orientation via genepi: palindromes and strand flips are dropped."""
+    status,sign=harmonize_alleles(ea,oa,out_ea,out_oa)
+    return sign if status in ("direct","swapped") else None
 
 def wald(bx,sx,by,sy):
     if not all(math.isfinite(x) for x in (bx,sx,by,sy)) or bx==0 or min(sx,sy)<=0:raise ValueError("Nonfinite estimate")
-    b=by/bx
-    se=math.hypot(sy,b*sx)/abs(bx)
-    return {"mr_beta":b,"mr_se":se,"mr_ci95":[b-1.959964*se,b+1.959964*se],
-            "mr_p":math.erfc(abs(b/se)/math.sqrt(2))}
+    r=wald_ratio(bx,by,sy,se_exposure=sx,second_order=True)
+    return {"mr_beta":r.beta,"mr_se":r.se,"mr_ci95":[r.beta-1.959964*r.se,r.beta+1.959964*r.se],
+            "mr_p":r.p}
 
 def summarize(rs,rr,by,sy,ea,oa,source,expected_egfr=True):
     a=rr[0]

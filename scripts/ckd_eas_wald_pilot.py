@@ -9,6 +9,12 @@ import math
 import re
 import zipfile
 from pathlib import Path
+import sys
+from pathlib import Path as _Path
+sys.path.insert(0, str(_Path(__file__).resolve().parents[1]))
+from genepi.harmonize import harmonize_alleles  # noqa: E402
+from genepi.mr import wald_ratio  # noqa: E402
+from genepi.stats import bh_adjust, p_from_z  # noqa: E402
 
 GENES = ("ACP1","CPVL","F12","GSTA1","GSTA3","HLA-E","INHBC","SDCCAG8","UMOD")
 PIN = "f04eabc9bbb35753b50c4bb80bc574700784b81fcf3ba4ea4f9a08569218cb89"
@@ -22,22 +28,17 @@ def digest(path, algorithm="sha256"):
         return hashlib.file_digest(fh,algorithm).hexdigest()
 
 def orient(ea,oa,out_ea,out_oa):
-    if {ea,oa} in ({"A","T"},{"C","G"}):
-        return None
-    if (ea,oa)==(out_ea,out_oa):
-        return 1
-    if (ea,oa)==(out_oa,out_ea):
-        return -1
-    return None
+    """Strict orientation via genepi: palindromes and strand flips are dropped."""
+    status,sign=harmonize_alleles(ea,oa,out_ea,out_oa)
+    return sign if status in ("direct","swapped") else None
 
 def wald(bx,sx,by,sy):
     if not all(math.isfinite(x) for x in (bx,sx,by,sy)) or bx==0 or min(sx,sy)<=0:
         raise ValueError("Invalid effect estimates")
-    b=by/bx
-    se=math.sqrt((sy/bx)**2+(by*sx/bx**2)**2)
-    p=math.erfc(abs(b)/se/math.sqrt(2))
-    return dict(mr_beta=b,mr_se_delta_independence=se,mr_ci95=[b-1.959964*se,b+1.959964*se],mr_p=p,
-                mr_p_first_order=math.erfc(abs(by/sy)/math.sqrt(2)),
+    r=wald_ratio(bx,by,sy,se_exposure=sx,second_order=True)
+    b,se=r.beta,r.se
+    return dict(mr_beta=b,mr_se_delta_independence=se,mr_ci95=[b-1.959964*se,b+1.959964*se],mr_p=r.p,
+                mr_p_first_order=p_from_z(by/sy),
                 mr_se_worst_covariance=abs(sy/bx)+abs(by*sx/bx**2))
 
 def load_panel(path):
