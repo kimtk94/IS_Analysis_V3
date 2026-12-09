@@ -1,0 +1,111 @@
+name: IS EAS public cis-assay proteome screen
+on:
+  push:
+    branches: [research/is-eas-proteome-screen-20261209]
+    paths: ['scripts/is/is_eas_proteome_screen.py','.github/workflows/is-eas-proteome-screen.yml']
+  workflow_dispatch:
+concurrency:
+  group: is-eas-proteome-screen-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+  actions: read
+jobs:
+  outcome:
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - key: eas_ais
+            accession: GCST90104545
+          - key: eas_ces
+            accession: GCST90104546
+          - key: eas_las
+            accession: GCST90104547
+          - key: eas_svs
+            accession: GCST90104548
+          - key: eur_ais
+            accession: GCST90104540
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python3 -m pip install pyliftover==0.4.1 openpyxl==3.1.5
+      - run: python3 -m scripts.is.is_eas_proteome_screen selftest
+      - name: Retrieve pinned public CKB pQTL and reagent mapping supplements
+        run: |
+          set -eu
+          curl -fLsS --retry 1 --connect-timeout 15 --max-time 90 --max-filesize 50000000 "https://media.springernature.com/original/springer-static/esm/art%3A10.1038%2Fs41467-025-56935-2/MediaObjects/41467_2025_56935_MOESM7_ESM.xlsx" -o "$RUNNER_TEMP/ckb.xlsx"
+          curl -fLsS --retry 1 --connect-timeout 15 --max-time 90 --max-filesize 20000000 "https://media.springernature.com/original/springer-static/esm/art%3A10.1038%2Fs41467-025-56935-2/MediaObjects/41467_2025_56935_MOESM4_ESM.xlsx" -o "$RUNNER_TEMP/mapping.xlsx"
+      - name: Obtain UCSC build chains
+        run: |
+          set -eu
+          for pair in hg38:hg19 hg19:hg38; do
+            from=${pair%:*}
+            to=${pair#*:}
+            up=$(echo "$to" | sed 's/^h/H/')
+            curl -fLsS --retry 1 --connect-timeout 15 --max-time 60 --max-filesize 10000000 "https://hgdownload.soe.ucsc.edu/goldenPath/$from/liftOver/${from}To${up}.over.chain.gz" -o "$RUNNER_TEMP/${from}To${up}.over.chain.gz"
+            curl -fLsS --retry 1 --connect-timeout 15 --max-time 45 --max-filesize 1000000 "https://hgdownload.soe.ucsc.edu/goldenPath/$from/liftOver/md5sum.txt" -o "$RUNNER_TEMP/$from.md5"
+          done
+      - name: Restore cached GIGASTROKE publisher file
+        id: gwas-cache
+        uses: actions/cache@v4
+        with:
+          path: gwas/
+          key: gigastroke-${{ matrix.accession }}-grch37-v1
+      - name: Download GIGASTROKE publisher GRCh37 file and metadata (bounded, MD5-verified later)
+        if: steps.gwas-cache.outputs.cache-hit != 'true'
+        run: |
+          set -eu
+          mkdir -p gwas
+          path="pub/databases/gwas/summary_statistics/GCST90104001-GCST90105000/${{ matrix.accession }}"
+          file="${{ matrix.accession }}_buildGRCh37.tsv.gz"
+          fetch() {  # $1 = scheme://host prefix
+            curl -fLsS --retry 4 --retry-all-errors --retry-delay 20 --continue-at - --connect-timeout 20 --max-time 900 --max-filesize 320000000 "$1/$path/$file" -o "gwas/$file" &&
+            curl -fLsS --retry 4 --retry-all-errors --retry-delay 10 --connect-timeout 15 --max-time 60 --max-filesize 120000 "$1/$path/$file-meta.yaml" -o "gwas/$file-meta.yaml"
+          }
+          fetch https://ftp.ebi.ac.uk || { rm -f "gwas/$file"; fetch ftp://ftp.ebi.ac.uk; }
+      - name: Stage outcome for screening
+        run: |
+          set -eu
+          file="${{ matrix.accession }}_buildGRCh37.tsv.gz"
+          ln -s "$PWD/gwas/$file" "$RUNNER_TEMP/${{ matrix.key }}.tsv.gz"
+          cp "gwas/$file-meta.yaml" "$RUNNER_TEMP/${{ matrix.key }}.yaml"
+      - name: Verify sources and screen frozen exposure-defined assay universe
+        run: python3 -m scripts.is.is_eas_proteome_screen run ${{ matrix.key }} --root "$RUNNER_TEMP" --out outputs/${{ matrix.key }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-eas-proteome-${{ matrix.key }}
+          path: outputs/
+          if-no-files-found: error
+          retention-days: 90
+  combine:
+    needs: outcome
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: is-eas-proteome-*
+          path: inputs
+          merge-multiple: true
+      - run: python3 -m scripts.is.is_eas_proteome_screen combine --root inputs --out outputs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: is-eas-proteome-combined
+          path: outputs/
+          if-no-files-found: error
+          retention-days: 90

@@ -157,7 +157,8 @@ def scan(path,rows,families):
 MAPPING_SHA = "b1180c9f633b378b9b9793b3093c702aa393172bcabe28e83fcc3755eaff4bd0"
 PLATFORMS = ("Olink","SomaScan")
 EXPECTED_ROWS = {"Olink":3552,"SomaScan":2863}
-def assay_anchors(path):
+def assay_anchors(path, prefer_non_palindromic=False):
+    """Strongest-F eligible cis sentinel per assay; optionally rank non-palindromic first (exposure-only rule)."""
     from openpyxl import load_workbook
     if digest(path)!=EXPOSURE_SOURCE:
         raise ValueError("Exposure workbook digest changed")
@@ -218,7 +219,8 @@ def assay_anchors(path):
                     status="HOLD_CONFLICTING_EXPOSURE" if assay in conflicts else "HOLD_NO_ELIGIBLE_CIS"))
                 continue
             # Freeze strongest F before outcome access. Do NOT swap if absent/palindromic.
-            record=sorted(variants.values(),key=lambda r:(-r["F"],r["sentinel"]))[0].copy()
+            pal=lambda r:prefer_non_palindromic and {r["effect_allele"],r["other_allele"]} in ({"A","T"},{"C","G"})
+            record=sorted(variants.values(),key=lambda r:(pal(r),-r["F"],r["sentinel"]))[0].copy()
             record["eligible_sentinels"]=len(variants)
             selected.append(record)
         counts[platform]={"source_rows":total,"cis_rows":cis,"cis_assay_family":len(groups),
