@@ -10,7 +10,7 @@ ALIASES: dict[str, tuple[str, ...]] = {
     "pos": ("pos", "position", "bp", "genpos", "base_pair_location", "pos_b38"),
     "rsid": ("rsid", "snp", "variant_id", "markername", "id"),
     "effect_allele": ("effect_allele", "ea", "alt", "allele1", "a1", "tested_allele"),
-    "other_allele": ("other_allele", "oa", "ref", "allele0", "a2", "non_effect_allele"),
+    "other_allele": ("other_allele", "oa", "nea", "ref", "allele0", "a2", "non_effect_allele"),
     "eaf": ("eaf", "effect_allele_frequency", "a1freq", "af", "freq1", "alt_freq"),
     "beta": ("beta", "effect", "b", "logor"),
     "se": ("se", "stderr", "standard_error", "sebeta"),
