@@ -17,3 +17,10 @@ Script: `scripts/is/is_eas_proteome_screen.py` · Workflow: `.github/workflows/i
 
 ## Next stage (not in this PR)
 Hits → full cis-region coloc/SuSiE with UKB-PPP EAS/EUR (existing Synapse manifest) and, once keys are granted, CKB full summary statistics; CKB SomaScan 7k atlas (GWAS Catalog GCST90718748–GCST90726343) for Olink HT-only proteins.
+
+## Stage 2: UKB-PPP cis region × GIGASTROKE coloc
+- `scripts/is/prepare_is_proteome_coloc.py select` picks Olink assays with BH q < 0.05 in any EAS outcome (optionally Yao 2025 controls) and writes a UKB-PPP EAS+EUR subset manifest for `scripts/download_ckd_stage2_pqtl.py --ancestry BOTH`.
+- `prepare` re-uses `prepare_ckd_stage2b_coloc.extract_locus` (±500 kb around the CKB sentinel, GRCh38→37), matches GIGASTROKE with `genepi.harmonize_alleles`; pairing is EAS pQTL↔EAS outcome, EUR pQTL↔EUR outcome.
+- `scripts/is/run_is_proteome_coloc.R`: coloc.abf with the stroke outcome as `type="cc"` (CKD stage 2b used `quant` for eGFR), p12 ∈ {1e-6, 5e-6, 1e-5}.
+- Server runner: `server/is_run_proteome_stage2.sh` (Synapse auth from `SYNAPSE_ENV_FILE`; `IS_CASE_FRACTIONS` must be set from the GIGASTROKE tables).
+- Not yet: SuSiE/LD (CKD stage 2c pattern) for multi-signal loci; UKB-PPP EAS n≈900 limits EAS coloc power.
