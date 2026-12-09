@@ -13,7 +13,7 @@ Script: `scripts/is/is_eas_proteome_screen.py` · Workflow: `.github/workflows/i
 - Public sentinels only (no decrypted CKB files); single-SNP Wald; no coloc.
 - CKB is part of GIGASTROKE EAS → sample overlap.
 - Olink/SomaScan share CKB samples → paired agreement is not replication.
-- Olink F11 has weak/absent cis-pQTL (UKB-PPP EUR trans only, EAS none): FXI inference should use SomaScan or measured FXI activity/ELISA.
+- F11: strong cis-pQTL in CKB (both platforms) and in UKB-PPP EUR raw archives (rs3756011 region); a previously derived UKB-PPP instrument table missed it, so stage 2 reads raw UKB-PPP archives, not derived instrument files. UKB-PPP EAS N≈255 limits EAS coloc power.
 
 ## Next stage (not in this PR)
 Hits → full cis-region coloc/SuSiE with UKB-PPP EAS/EUR (existing Synapse manifest) and, once keys are granted, CKB full summary statistics; CKB SomaScan 7k atlas (GWAS Catalog GCST90718748–GCST90726343) for Olink HT-only proteins.

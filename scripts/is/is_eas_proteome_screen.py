@@ -65,7 +65,7 @@ LIMITS = [
     "Olink and SomaScan exposures come from overlapping CKB samples: paired-platform agreement is not independent replication.",
     "EUR AIS uses EAS instruments; it is an outcome-ancestry consistency check, not an EUR MR.",
     "Exposure-selected sentinels carry winner's curse; Wald SE uses delta method assuming independence.",
-    "Assay-specific cis signal: a null on one platform (e.g. Olink F11) is not evidence against the protein.",
+    "Assay-specific cis signal: a null on one platform or derived instrument table is not evidence against the protein.",
 ]
 COMPLEMENT = str.maketrans("ACGT", "TGCA")
 
@@ -206,8 +206,8 @@ def scan(path: Path, rows, families, ancestry: str, min_rows: int = MIN_ROWS):
     return total, malformed, h, rows
 
 
-PC_NOTES = {"F11": "Olink F11 has weak/absent cis-pQTL in UKB-PPP (EUR trans only, EAS none); "
-                   "use the SomaScan reagent or FXI activity/ELISA, not Olink F11, for FXI inference."}
+PC_NOTES = {"F11": "Strong cis-pQTL in CKB Olink/SomaScan and UKB-PPP EUR raw files (rs3756011 region); "
+                   "UKB-PPP EAS is small (N~255). An earlier derived UKB-PPP instrument table missed it."}
 
 
 def positive_controls(rows, pairs=()):
