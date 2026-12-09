@@ -81,5 +81,21 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(diffs[0]["subtype"], "LAS")
 
 
+    def test_gws_out_and_apply_clump(self):
+        out, gws = self.tmp / "i.tsv", self.tmp / "g.tsv"
+        mp.main(["--config", str(self.cfg), "instruments", "--exposure-id", "ldl_eas",
+                 "--input", str(FIX / "ldl_eas.tsv"), "--out", str(out), "--gws-out", str(gws)])
+        rows = list(mp.read_tsv(gws))
+        self.assertEqual([r["snp"] for r in rows], ["1:1000000", "2:5000000", "3:7000000"])
+        clumped = self.tmp / "x.clumped"
+        clumped.write_text(" CHR F SNP BP P TOTAL NSIG S05 S01 S001 S0001 SP2\n"
+                           "   1 1 1:1000000 1000000 1e-23 0 0 0 0 0 0 NONE\n"
+                           "   3 1 3:7000000 7000000 2e-9 0 0 0 0 0 0 NONE\n\n")
+        inst = self.tmp / "c.tsv"
+        self.assertEqual(mp.main(["--config", str(self.cfg), "apply-clump", "--gws", str(gws),
+                                  "--clumped", str(clumped), "--out", str(inst)]), 0)
+        self.assertEqual([r["snp"] for r in mp.read_tsv(inst)], ["1:1000000", "3:7000000"])
+
+
 if __name__ == "__main__":
     unittest.main()
